@@ -20,8 +20,11 @@ const SSEPadBlockSize = 256
 
 // PadSSEChunk pads an SSE event line ("data: {...}\n\n") to an exact multiple of SSEPadBlockSize
 // using a valid RFC 8895 SSE comment line (ignored by all OpenAI clients).
+// Replaces embedded CR/LF characters with spaces to defeat SSE event-splitting side-channel injection.
 func PadSSEChunk(eventLine string) []byte {
 	trimmed := strings.TrimRight(eventLine, "\r\n")
+	trimmed = strings.ReplaceAll(trimmed, "\r", " ")
+	trimmed = strings.ReplaceAll(trimmed, "\n", " ")
 	base := trimmed + "\n"
 	// Need at least 3 bytes for ":\n\n" or ":<pad>\n\n"
 	rem := (len(base) + 3) % SSEPadBlockSize
@@ -107,9 +110,14 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Build sanitized upstream request: strip ALL client-identifying headers (zero IP/UA/cookie leakage!)
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	const maxReqBody = 16 * 1024 * 1024
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxReqBody+1))
 	if err != nil {
 		http.Error(w, "read body failed", http.StatusBadRequest)
+		return
+	}
+	if len(bodyBytes) > maxReqBody {
+		http.Error(w, "request body exceeds 16 MiB limit", http.StatusRequestEntityTooLarge)
 		return
 	}
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, p.BackendURL+r.URL.RequestURI(), bytes.NewReader(bodyBytes))

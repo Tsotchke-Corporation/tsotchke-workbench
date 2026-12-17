@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,15 +24,18 @@ type PaymentVerifier interface {
 }
 
 // SolanaTreasuryVerifier verifies finalized Solana transactions paying the configured treasury address via JSON-RPC.
+// Strictly verifies actual positive SOL lamport delta or SPL token balance delta credited to TreasuryAddress
+// (defeats 0-lamport Memo-spoofing / read-only account-key injection free-mint attacks).
 type SolanaTreasuryVerifier struct {
 	RPCURL          string
 	TreasuryAddress string
+	MinLamports     uint64 // minimum SOL lamport increase credited to TreasuryAddress (default 1 if MinTokenUnits == 0)
 	VouchersPerTx   int
 	HTTPClient      *http.Client
 }
 
 func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string) (int, string, error) {
-	if len(txSig) < 32 {
+	if len(txSig) < 32 || txSig != strings.TrimSpace(txSig) {
 		return 0, "", errors.New("invalid Solana transaction signature")
 	}
 	client := s.HTTPClient
@@ -61,14 +66,30 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 	if err != nil {
 		return 0, "", err
 	}
-	if !bytes.Contains(raw, []byte(s.TreasuryAddress)) {
-		return 0, "", errors.New("transaction does not reference configured Squads treasury")
-	}
 	var parsed struct {
 		Result *struct {
 			Meta *struct {
-				Err any `json:"err"`
+				Err          any      `json:"err"`
+				PreBalances  []uint64 `json:"preBalances"`
+				PostBalances []uint64 `json:"postBalances"`
+				PreTokenBalances []struct {
+					Owner         string `json:"owner"`
+					UITokenAmount struct {
+						Amount string `json:"amount"`
+					} `json:"uiTokenAmount"`
+				} `json:"preTokenBalances"`
+				PostTokenBalances []struct {
+					Owner         string `json:"owner"`
+					UITokenAmount struct {
+						Amount string `json:"amount"`
+					} `json:"uiTokenAmount"`
+				} `json:"postTokenBalances"`
 			} `json:"meta"`
+			Transaction *struct {
+				Message *struct {
+					AccountKeys []json.RawMessage `json:"accountKeys"`
+				} `json:"message"`
+			} `json:"transaction"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Result == nil || parsed.Result.Meta == nil {
@@ -76,6 +97,59 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 	}
 	if parsed.Result.Meta.Err != nil {
 		return 0, "", errors.New("Solana transaction failed on-chain")
+	}
+
+	// Verify positive SOL lamport credit to TreasuryAddress
+	minLamports := s.MinLamports
+	if minLamports == 0 {
+		minLamports = 1
+	}
+	credited := false
+	if parsed.Result.Transaction != nil && parsed.Result.Transaction.Message != nil {
+		keys := parsed.Result.Transaction.Message.AccountKeys
+		pre := parsed.Result.Meta.PreBalances
+		post := parsed.Result.Meta.PostBalances
+		for i, rawKey := range keys {
+			var pubkey string
+			if err := json.Unmarshal(rawKey, &pubkey); err != nil {
+				var obj struct {
+					Pubkey string `json:"pubkey"`
+				}
+				if err2 := json.Unmarshal(rawKey, &obj); err2 == nil {
+					pubkey = obj.Pubkey
+				}
+			}
+			if pubkey == s.TreasuryAddress && i < len(pre) && i < len(post) {
+				if post[i] > pre[i] && (post[i]-pre[i]) >= minLamports {
+					credited = true
+					break
+				}
+			}
+		}
+	}
+	// Also check SPL token balance credit to TreasuryAddress owner (e.g., $TSOTCHKE SPL transfer)
+	if !credited && len(parsed.Result.Meta.PostTokenBalances) > 0 {
+		var preTotal, postTotal uint64
+		for _, b := range parsed.Result.Meta.PreTokenBalances {
+			if b.Owner == s.TreasuryAddress {
+				if v, err := strconv.ParseUint(b.UITokenAmount.Amount, 10, 64); err == nil {
+					preTotal += v
+				}
+			}
+		}
+		for _, b := range parsed.Result.Meta.PostTokenBalances {
+			if b.Owner == s.TreasuryAddress {
+				if v, err := strconv.ParseUint(b.UITokenAmount.Amount, 10, 64); err == nil {
+					postTotal += v
+				}
+			}
+		}
+		if postTotal > preTotal && (postTotal-preTotal) >= minLamports {
+			credited = true
+		}
+	}
+	if !credited {
+		return 0, "", errors.New("transaction did not credit configured Squads treasury with required positive balance delta")
 	}
 	quota := s.VouchersPerTx
 	if quota <= 0 {
@@ -92,9 +166,28 @@ type IssuerHTTPServer struct {
 	Verifier        PaymentVerifier
 	VoucherVerifier *VoucherVerifier // RAM-only verifier for POST /v1/vouchers/verify (Mothra / API gateway integration)
 
-	mu          sync.RWMutex
-	signedDir   *SignedDirectory
-	usedReceipt map[string]struct{}
+	mu             sync.RWMutex
+	signedDir      *SignedDirectory
+	usedReceipt    map[string]struct{}
+	receiptJournal *NullifierJournal
+}
+
+// AttachNullifierJournals binds crash-safe append-only SHA3-256 WALs for spent voucher nullifiers
+// and spent payment receipts so SIGKILL/power-loss restarts cannot trigger double-spend arbitrage.
+func (s *IssuerHTTPServer) AttachNullifierJournals(voucherWAL, receiptWAL *NullifierJournal) {
+	if s.VoucherVerifier != nil && voucherWAL != nil {
+		s.VoucherVerifier.AttachNullifierJournal(voucherWAL)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.receiptJournal = receiptWAL
+	if receiptWAL != nil {
+		receiptWAL.mu.Lock()
+		for k := range receiptWAL.seen {
+			s.usedReceipt[k] = struct{}{}
+		}
+		receiptWAL.mu.Unlock()
+	}
 }
 
 func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relays []RelayDescriptor, verifier PaymentVerifier, dirTTL time.Duration) (*IssuerHTTPServer, error) {
@@ -229,7 +322,30 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Mark payment receipt spent in RAM (hashed) so one payment cannot mint unlimited blind vouchers
+	// Pre-decode all blinded messages BEFORE burning the payment receipt so a malformed request
+	// never destroys a user's valid Stripe/Solana payment!
+	decodedMsgs := make([][]byte, 0, len(req.BlindedMessages))
+	for _, b64 := range req.BlindedMessages {
+		blinded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			http.Error(w, "invalid base64 blindedMessage", http.StatusBadRequest)
+			return
+		}
+		decodedMsgs = append(decodedMsgs, blinded)
+	}
+
+	// Sign all blinded messages first before committing receipt spend (validates degenerate RSA inputs too)
+	sigs := make([]string, 0, len(decodedMsgs))
+	for _, blinded := range decodedMsgs {
+		sig, err := s.Issuer.BlindSign(blinded)
+		if err != nil {
+			http.Error(w, "blind signing failed: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
+	}
+
+	// Atomically mark payment receipt spent (RAM + optional crash-safe WAL) ONLY after signing succeeds
 	rh := sha3.Sum256([]byte(receiptID))
 	receiptKey := hex.EncodeToString(rh[:])
 
@@ -239,23 +355,22 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
 		return
 	}
+	if s.receiptJournal != nil {
+		ok, err := s.receiptJournal.MarkSpent(receiptKey)
+		if err != nil {
+			s.mu.Unlock()
+			http.Error(w, "receipt journal write failed", http.StatusInternalServerError)
+			return
+		}
+		if !ok {
+			s.usedReceipt[receiptKey] = struct{}{}
+			s.mu.Unlock()
+			http.Error(w, "payment receipt already redeemed", http.StatusConflict)
+			return
+		}
+	}
 	s.usedReceipt[receiptKey] = struct{}{}
 	s.mu.Unlock()
-
-	sigs := make([]string, 0, len(req.BlindedMessages))
-	for _, b64 := range req.BlindedMessages {
-		blinded, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			http.Error(w, "invalid base64 blindedMessage", http.StatusBadRequest)
-			return
-		}
-		sig, err := s.Issuer.BlindSign(blinded)
-		if err != nil {
-			http.Error(w, "blind signing failed: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
-	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(blindSignResp{

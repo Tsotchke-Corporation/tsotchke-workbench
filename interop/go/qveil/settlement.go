@@ -1,21 +1,27 @@
 package qveil
 
 import (
+	"crypto/rsa"
 	"crypto/sha3"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
+
+	"github.com/cloudflare/circl/blindsign/blindrsa"
 )
 
 // OperatorSettlementLedger tracks privacy-preserving, double-spend-free voucher redemption receipts
 // for community-operated RAM-only Guard/Exit relays. It NEVER records user IPs or payer identities—
 // only the cryptographic nullifier hash + relay operator IDHex + epoch, producing a deterministic
-// SHA3-256 Merkle root suitable for batch $TSOTCHKE / fiat operator payouts.
+// domain-separated SHA3-256 Merkle root suitable for batch $TSOTCHKE / fiat operator payouts.
 type OperatorSettlementLedger struct {
 	Epoch string
 
 	mu       sync.Mutex
+	verifier blindrsa.Verifier
+	hasPK    bool
 	seenNull map[string]struct{}
 	counts   map[string]uint64
 	receipts []string
@@ -29,14 +35,39 @@ func NewOperatorSettlementLedger(epoch string) *OperatorSettlementLedger {
 	}
 }
 
+// NewVerifiedOperatorSettlementLedger binds the ledger to the Issuer's RSA public key so every
+// RecordRedemption call cryptographically verifies the RFC 9474 blind signature before crediting
+// a relay operator (prevents fabricated-voucher payout fraud).
+func NewVerifiedOperatorSettlementLedger(epoch string, issuerPK *rsa.PublicKey) (*OperatorSettlementLedger, error) {
+	if issuerPK == nil {
+		return nil, errors.New("issuer public key is required")
+	}
+	v, err := blindrsa.NewVerifier(blindrsa.SHA384PSSRandomized, issuerPK)
+	if err != nil {
+		return nil, err
+	}
+	l := NewOperatorSettlementLedger(epoch)
+	l.verifier = v
+	l.hasPK = true
+	return l, nil
+}
+
 // RecordRedemption records one verified RFC 9474 blind voucher redemption for a relay operator.
-// Rejects duplicate nullifiers across the entire settlement epoch (zero double-claim fraud).
+// Rejects forged signatures (when bound to an issuer PK) and duplicate nullifiers across the epoch.
 func (l *OperatorSettlementLedger) RecordRedemption(relayIDHex string, v *AccessVoucher) (string, error) {
 	if relayIDHex == "" || v == nil {
 		return "", errors.New("relayIDHex and voucher are required")
 	}
+	if len(v.PreparedMessage) == 0 || len(v.Signature) == 0 {
+		return "", errors.New("settlement rejected: empty voucher message or signature")
+	}
 	if v.Epoch != l.Epoch {
 		return "", errors.New("voucher epoch does not match settlement ledger epoch")
+	}
+	if l.hasPK {
+		if err := l.verifier.Verify(v.PreparedMessage, v.Signature); err != nil {
+			return "", fmt.Errorf("settlement rejected: invalid RFC 9474 voucher signature: %w", err)
+		}
 	}
 	nh := sha3.Sum256(v.PreparedMessage)
 	nullKey := hex.EncodeToString(nh[:])
@@ -57,8 +88,9 @@ func (l *OperatorSettlementLedger) RecordRedemption(relayIDHex string, v *Access
 	return receiptHex, nil
 }
 
-// PayoutSummary returns deterministic per-operator redeemed voucher counts and a SHA3-256 Merkle root
-// over all sorted redemption receipts for auditable on-chain / Squads treasury payout settlement.
+// PayoutSummary returns deterministic per-operator redeemed voucher counts and a domain-separated
+// SHA3-256 Merkle root (0x00 leaf prefix, 0x01 internal node prefix, odd-tail promotion with no
+// CVE-2012-2459 leaf duplication) over all sorted redemption receipts.
 func (l *OperatorSettlementLedger) PayoutSummary() (counts map[string]uint64, merkleRootHex string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -77,19 +109,23 @@ func (l *OperatorSettlementLedger) PayoutSummary() (counts map[string]uint64, me
 	level := make([][32]byte, len(sorted))
 	for i, hexStr := range sorted {
 		b, _ := hex.DecodeString(hexStr)
-		copy(level[i][:], b)
+		lh := sha3.New256()
+		lh.Write([]byte{0x00}) // RFC 6962 leaf domain separation
+		lh.Write(b)
+		copy(level[i][:], lh.Sum(nil))
 	}
 	for len(level) > 1 {
 		next := make([][32]byte, 0, (len(level)+1)/2)
 		for i := 0; i < len(level); i += 2 {
-			left := level[i]
-			right := left
-			if i+1 < len(level) {
-				right = level[i+1]
+			if i+1 >= len(level) {
+				// Promote odd node cleanly (no CVE-2012-2459 duplicate-tail collision)
+				next = append(next, level[i])
+				continue
 			}
 			h := sha3.New256()
-			h.Write(left[:])
-			h.Write(right[:])
+			h.Write([]byte{0x01}) // RFC 6962 internal node domain separation
+			h.Write(level[i][:])
+			h.Write(level[i+1][:])
 			var node [32]byte
 			copy(node[:], h.Sum(nil))
 			next = append(next, node)

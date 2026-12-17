@@ -1,12 +1,17 @@
 package qveil
 
 import (
+	"bufio"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha3"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/cloudflare/circl/blindsign/blindrsa"
@@ -50,7 +55,18 @@ func (vi *VoucherIssuer) PublicKey() *rsa.PublicKey {
 }
 
 // BlindSign issues a blind signature over a client-blinded token request.
+// Rejects degenerate RSA inputs (0, 1, N-1, >= N, or wrong modulus byte length) before touching the private key.
 func (vi *VoucherIssuer) BlindSign(blindedMsg []byte) ([]byte, error) {
+	k := vi.sk.Size()
+	if len(blindedMsg) != k {
+		return nil, fmt.Errorf("invalid blinded message length: got %d want %d", len(blindedMsg), k)
+	}
+	m := new(big.Int).SetBytes(blindedMsg)
+	one := big.NewInt(1)
+	nMinusOne := new(big.Int).Sub(vi.sk.N, one)
+	if m.Cmp(one) <= 0 || m.Cmp(nMinusOne) >= 0 {
+		return nil, errors.New("degenerate blinded message rejected (must satisfy 1 < m < N-1)")
+	}
 	return vi.signer.BlindSign(blindedMsg)
 }
 
@@ -101,11 +117,70 @@ func (p *PendingVoucher) Finalize(blindedSig []byte) (*AccessVoucher, error) {
 	}, nil
 }
 
-// VoucherVerifier runs in RAM on Q-Veil Guard/Exit relays to enforce admission and prevent double-spending
-// with zero user identity linkage and zero persistent disk logs.
+// NullifierJournal is a crash-safe, append-only WAL storing ONLY 64-hex-char SHA3-256 hashes of
+// spent voucher nullifiers or spent payment receipt IDs (zero IPs, zero user identities).
+// Survives SIGKILL / power-loss restarts and safely ignores any truncated partial trailing line.
+type NullifierJournal struct {
+	mu   sync.Mutex
+	path string
+	seen map[string]struct{}
+}
+
+func OpenNullifierJournal(path string) (*NullifierJournal, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	if f, err := os.Open(path); err == nil {
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			// Only accept complete 64-char hex SHA3-256 lines; silently discard partial crash tails.
+			if len(line) == 64 {
+				if _, decErr := hex.DecodeString(line); decErr == nil {
+					seen[line] = struct{}{}
+				}
+			}
+		}
+		_ = f.Close()
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	return &NullifierJournal{path: path, seen: seen}, nil
+}
+
+// MarkSpent atomically checks and durably appends a 64-hex-char SHA3-256 key to the WAL.
+// Returns false if the key was already present (double-spend).
+func (j *NullifierJournal) MarkSpent(hexKey string) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if _, exists := j.seen[hexKey]; exists {
+		return false, nil
+	}
+	f, err := os.OpenFile(j.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_SYNC, 0600)
+	if err != nil {
+		return false, err
+	}
+	if _, err := f.WriteString(hexKey + "\n"); err != nil {
+		_ = f.Close()
+		return false, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return false, err
+	}
+	_ = f.Close()
+	j.seen[hexKey] = struct{}{}
+	return true, nil
+}
+
+// VoucherVerifier runs in RAM on Q-Veil Guard/Exit relays (and optionally backed by a crash-safe
+// NullifierJournal WAL on commercial issuer/proxy gateways) to enforce admission and prevent
+// double-spending across both concurrency and SIGKILL restarts with zero user identity linkage.
 type VoucherVerifier struct {
 	Epoch    string
 	verifier blindrsa.Verifier
+	journal  *NullifierJournal
 
 	mu    sync.Mutex
 	spent map[string]struct{}
@@ -123,7 +198,21 @@ func NewVoucherVerifier(epoch string, issuerPK *rsa.PublicKey) (*VoucherVerifier
 	}, nil
 }
 
-// Redeem verifies the RFC 9474 blind signature and marks the voucher's SHA3-256 nullifier as spent in RAM.
+// AttachNullifierJournal binds a crash-safe SHA3-256 nullifier WAL to survive SIGKILL restarts.
+func (vv *VoucherVerifier) AttachNullifierJournal(j *NullifierJournal) {
+	vv.mu.Lock()
+	defer vv.mu.Unlock()
+	vv.journal = j
+	if j != nil {
+		j.mu.Lock()
+		for k := range j.seen {
+			vv.spent[k] = struct{}{}
+		}
+		j.mu.Unlock()
+	}
+}
+
+// Redeem verifies the RFC 9474 blind signature and marks the voucher's SHA3-256 nullifier as spent.
 func (vv *VoucherVerifier) Redeem(v *AccessVoucher) error {
 	if v == nil {
 		return errors.New("missing access voucher")
@@ -141,6 +230,16 @@ func (vv *VoucherVerifier) Redeem(v *AccessVoucher) error {
 	defer vv.mu.Unlock()
 	if _, exists := vv.spent[key]; exists {
 		return errors.New("voucher already redeemed (double-spend rejected)")
+	}
+	if vv.journal != nil {
+		ok, err := vv.journal.MarkSpent(key)
+		if err != nil {
+			return fmt.Errorf("nullifier journal write failed: %w", err)
+		}
+		if !ok {
+			vv.spent[key] = struct{}{}
+			return errors.New("voucher already redeemed (double-spend rejected)")
+		}
 	}
 	vv.spent[key] = struct{}{}
 	return nil

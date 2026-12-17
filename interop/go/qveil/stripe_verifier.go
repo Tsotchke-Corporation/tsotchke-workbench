@@ -30,8 +30,11 @@ func (s *StripeReceiptVerifier) VerifyPayment(_ context.Context, receipt string)
 	if len(s.SigningSecret) < 16 {
 		return 0, "", errors.New("stripe signing secret not configured")
 	}
+	if receipt != strings.TrimSpace(receipt) {
+		return 0, "", errors.New("invalid stripe receipt whitespace")
+	}
 	parts := strings.Split(receipt, ":")
-	if len(parts) != 4 || parts[0] != "stripe" || parts[1] == "" {
+	if len(parts) != 4 || parts[0] != "stripe" || parts[1] == "" || strings.ContainsAny(parts[1], " \t\r\n") {
 		return 0, "", errors.New("invalid stripe receipt format")
 	}
 	quota, err := strconv.Atoi(parts[2])

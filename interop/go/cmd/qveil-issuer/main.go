@@ -35,6 +35,7 @@ func main() {
 	devPrefix := flag.String("dev-receipt-prefix", "", "Optional dev/staging receipt prefix (disabled if empty)")
 	authorityKeyFile := flag.String("authority-key", "", "Optional path to persist Ed25519+SLH-DSA+ML-DSA-87 authority key (0600)")
 	issuerKeyFile := flag.String("issuer-key", "", "Optional path to persist RFC 9474 RSA blind-signing PEM key (0600)")
+	nullifierDir := flag.String("nullifier-dir", "", "Optional directory for crash-safe SHA3-256 spent-voucher & receipt WALs (zero user identity)")
 	flag.Parse()
 
 	var issuer *qveil.VoucherIssuer
@@ -90,6 +91,17 @@ func main() {
 	srv, err := qveil.NewIssuerHTTPServer(issuer, authority, relays, verifier, 24*time.Hour)
 	if err != nil {
 		log.Fatalf("issuer server init: %v", err)
+	}
+	if *nullifierDir != "" {
+		vWAL, err := qveil.OpenNullifierJournal(*nullifierDir + "/voucher_nullifiers.wal")
+		if err != nil {
+			log.Fatalf("open voucher nullifier WAL: %v", err)
+		}
+		rWAL, err := qveil.OpenNullifierJournal(*nullifierDir + "/receipt_nullifiers.wal")
+		if err != nil {
+			log.Fatalf("open receipt nullifier WAL: %v", err)
+		}
+		srv.AttachNullifierJournals(vWAL, rWAL)
 	}
 
 	fmt.Printf("qveil-issuer listening on http://%s | epoch=%s | authorityId=%s | relays=%d\n",

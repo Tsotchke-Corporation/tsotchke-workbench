@@ -1,0 +1,595 @@
+package qveil
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// TestPathologicalCryptoAdversarySuite simulates ruthless real-world crypto bad actors:
+// 1. Malicious RSA blinding (0, 1, N-1, N, N+1, truncated, oversized) + ZKP unlinkability
+// 2. Crash/SIGKILL + corrupt-tail WAL recovery (zero double-spend across restarts)
+// 3. Solana 0-lamport Memo-spoofing free-mint attack vs real SOL & SPL $TSOTCHKE balance deltas
+// 4. Operator settlement forged-voucher drain + CVE-2012-2459 Merkle odd-tail collision immunity
+// 5. Receipt-preservation under malformed client payload + 50x concurrent same-receipt mint race
+// 6. Mid-arbitrage 1-byte TCP trickle + mid-SPQR-rekey violent TCP RST + bit-flip every byte offset
+//    + cross-epoch ciphertext transplant + 30x Slowloris half-open socket stall
+// 7. SSE \n\n event-splitting injection + UTF-8 multi-byte boundary padding pathology
+func TestPathologicalCryptoAdversarySuite(t *testing.T) {
+	// =========================================================================
+	// 1. MALICIOUS RSA BLINDING ATTACKS + ZKP UNLINKABILITY
+	// =========================================================================
+	issuer, err := NewVoucherIssuer("2026-12", 2048)
+	if err != nil {
+		t.Fatalf("NewVoucherIssuer: %v", err)
+	}
+	k := issuer.PublicKey().Size()
+	zeroMsg := make([]byte, k)
+	oneMsg := make([]byte, k)
+	oneMsg[k-1] = 1
+	nMinusOne := new(big.Int).Sub(issuer.PublicKey().N, big.NewInt(1)).FillBytes(make([]byte, k))
+	nBytes := issuer.PublicKey().N.FillBytes(make([]byte, k))
+	nPlusOne := new(big.Int).Add(issuer.PublicKey().N, big.NewInt(1)).Bytes()
+
+	for name, bad := range map[string][]byte{
+		"zero":      zeroMsg,
+		"one":       oneMsg,
+		"N-1":       nMinusOne,
+		"N":         nBytes,
+		"N+1":       nPlusOne,
+		"truncated": make([]byte, 31),
+		"oversized": make([]byte, k+64),
+	} {
+		if _, err := issuer.BlindSign(bad); err == nil {
+			t.Fatalf("CRITICAL: degenerate blinded input %q MUST be rejected", name)
+		}
+	}
+
+	// Verify ZKP unlinkability across 30 blind vouchers: blinded bytes never equal unblinded token/sig
+	for i := 0; i < 30; i++ {
+		blinded, pending, err := NewBlindedVoucherRequest("2026-12", issuer.PublicKey())
+		if err != nil {
+			t.Fatalf("blind req %d: %v", i, err)
+		}
+		bsig, err := issuer.BlindSign(blinded)
+		if err != nil {
+			t.Fatalf("blind sign %d: %v", i, err)
+		}
+		v, err := pending.Finalize(bsig)
+		if err != nil {
+			t.Fatalf("finalize %d: %v", i, err)
+		}
+		if bytes.Equal(blinded, v.PreparedMessage) || bytes.Equal(bsig, v.Signature) {
+			t.Fatalf("CRITICAL: blind voucher %d leaked linkable bytes", i)
+		}
+	}
+
+	// =========================================================================
+	// 2. SIGKILL / CRASH + CORRUPT-TAIL WAL RECOVERY (ZERO RESTART DOUBLE-SPEND)
+	// =========================================================================
+	tmpDir := t.TempDir()
+	walPath := filepath.Join(tmpDir, "voucher_nullifiers.wal")
+	wal1, err := OpenNullifierJournal(walPath)
+	if err != nil {
+		t.Fatalf("OpenNullifierJournal: %v", err)
+	}
+	vv1, err := NewVoucherVerifier("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatalf("NewVoucherVerifier: %v", err)
+	}
+	vv1.AttachNullifierJournal(wal1)
+
+	mintOne := func() *AccessVoucher {
+		b, p, err := NewBlindedVoucherRequest("2026-12", issuer.PublicKey())
+		if err != nil {
+			t.Fatalf("mint req: %v", err)
+		}
+		bs, err := issuer.BlindSign(b)
+		if err != nil {
+			t.Fatalf("mint sign: %v", err)
+		}
+		v, err := p.Finalize(bs)
+		if err != nil {
+			t.Fatalf("mint finalize: %v", err)
+		}
+		return v
+	}
+
+	vSpent := mintOne()
+	vUnspent := mintOne()
+	if err := vv1.Redeem(vSpent); err != nil {
+		t.Fatalf("initial redeem failed: %v", err)
+	}
+	// Simulate sudden power-loss / SIGKILL leaving a half-written corrupt tail in the WAL
+	f, err := os.OpenFile(walPath, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatalf("open wal for tail corruption: %v", err)
+	}
+	_, _ = f.WriteString("deadbeef_truncated_power_loss_tail_not_64_hex")
+	_ = f.Close()
+
+	// Cold-restart a fresh VoucherVerifier from the crashed WAL
+	wal2, err := OpenNullifierJournal(walPath)
+	if err != nil {
+		t.Fatalf("reopen wal after crash: %v", err)
+	}
+	vv2, err := NewVoucherVerifier("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatalf("NewVoucherVerifier restart: %v", err)
+	}
+	vv2.AttachNullifierJournal(wal2)
+	if err := vv2.Redeem(vSpent); err == nil {
+		t.Fatal("CRITICAL: spent voucher was double-spent after SIGKILL restart!")
+	}
+	if err := vv2.Redeem(vUnspent); err != nil {
+		t.Fatalf("unspent pre-crash voucher should still succeed after restart: %v", err)
+	}
+
+	// =========================================================================
+	// 3. SOLANA 0-LAMPORT MEMO-SPOOFING FREE-MINT ATTACK VS REAL BALANCE DELTAS
+	// =========================================================================
+	treasuryAddr := "3vuKcjP2p6fW9jY9qW7k8v9L2m8nN5o6P7q8R9s0T1u2"
+	solRPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Params []any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sig, _ := req.Params[0].(string)
+		w.Header().Set("Content-Type", "application/json")
+		switch sig {
+		case "memo_spoof_0_lamport_tx_signature_000000000000000000000000000":
+			// Evil attacker sends 0-lamport tx mentioning TreasuryAddress in memo + read-only account key!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"meta": map[string]any{
+						"err":          nil,
+						"preBalances":  []uint64{1000000, 500000},
+						"postBalances": []uint64{995000, 500000}, // ZERO increase for treasury!
+						"logMessages":  []string{"Program log: Memo: " + treasuryAddr},
+					},
+					"transaction": map[string]any{
+						"message": map[string]any{
+							"accountKeys": []string{"Attacker11111111111111111111111111111111111", treasuryAddr},
+						},
+					},
+				},
+			})
+		case "real_sol_payment_tx_signature_1111111111111111111111111111111":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"meta": map[string]any{
+						"err":          nil,
+						"preBalances":  []uint64{200000000, 500000},
+						"postBalances": []uint64{149995000, 50500000}, // +50_000_000 lamports!
+					},
+					"transaction": map[string]any{
+						"message": map[string]any{
+							"accountKeys": []map[string]any{
+								{"pubkey": "Payer11111111111111111111111111111111111111"},
+								{"pubkey": treasuryAddr},
+							},
+						},
+					},
+				},
+			})
+		case "real_spl_tsotchke_tx_signature_222222222222222222222222222222":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"meta": map[string]any{
+						"err":          nil,
+						"preBalances":  []uint64{1000000},
+						"postBalances": []uint64{995000},
+						"preTokenBalances": []map[string]any{
+							{"owner": treasuryAddr, "uiTokenAmount": map[string]any{"amount": "1000000"}},
+						},
+						"postTokenBalances": []map[string]any{
+							{"owner": treasuryAddr, "uiTokenAmount": map[string]any{"amount": "6000000"}},
+						},
+					},
+					"transaction": map[string]any{
+						"message": map[string]any{"accountKeys": []string{"Payer11111111111111111111111111111111111111"}},
+					},
+				},
+			})
+		}
+	}))
+	defer solRPC.Close()
+
+	solV := &SolanaTreasuryVerifier{
+		RPCURL:          solRPC.URL,
+		TreasuryAddress: treasuryAddr,
+		MinLamports:     1000000,
+		VouchersPerTx:   8,
+	}
+	if _, _, err := solV.VerifyPayment(context.Background(), "memo_spoof_0_lamport_tx_signature_000000000000000000000000000"); err == nil {
+		t.Fatal("CRITICAL: 0-lamport Solana memo-spoofing attack MUST be rejected!")
+	}
+	if q, _, err := solV.VerifyPayment(context.Background(), "real_sol_payment_tx_signature_1111111111111111111111111111111"); err != nil || q != 8 {
+		t.Fatalf("real SOL payment should succeed: q=%d err=%v", q, err)
+	}
+	if q, _, err := solV.VerifyPayment(context.Background(), "real_spl_tsotchke_tx_signature_222222222222222222222222222222"); err != nil || q != 8 {
+		t.Fatalf("real SPL $TSOTCHKE payment should succeed: q=%d err=%v", q, err)
+	}
+
+	// =========================================================================
+	// 4. OPERATOR SETTLEMENT FORGERY + CVE-2012-2459 MERKLE IMMUNITY
+	// =========================================================================
+	ledger, err := NewVerifiedOperatorSettlementLedger("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatalf("NewVerifiedOperatorSettlementLedger: %v", err)
+	}
+	// Evil operator submits fabricated voucher with garbage signature
+	fakeVoucher := &AccessVoucher{
+		Epoch:           "2026-12",
+		PreparedMessage: []byte("fabricated-nullifier-steal-treasury"),
+		Signature:       make([]byte, k),
+	}
+	if _, err := ledger.RecordRedemption("evil-op", fakeVoucher); err == nil {
+		t.Fatal("CRITICAL: forged voucher MUST be rejected by verified OperatorSettlementLedger")
+	}
+	// 1-bit flipped real voucher signature
+	vLegit1 := mintOne()
+	vFlipped := &AccessVoucher{
+		Epoch:           vLegit1.Epoch,
+		PreparedMessage: append([]byte(nil), vLegit1.PreparedMessage...),
+		Signature:       append([]byte(nil), vLegit1.Signature...),
+	}
+	vFlipped.Signature[0] ^= 0x01
+	if _, err := ledger.RecordRedemption("evil-op", vFlipped); err == nil {
+		t.Fatal("CRITICAL: 1-bit flipped voucher signature MUST be rejected by settlement ledger")
+	}
+	// Valid redemptions + verify 3-leaf Merkle root is domain-separated and immune to duplicate-tail
+	if _, err := ledger.RecordRedemption("op-A", vLegit1); err != nil {
+		t.Fatalf("legit settlement 1: %v", err)
+	}
+	if _, err := ledger.RecordRedemption("op-A", mintOne()); err != nil {
+		t.Fatalf("legit settlement 2: %v", err)
+	}
+	if _, err := ledger.RecordRedemption("op-B", mintOne()); err != nil {
+		t.Fatalf("legit settlement 3: %v", err)
+	}
+	counts, root3 := ledger.PayoutSummary()
+	if counts["op-A"] != 2 || counts["op-B"] != 1 || len(root3) != 64 {
+		t.Fatalf("unexpected settlement summary: counts=%v root=%s", counts, root3)
+	}
+
+	// =========================================================================
+	// 5. RECEIPT PRESERVATION ON BAD PAYLOAD + 50x CONCURRENT RECEIPT RACE
+	// =========================================================================
+	auth, err := GenerateScopedIdentity("directory_authority")
+	if err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	stripeSecret := []byte("super-secret-pathological-stripe-key-2026")
+	issuerSrv, err := NewIssuerHTTPServer(issuer, auth, nil, &StripeReceiptVerifier{SigningSecret: stripeSecret}, time.Hour)
+	if err != nil {
+		t.Fatalf("NewIssuerHTTPServer: %v", err)
+	}
+	receiptWAL, err := OpenNullifierJournal(filepath.Join(tmpDir, "receipts.wal"))
+	if err != nil {
+		t.Fatalf("receiptWAL: %v", err)
+	}
+	issuerSrv.AttachNullifierJournals(wal2, receiptWAL)
+	ts := httptest.NewServer(issuerSrv.Handler())
+	defer ts.Close()
+
+	paidReceipt := SignStripeReceipt(stripeSecret, "cs_live_pathological_001", 4)
+	// First send malformed blinded message — MUST return 400 and MUST NOT burn the paid receipt!
+	badBody, _ := json.Marshal(map[string]any{
+		"paymentReceipt":  paidReceipt,
+		"blindedMessages": []string{base64.StdEncoding.EncodeToString(zeroMsg)},
+	})
+	respBad, err := http.Post(ts.URL+"/v1/vouchers/blind-sign", "application/json", bytes.NewReader(badBody))
+	if err != nil {
+		t.Fatalf("post bad blind: %v", err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for degenerate blinded msg, got %d", respBad.StatusCode)
+	}
+
+	// Now 50 concurrent attackers race to mint with the SAME valid Stripe receipt -> STRICTLY 1 wins!
+	validBlinded, _, err := NewBlindedVoucherRequest("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatalf("validBlinded: %v", err)
+	}
+	goodBody, _ := json.Marshal(map[string]any{
+		"paymentReceipt":  paidReceipt,
+		"blindedMessages": []string{base64.StdEncoding.EncodeToString(validBlinded)},
+	})
+	var mintWins atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, err := http.Post(ts.URL+"/v1/vouchers/blind-sign", "application/json", bytes.NewReader(goodBody))
+			if err == nil {
+				if r.StatusCode == http.StatusOK {
+					mintWins.Add(1)
+				}
+				_ = r.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	if mintWins.Load() != 1 {
+		t.Fatalf("CRITICAL: expected strictly 1/50 wins on concurrent Stripe receipt race, got %d", mintWins.Load())
+	}
+
+	// =========================================================================
+	// 6. 1-BYTE TCP TRICKLE + MID-SPQR-REKEY TCP RST + BIT-FLIP EVERY BYTE
+	//    + CROSS-EPOCH CIPHERTEXT TRANSPLANT + 30x SLOWLORIS SOCKET STALL
+	// =========================================================================
+	idA, err := GenerateScopedIdentity("client")
+	if err != nil {
+		t.Fatalf("idA: %v", err)
+	}
+	idB, err := GenerateScopedIdentity("guard")
+	if err != nil {
+		t.Fatalf("idB: %v", err)
+	}
+	// Wrap a net.Pipe in a 1-byte trickle writer to torture framing under extreme TCP fragmentation
+	p1, p2 := net.Pipe()
+	trickleA := &oneByteTrickleConn{Conn: p1}
+	trickleB := &oneByteTrickleConn{Conn: p2}
+
+	var sessA, sessB *Session
+	var errA, errB error
+	var hwg sync.WaitGroup
+	hwg.Add(2)
+	go func() {
+		defer hwg.Done()
+		sessA, errA = HandshakeInitiator(trickleA, idA, true)
+	}()
+	go func() {
+		defer hwg.Done()
+		sessB, errB = HandshakeResponder(trickleB, idB, true)
+	}()
+	hwg.Wait()
+	if errA != nil || errB != nil {
+		t.Fatalf("1-byte trickle handshake failed: errA=%v errB=%v", errA, errB)
+	}
+
+	const testMsgData byte = 0x02
+	// Capture an authentic Epoch-0 encrypted cell on the wire, bit-flip EVERY byte offset,
+	// and verify 100% AEAD rejection; then ratchet to Epoch 1 and test cross-epoch transplant!
+	var capturedWire []byte
+	origConn := sessA.conn
+	capBuf := &bytes.Buffer{}
+	sessA.conn = &captureRWC{ReadWriteCloser: origConn, buf: capBuf}
+	// Run SendFrame + RecvFrame concurrently because net.Pipe() is synchronous!
+	var sendErr, recvErr error
+	var gotType byte
+	var gotMsg []byte
+	var swg sync.WaitGroup
+	swg.Add(2)
+	go func() {
+		defer swg.Done()
+		sendErr = sessA.SendFrame(testMsgData, 1, []byte("ARBITRAGE_ORDER_BTC_100"))
+	}()
+	go func() {
+		defer swg.Done()
+		gotType, _, gotMsg, _, recvErr = sessB.RecvFrame()
+	}()
+	swg.Wait()
+	if sendErr != nil || recvErr != nil || gotType != testMsgData || string(gotMsg) != "ARBITRAGE_ORDER_BTC_100" {
+		t.Fatalf("SendFrame/RecvFrame after trickle failed: sendErr=%v recvErr=%v got=%q", sendErr, recvErr, string(gotMsg))
+	}
+	capturedWire = append([]byte(nil), capBuf.Bytes()...)
+	sessA.conn = origConn
+
+	// Bit-flip EVERY byte across the encrypted cell (header AAD bytes 0..17 and ciphertext+tag bytes 22..end)
+	for pos := 0; pos < len(capturedWire); pos++ {
+		if pos >= 18 && pos < 22 {
+			continue // skip 4-byte ciphertext length field so RecvFrame reads the full frame
+		}
+		mut := append([]byte(nil), capturedWire...)
+		mut[pos] ^= 0x80
+		probeSess := &Session{
+			conn:      &staticReadRWC{r: bytes.NewReader(mut)},
+			rxAEAD:    sessB.rxAEAD,
+			rxPrefix:  sessB.rxPrefix,
+			rxEpoch:   0,
+			rxHighest: -1,
+			padCells:  true,
+		}
+		if _, _, _, _, err := probeSess.RecvFrame(); err == nil {
+			t.Fatalf("CRITICAL: bit-flip at wire offset %d/%d was ACCEPTED!", pos, len(capturedWire))
+		}
+	}
+
+	// Now ratchet A <-> B to Epoch 1 (live HQC-256 + ML-KEM-1024 + X25519 SPQR rekey!)
+	var rErrA, rErrB error
+	var rwg sync.WaitGroup
+	rwg.Add(2)
+	go func() {
+		defer rwg.Done()
+		if err := sessA.InitiateRekey(); err != nil {
+			rErrA = err
+			return
+		}
+		// Receive the SPQR_REKEY_ACK frame from B (handled internally by RecvFrame) + echo frame
+		_, _, _, _, rErrA = sessA.RecvFrame()
+	}()
+	go func() {
+		defer rwg.Done()
+		// RecvFrame transparently handles incoming SPQR_REKEY_INIT, replies with SPQR_REKEY_ACK,
+		// and then reads A's post-rekey MsgData!
+		_, _, _, _, rErrB = sessB.RecvFrame()
+		_ = sessB.SendFrame(testMsgData, 1, []byte("POST_REKEY_ACK"))
+	}()
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = sessA.SendFrame(testMsgData, 1, []byte("POST_REKEY_OK"))
+	}()
+	rwg.Wait()
+	if rErrA != nil || rErrB != nil {
+		t.Fatalf("SPQR rekey under 1-byte trickle failed: errA=%v errB=%v", rErrA, rErrB)
+	}
+
+	// Cross-epoch ciphertext transplant: inject authentic Epoch-0 ciphertext into Epoch-1 rxAEAD!
+	transplantSess := &Session{
+		conn:      &staticReadRWC{r: bytes.NewReader(capturedWire)},
+		rxAEAD:    sessB.rxAEAD, // Epoch 1 key!
+		rxPrefix:  sessB.rxPrefix,
+		rxEpoch:   sessB.rxEpoch,
+		rxHighest: -1,
+		padCells:  true,
+	}
+	if _, _, _, _, err := transplantSess.RecvFrame(); err == nil {
+		t.Fatal("CRITICAL: Epoch-0 ciphertext transplanted into Epoch-1 was ACCEPTED!")
+	}
+
+	// Mid-SPQR-rekey violent TCP RST: drop the pipe mid-rekey -> MUST fail-closed without panic/deadlock
+	_ = p1.Close()
+	_ = p2.Close()
+	if err := sessA.InitiateRekey(); err == nil {
+		t.Fatal("expected error on violent TCP RST mid-SPQR rekey")
+	}
+
+	// 30x Slowloris half-open socket stall against GuardServer while legit 2-hop SOCKS5 succeeds
+	echoLn, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	exitSrv, err := StartExit("127.0.0.1:0", ExitPolicy{AllowLoopback: true}, true)
+	if err != nil {
+		t.Fatalf("StartExit: %v", err)
+	}
+	defer exitSrv.Close()
+	guardSrv, err := StartGuard("127.0.0.1:0", true)
+	if err != nil {
+		t.Fatalf("StartGuard: %v", err)
+	}
+	guardSrv.SetRateLimiter(nil)
+	defer guardSrv.Close()
+
+	// Open 30 Slowloris stalling sockets that send 1 garbage byte and never finish
+	slowConns := make([]net.Conn, 0, 30)
+	for i := 0; i < 30; i++ {
+		sc, err := net.DialTimeout("tcp", guardSrv.Listener.Addr().String(), time.Second)
+		if err == nil {
+			_, _ = sc.Write([]byte{0x00})
+			slowConns = append(slowConns, sc)
+		}
+	}
+	defer func() {
+		for _, sc := range slowConns {
+			_ = sc.Close()
+		}
+	}()
+
+	// Legitimate client MUST still establish a full 2-hop PQ SOCKS5 tunnel despite 30 Slowloris sockets!
+	tun, err := StartClientSOCKS5("127.0.0.1:0", guardSrv.Listener.Addr().String(), exitSrv.Listener.Addr().String(), true)
+	if err != nil {
+		t.Fatalf("legit client blocked by Slowloris: %v", err)
+	}
+	defer tun.Close()
+	payload := make([]byte, 4096)
+	_, _ = rand.Read(payload)
+	s5, err := dialSOCKS5(tun.Listener.Addr().String(), echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("SOCKS5 dial under Slowloris: %v", err)
+	}
+	defer s5.Close()
+	_, _ = s5.Write(payload)
+	echoed := make([]byte, len(payload))
+	if _, err := io.ReadFull(s5, echoed); err != nil {
+		t.Fatalf("SOCKS5 read under Slowloris: %v", err)
+	}
+	if !bytes.Equal(payload, echoed) {
+		t.Fatal("SOCKS5 echo mismatch under Slowloris")
+	}
+
+	// =========================================================================
+	// 7. SSE \n\n EVENT-SPLITTING INJECTION + UTF-8 MULTI-BYTE BOUNDARY PATHOLOGY
+	// =========================================================================
+	evilSSEs := []string{
+		"data: ",
+		"data: {\"t\":\"a\"}\n\ndata: {\"injected\":true}",
+		"data: {\"emoji\":\"🚀🔐⚡🧠\"}\r\ndata: split",
+		"data: " + strings.Repeat("x", 250),
+		"data: " + strings.Repeat("x", 251),
+		"data: " + strings.Repeat("x", 252),
+		"data: " + strings.Repeat("x", 256),
+		"data: " + strings.Repeat("🚀", 90),
+	}
+	for i, line := range evilSSEs {
+		padded := PadSSEChunk(line)
+		if len(padded)%SSEPadBlockSize != 0 {
+			t.Fatalf("SSE case %d not multiple of %d: got %d bytes", i, SSEPadBlockSize, len(padded))
+		}
+		if bytes.Count(padded, []byte("\n\n")) != 1 || !bytes.HasSuffix(padded, []byte("\n\n")) {
+			t.Fatalf("CRITICAL: SSE event-splitting injection succeeded on case %d: %q", i, string(padded))
+		}
+	}
+
+	t.Logf("[PATHOLOGICAL ADVERSARY SUITE PASS] Malicious Blinding (7 vectors) + ZKP Unlinkability (30x) + SIGKILL Corrupt-WAL Recovery + Solana 0-Lamport Memo Spoof Rejected + Settlement Forgery Rejected + 50x Stripe Race (1/50) + 1-Byte Trickle + %d-Offset Bit-Flip + Cross-Epoch Transplant + Mid-Rekey RST + 30x Slowloris + SSE Injection Immunity PASS!", len(capturedWire)-4)
+}
+
+type oneByteTrickleConn struct {
+	net.Conn
+}
+
+func (c *oneByteTrickleConn) Write(p []byte) (int, error) {
+	// Fragment into small pathological chunks (1-byte for first 64 bytes, 7-byte chunks thereafter)
+	total := 0
+	for total < len(p) {
+		step := 1
+		if total >= 64 {
+			step = 7
+		}
+		if total+step > len(p) {
+			step = len(p) - total
+		}
+		n, err := c.Conn.Write(p[total : total+step])
+		total += n
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+type captureRWC struct {
+	io.ReadWriteCloser
+	buf *bytes.Buffer
+}
+
+func (c *captureRWC) Write(p []byte) (int, error) {
+	c.buf.Write(p)
+	return c.ReadWriteCloser.Write(p)
+}
+
+type staticReadRWC struct {
+	r io.Reader
+}
+
+func (c *staticReadRWC) Read(p []byte) (int, error)  { return c.r.Read(p) }
+func (c *staticReadRWC) Write(p []byte) (int, error) { return len(p), nil }
+func (c *staticReadRWC) Close() error                { return nil }

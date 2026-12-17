@@ -23,14 +23,23 @@ SSE_PAD_BLOCK_SIZE = 256
 
 STRIPPED_HEADERS = frozenset({
     "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
     "x-real-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
     "cf-connecting-ip",
     "true-client-ip",
+    "forwarded",
+    "via",
+    "authorization",
+    "proxy-authorization",
     "cookie",
     "user-agent",
     "origin",
     "referer",
     "x-qveil-voucher",
+    "x-qveil-zk-verified",
 })
 
 
@@ -87,8 +96,10 @@ def sanitize_headers_for_zk_inference(headers: Dict[str, str]) -> Dict[str, str]
 
 
 def pad_sse_chunk(event_line: str, block_size: int = SSE_PAD_BLOCK_SIZE) -> bytes:
-    """Pad an SSE `data: ...` event to an exact multiple of block_size bytes using SSE comments."""
-    base = event_line.rstrip("\r\n") + "\n"
+    """Pad an SSE `data: ...` event to an exact multiple of block_size bytes using SSE comments.
+    Strips embedded CR/LF characters to defeat SSE event-splitting injection attacks."""
+    sanitized = event_line.rstrip("\r\n").replace("\r", " ").replace("\n", " ")
+    base = sanitized + "\n"
     rem = (len(base.encode("utf-8")) + 3) % block_size
     pad_len = 0 if rem == 0 else (block_size - rem)
     return (base + ":" + ("0" * pad_len) + "\n\n").encode("utf-8")
