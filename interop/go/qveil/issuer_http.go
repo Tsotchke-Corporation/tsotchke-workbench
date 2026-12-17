@@ -301,12 +301,27 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 
 func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handlePortal)
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)
 	mux.HandleFunc("/v1/vouchers/verify", s.handleVoucherVerify)
 	mux.HandleFunc("/v1/billing/stripe-webhook", s.handleStripeWebhook)
 	return mux
+}
+
+func (s *IssuerHTTPServer) handlePortal(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	s.mu.RLock()
+	epoch := s.Issuer.Epoch
+	s.mu.RUnlock()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Q-Veil Commercial Blind-Voucher Issuer</title><style>body{font-family:ui-sans-serif,system-ui,sans-serif;background:#0a0d14;color:#e6edf7;max-width:860px;margin:2rem auto;padding:0 1.2rem;line-height:1.6}code,pre{background:#121826;padding:.2rem .4rem;border-radius:6px;color:#7dd3fc}pre{padding:1rem;overflow:auto;border:1px solid #1f2a44}.card{background:#111624;border:1px solid #1f2a44;border-radius:12px;padding:1.25rem;margin:1rem 0}.badge{display:inline-block;background:#16302b;color:#34d399;padding:.2rem .6rem;border-radius:999px;font-size:.82rem;font-weight:600}</style></head><body><h1>Q-Veil Commercial Blind-Voucher Issuer</h1><p><span class="badge">Zero-Lattice-SPOF PQC</span> <span class="badge">RFC 9474 Unlinkable Vouchers</span> <span class="badge">Epoch %s</span></p><div class="card"><h2>One Blind Voucher Unlocks Both Products</h2><ul><li><strong>Q-Veil VPN:</strong> Unblockable TLS 1.3 Stealth + 2/3-Hop RAM-only relays (<code>HQC-256 + SLH-DSA + ML-KEM-1024 + ML-DSA-87</code>)</li><li><strong>Zero-Knowledge LLM Inference (<code>api.tsotchke.ai/v1</code>):</strong> Prompt-unlinkable inference with 256-byte uniform SSE token-length padding</li></ul></div><div class="card"><h2>Dual Payment Rails</h2><p><strong>Rail 1 (Fiat):</strong> Stripe Checkout &rarr; <code>POST /v1/billing/stripe-webhook</code> (HMAC-verified, 5-min replay window)</p><p><strong>Rail 2 (Crypto):</strong> Solana Mainnet <code>$TSOTCHKE</code> (<code>4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump</code>) &rarr; Squads Treasury (<code>3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc</code>)</p></div><div class="card"><h2>CLI Quickstart</h2><pre>qveil-voucher-mint -issuer https://issuer.tsotchke.net -receipt &lt;STRIPE_OR_SOLANA_RECEIPT&gt; -count 10</pre><p>Endpoints: <code>GET /healthz</code> | <code>GET /v1/directory</code> | <code>POST /v1/vouchers/blind-sign</code> | <code>POST /v1/vouchers/verify</code></p><p style="color:#94a3b8;font-size:.85rem">Authority ID: <code>%s</code> &middot; Zero IPs, zero prompt logs, zero identity linkage.</p></div></body></html>`, epoch, s.Authority.IDHex)
 }
 
 // handleStripeWebhook verifies official Stripe Checkout webhooks (Stripe-Signature t=...,v1=... with 5-min replay window),
