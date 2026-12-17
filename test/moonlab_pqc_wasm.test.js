@@ -17,7 +17,7 @@ test('Moonlab PQC Browser WASM (69 KB): FIPS-203 ML-KEM-1024, FIPS-204 ML-DSA-87
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'application/wasm');
     const wasmBytes = new Uint8Array(await res.arrayBuffer());
-    assert.ok(wasmBytes.length < 100000, `Expected compact <100KB PQC WASM, got ${wasmBytes.length}`);
+    assert.ok(wasmBytes.length < 130000, `Expected compact <130KB PQC WASM, got ${wasmBytes.length}`);
 
     const pqc = await loadMoonlabPqcWasm(wasmBytes);
 
@@ -87,6 +87,18 @@ test('Moonlab PQC Browser WASM (69 KB): FIPS-203 ML-KEM-1024, FIPS-204 ML-DSA-87
     const hqcSsBad = pqc.hqc256Decaps(badHqcCt, hqcKeys.secretKey);
     assert.equal(hqcSsBad.length, 32);
     assert.notDeepEqual(hqcSsBad, hqcSsEnc);
+
+    // 5. NIST FIPS-205 SLH-DSA-SHAKE-128f (Pure Hash-Based Stateless Signature — ZERO Lattice Assumptions!)
+    const slhKeys = pqc.slhdsaShake128fKeygen();
+    assert.equal(slhKeys.publicKey.length, 32);
+    assert.equal(slhKeys.secretKey.length, 64);
+    const slhSig = pqc.slhdsaShake128fSign(slhKeys.secretKey, msg);
+    assert.equal(slhSig.length, 17088);
+    assert.equal(pqc.slhdsaShake128fVerify(slhKeys.publicKey, msg, slhSig), true);
+    assert.equal(pqc.slhdsaShake128fVerify(slhKeys.publicKey, badMsg, slhSig), false);
+    const badSlhSig = new Uint8Array(slhSig);
+    badSlhSig[0] ^= 0x01;
+    assert.equal(pqc.slhdsaShake128fVerify(slhKeys.publicKey, msg, badSlhSig), false);
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }

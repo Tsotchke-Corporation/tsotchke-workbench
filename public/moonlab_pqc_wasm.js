@@ -285,6 +285,67 @@
       }
     }
 
+    const SLHDSA_128F_PK_BYTES = 32;
+    const SLHDSA_128F_SK_BYTES = 64;
+    const SLHDSA_128F_SIG_BYTES = 17088;
+
+    function slhdsaShake128fKeygen(seed48Opt) {
+      const seed = seed48Opt || randomBytes(48);
+      if (!(seed instanceof Uint8Array) || seed.length !== 48) {
+        throw new Error('SLH-DSA-SHAKE-128f seed must be 48 bytes');
+      }
+      const seedPtr = allocCopy(seed);
+      const pkPtr = allocZero(SLHDSA_128F_PK_BYTES);
+      const skPtr = allocZero(SLHDSA_128F_SK_BYTES);
+      try {
+        const rc = ex.wasm_slhdsa_shake128f_keygen(seedPtr, pkPtr, skPtr);
+        if (rc !== 0) throw new Error(`SLH-DSA-SHAKE-128f keygen failed (rc=${rc})`);
+        return {
+          publicKey: readCopy(pkPtr, SLHDSA_128F_PK_BYTES),
+          secretKey: readCopy(skPtr, SLHDSA_128F_SK_BYTES),
+        };
+      } finally {
+        freeZero(seedPtr, 48);
+        freeZero(pkPtr, SLHDSA_128F_PK_BYTES);
+        freeZero(skPtr, SLHDSA_128F_SK_BYTES);
+      }
+    }
+
+    function slhdsaShake128fSign(secretKey, msgBytes) {
+      if (!(secretKey instanceof Uint8Array) || secretKey.length !== SLHDSA_128F_SK_BYTES) {
+        throw new Error(`SLH-DSA-SHAKE-128f secretKey must be ${SLHDSA_128F_SK_BYTES} bytes`);
+      }
+      const msg = msgBytes instanceof Uint8Array ? msgBytes : new TextEncoder().encode(String(msgBytes));
+      const skPtr = allocCopy(secretKey);
+      const msgPtr = allocCopy(msg);
+      const sigPtr = allocZero(SLHDSA_128F_SIG_BYTES);
+      try {
+        const rc = ex.wasm_slhdsa_shake128f_sign(skPtr, msgPtr, msg.length, sigPtr);
+        if (rc !== 0) throw new Error(`SLH-DSA-SHAKE-128f sign failed (rc=${rc})`);
+        return readCopy(sigPtr, SLHDSA_128F_SIG_BYTES);
+      } finally {
+        freeZero(skPtr, SLHDSA_128F_SK_BYTES);
+        freeZero(msgPtr, msg.length);
+        freeZero(sigPtr, SLHDSA_128F_SIG_BYTES);
+      }
+    }
+
+    function slhdsaShake128fVerify(publicKey, msgBytes, signature) {
+      if (!(publicKey instanceof Uint8Array) || publicKey.length !== SLHDSA_128F_PK_BYTES) return false;
+      if (!(signature instanceof Uint8Array) || signature.length !== SLHDSA_128F_SIG_BYTES) return false;
+      const msg = msgBytes instanceof Uint8Array ? msgBytes : new TextEncoder().encode(String(msgBytes));
+      const pkPtr = allocCopy(publicKey);
+      const msgPtr = allocCopy(msg);
+      const sigPtr = allocCopy(signature);
+      try {
+        return ex.wasm_slhdsa_shake128f_verify(pkPtr, msgPtr, msg.length, sigPtr) === 1;
+      } finally {
+        freeZero(pkPtr, SLHDSA_128F_PK_BYTES);
+        freeZero(msgPtr, msg.length);
+        freeZero(sigPtr, SLHDSA_128F_SIG_BYTES);
+      }
+    }
+
     return {
       sizes: {
         MLKEM1024_PK_BYTES,
@@ -298,6 +359,9 @@
         HQC256_SK_BYTES,
         HQC256_CT_BYTES,
         HQC256_SS_BYTES,
+        SLHDSA_128F_PK_BYTES,
+        SLHDSA_128F_SK_BYTES,
+        SLHDSA_128F_SIG_BYTES,
       },
       mlkem1024Keygen,
       mlkem1024Encaps,
@@ -309,6 +373,9 @@
       hqc256Keygen,
       hqc256Encaps,
       hqc256Decaps,
+      slhdsaShake128fKeygen,
+      slhdsaShake128fSign,
+      slhdsaShake128fVerify,
     };
   }
 

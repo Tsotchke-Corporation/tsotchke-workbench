@@ -5,9 +5,11 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -25,6 +27,8 @@ func main() {
 	preferGuard := flag.String("prefer-guard", "", "Preferred Guard jurisdiction ISO code, e.g. CH (auto mode)")
 	preferExit := flag.String("prefer-exit", "", "Preferred Exit jurisdiction ISO code, e.g. IS (auto mode)")
 	statusListen := flag.String("status-listen", "", "Optional local telemetry HTTP bind (e.g. 127.0.0.1:9099)")
+	useQuic := flag.Bool("quic", false, "Use native QUIC/UDP (ALPN=h3-qveil) transport instead of TCP")
+	printKillSwitch := flag.String("print-killswitch", "", "Print OS fail-closed kill-switch rules (macos-pf | linux-nft) and exit")
 	padCells := flag.Bool("pad-cells", true, "Enable uniform 4096 B Q-Veil cell padding (DAITA-style size defense)")
 	allowLoopback := flag.Bool("allow-loopback", false, "Allow loopback targets on exit node (for local mesh/testing only)")
 	dnsListen := flag.String("dns-listen", "", "Optional local UDP DNS-over-Q-Veil stub resolver (e.g. 127.0.0.1:5353)")
@@ -34,11 +38,53 @@ func main() {
 	tunName := flag.String("tun", "", "Optional OS Layer-3 TUN interface name (e.g. utun on macOS, qveil0 on Linux; requires root)")
 	flag.Parse()
 
+	if *printKillSwitch != "" {
+		host, portStr, err := net.SplitHostPort(*guardAddr)
+		if err != nil {
+			log.Fatalf("-print-killswitch requires -guard host:port: %v", err)
+		}
+		port, _ := strconv.Atoi(portStr)
+		transport := "tcp"
+		if *useQuic {
+			transport = "udp"
+		}
+		tunIf := *tunName
+		if tunIf == "" {
+			if *printKillSwitch == "macos-pf" {
+				tunIf = "utun7"
+			} else {
+				tunIf = "qveil0"
+			}
+		}
+		cfg := qveil.KillSwitchConfig{GuardIP: host, GuardPort: port, Transport: transport, TunInterface: tunIf}
+		var rules string
+		if *printKillSwitch == "macos-pf" {
+			rules, err = qveil.GenerateMacOSPFRules(cfg)
+		} else {
+			rules, err = qveil.GenerateLinuxNftablesRules(cfg)
+		}
+		if err != nil {
+			log.Fatalf("kill-switch rule generation failed: %v", err)
+		}
+		fmt.Print(rules)
+		return
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	switch *mode {
 	case "guard":
+		if *useQuic {
+			g, err := qveil.StartGuardQuic(*listen, *padCells, nil)
+			if err != nil {
+				log.Fatalf("quic guard start failed: %v", err)
+			}
+			defer g.Close()
+			fmt.Printf("qveild [guard/quic] listening on udp://%s | id=%s | padCells=%v\n", g.Addr, g.Identity.IDHex[:16], *padCells)
+			<-sigCh
+			return
+		}
 		g, err := qveil.StartGuard(*listen, *padCells)
 		if err != nil {
 			log.Fatalf("guard start failed: %v", err)
@@ -48,10 +94,21 @@ func main() {
 		<-sigCh
 
 	case "exit":
-		e, err := qveil.StartExit(*listen, qveil.ExitPolicy{
+		policy := qveil.ExitPolicy{
 			BlockSMTPPort25: true,
 			AllowLoopback:   *allowLoopback,
-		}, *padCells)
+		}
+		if *useQuic {
+			e, err := qveil.StartExitQuic(*listen, policy, *padCells)
+			if err != nil {
+				log.Fatalf("quic exit start failed: %v", err)
+			}
+			defer e.Close()
+			fmt.Printf("qveild [exit/quic] listening on udp://%s | id=%s | padCells=%v | blockPort25=true\n", e.Addr, e.Identity.IDHex[:16], *padCells)
+			<-sigCh
+			return
+		}
+		e, err := qveil.StartExit(*listen, policy, *padCells)
 		if err != nil {
 			log.Fatalf("exit start failed: %v", err)
 		}
@@ -60,7 +117,13 @@ func main() {
 		<-sigCh
 
 	case "client":
-		c, err := qveil.StartClientSOCKS5(*listen, *guardAddr, *exitAddr, *padCells)
+		var c *qveil.ClientVPN
+		var err error
+		if *useQuic {
+			c, err = qveil.StartClientSOCKS5Quic(context.Background(), *listen, *guardAddr, *exitAddr, qveil.ClientCircuitOptions{PadCells: *padCells})
+		} else {
+			c, err = qveil.StartClientSOCKS5(*listen, *guardAddr, *exitAddr, *padCells)
+		}
 		if err != nil {
 			log.Fatalf("client start failed: %v", err)
 		}

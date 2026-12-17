@@ -443,12 +443,19 @@
       const hqcMs = (performance.now() - tHqc).toFixed(2);
       const hqcOk = he.sharedSecret.every((b, i) => b === hd[i]);
 
+      const tSlh = performance.now();
+      const s = pqc.slhdsaShake128fKeygen();
+      const sSig = pqc.slhdsaShake128fSign(s.secretKey, msg);
+      const slhOk = pqc.slhdsaShake128fVerify(s.publicKey, msg, sSig);
+      const slhMs = (performance.now() - tSlh).toFixed(2);
+
       const totalMs = (performance.now() - t0).toFixed(2);
       out.textContent = [
-        `[LIVE BROWSER WASM — ZERO SERVER CALLS — TOTAL ${totalMs} ms]`,
-        `1. NIST FIPS-203 ML-KEM-1024 (Lattice KEM):  pk=${k.publicKey.length} B, ct=${ke.ciphertext.length} B, ss=32 B -> ${kemOk ? 'MATCH PASS' : 'FAIL'} (${kemMs} ms)`,
-        `2. NIST FIPS-204 ML-DSA-87   (Lattice Sig):  pk=${d.publicKey.length} B, sig=${sig.length} B -> ${dsaOk ? 'VERIFY PASS' : 'FAIL'} (${dsaMs} ms)`,
-        `3. NIST IR 8545  HQC-256     (Code-Based):   pk=${h.publicKey.length} B, ct=${he.ciphertext.length} B, ss=32 B -> ${hqcOk ? 'MATCH PASS' : 'FAIL'} (${hqcMs} ms)`,
+        `[LIVE 99 KB BROWSER WASM — ZERO SERVER CALLS — TOTAL ${totalMs} ms]`,
+        `1. NIST FIPS-205 SLH-DSA-128f (Hash-Based, ZERO Lattice): pk=${s.publicKey.length} B, sig=${sSig.length} B -> ${slhOk ? 'VERIFY PASS' : 'FAIL'} (${slhMs} ms)`,
+        `2. NIST IR 8545  HQC-256      (Code-Based, ZERO Lattice): pk=${h.publicKey.length} B, ct=${he.ciphertext.length} B, ss=32 B -> ${hqcOk ? 'MATCH PASS' : 'FAIL'} (${hqcMs} ms)`,
+        `3. NIST FIPS-203 ML-KEM-1024  (Lattice Defense-in-Depth): pk=${k.publicKey.length} B, ct=${ke.ciphertext.length} B, ss=32 B -> ${kemOk ? 'MATCH PASS' : 'FAIL'} (${kemMs} ms)`,
+        `4. NIST FIPS-204 ML-DSA-87    (Lattice Defense-in-Depth): pk=${d.publicKey.length} B, sig=${sig.length} B -> ${dsaOk ? 'VERIFY PASS' : 'FAIL'} (${dsaMs} ms)`,
       ].join('\n');
     } catch (err) {
       out.textContent = `Benchmark error: ${err.message}`;

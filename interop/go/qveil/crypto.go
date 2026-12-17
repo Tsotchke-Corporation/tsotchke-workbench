@@ -20,6 +20,7 @@ import (
 
 	"github.com/cloudflare/circl/kem/mlkem/mlkem1024"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
+	"github.com/cloudflare/circl/sign/slhdsa"
 )
 
 const (
@@ -33,12 +34,17 @@ const (
 	MsgRekeyResp byte = 0xF2 // SPQR ephemeral X25519 + ML-KEM-1024 rekey response
 )
 
-// ScopedIdentity holds a dual classical (Ed25519) + post-quantum (FIPS-204 ML-DSA-87) node identity.
+// ScopedIdentity holds a triple-family node identity:
+// 1. Classical Ed25519
+// 2. Pure Hash-Based NIST FIPS-205 SLH-DSA-SHAKE-128f (ZERO lattice assumptions!)
+// 3. Lattice Defense-in-Depth NIST FIPS-204 ML-DSA-87
 type ScopedIdentity struct {
 	Role    string
 	IDHex   string
 	EdPub   ed25519.PublicKey
 	EdPriv  ed25519.PrivateKey
+	SlhPub  slhdsa.PublicKey
+	SlhPriv slhdsa.PrivateKey
 	DsaPub  *mldsa87.PublicKey
 	DsaPriv *mldsa87.PrivateKey
 }
@@ -48,11 +54,20 @@ type PublicIdentity struct {
 	Role   string `json:"role"`
 	IDHex  string `json:"idHex"`
 	EdPub  []byte `json:"edPub"`
+	SlhPub []byte `json:"slhPub"`
 	DsaPub []byte `json:"dsaPub"`
 }
 
 func GenerateScopedIdentity(role string) (*ScopedIdentity, error) {
 	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	slhPub, slhPriv, err := slhdsa.GenerateKey(rand.Reader, slhdsa.SHA2_128f)
+	if err != nil {
+		return nil, err
+	}
+	slhPubBytes, err := slhPub.MarshalBinary()
 	if err != nil {
 		return nil, err
 	}
@@ -66,6 +81,7 @@ func GenerateScopedIdentity(role string) (*ScopedIdentity, error) {
 	h := sha3.New256()
 	h.Write([]byte("qveil-id:" + role + ":"))
 	h.Write(edPub)
+	h.Write(slhPubBytes)
 	h.Write(dsaPub.Bytes())
 	idHex := fmt.Sprintf("%x", h.Sum(nil))
 
@@ -74,35 +90,48 @@ func GenerateScopedIdentity(role string) (*ScopedIdentity, error) {
 		IDHex:   idHex,
 		EdPub:   edPub,
 		EdPriv:  edPriv,
+		SlhPub:  slhPub,
+		SlhPriv: slhPriv,
 		DsaPub:  dsaPub,
 		DsaPriv: dsaPriv,
 	}, nil
 }
 
 func (id *ScopedIdentity) Public() PublicIdentity {
+	slhPubBytes, _ := id.SlhPub.MarshalBinary()
 	return PublicIdentity{
 		Role:   id.Role,
 		IDHex:  id.IDHex,
 		EdPub:  append([]byte(nil), id.EdPub...),
+		SlhPub: slhPubBytes,
 		DsaPub: id.DsaPub.Bytes(),
 	}
 }
 
 type DualSig struct {
 	EdSig  []byte `json:"edSig"`
+	SlhSig []byte `json:"slhSig"` // FIPS-205 SLH-DSA-SHAKE-128f pure hash-based signature (zero lattice assumptions)
 	DsaSig []byte `json:"dsaSig"`
 }
 
 func (id *ScopedIdentity) DualSign(digest []byte) DualSig {
 	edSig := ed25519.Sign(id.EdPriv, digest)
+	slhSig, _ := slhdsa.SignRandomized(&id.SlhPriv, rand.Reader, slhdsa.NewMessage(digest), nil)
 	dsaSig := make([]byte, mldsa87.SignatureSize)
 	mldsa87.SignTo(id.DsaPriv, digest, nil, false, dsaSig)
-	return DualSig{EdSig: edSig, DsaSig: dsaSig}
+	return DualSig{EdSig: edSig, SlhSig: slhSig, DsaSig: dsaSig}
 }
 
 func DualVerify(pub PublicIdentity, digest []byte, sig DualSig) error {
 	if len(pub.EdPub) != ed25519.PublicKeySize || !ed25519.Verify(ed25519.PublicKey(pub.EdPub), digest, sig.EdSig) {
 		return errors.New("invalid Ed25519 signature")
+	}
+	slhPk := slhdsa.PublicKey{ID: slhdsa.SHA2_128f}
+	if err := slhPk.UnmarshalBinary(pub.SlhPub); err != nil {
+		return fmt.Errorf("invalid SLH-DSA-SHA2-128f public key: %w", err)
+	}
+	if !slhdsa.Verify(&slhPk, slhdsa.NewMessage(digest), sig.SlhSig, nil) {
+		return errors.New("invalid FIPS-205 SLH-DSA-SHA2-128f hash-based signature")
 	}
 	var dsaPk mldsa87.PublicKey
 	if err := dsaPk.UnmarshalBinary(pub.DsaPub); err != nil {

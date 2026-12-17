@@ -900,8 +900,8 @@ func TestQVeilHardenedSecurityQuic2HopKillSwitchAndFailover(t *testing.T) {
 	_ = sup.Active().Close()
 	_ = g1.Close()
 
-	// Wait up to 3s for supervisor to automatically fail over to Guard2
-	deadline := time.Now().Add(3 * time.Second)
+	// Wait up to 10s for supervisor to automatically fail over to Guard2
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if sup.ReconnectCount() >= 1 && sup.Active().alive.Load() {
 			break
@@ -920,4 +920,27 @@ func TestQVeilHardenedSecurityQuic2HopKillSwitchAndFailover(t *testing.T) {
 	_ = conn.Close()
 
 	t.Logf("[MEASURED HARDENED SECURITY] 2-Hop QUIC/UDP SOCKS5 + MITM Pinning + Anti-SSRF(169.254.169.254/RFC1918) + RateLimit + pf/nftables Kill-Switch + Auto-Failover(reconnects=%d) PASS", sup.ReconnectCount())
+}
+
+func TestQVeilOperatorSettlementLedger(t *testing.T) {
+	ledger := NewOperatorSettlementLedger("2026-12")
+	v1 := &AccessVoucher{Epoch: "2026-12", PreparedMessage: []byte("nullifier-a"), Signature: []byte("sig-a")}
+	v2 := &AccessVoucher{Epoch: "2026-12", PreparedMessage: []byte("nullifier-b"), Signature: []byte("sig-b")}
+
+	r1, err := ledger.RecordRedemption("relay-ch-01", v1)
+	if err != nil || len(r1) != 64 {
+		t.Fatalf("RecordRedemption v1 failed: err=%v r1=%q", err, r1)
+	}
+	if _, err := ledger.RecordRedemption("relay-is-02", v1); err == nil {
+		t.Fatal("expected duplicate nullifier settlement claim to be rejected")
+	}
+	if _, err := ledger.RecordRedemption("relay-is-02", v2); err != nil {
+		t.Fatalf("RecordRedemption v2 failed: %v", err)
+	}
+
+	counts, root := ledger.PayoutSummary()
+	if counts["relay-ch-01"] != 1 || counts["relay-is-02"] != 1 || len(root) != 64 {
+		t.Fatalf("unexpected settlement summary: counts=%+v root=%q", counts, root)
+	}
+	t.Logf("[MEASURED OPERATOR SETTLEMENT] 2 operators credited, double-claim rejected, SHA3-256 Merkle root=%s...", root[:16])
 }

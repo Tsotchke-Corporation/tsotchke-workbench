@@ -2,7 +2,7 @@ module github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go
 
 go 1.26.0
 
-require github.com/cloudflare/circl v1.6.1
+require github.com/cloudflare/circl v1.6.5
 
 require (
 	github.com/quic-go/quic-go v0.66.0 // indirect

@@ -1,0 +1,26 @@
+{
+  "name": "@tsotchke/qveil-sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency Post-Quantum E2E Transport & Q-Veil Overlay SDK (87 KB Moonlab WASM: FIPS-203 ML-KEM-1024 + FIPS-204 ML-DSA-87 + NIST IR 8545 HQC-256 + FIPS-202 SHA3-256 + WebCrypto X25519/Ed25519/AES-256-GCM)",
+  "main": "index.js",
+  "license": "MIT",
+  "keywords": [
+    "post-quantum",
+    "ml-kem-1024",
+    "ml-dsa-87",
+    "hqc-256",
+    "wasm",
+    "q-veil",
+    "qip-01",
+    "vpn",
+    "p2p"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Tsotchke-Corporation/tsotchke-workbench.git",
+    "directory": "sdk/qveil-sdk"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

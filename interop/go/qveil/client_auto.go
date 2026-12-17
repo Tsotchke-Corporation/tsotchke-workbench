@@ -128,12 +128,19 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 	}
 
 	// 4. Bring up persistent 2-hop Q-Veil circuit with strict Guard & Exit IDHex pinning (anti-MITM!)
-	vpn, err := StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, ClientCircuitOptions{
+	// Automatically prefers native QUIC/UDP (ALPN=h3-qveil) when both relays advertise QuicAddr.
+	opts := ClientCircuitOptions{
 		PadCells:         cfg.PadCells,
 		Voucher:          voucher,
 		PinnedGuardIDHex: guard.Identity.IDHex,
 		PinnedExitIDHex:  exit.Identity.IDHex,
-	})
+	}
+	var vpn *ClientVPN
+	if guard.QuicAddr != "" && exit.QuicAddr != "" {
+		vpn, err = StartClientSOCKS5Quic(ctx, cfg.SOCKSListen, guard.QuicAddr, exit.QuicAddr, opts)
+	} else {
+		vpn, err = StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, opts)
+	}
 	if err != nil {
 		return nil, err
 	}

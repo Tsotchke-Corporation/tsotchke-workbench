@@ -12,6 +12,7 @@
 #include "mlkem/mlkem.h"
 #include "pqc/hqc_spec.h"
 #include "pqc/pqc_internal.h"
+#include "pqc/slhdsa_spec.h"
 #include "sha3/sha3.h"
 
 /* Stub out moonlab_qrng_bytes since browser/WASM callers pass explicit seeds
@@ -95,4 +96,16 @@ int wasm_hqc256_encaps(const uint8_t *pk, const uint8_t *coins48, uint8_t *out_c
 
 int wasm_hqc256_decaps(const void *sk, const uint8_t *ct, uint8_t *out_ss) {
     return moonlab_hqc256_spec_decaps((const moonlab_hqc256_spec_sk_t *)sk, ct, out_ss);
+}
+
+int wasm_slhdsa_shake128f_keygen(const uint8_t *seed48, uint8_t *out_pk32, uint8_t *out_sk64) {
+    return moonlab_slhdsa_shake128f_keygen(seed48, out_pk32, out_sk64);
+}
+
+int wasm_slhdsa_shake128f_sign(const uint8_t *sk64, const uint8_t *msg, size_t msg_len, uint8_t *out_sig17088) {
+    return moonlab_slhdsa_shake128f_sign(sk64, msg, msg_len, out_sig17088);
+}
+
+int wasm_slhdsa_shake128f_verify(const uint8_t *pk32, const uint8_t *msg, size_t msg_len, const uint8_t *sig17088) {
+    return moonlab_slhdsa_shake128f_verify(pk32, msg, msg_len, sig17088) ? 1 : 0;
 }
