@@ -339,5 +339,79 @@
     }
   });
 
+  let qveilClient = null;
+  function appendQveilLog(line) {
+    const el = $('qveil-room-log');
+    if (el) {
+      el.textContent += `\n${line}`;
+      el.scrollTop = el.scrollHeight;
+    }
+  }
+
+  async function joinQveilRoom(role) {
+    if (!window.MoonlabPqcWasm || !window.QVeilLiveRoom) return;
+    if (qveilClient) qveilClient.stop();
+    const roomId = ($('qveil-room-id')?.value || '').trim();
+    const statusEl = $('qveil-room-status');
+    statusEl.textContent = `Loading 69 KB Moonlab WASM (${role})...`;
+    statusEl.className = 'tag tag-sim';
+    try {
+      const pqc = await window.MoonlabPqcWasm.loadMoonlabPqcWasm('/wasm/moonlab_pqc.wasm');
+      qveilClient = new window.QVeilLiveRoom.QVeilRoomClient({
+        baseUrl: '',
+        roomId,
+        role,
+        pqc,
+        onStatus: (st) => {
+          if (st.state === 'connected') {
+            statusEl.textContent = `✓ Q-Veil PQ-E2E Connected (SAS: ${st.sas})`;
+            statusEl.className = 'tag v-accepted';
+            $('qveil-msg-input').disabled = false;
+            $('qveil-send-msg-btn').disabled = false;
+            $('qveil-send-card-btn').disabled = !state.activeCard;
+            appendQveilLog(`[connected] Mutual ML-KEM-1024 + X25519 + ML-DSA-87 handshake complete! SAS=${st.sas}`);
+          } else {
+            statusEl.textContent = `Q-Veil ${st.role}: ${st.state}...`;
+            statusEl.className = 'tag tag-sim';
+            appendQveilLog(`[${st.role}] ${st.state} in room "${st.roomId}"`);
+          }
+        },
+        onMessage: async (msg) => {
+          if (msg.type === 'card' && msg.card) {
+            appendQveilLog(`[peer -> card] Received PQ-encrypted Runnable Card ${msg.card.jobId}; verifying offline...`);
+            const verifyRes = await fetch('/api/verify', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ card: msg.card }),
+            }).then((r) => r.json());
+            renderCard(msg.card, verifyRes, null);
+          } else {
+            appendQveilLog(`[peer] ${msg.text || JSON.stringify(msg)}`);
+          }
+        },
+      });
+      await qveilClient.start({ pollIntervalMs: 800 });
+    } catch (err) {
+      statusEl.textContent = `Q-Veil error: ${err.message}`;
+      statusEl.className = 'tag v-rejected';
+    }
+  }
+
+  $('qveil-join-init-btn')?.addEventListener('click', () => joinQveilRoom('initiator'));
+  $('qveil-join-resp-btn')?.addEventListener('click', () => joinQveilRoom('responder'));
+  $('qveil-send-msg-btn')?.addEventListener('click', async () => {
+    if (!qveilClient) return;
+    const input = $('qveil-msg-input');
+    const text = input.value.trim();
+    if (!text) return;
+    await qveilClient.sendEncrypted({ type: 'chat', text });
+    appendQveilLog(`[you] ${text}`);
+    input.value = '';
+  });
+  $('qveil-send-card-btn')?.addEventListener('click', async () => {
+    if (!qveilClient || !state.activeCard) return;
+    await qveilClient.sendEncrypted({ type: 'card', card: state.activeCard });
+    appendQveilLog(`[you -> card] Sent PQ-encrypted Runnable Card ${state.activeCard.jobId}`);
+  });
+
   init();
 })();

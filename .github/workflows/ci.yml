@@ -73,3 +73,15 @@ jobs:
           grep -q "RESULT not attacker(secret_payload\[\]) is true." /tmp/pv.out
           grep -q "RESULT event(InitiatorAccepts" /tmp/pv.out
           grep -q "is true." /tmp/pv.out
+
+  go-interop:
+    name: Go Interop — Cloudflare circl <-> Moonlab 69 KB WASM Vectors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Verify bit-exact FIPS-202/203/204 interop in Go
+        working-directory: interop/go
+        run: go test -v ./...

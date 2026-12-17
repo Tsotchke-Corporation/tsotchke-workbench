@@ -1,35 +1,59 @@
-# Tsotchke Workbench
+# Tsotchke Workbench (`Same Circuit?`) & `QIP-01` / `Q-Veil`
 
-> **"Here is what ran. Here is exactly what we checked. Run the check yourself—no wallet, no API key, and no trust in our server required."**
+[![CI](https://github.com/Tsotchke-Corporation/tsotchke-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/Tsotchke-Corporation/tsotchke-workbench/actions/workflows/ci.yml)
 
-Zero-dependency, offline-verifiable scientific compute cards for **Quantum Preflight (`Q0`)**, **Bell & GHZ3 Observable Witnesses (`Q1`)**, **Quantum Geometric Tensor Gauge/Coordinate Invariance (`Q2`)**, and **ML Model Handoff Drills (`H0`)**—with an independent exact Clifford signed-Pauli tableau checker, a native **Eshkol v1.4.0** compiled automatic-differentiation QGT verifier, a **PUC (`PUC-PQ3-HYBRID-1`)** devnet D1 harness, and a drop-in GitHub Action.
+**Live App (Zero Wallet · Zero Login):** [https://workbench.tsotchke.net](https://workbench.tsotchke.net)
 
-## Quickstart (Zero Wallet, Zero API Key, Zero Network)
+Run, check, fork, and independently verify bounded quantum circuit equivalence (`Q0–Q2`), PyTorch training checkpoint handoffs (`H0`), exact-byte `DSSE` + `in-toto` v1 provenance envelopes, and client-side WebAssembly post-quantum `Q-Veil` encrypted channels—completely offline, without trusting our server.
 
+---
+
+## Quickstarts (Zero `npm install` Required)
+
+### 1. Offline-Verifiable Quantum Preflight (`Q0–Q2`)
 ```bash
-# 1. Inspect supported profiles and limits
-node bin/cli.js describe
+git clone https://github.com/Tsotchke-Corporation/tsotchke-workbench.git
+cd tsotchke-workbench
 
-# 2. Verify a PUC devnet-settled card 100% offline (even with the PUC node stopped!)
-node bin/cli.js verify examples/puc_d1_verified_card.json
+# Run a circuit comparison and verify the resulting Runnable Card 100% offline
+node bin/cli.js run z_vs_identity card.json
+node bin/cli.js verify card.json
 
-# 3. Run & fork a Quantum Preflight card locally
-node bin/cli.js run global_phase_standalone /tmp/card.json
-node bin/cli.js fork /tmp/card.json '{"equivalenceMode":"controlled_context"}'
-
-# 4. Start the zero-wallet interactive 'Same Circuit?' web UI
-node server.js
-# Open http://localhost:3000
-
-# 5. Run the full verification test suite
-npm test
+# Export and verify an exact-byte DSSE + in-toto v1 statement
+node bin/cli.js export-intoto card.json card.dsse.json
+node bin/cli.js verify-intoto card.dsse.json card.json
 ```
 
-## Independent Verifiers (No Shared-Engine Circularity)
-- **Exact Clifford Signed-Pauli Tableau (`src/clifford_verifier.js`):** Zero floating-point arithmetic; tracks all `2n` Pauli generator conjugations identically for Clifford `Q0` circuits.
-- **Native Eshkol v1.4.0 AD Verifier (`verifiers/eshkol_qgt_ad.esk`):** Compiles via `eshkol-run` using forward-mode automatic differentiation to verify `Q2` QGT coordinate transforms (`Q_uu=1, Q_vv=2.25, Q_uv=-1.5i, Ω_uv=+3`) and pure phase gauge invariance.
+### 2. PyTorch `H0` Model Handoff Drill (CPU CI Gate, <2 s)
+Catches weights-only export traps, split tied parameters, silent PyTorch positional optimizer-group order swaps, and stale data cursors:
+```bash
+# Built-in 3-step + 5-negative-control CPU smoke fixture
+python3 bin/handoff_drill.py --smoke --json
 
-## Scope & Honest Disclosures
-- `Q0` is bounded to `<=4` qubits, `<=200` ops, closed unitary gate allowlist, explicit little-endian wire order + optional `terminalPermutation`.
-- Signatures authenticate bytes under declared key roles; timestamps (RFC 3161 / ML-DSA-87 PQ-TSA) attest evidence existence only—never mathematical correctness.
-- PUC devnet records (`puc-devnet-1`, `PUC-PQ3-HYBRID-1`) are test-network settlement receipts with no real funds; PUC validators do not execute or verify quantum circuits.
+# Inspect your own PyTorch checkpoint for Tier W / Tier S readiness
+python3 bin/handoff_drill.py --inspect path/to/checkpoint.pt --json
+```
+
+### 3. Client-Side Compiled WebAssembly Engines
+Served directly from `/wasm/` with `Content-Type: application/wasm` and `wasm-unsafe-eval` CSP:
+- `public/wasm/eshkol_qgt_ad.wasm` (361 KB) — Eshkol v1.4.0 forward-mode dual AD for `Q2` QGT verification.
+- `public/wasm/eshkol_quantum_witness.wasm` (345 KB) — Eshkol v1.4.0 `Q0` + `Q1` witness verifier.
+- `public/wasm/moonlab_pqc.wasm` (**69 KB**) — Moonlab C **FIPS-203 `ML-KEM-1024`** + **FIPS-204 `ML-DSA-87`** + **FIPS-202 `SHA3-256`** verified bit-for-bit against Go (`github.com/cloudflare/circl`).
+
+### 4. `QIP-01` & `Q-Veil` Post-Quantum P2P Layer
+- **Wire Spec:** [`docs/QIP-01.md`](docs/QIP-01.md) (mutual ephemeral `X25519 + ML-KEM-1024`, dual `Ed25519 + ML-DSA-87`, SPQR epoch ratchet, optional ETSI GS QKD 014 combiner slot, 3 fail-closed overlay lanes).
+- **Live 2-Device Browser Room:** Open [https://workbench.tsotchke.net](https://workbench.tsotchke.net) on two devices/tabs, enter the same room code, and connect as **Initiator** and **Responder** over the zero-knowledge opaque relay (`/api/qveil/relay` & `/poll`).
+- **Standalone Multi-Process Daemon:** `node bin/qip01_node.js --role relay|provider --port 0`
+- **Deterministic Wire Test Vectors & Go Interop:** `vectors/qip01_test_vectors.json` + `interop/go/qip01_vectors_test.go`
+- **Formal Security Proofs:**
+  - `formal/qip01_qveil.pv` — INRIA **ProVerif 2.05** Applied Pi-Calculus secrecy & mutual authentication proof.
+  - `formal/qip01_qveil_z3_proof.smt2` — **Z3** SMT-LIB2 proofs (5/5 `unsat` theorems).
+
+---
+
+## Honest Scope & Limits
+- **Bounded simulation:** `Q0` (≤4 qubits, ≤200 ops), `Q1` (3-qubit GHZ/Bell witnesses), `Q2` (analytic QGT), `H0` (CPU PyTorch fixture). No QPU hardware or quantum advantage claim.
+- **Cryptographic disclosures:** `QIP-01`/`Q-Veil` over IP/TCP/WebRTC provides computational post-quantum security (not optical QKD and not FIPS 140-3 CMVP certified). Signatures authenticate bytes under pinned keys; timestamps attest existence only—never mathematical correctness.
+
+## License
+MIT

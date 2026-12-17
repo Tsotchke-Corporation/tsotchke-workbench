@@ -159,6 +159,29 @@ z q[0];</textarea>
           <pre id="raw-card-json" class="code-block"></pre>
         </details>
       </article>
+
+      <!-- LIVE 2-DEVICE Q-VEIL PQ-E2E BROWSER ROOM -->
+      <article class="panel unplug-panel" style="margin-top:16px;">
+        <div class="panel-head">
+          <h3>Live 2-Device Q-Veil Channel (In-Browser ML-KEM-1024 + ML-DSA-87)</h3>
+          <span id="qveil-room-status" class="tag tag-neutral">Disconnected</span>
+        </div>
+        <p class="panel-body">
+          Open this page on two tabs or devices, enter the same room code, and connect one as <strong>Initiator</strong> and one as <strong>Responder</strong>. Keys are negotiated client-side via our 69 KB Moonlab WASM; the relay only sees opaque ciphertext (60 s TTL).
+        </p>
+        <div class="toolbar">
+          <label for="qveil-room-id"><strong>Room</strong></label>
+          <input id="qveil-room-id" class="select" style="max-width:200px;" value="qveil-demo-01" />
+          <button id="qveil-join-init-btn" class="btn btn-primary" type="button">Join as Initiator</button>
+          <button id="qveil-join-resp-btn" class="btn btn-secondary" type="button">Join as Responder</button>
+        </div>
+        <div class="toolbar" style="margin-top:8px;">
+          <input id="qveil-msg-input" class="select" placeholder="Send PQ-encrypted message..." disabled />
+          <button id="qveil-send-msg-btn" class="btn btn-secondary" type="button" disabled>Send Encrypted</button>
+          <button id="qveil-send-card-btn" class="btn btn-ghost" type="button" disabled>Send Active Card</button>
+        </div>
+        <pre id="qveil-room-log" class="code-block" style="max-height:180px;overflow:auto;">Ready. Pick a room and click Join as Initiator / Responder.</pre>
+      </article>
     </section>
   </main>
 
@@ -172,6 +195,7 @@ z q[0];</textarea>
   <script src="/eshkol_wasm_runner.js"></script>
   <script src="/moonlab_pqc_wasm.js"></script>
   <script src="/qip01_browser.js"></script>
+  <script src="/qveil_room.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
