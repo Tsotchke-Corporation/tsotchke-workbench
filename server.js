@@ -11,7 +11,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { MAX_QUBITS, MAX_OPS, ALLOWED_GATES } = require('./src/quantum_preflight');
 const { parseOpenQasm } = require('./src/openqasm');
-const { SCHEMA_VERSION, planJob, executeAndBuildCard, verifyCardOffline, forkCard } = require('./src/card');
+const { SCHEMA_VERSION, canonicalJson, planJob, executeAndBuildCard, verifyCardOffline, forkCard } = require('./src/card');
+const { buildInTotoStatementForCard, signDsseInTotoEnvelope, verifyDsseInTotoEnvelope } = require('./src/dsse_intoto');
+const crypto = require('node:crypto');
+const EPHEMERAL_DSSE_KEY = crypto.generateKeyPairSync('ed25519');
 const { QUANTUM_PREFLIGHT_FIXTURES } = require('./src/fixtures');
 const { createInitialGoldenState, stepGoldenTrainer } = require('./src/model_handoff');
 
@@ -213,6 +216,25 @@ function createWorkbenchServer() {
         const card = body.card || body;
         if (!card || !card.job) return sendJson(res, 400, { error: 'card object required' });
         return sendJson(res, 200, verifyCardOffline(card));
+      }
+
+      if (req.method === 'POST' && pathname === '/api/export-intoto') {
+        const body = await readJsonBody(req);
+        const card = body.card || body;
+        if (!card || !card.job) return sendJson(res, 400, { error: 'card object required' });
+        const stmt = buildInTotoStatementForCard(card);
+        const dsseEnvelope = signDsseInTotoEnvelope(stmt, {
+          keyId: 'workbench-ephemeral-ed25519',
+          privateKey: EPHEMERAL_DSSE_KEY.privateKey,
+        });
+        const selfCheck = verifyDsseInTotoEnvelope(dsseEnvelope, {
+          expectedCardBytes: Buffer.from(canonicalJson(card), 'utf8'),
+        });
+        return sendJson(res, 200, {
+          dsseEnvelope,
+          ephemeralPublicKeyPem: EPHEMERAL_DSSE_KEY.publicKey.export({ type: 'spki', format: 'pem' }),
+          unpinnedCheck: selfCheck,
+        });
       }
 
       // Static files

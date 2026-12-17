@@ -7,9 +7,15 @@ inputs:
   fixture:
     description: 'Optional built-in fixture ID to run and verify (e.g. hh_vs_identity, z_vs_identity)'
     required: false
+  h0-smoke:
+    description: 'Set to true to run the PyTorch H0 Model Handoff Drill CPU smoke suite'
+    required: false
+  h0-checkpoint:
+    description: 'Optional path to a PyTorch checkpoint (.pt) to inspect for Tier W / Tier S readiness'
+    required: false
 outputs:
   verdict:
-    description: 'Verified verdict status (accepted, rejected, inconclusive, unsupported)'
+    description: 'Verified verdict status (accepted, rejected, inconclusive, unsupported, passed)'
     value: ${{ steps.run.outputs.verdict }}
 runs:
   using: 'composite'
@@ -17,14 +23,21 @@ runs:
     - id: run
       shell: bash
       run: |
-        if [ -n "${{ inputs.card }}" ]; then
+        if [ "${{ inputs.h0-smoke }}" = "true" ]; then
+          OUT=$(python3 "${{ github.action_path }}/bin/handoff_drill.py" --smoke --json)
+          VERDICT="passed"
+        elif [ -n "${{ inputs.h0-checkpoint }}" ]; then
+          OUT=$(python3 "${{ github.action_path }}/bin/handoff_drill.py" --inspect "${{ inputs.h0-checkpoint }}" --json)
+          VERDICT=$(echo "$OUT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.tierSReady ? 'tier_s_ready' : 'tier_w_only');")
+        elif [ -n "${{ inputs.card }}" ]; then
           OUT=$(node "${{ github.action_path }}/bin/cli.js" verify "${{ inputs.card }}")
+          VERDICT=$(echo "$OUT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.verdictStatus);")
         else
           TMP_CARD=$(mktemp /tmp/tw-card-XXXXXX.json)
           node "${{ github.action_path }}/bin/cli.js" run "${{ inputs.fixture || 'hh_vs_identity' }}" "$TMP_CARD"
           OUT=$(node "${{ github.action_path }}/bin/cli.js" verify "$TMP_CARD")
+          VERDICT=$(echo "$OUT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.verdictStatus);")
         fi
-        VERDICT=$(echo "$OUT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.verdictStatus);")
         echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
         echo "### Tsotchke Workbench Offline Verification" >> "$GITHUB_STEP_SUMMARY"
         echo '```json' >> "$GITHUB_STEP_SUMMARY"

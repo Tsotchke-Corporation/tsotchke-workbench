@@ -54,6 +54,7 @@
     state.activeCard = card;
     $('card-section').classList.remove('hidden');
     $('download-card-btn').disabled = false;
+    $('download-intoto-btn').disabled = false;
     $('fork-controlled-btn').disabled = card.job.jobType !== 'quantum_preflight/v1';
 
     const status = card.verifierVerdict.status;
@@ -236,6 +237,23 @@
       body: JSON.stringify({ card }),
     }).then((r) => r.json());
     renderCard(card, verifyRes, null);
+  });
+
+  $('download-intoto-btn').addEventListener('click', async () => {
+    if (!state.activeCard) return;
+    const res = await fetch('/api/export-intoto', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ card: state.activeCard }),
+    });
+    const bundle = await res.json();
+    if (!res.ok) return alert('DSSE export error: ' + (bundle.error || 'Failed'));
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${state.activeCard.jobId}.dsse.intoto.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   });
 
   $('download-card-btn').addEventListener('click', () => {
