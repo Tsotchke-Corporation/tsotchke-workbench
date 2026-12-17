@@ -70,7 +70,7 @@ function parseOpenQasm(qasmText) {
       throw new Error(`Cannot parse OpenQASM statement: '${stmt}'`);
     }
     const rawGate = gateMatch[1].toLowerCase();
-    const gate = GATE_ALIASES[rawGate];
+    const gate = Object.hasOwn(GATE_ALIASES, rawGate) ? GATE_ALIASES[rawGate] : null;
     if (!gate) {
       throw new Error(`Gate '${gateMatch[1]}' is outside the Q0 closed unitary allowlist`);
     }

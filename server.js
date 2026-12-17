@@ -121,24 +121,34 @@ function pruneQveilRooms(now = Date.now()) {
 function readJsonBody(req, maxBytes = 128 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooLarge = false;
     const chunks = [];
     req.on('data', (c) => {
+      if (tooLarge) return;
       size += c.length;
       if (size > maxBytes) {
-        reject(new Error('Payload too large'));
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0;
+        const err = new Error('Payload too large');
+        err.statusCode = 413;
+        reject(err);
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (tooLarge) return;
       try {
         resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
       } catch {
-        reject(new Error('Invalid JSON body'));
+        const err = new Error('Invalid JSON body');
+        err.statusCode = 400;
+        reject(err);
       }
     });
-    req.on('error', reject);
+    req.on('error', (e) => {
+      if (!tooLarge) reject(e);
+    });
   });
 }
 
@@ -156,10 +166,9 @@ function sendJson(res, status, data) {
 
 function createWorkbenchServer() {
   return http.createServer(async (req, res) => {
-    const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    const pathname = urlObj.pathname;
-
     try {
+      const urlObj = new URL(req.url || '/', 'http://workbench.local');
+      const pathname = urlObj.pathname;
       if (req.method === 'GET' && pathname === '/api/describe') {
         return sendJson(res, 200, {
           service: 'tsotchke-workbench',
@@ -170,14 +179,14 @@ function createWorkbenchServer() {
           clientWasmVerifiers: [
             { id: 'eshkol_quantum_witness', path: '/wasm/eshkol_quantum_witness.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM' },
             { id: 'eshkol_qgt_ad', path: '/wasm/eshkol_qgt_ad.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM (Forward-Mode Dual AD)' },
-            { id: 'moonlab_pqc', path: '/wasm/moonlab_pqc.wasm', engine: 'Moonlab C->WASM (FIPS-203 ML-KEM-1024 + FIPS-204 ML-DSA-87 + FIPS-202 SHA3-256)' },
+            { id: 'moonlab_pqc', path: '/wasm/moonlab_pqc.wasm', engine: 'Moonlab C->WASM (Code-Based NIST IR 8545 HQC-256 + Hash-Based FIPS-205 SLH-DSA-SHAKE-128f + FIPS-203 ML-KEM-1024 + FIPS-204 ML-DSA-87 + FIPS-202 SHA3-256)' },
           ],
           peerComputeTransport: {
-            protocol: 'TSOTCHKE-HYBRID-PQC-E2E-v1',
-            kem: 'X25519 + FIPS-203 ML-KEM-1024',
-            signature: 'Ed25519 + FIPS-204 ML-DSA-87',
+            protocol: 'Q-VEIL-v1 (QIP-01)',
+            kem: 'X25519 + FIPS-203 ML-KEM-1024 + Code-Based NIST IR 8545 HQC-256',
+            signature: 'Ed25519 + FIPS-204 ML-DSA-87 + Hash-Based FIPS-205 SLH-DSA',
             aead: 'AES-256-GCM (HKDF-SHA3-256)',
-            honestScope: 'Post-Quantum Cryptography (PQC) over classical P2P transport (not optical QKD)',
+            honestScope: 'Zero-Lattice-SPOF Post-Quantum Cryptography (PQC) over classical P2P transport (not optical QKD)',
           },
           quantumPreflightLimits: { maxQubits: MAX_QUBITS, maxOps: MAX_OPS, allowedGates: ALLOWED_GATES },
           fixtures: Object.entries(GALLERY).map(([id, f]) => ({ id, jobType: f.jobType, title: f.title })),
@@ -212,7 +221,8 @@ function createWorkbenchServer() {
 
       if (req.method === 'POST' && pathname === '/api/run') {
         const body = await readJsonBody(req);
-        const jobInput = body.fixtureId && GALLERY[body.fixtureId] ? GALLERY[body.fixtureId] : body;
+        const hasFixture = typeof body.fixtureId === 'string' && Object.hasOwn(GALLERY, body.fixtureId);
+        const jobInput = hasFixture ? GALLERY[body.fixtureId] : body;
         if (!jobInput || !jobInput.spec) return sendJson(res, 400, { error: 'fixtureId or { jobType, spec } required' });
         const planned = planJob(jobInput);
         const card = executeAndBuildCard(planned);
@@ -268,7 +278,8 @@ function createWorkbenchServer() {
 
       if (req.method === 'GET' && pathname === '/api/qveil/poll') {
         const roomId = String(urlObj.searchParams.get('roomId') || '').trim();
-        const since = Number(urlObj.searchParams.get('since') || '0');
+        const rawSince = Number(urlObj.searchParams.get('since') || '0');
+        const since = Number.isFinite(rawSince) && rawSince >= 0 ? rawSince : 0;
         if (!/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
           return sendJson(res, 400, { error: 'Invalid roomId' });
         }
@@ -302,7 +313,7 @@ function createWorkbenchServer() {
         ? '/index.html'
         : pathname;
       const filePath = path.normalize(path.join(PUBLIC_DIR, safePath));
-      if (!filePath.startsWith(PUBLIC_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      if (!filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         return res.end('Not found');
       }
@@ -315,7 +326,10 @@ function createWorkbenchServer() {
       });
       fs.createReadStream(filePath).pipe(res);
     } catch (err) {
-      sendJson(res, 400, { error: err.message });
+      const code = Number.isInteger(err && err.statusCode) ? err.statusCode : 400;
+      if (!res.headersSent) {
+        sendJson(res, code, { error: err.message });
+      }
     }
   });
 }

@@ -86,7 +86,7 @@ type GuardServer struct {
 	Listener        net.Listener
 	PadCells        bool
 	VoucherVerifier *VoucherVerifier // Optional: if non-nil, requires valid RFC 9474 blind voucher before dialing Exit
-	RateLimiter     *IPRateLimiter   // Per-IP token bucket for DoS protection
+	rateLimiter     atomic.Pointer[IPRateLimiter]
 }
 
 func StartGuard(listenAddr string, padCells bool) (*GuardServer, error) {
@@ -107,10 +107,15 @@ func StartGuardWithVoucherVerifier(listenAddr string, padCells bool, vv *Voucher
 		Listener:        ln,
 		PadCells:        padCells,
 		VoucherVerifier: vv,
-		RateLimiter:     NewIPRateLimiter(20, 40),
 	}
+	g.rateLimiter.Store(NewIPRateLimiter(20, 40))
 	go g.serve()
 	return g, nil
+}
+
+// SetRateLimiter safely hot-swaps the per-IP DoS rate limiter while GuardServer is running.
+func (g *GuardServer) SetRateLimiter(rl *IPRateLimiter) {
+	g.rateLimiter.Store(rl)
 }
 
 func (g *GuardServer) Close() error { return g.Listener.Close() }
@@ -121,7 +126,7 @@ func (g *GuardServer) serve() {
 		if err != nil {
 			return
 		}
-		if g.RateLimiter != nil && !g.RateLimiter.Allow(conn.RemoteAddr().String()) {
+		if rl := g.rateLimiter.Load(); rl != nil && !rl.Allow(conn.RemoteAddr().String()) {
 			_ = conn.Close()
 			continue
 		}
