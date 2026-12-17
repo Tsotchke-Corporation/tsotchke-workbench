@@ -210,6 +210,81 @@
       }
     }
 
+    const HQC256_PK_BYTES = 7245;
+    const HQC256_CT_BYTES = 14421;
+    const HQC256_SS_BYTES = 32;
+    const HQC256_SK_BYTES = typeof ex.wasm_hqc256_sk_size === 'function' ? Number(ex.wasm_hqc256_sk_size()) : 14488;
+
+    function hqc256Keygen(seed40Opt) {
+      const seed = seed40Opt || randomBytes(40);
+      if (!(seed instanceof Uint8Array) || seed.length !== 40) {
+        throw new Error('HQC-256 keygen seed must be 40 bytes');
+      }
+      const seedPtr = allocCopy(seed);
+      const pkPtr = allocZero(HQC256_PK_BYTES);
+      const skPtr = allocZero(HQC256_SK_BYTES);
+      try {
+        const rc = ex.wasm_hqc256_keygen(seedPtr, pkPtr, skPtr);
+        if (rc !== 0) throw new Error(`HQC-256 keygen failed (rc=${rc})`);
+        return {
+          publicKey: readCopy(pkPtr, HQC256_PK_BYTES),
+          secretKey: readCopy(skPtr, HQC256_SK_BYTES),
+        };
+      } finally {
+        freeZero(seedPtr, 40);
+        freeZero(pkPtr, HQC256_PK_BYTES);
+        freeZero(skPtr, HQC256_SK_BYTES);
+      }
+    }
+
+    function hqc256Encaps(publicKey, coins48Opt) {
+      if (!(publicKey instanceof Uint8Array) || publicKey.length !== HQC256_PK_BYTES) {
+        throw new Error(`HQC-256 publicKey must be ${HQC256_PK_BYTES} bytes`);
+      }
+      const coins = coins48Opt || randomBytes(48);
+      if (!(coins instanceof Uint8Array) || coins.length !== 48) {
+        throw new Error('HQC-256 encaps coins must be 48 bytes');
+      }
+      const pkPtr = allocCopy(publicKey);
+      const coinsPtr = allocCopy(coins);
+      const ctPtr = allocZero(HQC256_CT_BYTES);
+      const ssPtr = allocZero(HQC256_SS_BYTES);
+      try {
+        const rc = ex.wasm_hqc256_encaps(pkPtr, coinsPtr, ctPtr, ssPtr);
+        if (rc !== 0) throw new Error(`HQC-256 encaps failed (rc=${rc})`);
+        return {
+          ciphertext: readCopy(ctPtr, HQC256_CT_BYTES),
+          sharedSecret: readCopy(ssPtr, HQC256_SS_BYTES),
+        };
+      } finally {
+        freeZero(pkPtr, HQC256_PK_BYTES);
+        freeZero(coinsPtr, 48);
+        freeZero(ctPtr, HQC256_CT_BYTES);
+        freeZero(ssPtr, HQC256_SS_BYTES);
+      }
+    }
+
+    function hqc256Decaps(ciphertext, secretKey) {
+      if (!(ciphertext instanceof Uint8Array) || ciphertext.length !== HQC256_CT_BYTES) {
+        throw new Error(`HQC-256 ciphertext must be ${HQC256_CT_BYTES} bytes`);
+      }
+      if (!(secretKey instanceof Uint8Array) || secretKey.length !== HQC256_SK_BYTES) {
+        throw new Error(`HQC-256 secretKey must be ${HQC256_SK_BYTES} bytes`);
+      }
+      const skPtr = allocCopy(secretKey);
+      const ctPtr = allocCopy(ciphertext);
+      const ssPtr = allocZero(HQC256_SS_BYTES);
+      try {
+        const rc = ex.wasm_hqc256_decaps(skPtr, ctPtr, ssPtr);
+        if (rc !== 0) throw new Error(`HQC-256 decaps failed (rc=${rc})`);
+        return readCopy(ssPtr, HQC256_SS_BYTES);
+      } finally {
+        freeZero(skPtr, HQC256_SK_BYTES);
+        freeZero(ctPtr, HQC256_CT_BYTES);
+        freeZero(ssPtr, HQC256_SS_BYTES);
+      }
+    }
+
     return {
       sizes: {
         MLKEM1024_PK_BYTES,
@@ -219,6 +294,10 @@
         MLDSA87_PK_BYTES,
         MLDSA87_SK_BYTES,
         MLDSA87_SIG_BYTES,
+        HQC256_PK_BYTES,
+        HQC256_SK_BYTES,
+        HQC256_CT_BYTES,
+        HQC256_SS_BYTES,
       },
       mlkem1024Keygen,
       mlkem1024Encaps,
@@ -227,6 +306,9 @@
       mldsa87Sign,
       mldsa87Verify,
       sha3_256,
+      hqc256Keygen,
+      hqc256Encaps,
+      hqc256Decaps,
     };
   }
 

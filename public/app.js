@@ -413,5 +413,47 @@
     appendQveilLog(`[you -> card] Sent PQ-encrypted Runnable Card ${state.activeCard.jobId}`);
   });
 
+  $('run-hqc256-bench-btn')?.addEventListener('click', async () => {
+    const out = $('hqc256-bench-out');
+    if (!out || !window.MoonlabPqcWasm) return;
+    out.style.display = 'block';
+    out.textContent = 'Loading 87 KB Moonlab PQC WASM (ML-KEM-1024 + ML-DSA-87 + HQC-256 + SHA3-256)...';
+    try {
+      const t0 = performance.now();
+      const pqc = await window.MoonlabPqcWasm.loadMoonlabPqcWasm('/wasm/moonlab_pqc.wasm');
+
+      const tKem = performance.now();
+      const k = pqc.mlkem1024Keygen();
+      const ke = pqc.mlkem1024Encaps(k.publicKey);
+      const kd = pqc.mlkem1024Decaps(ke.ciphertext, k.secretKey);
+      const kemMs = (performance.now() - tKem).toFixed(2);
+      const kemOk = ke.sharedSecret.every((b, i) => b === kd[i]);
+
+      const tDsa = performance.now();
+      const d = pqc.mldsa87Keygen();
+      const msg = new TextEncoder().encode('Q-Veil Triple-Hybrid Browser Verification');
+      const sig = pqc.mldsa87Sign(d.secretKey, msg);
+      const dsaOk = pqc.mldsa87Verify(d.publicKey, msg, sig);
+      const dsaMs = (performance.now() - tDsa).toFixed(2);
+
+      const tHqc = performance.now();
+      const h = pqc.hqc256Keygen();
+      const he = pqc.hqc256Encaps(h.publicKey);
+      const hd = pqc.hqc256Decaps(he.ciphertext, h.secretKey);
+      const hqcMs = (performance.now() - tHqc).toFixed(2);
+      const hqcOk = he.sharedSecret.every((b, i) => b === hd[i]);
+
+      const totalMs = (performance.now() - t0).toFixed(2);
+      out.textContent = [
+        `[LIVE BROWSER WASM — ZERO SERVER CALLS — TOTAL ${totalMs} ms]`,
+        `1. NIST FIPS-203 ML-KEM-1024 (Lattice KEM):  pk=${k.publicKey.length} B, ct=${ke.ciphertext.length} B, ss=32 B -> ${kemOk ? 'MATCH PASS' : 'FAIL'} (${kemMs} ms)`,
+        `2. NIST FIPS-204 ML-DSA-87   (Lattice Sig):  pk=${d.publicKey.length} B, sig=${sig.length} B -> ${dsaOk ? 'VERIFY PASS' : 'FAIL'} (${dsaMs} ms)`,
+        `3. NIST IR 8545  HQC-256     (Code-Based):   pk=${h.publicKey.length} B, ct=${he.ciphertext.length} B, ss=32 B -> ${hqcOk ? 'MATCH PASS' : 'FAIL'} (${hqcMs} ms)`,
+      ].join('\n');
+    } catch (err) {
+      out.textContent = `Benchmark error: ${err.message}`;
+    }
+  });
+
   init();
 })();

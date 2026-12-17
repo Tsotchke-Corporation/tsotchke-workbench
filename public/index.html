@@ -193,10 +193,11 @@ z q[0];</textarea>
           Open-source, RAM-only native Go VPN built on <code>QIP-01</code> (<strong>X25519 + FIPS-203 ML-KEM-1024 + Ed25519 + FIPS-204 ML-DSA-87 + HQC-256 combiner</strong>) with uniform 4,096 B padded cells, live in-band <strong>SPQR</strong> PQ epoch ratcheting, <strong>DAITA</strong> decoy cover traffic, encrypted <strong>DNS-over-Q-Veil</strong>, <strong>QUIC/UDP (h3-qveil)</strong> + OS Layer-3 <strong>TUN</strong> (<code>utun</code>/<code>IFF_TUN</code>/<code>Wintun</code>), and <strong>RFC 9474</strong> unlinkable blind access vouchers.
         </p>
         <div class="action-row" style="margin-bottom:10px;">
+          <button id="run-hqc256-bench-btn" class="btn btn-primary" type="button">Run Live Browser Triple-Hybrid Benchmark (ML-KEM-1024 + ML-DSA-87 + HQC-256)</button>
           <span class="tag tag-pass">Measured 2-Hop Padded SOCKS5: 997.2 Mbps (10 MiB)</span>
-          <span class="tag tag-neutral">Anti-Correlation: Distinct Jurisdiction + ASN</span>
-          <span class="tag tag-neutral">Static Binaries: macOS / Linux / Windows (4.1–4.6 MB)</span>
+          <span class="tag tag-neutral">Static Binaries: qveild + qveil-ui (macOS / Linux / Windows)</span>
         </div>
+        <pre id="hqc256-bench-out" class="code-block" style="display:none;margin-bottom:10px;"></pre>
         <pre class="code-block"># Build static qveild + qveil-issuer binaries for all 5 platforms
 cd interop/go &amp;&amp; ./scripts/build-release.sh dist
 

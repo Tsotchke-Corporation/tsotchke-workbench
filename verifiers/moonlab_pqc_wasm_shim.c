@@ -10,6 +10,7 @@
 #include <stdlib.h>
 
 #include "mlkem/mlkem.h"
+#include "pqc/hqc_spec.h"
 #include "pqc/pqc_internal.h"
 #include "sha3/sha3.h"
 
@@ -19,6 +20,19 @@ int moonlab_qrng_bytes(uint8_t *buf, size_t len) {
     (void)buf;
     (void)len;
     return -1;
+}
+
+void moonlab_pqc_zeroize(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) *p++ = 0;
+}
+
+int moonlab_pqc_ct_equal(const uint8_t *a, const uint8_t *b, size_t len) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < len; i++) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0 ? 1 : 0;
 }
 
 void *wasm_alloc(size_t n) {
@@ -65,4 +79,20 @@ void wasm_sha3_256(uint8_t *out32, const uint8_t *in, size_t in_len) {
     sha3_256_init(&ctx);
     sha3_update(&ctx, in, in_len);
     sha3_final(&ctx, out32);
+}
+
+size_t wasm_hqc256_sk_size(void) {
+    return sizeof(moonlab_hqc256_spec_sk_t);
+}
+
+int wasm_hqc256_keygen(const uint8_t *seed40, uint8_t *out_pk, void *out_sk) {
+    return moonlab_hqc256_spec_keygen(seed40, out_pk, (moonlab_hqc256_spec_sk_t *)out_sk);
+}
+
+int wasm_hqc256_encaps(const uint8_t *pk, const uint8_t *coins48, uint8_t *out_ct, uint8_t *out_ss) {
+    return moonlab_hqc256_spec_encaps(pk, coins48, out_ct, out_ss);
+}
+
+int wasm_hqc256_decaps(const void *sk, const uint8_t *ct, uint8_t *out_ss) {
+    return moonlab_hqc256_spec_decaps((const moonlab_hqc256_spec_sk_t *)sk, ct, out_ss);
 }

@@ -69,6 +69,24 @@ test('Moonlab PQC Browser WASM (69 KB): FIPS-203 ML-KEM-1024, FIPS-204 ML-DSA-87
     const badSig = new Uint8Array(sig);
     badSig[10] ^= 0x80;
     assert.equal(pqc.mldsa87Verify(dsaKeys.publicKey, msg, badSig), false);
+
+    // 4. NIST IR 8545 HQC-256 (Category 5 Code-Based Non-Lattice Backup KEM) KeyGen -> Encaps -> Decaps + Implicit Rejection
+    const tHqc0 = performance.now();
+    const hqcKeys = pqc.hqc256Keygen();
+    assert.equal(hqcKeys.publicKey.length, 7245);
+    const { ciphertext: hqcCt, sharedSecret: hqcSsEnc } = pqc.hqc256Encaps(hqcKeys.publicKey);
+    assert.equal(hqcCt.length, 14421);
+    assert.equal(hqcSsEnc.length, 32);
+    const hqcSsDec = pqc.hqc256Decaps(hqcCt, hqcKeys.secretKey);
+    const hqcMs = performance.now() - tHqc0;
+    assert.deepEqual(hqcSsDec, hqcSsEnc);
+    assert.ok(hqcMs < 5000, `HQC-256 WASM round-trip took ${hqcMs.toFixed(1)}ms`);
+
+    const badHqcCt = new Uint8Array(hqcCt);
+    badHqcCt[0] ^= 0xff;
+    const hqcSsBad = pqc.hqc256Decaps(badHqcCt, hqcKeys.secretKey);
+    assert.equal(hqcSsBad.length, 32);
+    assert.notDeepEqual(hqcSsBad, hqcSsEnc);
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }

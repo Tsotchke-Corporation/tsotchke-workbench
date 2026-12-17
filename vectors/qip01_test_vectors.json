@@ -1,6 +1,6 @@
 {
   "schema": "qip01.wire-test-vectors.v1",
-  "wasmModuleSha256": "739b7ef06dd34bd4e79d1e048dae4dd30ae60db380978b9a44905acfb3af81cd",
+  "wasmModuleSha256": "b2a314802fc6c7373a7e242f241527b59414684715435b358851830575a1307b",
   "sha3_256": {
     "inputUtf8": "QIP-01-DETERMINISTIC-TEST-VECTOR-V1",
     "digestHex": "5a236f9e466297c74fa31c316dbf549db127871b84c69a87f7d6b2b632f494b9"

@@ -708,3 +708,68 @@ func TestQVeilAutoConnectAndTripleHybridCombiner(t *testing.T) {
 	}
 	t.Logf("[MEASURED AUTO-CONNECT + TRIPLE-HYBRID] AutoConnect(CH->IS) + /status API + X25519+ML-KEM-1024+HQC-256 combiner PASS")
 }
+
+func TestQVeilDesktopControllerAPI(t *testing.T) {
+	guard, err := StartGuard("127.0.0.1:0", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	exit, err := StartExit("127.0.0.1:0", ExitPolicy{BlockSMTPPort25: true, AllowLoopback: true}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exit.Close()
+
+	ctrl := NewDesktopController()
+	defer ctrl.Close()
+	srv := httptest.NewServer(ctrl.Handler())
+	defer srv.Close()
+
+	// 1. Dashboard HTML served
+	r0, err := http.Get(srv.URL + "/")
+	if err != nil || r0.StatusCode != 200 {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	r0.Body.Close()
+
+	// 2. Connect via POST /api/connect
+	connBody, _ := json.Marshal(map[string]any{
+		"mode":        "direct",
+		"guardAddr":   guard.Listener.Addr().String(),
+		"exitAddr":    exit.Listener.Addr().String(),
+		"socksListen": "127.0.0.1:0",
+		"padCells":    true,
+		"daitaMs":     25,
+	})
+	r1, err := http.Post(srv.URL+"/api/connect", "application/json", bytes.NewReader(connBody))
+	if err != nil || r1.StatusCode != 200 {
+		t.Fatalf("POST /api/connect failed: %v", err)
+	}
+	var st map[string]any
+	_ = json.NewDecoder(r1.Body).Decode(&st)
+	r1.Body.Close()
+	if st["connected"] != true {
+		t.Fatalf("expected connected=true, got %+v", st)
+	}
+
+	// 3. Trigger live SPQR PQ rekey via POST /api/rekey
+	r2, err := http.Post(srv.URL+"/api/rekey", "application/json", nil)
+	if err != nil || r2.StatusCode != 200 {
+		t.Fatalf("POST /api/rekey failed: %v", err)
+	}
+	r2.Body.Close()
+
+	// 4. Disconnect via POST /api/disconnect
+	r3, err := http.Post(srv.URL+"/api/disconnect", "application/json", nil)
+	if err != nil || r3.StatusCode != 200 {
+		t.Fatalf("POST /api/disconnect failed: %v", err)
+	}
+	var stOff map[string]any
+	_ = json.NewDecoder(r3.Body).Decode(&stOff)
+	r3.Body.Close()
+	if stOff["connected"] != false {
+		t.Fatalf("expected connected=false after disconnect, got %+v", stOff)
+	}
+	t.Logf("[MEASURED DESKTOP UI CONTROLLER] GET / + POST /api/connect + POST /api/rekey + POST /api/disconnect PASS")
+}
