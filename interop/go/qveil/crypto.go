@@ -171,11 +171,14 @@ func hkdfSha3(ikm, salt []byte, info string, length int) []byte {
 	return out[:length]
 }
 
-// Wire handshake messages for 3-message Mutual Ephemeral PQ-Noise XX
+// Wire handshake messages for 3-message Mutual Ephemeral Triple-Hybrid PQ-Noise XX
+// Key Exchange: X25519 (Classical) + HQC-256 (Code-Based, ZERO Lattice) + ML-KEM-1024 (Lattice Defense-in-Depth)
+// Authentication: Ed25519 (Classical) + SLH-DSA-SHA2-128f (Hash-Based, ZERO Lattice) + ML-DSA-87 (Lattice Defense-in-Depth)
 type hsMsg1 struct {
-	Protocol string `json:"protocol"`
+	Protocol  string `json:"protocol"`
 	EphX25519 []byte `json:"ephX25519"`
 	EphMlKem  []byte `json:"ephMlKem"`
+	EphHqc256 []byte `json:"ephHqc256"`
 	Nonce     []byte `json:"nonce"`
 }
 
@@ -183,6 +186,7 @@ type hsMsg2Body struct {
 	Protocol   string         `json:"protocol"`
 	RespX25519 []byte         `json:"respX25519"`
 	MlKemCt    []byte         `json:"mlKemCt"`
+	Hqc256Ct   []byte         `json:"hqc256Ct"`
 	Nonce      []byte         `json:"nonce"`
 	RespID     PublicIdentity `json:"respId"`
 }
@@ -278,8 +282,11 @@ type Session struct {
 	rxHighest int64
 }
 
-func newSession(conn io.ReadWriteCloser, role string, remoteID PublicIdentity, xShared, kemShared, salt []byte, padCells bool) (*Session, error) {
-	ikm := append(append([]byte(nil), xShared...), kemShared...)
+func newSession(conn io.ReadWriteCloser, role string, remoteID PublicIdentity, xShared, kemShared, hqcShared, salt []byte, padCells bool) (*Session, error) {
+	ikm, err := CombineTripleHybridSecrets(xShared, kemShared, hqcShared, salt)
+	if err != nil {
+		return nil, err
+	}
 	defer zeroBytes(ikm)
 
 	rootKey := hkdfSha3(ikm, salt, "qveil-go/epoch0/root", 32)
@@ -344,6 +351,12 @@ func HandshakeInitiator(conn io.ReadWriteCloser, localID *ScopedIdentity, padCel
 	zeroBytes(kemSeed[:])
 	kemPkBytes, _ := kemPk.MarshalBinary()
 
+	hqcPk, hqcSk, err := HQC256Keygen()
+	if err != nil {
+		return nil, fmt.Errorf("HQC-256 keygen: %w", err)
+	}
+	defer zeroBytes(hqcSk)
+
 	nonce1 := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, nonce1); err != nil {
 		return nil, err
@@ -353,6 +366,7 @@ func HandshakeInitiator(conn io.ReadWriteCloser, localID *ScopedIdentity, padCel
 		Protocol:  ProtocolID,
 		EphX25519: ephX.PublicKey().Bytes(),
 		EphMlKem:  kemPkBytes,
+		EphHqc256: hqcPk,
 		Nonce:     nonce1,
 	}
 	if err := writeJSONFrame(conn, m1); err != nil {
@@ -389,6 +403,12 @@ func HandshakeInitiator(conn io.ReadWriteCloser, localID *ScopedIdentity, padCel
 	kemSk.DecapsulateTo(kemShared, m2.Body.MlKemCt)
 	defer zeroBytes(kemShared)
 
+	hqcShared, err := HQC256Decaps(m2.Body.Hqc256Ct, hqcSk)
+	if err != nil {
+		return nil, fmt.Errorf("HQC-256 decaps: %w", err)
+	}
+	defer zeroBytes(hqcShared)
+
 	m3Body := hsMsg3Body{Protocol: ProtocolID, InitID: localID.Public()}
 	t123 := hashPair(t12, m3Body)
 	m3 := hsMsg3{Body: m3Body, Sigs: localID.DualSign(t123)}
@@ -396,7 +416,7 @@ func HandshakeInitiator(conn io.ReadWriteCloser, localID *ScopedIdentity, padCel
 		return nil, err
 	}
 
-	return newSession(conn, "initiator", m2.Body.RespID, xShared, kemShared, t123, padCells)
+	return newSession(conn, "initiator", m2.Body.RespID, xShared, kemShared, hqcShared, t123, padCells)
 }
 
 // HandshakeResponder accepts a 3-message mutual ephemeral QIP-01 handshake over conn.
@@ -437,6 +457,12 @@ func HandshakeResponder(conn io.ReadWriteCloser, localID *ScopedIdentity, padCel
 	zeroBytes(mSeed[:])
 	defer zeroBytes(kemShared)
 
+	hqcCt, hqcShared, err := HQC256Encaps(m1.EphHqc256)
+	if err != nil {
+		return nil, fmt.Errorf("HQC-256 encaps: %w", err)
+	}
+	defer zeroBytes(hqcShared)
+
 	nonce2 := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, nonce2); err != nil {
 		return nil, err
@@ -446,6 +472,7 @@ func HandshakeResponder(conn io.ReadWriteCloser, localID *ScopedIdentity, padCel
 		Protocol:   ProtocolID,
 		RespX25519: ephX.PublicKey().Bytes(),
 		MlKemCt:    ct,
+		Hqc256Ct:   hqcCt,
 		Nonce:      nonce2,
 		RespID:     localID.Public(),
 	}
@@ -467,7 +494,7 @@ func HandshakeResponder(conn io.ReadWriteCloser, localID *ScopedIdentity, padCel
 		return nil, fmt.Errorf("initiator auth failed: %w", err)
 	}
 
-	return newSession(conn, "responder", m3.Body.InitID, xShared, kemShared, t123, padCells)
+	return newSession(conn, "responder", m3.Body.InitID, xShared, kemShared, hqcShared, t123, padCells)
 }
 
 func hashPair(a, b any) []byte {
