@@ -1,0 +1,235 @@
+package qveil
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+// AutoConnectConfig configures a zero-manual-config commercial Q-Veil VPN client session.
+type AutoConnectConfig struct {
+	IssuerURL               string
+	PinnedAuthorityIDHex    string
+	PaymentReceipt          string
+	PreferGuardJurisdiction string
+	PreferExitJurisdiction  string
+	SOCKSListen             string
+	DNSListen               string
+	DNSUpstream             string
+	PadCells                bool
+	DAITAInterval           time.Duration
+	RekeyInterval           time.Duration
+	HTTPClient              *http.Client
+}
+
+// AutoClient wraps a live commercial 2-hop ClientVPN + optional DNSProxy + circuit metadata + /status API.
+type AutoClient struct {
+	VPN      *ClientVPN
+	DNS      *DNSProxy
+	Guard    RelayDescriptor
+	Exit     RelayDescriptor
+	Epoch    string
+	Started  time.Time
+	stopBg   chan struct{}
+}
+
+// AutoConnect fetches and verifies the dual-signed (Ed25519 + ML-DSA-87) Relay Directory,
+// selects a jurisdiction- & ASN-separated 2-hop circuit, mints & unblinds an RFC 9474 blind voucher,
+// and brings up the full 2-hop Q-Veil SOCKS5 + DNS + SPQR + DAITA VPN client.
+func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error) {
+	if cfg.IssuerURL == "" || cfg.PinnedAuthorityIDHex == "" {
+		return nil, errors.New("FAIL-CLOSED: IssuerURL and PinnedAuthorityIDHex are required")
+	}
+	if cfg.SOCKSListen == "" {
+		cfg.SOCKSListen = "127.0.0.1:1080"
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	// 1. Fetch & cryptographically verify the Ed25519 + ML-DSA-87 signed Relay Directory
+	dirReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.IssuerURL+"/v1/directory", nil)
+	if err != nil {
+		return nil, err
+	}
+	dirResp, err := hc.Do(dirReq)
+	if err != nil {
+		return nil, fmt.Errorf("fetch directory: %w", err)
+	}
+	defer dirResp.Body.Close()
+	if dirResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("directory HTTP status %d", dirResp.StatusCode)
+	}
+	var signedDir SignedDirectory
+	if err := json.NewDecoder(io.LimitReader(dirResp.Body, 4*1024*1024)).Decode(&signedDir); err != nil {
+		return nil, fmt.Errorf("decode signed directory: %w", err)
+	}
+	issuerRSAPub, err := VerifyDirectory(&signedDir, cfg.PinnedAuthorityIDHex, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("directory signature verification failed: %w", err)
+	}
+
+	// 2. Select jurisdiction- and ASN-separated 2-hop circuit
+	guard, exit, err := SelectTwoHopCircuit(&signedDir.Payload, cfg.PreferGuardJurisdiction, cfg.PreferExitJurisdiction)
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. Mint & unblind RFC 9474 blind voucher if payment receipt is supplied
+	var voucher *AccessVoucher
+	if cfg.PaymentReceipt != "" {
+		if issuerRSAPub == nil {
+			return nil, errors.New("directory missing issuer RSA public key for RFC 9474 blinding")
+		}
+		blindedMsg, pending, err := NewBlindedVoucherRequest(signedDir.Payload.Epoch, issuerRSAPub)
+		if err != nil {
+			return nil, err
+		}
+		reqBody, _ := json.Marshal(map[string]any{
+			"paymentReceipt":  cfg.PaymentReceipt,
+			"blindedMessages": []string{base64.StdEncoding.EncodeToString(blindedMsg)},
+		})
+		sReq, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.IssuerURL+"/v1/vouchers/blind-sign", bytes.NewReader(reqBody))
+		if err != nil {
+			return nil, err
+		}
+		sReq.Header.Set("Content-Type", "application/json")
+		sResp, err := hc.Do(sReq)
+		if err != nil {
+			return nil, fmt.Errorf("blind-sign HTTP error: %w", err)
+		}
+		defer sResp.Body.Close()
+		if sResp.StatusCode != http.StatusOK {
+			msg, _ := io.ReadAll(io.LimitReader(sResp.Body, 512))
+			return nil, fmt.Errorf("blind-sign rejected (%d): %s", sResp.StatusCode, string(msg))
+		}
+		var out struct {
+			Epoch           string   `json:"epoch"`
+			BlindSignatures []string `json:"blindSignatures"`
+		}
+		if err := json.NewDecoder(sResp.Body).Decode(&out); err != nil || len(out.BlindSignatures) == 0 {
+			return nil, errors.New("invalid blind-sign response")
+		}
+		blindSig, err := base64.StdEncoding.DecodeString(out.BlindSignatures[0])
+		if err != nil {
+			return nil, err
+		}
+		voucher, err = pending.Finalize(blindSig)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// 4. Bring up persistent 2-hop Q-Veil circuit
+	vpn, err := StartClientSOCKS5WithVoucher(cfg.SOCKSListen, guard.Addr, exit.Addr, cfg.PadCells, voucher)
+	if err != nil {
+		return nil, err
+	}
+
+	ac := &AutoClient{
+		VPN:     vpn,
+		Guard:   guard,
+		Exit:    exit,
+		Epoch:   signedDir.Payload.Epoch,
+		Started: time.Now().UTC(),
+		stopBg:  make(chan struct{}),
+	}
+
+	if cfg.DAITAInterval > 0 {
+		vpn.InnerSession().StartDAITA(cfg.DAITAInterval, ac.stopBg)
+		vpn.OuterSession().StartDAITA(cfg.DAITAInterval, ac.stopBg)
+	}
+	if cfg.RekeyInterval > 0 {
+		go func() {
+			tk := time.NewTicker(cfg.RekeyInterval)
+			defer tk.Stop()
+			for {
+				select {
+				case <-ac.stopBg:
+					return
+				case <-tk.C:
+					_ = vpn.TriggerRekey()
+				}
+			}
+		}()
+	}
+
+	if cfg.DNSListen != "" {
+		upstream := cfg.DNSUpstream
+		if upstream == "" {
+			upstream = "1.1.1.1:53"
+		}
+		dnsProxy, err := vpn.StartDNSProxy(cfg.DNSListen, upstream)
+		if err != nil {
+			_ = ac.Close()
+			return nil, err
+		}
+		ac.DNS = dnsProxy
+	}
+
+	return ac, nil
+}
+
+func (a *AutoClient) Close() error {
+	select {
+	case <-a.stopBg:
+	default:
+		close(a.stopBg)
+	}
+	if a.DNS != nil {
+		_ = a.DNS.Close()
+	}
+	return a.VPN.Close()
+}
+
+// StatusSnapshot returns live non-identifying operational telemetry for local desktop/tray UIs.
+func (a *AutoClient) StatusSnapshot() map[string]any {
+	inTx, inRx := a.VPN.InnerSession().DAITACounts()
+	outTx, outRx := a.VPN.OuterSession().DAITACounts()
+	var dnsQueries uint64
+	var dnsAddr string
+	if a.DNS != nil {
+		dnsQueries = a.DNS.QueriesServed()
+		dnsAddr = a.DNS.Addr
+	}
+	return map[string]any{
+		"connected":         a.VPN.alive.Load(),
+		"protocol":          ProtocolID,
+		"epoch":             a.Epoch,
+		"socks5":            a.VPN.SOCKSAddr,
+		"dnsStub":           dnsAddr,
+		"dnsQueriesProtected": dnsQueries,
+		"guard": map[string]any{
+			"region":       a.Guard.Region,
+			"jurisdiction": a.Guard.Jurisdiction,
+			"asn":          a.Guard.ASN,
+			"idPrefix":     a.Guard.Identity.IDHex[:16],
+		},
+		"exit": map[string]any{
+			"region":       a.Exit.Region,
+			"jurisdiction": a.Exit.Jurisdiction,
+			"asn":          a.Exit.ASN,
+			"idPrefix":     a.Exit.Identity.IDHex[:16],
+		},
+		"spqrRekeys":    a.VPN.InnerSession().RekeyCount(),
+		"daitaCells":    map[string]uint64{"innerTx": inTx, "innerRx": inRx, "outerTx": outTx, "outerRx": outRx},
+		"uptimeSeconds": int64(time.Since(a.Started).Seconds()),
+	}
+}
+
+// StatusHandler exposes GET /status for local CLI/GUI clients (bind to 127.0.0.1 only).
+func (a *AutoClient) StatusHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(a.StatusSnapshot())
+	})
+	return mux
+}

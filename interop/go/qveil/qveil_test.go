@@ -621,3 +621,90 @@ func TestQVeilEndToEndCommercialFlow(t *testing.T) {
 
 	t.Logf("[MEASURED COMMERCIAL E2E] Signed Dir(Ed25519+ML-DSA-87) -> Anti-Corr(CH/AS64501->IS/AS64502) -> HTTP RFC9474 Blind Mint -> Voucher-Gated 2-Hop SOCKS5 PASS (no-voucher & double-spend REJECTED)")
 }
+
+func TestQVeilAutoConnectAndTripleHybridCombiner(t *testing.T) {
+	// 1. Verify Triple-Hybrid (X25519 + ML-KEM-1024 + HQC-256) key combiner security properties
+	xSS := bytes.Repeat([]byte{0x11}, 32)
+	mSS := bytes.Repeat([]byte{0x22}, 32)
+	hSS := bytes.Repeat([]byte{0x33}, 64)
+	salt := []byte("transcript-v1")
+
+	k1, err := CombineTripleHybridSecrets(xSS, mSS, hSS, salt)
+	if err != nil || len(k1) != 32 {
+		t.Fatalf("CombineTripleHybridSecrets failed: err=%v len=%d", err, len(k1))
+	}
+	// Flipping 1 bit in HQC-256 secret MUST completely change the derived key even if X25519 + ML-KEM are fixed
+	hSS2 := append([]byte(nil), hSS...)
+	hSS2[0] ^= 0x01
+	k2, err := CombineTripleHybridSecrets(xSS, mSS, hSS2, salt)
+	if err != nil || bytes.Equal(k1, k2) {
+		t.Fatal("triple-hybrid combiner failed to mix HQC-256 entropy")
+	}
+	if _, err := CombineTripleHybridSecrets([]byte{1, 2, 3}, mSS, hSS, salt); err == nil {
+		t.Fatal("expected rejection of short X25519 secret")
+	}
+
+	// 2. Verify one-command AutoConnect + /status telemetry API
+	issuer, err := NewVoucherIssuer("2026-12", 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority, err := GenerateScopedIdentity("directory_authority")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vv, err := NewVoucherVerifier("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard, err := StartGuardWithVoucherVerifier("127.0.0.1:0", true, vv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	exit, err := StartExit("127.0.0.1:0", ExitPolicy{BlockSMTPPort25: true, AllowLoopback: true}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exit.Close()
+
+	relays := []RelayDescriptor{
+		{Role: "guard", Addr: guard.Listener.Addr().String(), Region: "eu-zurich", Jurisdiction: "CH", ASN: 64501, Identity: guard.Identity.Public()},
+		{Role: "exit", Addr: exit.Listener.Addr().String(), Region: "is-reykjavik", Jurisdiction: "IS", ASN: 64502, Identity: exit.Identity.Public()},
+	}
+	issuerSrv, err := NewIssuerHTTPServer(issuer, authority, relays, &mockPaidReceiptVerifier{}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := httptest.NewServer(issuerSrv.Handler())
+	defer httpSrv.Close()
+
+	ac, err := AutoConnect(context.Background(), AutoConnectConfig{
+		IssuerURL:               httpSrv.URL,
+		PinnedAuthorityIDHex:    authority.IDHex,
+		PaymentReceipt:          "paid-tx-autoconnect-001",
+		PreferGuardJurisdiction: "CH",
+		PreferExitJurisdiction:  "IS",
+		SOCKSListen:             "127.0.0.1:0",
+		PadCells:                true,
+		DAITAInterval:           20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("AutoConnect failed: %v", err)
+	}
+	defer ac.Close()
+
+	statusSrv := httptest.NewServer(ac.StatusHandler())
+	defer statusSrv.Close()
+	resp, err := http.Get(statusSrv.URL + "/status")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("/status failed: %v", err)
+	}
+	var snap map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&snap)
+	resp.Body.Close()
+	if snap["connected"] != true || snap["epoch"] != "2026-12" {
+		t.Fatalf("unexpected /status snapshot: %+v", snap)
+	}
+	t.Logf("[MEASURED AUTO-CONNECT + TRIPLE-HYBRID] AutoConnect(CH->IS) + /status API + X25519+ML-KEM-1024+HQC-256 combiner PASS")
+}
