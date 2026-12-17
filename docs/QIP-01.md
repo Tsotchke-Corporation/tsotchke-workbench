@@ -16,12 +16,12 @@
 5. **Three Fail-Closed Overlay Lanes (Overlay-Only, No Clearnet Exit Nodes):**
    - `Lane 0 (direct)`: 0-hop E2E encrypted session.
    - `Lane 1 (relay_1hop)`: 1-hop opaque-ciphertext relay (relay cannot read E2E payload, but observes endpoints, timing, and volume).
-   - `Lane 2 (onion_2hop)`: 2-hop layered PQ-Onion over distinct Guard and Overlay-Exit relays.
+   - `Lane 2 (q_veil_2hop)`: 2-hop nested post-quantum **Q-Veil** routing over distinct Guard and Overlay-Exit relays (uniform `16,400 B` padded cells).
 
 ### Explicit Non-Claims (What QIP-01 Does NOT Claim)
 - **Not optical QKD over classical IP:** Running `QIP-01` over IP/QUIC/WebRTC provides computational Post-Quantum security, not physical quantum key distribution.
 - **Not information-theoretic OTP confidentiality:** Even when an ideal QKD key is mixed into `HKDF-SHA3-256`, encrypting payload bytes with `AES-256-GCM` provides computational AEAD security with defense-in-depth key establishment.
-- **Not immune to global passive traffic correlation:** Two-hop onion routing hides endpoints from individual relays, not from a global adversary performing end-to-end timing correlation.
+- **Not immune to global passive traffic correlation:** Two-hop Q-Veil routing hides endpoints from individual relays, not from a global adversary performing end-to-end timing correlation.
 - **Not formally audited yet:** External cryptographic review and symbolic verification (ProVerif/Tamarin) are required before recommending `QIP-01` for high-risk or life-safety communications.
 
 ---
