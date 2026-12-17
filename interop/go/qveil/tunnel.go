@@ -86,6 +86,7 @@ type GuardServer struct {
 	Listener        net.Listener
 	PadCells        bool
 	VoucherVerifier *VoucherVerifier // Optional: if non-nil, requires valid RFC 9474 blind voucher before dialing Exit
+	RateLimiter     *IPRateLimiter   // Per-IP token bucket for DoS protection
 }
 
 func StartGuard(listenAddr string, padCells bool) (*GuardServer, error) {
@@ -101,7 +102,13 @@ func StartGuardWithVoucherVerifier(listenAddr string, padCells bool, vv *Voucher
 	if err != nil {
 		return nil, err
 	}
-	g := &GuardServer{Identity: id, Listener: ln, PadCells: padCells, VoucherVerifier: vv}
+	g := &GuardServer{
+		Identity:        id,
+		Listener:        ln,
+		PadCells:        padCells,
+		VoucherVerifier: vv,
+		RateLimiter:     NewIPRateLimiter(20, 40),
+	}
 	go g.serve()
 	return g, nil
 }
@@ -114,16 +121,22 @@ func (g *GuardServer) serve() {
 		if err != nil {
 			return
 		}
+		if g.RateLimiter != nil && !g.RateLimiter.Allow(conn.RemoteAddr().String()) {
+			_ = conn.Close()
+			continue
+		}
 		go g.handleClient(conn)
 	}
 }
 
 func (g *GuardServer) handleClient(conn net.Conn) {
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	sess, err := HandshakeResponder(conn, g.Identity, g.PadCells)
 	if err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 	defer sess.Close()
 
 	// If commercial RFC 9474 blind voucher admission is enabled, enforce it strictly before dialing Exit.
@@ -256,23 +269,18 @@ func (e *ExitServer) checkTargetAllowed(targetAddr string) error {
 	if err != nil || port < 1 || port > 65535 {
 		return errors.New("invalid target port")
 	}
-	if e.Policy.BlockSMTPPort25 && port == 25 {
-		return errors.New("policy blocked: SMTP port 25 disabled on Q-Veil exit")
-	}
-	if !e.Policy.AllowLoopback {
-		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-			return errors.New("policy blocked: loopback access disabled on clearnet exit")
-		}
-	}
-	return nil
+	_, err = ValidateExitTarget(host, port, e.Policy)
+	return err
 }
 
 func (e *ExitServer) handleSession(conn net.Conn) {
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	sess, err := HandshakeResponder(conn, e.Identity, e.PadCells)
 	if err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 	defer sess.Close()
 
 	var mu sync.Mutex
@@ -367,11 +375,23 @@ type ClientVPN struct {
 	streams  map[uint32]net.Conn
 }
 
+// ClientCircuitOptions configures cryptographic relay pinning and commercial voucher admission.
+type ClientCircuitOptions struct {
+	PadCells         bool
+	Voucher          *AccessVoucher
+	PinnedGuardIDHex string // If non-empty, fails closed on active-MITM Guard key mismatch
+	PinnedExitIDHex  string // If non-empty, fails closed on active-MITM Exit key mismatch
+}
+
 func StartClientSOCKS5(socksListen, guardAddr, exitAddr string, padCells bool) (*ClientVPN, error) {
-	return StartClientSOCKS5WithVoucher(socksListen, guardAddr, exitAddr, padCells, nil)
+	return StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr, ClientCircuitOptions{PadCells: padCells})
 }
 
 func StartClientSOCKS5WithVoucher(socksListen, guardAddr, exitAddr string, padCells bool, voucher *AccessVoucher) (*ClientVPN, error) {
+	return StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr, ClientCircuitOptions{PadCells: padCells, Voucher: voucher})
+}
+
+func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts ClientCircuitOptions) (*ClientVPN, error) {
 	if guardAddr == "" || exitAddr == "" || guardAddr == exitAddr {
 		return nil, errors.New("FAIL-CLOSED: Q-Veil 2-hop VPN requires distinct guardAddr and exitAddr")
 	}
@@ -385,13 +405,17 @@ func StartClientSOCKS5WithVoucher(socksListen, guardAddr, exitAddr string, padCe
 	if err != nil {
 		return nil, fmt.Errorf("dial guard: %w", err)
 	}
-	outerSess, err := HandshakeInitiator(rawGuard, id, padCells)
+	outerSess, err := HandshakeInitiator(rawGuard, id, opts.PadCells)
 	if err != nil {
 		_ = rawGuard.Close()
 		return nil, fmt.Errorf("guard handshake: %w", err)
 	}
-	if voucher != nil {
-		rawV, err := json.Marshal(voucher)
+	if opts.PinnedGuardIDHex != "" && outerSess.RemoteID.IDHex != opts.PinnedGuardIDHex {
+		_ = outerSess.Close()
+		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: guard IDHex %s != pinned %s", outerSess.RemoteID.IDHex, opts.PinnedGuardIDHex)
+	}
+	if opts.Voucher != nil {
+		rawV, err := json.Marshal(opts.Voucher)
 		if err != nil {
 			_ = outerSess.Close()
 			return nil, err
@@ -425,10 +449,15 @@ func StartClientSOCKS5WithVoucher(socksListen, guardAddr, exitAddr string, padCe
 
 	// Hop 2: Full E2E QIP-01 inner session to Exit tunneled INSIDE Guard's encrypted session!
 	pipe := &sessionPipe{sess: outerSess}
-	innerSess, err := HandshakeInitiator(pipe, id, padCells)
+	innerSess, err := HandshakeInitiator(pipe, id, opts.PadCells)
 	if err != nil {
 		_ = outerSess.Close()
 		return nil, fmt.Errorf("exit E2E handshake: %w", err)
+	}
+	if opts.PinnedExitIDHex != "" && innerSess.RemoteID.IDHex != opts.PinnedExitIDHex {
+		_ = innerSess.Close()
+		_ = outerSess.Close()
+		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: exit IDHex %s != pinned %s", innerSess.RemoteID.IDHex, opts.PinnedExitIDHex)
 	}
 
 	ln, err := net.Listen("tcp", socksListen)

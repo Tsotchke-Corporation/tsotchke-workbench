@@ -773,3 +773,151 @@ func TestQVeilDesktopControllerAPI(t *testing.T) {
 	}
 	t.Logf("[MEASURED DESKTOP UI CONTROLLER] GET / + POST /api/connect + POST /api/rekey + POST /api/disconnect PASS")
 }
+
+func TestQVeilHardenedSecurityQuic2HopKillSwitchAndFailover(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Anti-SSRF / Cloud Metadata / RFC 1918 blocking on clearnet Exit policy
+	prodPolicy := ExitPolicy{BlockSMTPPort25: true, AllowLoopback: false}
+	for _, blocked := range []string{"169.254.169.254", "10.0.0.1", "172.16.5.4", "192.168.1.1", "100.64.0.1", "127.0.0.1"} {
+		if _, err := ValidateExitTarget(blocked, 80, prodPolicy); err == nil {
+			t.Fatalf("expected anti-SSRF ExitPolicy to block %s", blocked)
+		}
+	}
+	if _, err := ValidateExitTarget("1.1.1.1", 443, prodPolicy); err != nil {
+		t.Fatalf("expected public IP 1.1.1.1:443 to be allowed, got: %v", err)
+	}
+
+	// 2. Per-IP DoS Rate Limiter
+	rl := NewIPRateLimiter(1, 2)
+	if !rl.Allow("203.0.113.5:40001") || !rl.Allow("203.0.113.5:40002") {
+		t.Fatal("expected initial burst of 2 to be allowed")
+	}
+	if rl.Allow("203.0.113.5:40003") {
+		t.Fatal("expected 3rd immediate connection from same IP to be rate-limited")
+	}
+
+	// 3. OS Firewall Kill-Switch Rules (macOS pf + Linux nftables)
+	ksCfg := KillSwitchConfig{GuardIP: "198.51.100.10", GuardPort: 9101, Transport: "udp", TunInterface: "utun7"}
+	pfRules, err := GenerateMacOSPFRules(ksCfg)
+	if err != nil || !strings.Contains(pfRules, "block drop out quick all") || !strings.Contains(pfRules, "198.51.100.10 port 9101") {
+		t.Fatalf("unexpected macOS pf rules: err=%v rules=%s", err, pfRules)
+	}
+	nftRules, err := GenerateLinuxNftablesRules(ksCfg)
+	if err != nil || !strings.Contains(nftRules, "policy drop;") || !strings.Contains(nftRules, "udp dport 9101 accept") {
+		t.Fatalf("unexpected Linux nftables rules: err=%v rules=%s", err, nftRules)
+	}
+	if _, err := GenerateMacOSPFRules(KillSwitchConfig{GuardIP: "198.51.100.10", GuardPort: 9101, Transport: "udp", TunInterface: "utun7; rm -rf /"}); err == nil {
+		t.Fatal("expected shell/rule injection in TunInterface to be rejected")
+	}
+
+	// 4. Native 2-Hop QUIC/UDP SOCKS5 VPN (Client --QUIC--> Guard --QUIC--> Exit) + MITM Key Pinning
+	qGuard, err := StartGuardQuic("127.0.0.1:0", true, nil)
+	if err != nil {
+		t.Fatalf("StartGuardQuic: %v", err)
+	}
+	defer qGuard.Close()
+	qExit, err := StartExitQuic("127.0.0.1:0", ExitPolicy{BlockSMTPPort25: true, AllowLoopback: true}, true)
+	if err != nil {
+		t.Fatalf("StartExitQuic: %v", err)
+	}
+	defer qExit.Close()
+
+	// MITM test: wrong pinned GuardIDHex MUST fail closed!
+	if _, err := StartClientSOCKS5Quic(ctx, "127.0.0.1:0", qGuard.Addr, qExit.Addr, ClientCircuitOptions{
+		PadCells:         true,
+		PinnedGuardIDHex: strings.Repeat("a", 64),
+		PinnedExitIDHex:  qExit.Identity.IDHex,
+	}); err == nil {
+		t.Fatal("expected fail-closed MITM rejection for mismatched PinnedGuardIDHex")
+	}
+
+	// Correct pinned Guard + Exit IDHex MUST succeed over 2-hop QUIC/UDP!
+	qClient, err := StartClientSOCKS5Quic(ctx, "127.0.0.1:0", qGuard.Addr, qExit.Addr, ClientCircuitOptions{
+		PadCells:         true,
+		PinnedGuardIDHex: qGuard.Identity.IDHex,
+		PinnedExitIDHex:  qExit.Identity.IDHex,
+	})
+	if err != nil {
+		t.Fatalf("StartClientSOCKS5Quic: %v", err)
+	}
+	defer qClient.Close()
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("Q-VEIL-2HOP-QUIC-PINNED-OK"))
+	}))
+	defer targetSrv.Close()
+	tu, _ := url.Parse(targetSrv.URL)
+	hc := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				return dialSOCKS5(qClient.SOCKSAddr, addr)
+			},
+		},
+		Timeout: 10 * time.Second,
+	}
+	res, err := hc.Get("http://" + tu.Host + "/")
+	if err != nil {
+		t.Fatalf("HTTP GET over 2-hop QUIC SOCKS5 failed: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if string(body) != "Q-VEIL-2HOP-QUIC-PINNED-OK" {
+		t.Fatalf("unexpected 2-hop QUIC body: %q", string(body))
+	}
+
+	// 5. Auto-Failover Supervisor: kill active Guard1, verify automatic failover to backup Guard2
+	g1, err := StartGuard("127.0.0.1:0", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := StartGuard("127.0.0.1:0", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g2.Close()
+	ex, err := StartExit("127.0.0.1:0", ExitPolicy{BlockSMTPPort25: true, AllowLoopback: true}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ex.Close()
+
+	attempt := 0
+	sup, err := StartFailoverSupervisor(ctx, func(_ context.Context) (*ClientVPN, error) {
+		attempt++
+		if attempt == 1 {
+			return StartClientSOCKS5("127.0.0.1:0", g1.Listener.Addr().String(), ex.Listener.Addr().String(), true)
+		}
+		return StartClientSOCKS5("127.0.0.1:0", g2.Listener.Addr().String(), ex.Listener.Addr().String(), true)
+	}, 40*time.Millisecond, 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("StartFailoverSupervisor: %v", err)
+	}
+	defer sup.Close()
+
+	// Simulate Guard1 crash by force-closing active circuit + Guard1 listener
+	_ = sup.Active().Close()
+	_ = g1.Close()
+
+	// Wait up to 3s for supervisor to automatically fail over to Guard2
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sup.ReconnectCount() >= 1 && sup.Active().alive.Load() {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if sup.ReconnectCount() < 1 || !sup.Active().alive.Load() {
+		t.Fatalf("expected supervisor failover to Guard2, reconnectCount=%d", sup.ReconnectCount())
+	}
+
+	// Confirm live traffic flows cleanly over Guard2 after failover!
+	conn, err := sup.Dial(tu.Host)
+	if err != nil {
+		t.Fatalf("post-failover Dial failed: %v", err)
+	}
+	_ = conn.Close()
+
+	t.Logf("[MEASURED HARDENED SECURITY] 2-Hop QUIC/UDP SOCKS5 + MITM Pinning + Anti-SSRF(169.254.169.254/RFC1918) + RateLimit + pf/nftables Kill-Switch + Auto-Failover(reconnects=%d) PASS", sup.ReconnectCount())
+}

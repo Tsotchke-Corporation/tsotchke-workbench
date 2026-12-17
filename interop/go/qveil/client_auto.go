@@ -127,8 +127,13 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		}
 	}
 
-	// 4. Bring up persistent 2-hop Q-Veil circuit
-	vpn, err := StartClientSOCKS5WithVoucher(cfg.SOCKSListen, guard.Addr, exit.Addr, cfg.PadCells, voucher)
+	// 4. Bring up persistent 2-hop Q-Veil circuit with strict Guard & Exit IDHex pinning (anti-MITM!)
+	vpn, err := StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, ClientCircuitOptions{
+		PadCells:         cfg.PadCells,
+		Voucher:          voucher,
+		PinnedGuardIDHex: guard.Identity.IDHex,
+		PinnedExitIDHex:  exit.Identity.IDHex,
+	})
 	if err != nil {
 		return nil, err
 	}

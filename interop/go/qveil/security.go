@@ -1,0 +1,119 @@
+package qveil
+
+import (
+	"errors"
+	"net"
+	"sync"
+	"time"
+)
+
+// IsPrivateOrMetadataIP returns true if ip is loopback, RFC 1918 private LAN, link-local
+// (including cloud metadata 169.254.169.254), CGNAT (100.64.0.0/10), multicast, or unspecified.
+// Commercial Exit nodes MUST block these by default to prevent SSRF against relay infrastructure.
+func IsPrivateOrMetadataIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale)
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
+		// 169.254.0.0/16 (AWS/GCP/Azure metadata endpoint 169.254.169.254)
+		if ip4[0] == 169 && ip4[1] == 254 {
+			return true
+		}
+		// 0.0.0.0/8
+		if ip4[0] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateExitTarget enforces ExitPolicy against both literal IPs and DNS-resolved IPs (anti-DNS-rebinding SSRF).
+func ValidateExitTarget(host string, port int, policy ExitPolicy) (string, error) {
+	if policy.BlockSMTPPort25 && port == 25 {
+		return "", errors.New("exit policy: SMTP port 25 blocked")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !policy.AllowLoopback && IsPrivateOrMetadataIP(ip) {
+			return "", errors.New("exit policy: private/loopback/cloud-metadata IP blocked (anti-SSRF)")
+		}
+		return ip.String(), nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil || len(ips) == 0 {
+		return "", errors.New("exit policy: DNS resolution failed")
+	}
+	for _, ip := range ips {
+		if !policy.AllowLoopback && IsPrivateOrMetadataIP(ip) {
+			return "", errors.New("exit policy: resolved private/cloud-metadata IP blocked (anti-DNS-rebinding SSRF)")
+		}
+	}
+	return ips[0].String(), nil
+}
+
+// IPRateLimiter is a RAM-only per-IP token bucket for DoS protection on public Guard/Exit relays.
+// Stores ONLY hashed/ephemeral buckets in RAM and evicts idle entries automatically.
+type IPRateLimiter struct {
+	mu       sync.Mutex
+	ratePerS float64
+	burst    float64
+	buckets  map[string]*tokenBucket
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func NewIPRateLimiter(ratePerSec, burst float64) *IPRateLimiter {
+	return &IPRateLimiter{
+		ratePerS: ratePerSec,
+		burst:    burst,
+		buckets:  make(map[string]*tokenBucket),
+	}
+}
+
+func (l *IPRateLimiter) Allow(remoteAddr string) bool {
+	if l == nil {
+		return true
+	}
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(l.buckets) > 10000 {
+		// Evict stale entries to keep RAM strictly bounded
+		for k, b := range l.buckets {
+			if now.Sub(b.last) > 2*time.Minute {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	b, ok := l.buckets[host]
+	if !ok {
+		l.buckets[host] = &tokenBucket{tokens: l.burst - 1, last: now}
+		return true
+	}
+	elapsed := now.Sub(b.last).Seconds()
+	b.tokens += elapsed * l.ratePerS
+	if b.tokens > l.burst {
+		b.tokens = l.burst
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}

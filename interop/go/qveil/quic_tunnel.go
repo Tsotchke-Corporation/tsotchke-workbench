@@ -1,0 +1,357 @@
+package qveil
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/quic-go/quic-go"
+)
+
+// QuicGuardServer is a RAM-only Hop-1 Guard Relay over QUIC/UDP (ALPN=h3-qveil),
+// avoiding TCP-over-TCP meltdown and obfuscating VPN traffic as standard HTTP/3 QUIC.
+type QuicGuardServer struct {
+	Identity        *ScopedIdentity
+	Addr            string
+	PadCells        bool
+	VoucherVerifier *VoucherVerifier
+	RateLimiter     *IPRateLimiter
+	ql              *QuicListener
+	cancel          context.CancelFunc
+}
+
+func StartGuardQuic(listenUDPAddr string, padCells bool, vv *VoucherVerifier) (*QuicGuardServer, error) {
+	id, err := GenerateScopedIdentity("guard_relay")
+	if err != nil {
+		return nil, err
+	}
+	ql, err := ListenQuic(listenUDPAddr, id, padCells)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	g := &QuicGuardServer{
+		Identity:        id,
+		Addr:            ql.Addr,
+		PadCells:        padCells,
+		VoucherVerifier: vv,
+		RateLimiter:     NewIPRateLimiter(20, 40),
+		ql:              ql,
+		cancel:          cancel,
+	}
+	go g.serve(ctx)
+	return g, nil
+}
+
+func (g *QuicGuardServer) Close() error {
+	g.cancel()
+	return g.ql.Close()
+}
+
+func (g *QuicGuardServer) serve(ctx context.Context) {
+	for {
+		sess, err := g.ql.AcceptSession(ctx)
+		if err != nil {
+			return
+		}
+		go g.handleSession(ctx, sess)
+	}
+}
+
+func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
+	defer sess.Close()
+
+	if g.VoucherVerifier != nil {
+		mt, _, payload, _, err := sess.RecvFrame()
+		if err != nil {
+			return
+		}
+		if mt != MsgVoucherPresent {
+			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("RFC 9474 blind voucher required"))
+			return
+		}
+		var voucher AccessVoucher
+		if err := json.Unmarshal(payload, &voucher); err != nil {
+			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("malformed access voucher"))
+			return
+		}
+		if err := g.VoucherVerifier.Redeem(&voucher); err != nil {
+			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(err.Error()))
+			return
+		}
+		if err := sess.SendFrame(MsgVoucherAccepted, 0, nil); err != nil {
+			return
+		}
+	}
+
+	mt, _, payload, _, err := sess.RecvFrame()
+	if err != nil || mt != MsgGuardDialExit {
+		return
+	}
+	exitAddr := string(payload)
+
+	// Dial Hop-2 Exit over QUIC/UDP (raw bidirectional stream carrying Client's inner E2E QIP-01 session)
+	tlsCfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{QuicALPN}, MinVersion: tls.VersionTLS13}
+	qCfg := &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 15 * time.Second}
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	qConn, err := quic.DialAddr(dialCtx, exitAddr, tlsCfg, qCfg)
+	cancel()
+	if err != nil {
+		return
+	}
+	exitStream, err := qConn.OpenStreamSync(ctx)
+	if err != nil {
+		_ = qConn.CloseWithError(1, "open-exit-stream-failed")
+		return
+	}
+	exitRWC := &quicStreamConn{stream: exitStream, conn: qConn}
+	defer exitRWC.Close()
+
+	if err := sess.SendFrame(MsgGuardExitReady, 0, nil); err != nil {
+		return
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer exitRWC.Close()
+		for {
+			mType, _, data, _, err := sess.RecvFrame()
+			if err != nil || mType != MsgGuardTunnelRaw {
+				return
+			}
+			if _, err := exitRWC.Write(data); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		defer sess.Close()
+		buf := make([]byte, 3072)
+		for {
+			n, err := exitRWC.Read(buf)
+			if n > 0 {
+				if wErr := sess.SendFrame(MsgGuardTunnelRaw, 0, buf[:n]); wErr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+// QuicExitServer is a RAM-only Hop-2 Exit Node accepting inner E2E QIP-01 sessions over QUIC/UDP.
+type QuicExitServer struct {
+	Identity *ScopedIdentity
+	Addr     string
+	Policy   ExitPolicy
+	PadCells bool
+	ql       *QuicListener
+	cancel   context.CancelFunc
+}
+
+func StartExitQuic(listenUDPAddr string, policy ExitPolicy, padCells bool) (*QuicExitServer, error) {
+	id, err := GenerateScopedIdentity("exit_node")
+	if err != nil {
+		return nil, err
+	}
+	ql, err := ListenQuic(listenUDPAddr, id, padCells)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e := &QuicExitServer{
+		Identity: id,
+		Addr:     ql.Addr,
+		Policy:   policy,
+		PadCells: padCells,
+		ql:       ql,
+		cancel:   cancel,
+	}
+	go e.serve(ctx)
+	return e, nil
+}
+
+func (e *QuicExitServer) Close() error {
+	e.cancel()
+	return e.ql.Close()
+}
+
+func (e *QuicExitServer) serve(ctx context.Context) {
+	for {
+		sess, err := e.ql.AcceptSession(ctx)
+		if err != nil {
+			return
+		}
+		go e.handleSession(sess)
+	}
+}
+
+func (e *QuicExitServer) handleSession(sess *Session) {
+	defer sess.Close()
+	helper := &ExitServer{Policy: e.Policy}
+
+	var mu sync.Mutex
+	streams := make(map[uint32]net.Conn)
+	defer func() {
+		mu.Lock()
+		for id, c := range streams {
+			_ = c.Close()
+			delete(streams, id)
+		}
+		mu.Unlock()
+	}()
+
+	for {
+		mt, sid, payload, _, err := sess.RecvFrame()
+		if err != nil {
+			return
+		}
+		switch mt {
+		case MsgStreamOpen:
+			targetAddr := string(payload)
+			if err := helper.checkTargetAllowed(targetAddr); err != nil {
+				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
+				continue
+			}
+			target, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+			if err != nil {
+				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
+				continue
+			}
+			mu.Lock()
+			streams[sid] = target
+			mu.Unlock()
+			if err := sess.SendFrame(MsgStreamOpenOK, sid, nil); err != nil {
+				_ = target.Close()
+				return
+			}
+			go func(streamID uint32, tc net.Conn) {
+				buf := make([]byte, 3072)
+				for {
+					n, rErr := tc.Read(buf)
+					if n > 0 {
+						if wErr := sess.SendFrame(MsgStreamData, streamID, buf[:n]); wErr != nil {
+							break
+						}
+					}
+					if rErr != nil {
+						break
+					}
+				}
+				mu.Lock()
+				delete(streams, streamID)
+				mu.Unlock()
+				_ = tc.Close()
+				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
+			}(sid, target)
+
+		case MsgStreamData:
+			mu.Lock()
+			tc := streams[sid]
+			mu.Unlock()
+			if tc != nil {
+				_, _ = tc.Write(payload)
+			}
+
+		case MsgStreamClose:
+			mu.Lock()
+			tc := streams[sid]
+			delete(streams, sid)
+			mu.Unlock()
+			if tc != nil {
+				_ = tc.Close()
+			}
+		}
+	}
+}
+
+// StartClientSOCKS5Quic opens a 2-hop Client --QUIC--> Guard --QUIC--> Exit VPN circuit with strict relay pinning.
+func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitUDPAddr string, opts ClientCircuitOptions) (*ClientVPN, error) {
+	if guardUDPAddr == "" || exitUDPAddr == "" || guardUDPAddr == exitUDPAddr {
+		return nil, errors.New("FAIL-CLOSED: Q-Veil 2-hop QUIC VPN requires distinct guardUDPAddr and exitUDPAddr")
+	}
+	id, err := GenerateScopedIdentity("vpn_client")
+	if err != nil {
+		return nil, err
+	}
+
+	outerSess, err := DialQuicSession(ctx, guardUDPAddr, id, opts.PadCells)
+	if err != nil {
+		return nil, fmt.Errorf("quic dial guard: %w", err)
+	}
+	if opts.PinnedGuardIDHex != "" && outerSess.RemoteID.IDHex != opts.PinnedGuardIDHex {
+		_ = outerSess.Close()
+		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: guard IDHex %s != pinned %s", outerSess.RemoteID.IDHex, opts.PinnedGuardIDHex)
+	}
+	if opts.Voucher != nil {
+		rawV, err := json.Marshal(opts.Voucher)
+		if err != nil {
+			_ = outerSess.Close()
+			return nil, err
+		}
+		if err := outerSess.SendFrame(MsgVoucherPresent, 0, rawV); err != nil {
+			_ = outerSess.Close()
+			return nil, err
+		}
+		vmt, _, vPayload, _, err := outerSess.RecvFrame()
+		if err != nil || vmt != MsgVoucherAccepted {
+			_ = outerSess.Close()
+			return nil, fmt.Errorf("quic guard rejected blind voucher: %s", string(vPayload))
+		}
+	}
+	if err := outerSess.SendFrame(MsgGuardDialExit, 0, []byte(exitUDPAddr)); err != nil {
+		_ = outerSess.Close()
+		return nil, err
+	}
+	mt, _, payload, _, err := outerSess.RecvFrame()
+	if err != nil || mt != MsgGuardExitReady {
+		_ = outerSess.Close()
+		return nil, fmt.Errorf("quic guard failed to connect exit: %s", string(payload))
+	}
+
+	pipe := &sessionPipe{sess: outerSess}
+	innerSess, err := HandshakeInitiator(pipe, id, opts.PadCells)
+	if err != nil {
+		_ = outerSess.Close()
+		return nil, fmt.Errorf("quic exit E2E handshake: %w", err)
+	}
+	if opts.PinnedExitIDHex != "" && innerSess.RemoteID.IDHex != opts.PinnedExitIDHex {
+		_ = innerSess.Close()
+		_ = outerSess.Close()
+		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: exit IDHex %s != pinned %s", innerSess.RemoteID.IDHex, opts.PinnedExitIDHex)
+	}
+
+	ln, err := net.Listen("tcp", socksListen)
+	if err != nil {
+		_ = innerSess.Close()
+		_ = outerSess.Close()
+		return nil, err
+	}
+	c := &ClientVPN{
+		Identity:  id,
+		SOCKSAddr: ln.Addr().String(),
+		Listener:  ln,
+		innerSess: innerSess,
+		outerSess: outerSess,
+		openWait:  make(map[uint32]chan error),
+		streams:   make(map[uint32]net.Conn),
+	}
+	c.alive.Store(true)
+	go c.rxLoop()
+	go c.acceptSOCKS()
+	return c, nil
+}
+
+var _ io.Closer = (*QuicGuardServer)(nil)
