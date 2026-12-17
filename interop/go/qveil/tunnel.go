@@ -1,0 +1,645 @@
+package qveil
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Multiplexed frame message types
+const (
+	MsgGuardDialExit  byte = 0x01 // Client -> Guard: payload = "exitHost:exitPort"
+	MsgGuardExitReady byte = 0x02 // Guard -> Client: exit connected
+	MsgGuardTunnelRaw byte = 0x03 // Bidirectional opaque inner Q-Veil bytes between Client and Exit
+
+	MsgStreamOpen   byte = 0x10 // Client -> Exit: payload = "targetHost:targetPort"
+	MsgStreamOpenOK byte = 0x11 // Exit -> Client: stream established
+	MsgStreamOpenEr byte = 0x12 // Exit -> Client: payload = error string
+	MsgStreamData   byte = 0x13 // Bidirectional stream data
+	MsgStreamClose  byte = 0x14 // Stream closed
+)
+
+// sessionPipe adapts a Guard outer Session's MsgGuardTunnelRaw frames into an io.ReadWriteCloser
+// so the Client can run a FULL second inner QIP-01 handshake directly with the Exit node!
+type sessionPipe struct {
+	sess   *Session
+	rBuf   bytes.Buffer
+	rMu    sync.Mutex
+	closed atomic.Bool
+}
+
+func (p *sessionPipe) Read(b []byte) (int, error) {
+	p.rMu.Lock()
+	defer p.rMu.Unlock()
+	for p.rBuf.Len() == 0 {
+		mt, _, payload, _, err := p.sess.RecvFrame()
+		if err != nil {
+			return 0, err
+		}
+		if mt != MsgGuardTunnelRaw {
+			return 0, fmt.Errorf("unexpected guard frame type %d", mt)
+		}
+		p.rBuf.Write(payload)
+	}
+	return p.rBuf.Read(b)
+}
+
+func (p *sessionPipe) Write(b []byte) (int, error) {
+	if p.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	const maxChunk = 3072 // Fits cleanly inside 4096 B uniform padded Q-Veil cells!
+	written := 0
+	for written < len(b) {
+		end := written + maxChunk
+		if end > len(b) {
+			end = len(b)
+		}
+		if err := p.sess.SendFrame(MsgGuardTunnelRaw, 0, b[written:end]); err != nil {
+			return written, err
+		}
+		written = end
+	}
+	return written, nil
+}
+
+func (p *sessionPipe) Close() error {
+	p.closed.Store(true)
+	return p.sess.Close()
+}
+
+// GuardServer is a RAM-only Q-Veil Hop-1 Guard Relay.
+// It sees ONLY (Client IP, Exit Address) and opaque encrypted bytes—never destination or plaintext.
+type GuardServer struct {
+	Identity *ScopedIdentity
+	Listener net.Listener
+	PadCells bool
+}
+
+func StartGuard(listenAddr string, padCells bool) (*GuardServer, error) {
+	id, err := GenerateScopedIdentity("guard_relay")
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return nil, err
+	}
+	g := &GuardServer{Identity: id, Listener: ln, PadCells: padCells}
+	go g.serve()
+	return g, nil
+}
+
+func (g *GuardServer) Close() error { return g.Listener.Close() }
+
+func (g *GuardServer) serve() {
+	for {
+		conn, err := g.Listener.Accept()
+		if err != nil {
+			return
+		}
+		go g.handleClient(conn)
+	}
+}
+
+func (g *GuardServer) handleClient(conn net.Conn) {
+	defer conn.Close()
+	sess, err := HandshakeResponder(conn, g.Identity, g.PadCells)
+	if err != nil {
+		return
+	}
+	defer sess.Close()
+
+	// First frame must be MsgGuardDialExit with target Exit host:port
+	mt, _, payload, _, err := sess.RecvFrame()
+	if err != nil || mt != MsgGuardDialExit {
+		return
+	}
+	exitAddr := string(payload)
+	exitConn, err := net.DialTimeout("tcp", exitAddr, 10*time.Second)
+	if err != nil {
+		return
+	}
+	defer exitConn.Close()
+
+	if err := sess.SendFrame(MsgGuardExitReady, 0, nil); err != nil {
+		return
+	}
+
+	// Bidirectional opaque relay: Client <-> Guard(QIP-01 outer) <-> Exit(raw TCP carrying QIP-01 inner)
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Guard -> Exit
+	go func() {
+		defer wg.Done()
+		defer exitConn.Close()
+		for {
+			mType, _, data, _, err := sess.RecvFrame()
+			if err != nil || mType != MsgGuardTunnelRaw {
+				return
+			}
+			if _, err := exitConn.Write(data); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Exit -> Guard -> Client
+	go func() {
+		defer wg.Done()
+		defer sess.Close()
+		buf := make([]byte, 3072)
+		for {
+			n, err := exitConn.Read(buf)
+			if n > 0 {
+				if wErr := sess.SendFrame(MsgGuardTunnelRaw, 0, buf[:n]); wErr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+}
+
+// ExitPolicy controls abuse prevention on a Q-Veil Exit node.
+type ExitPolicy struct {
+	BlockSMTPPort25 bool // Default true: blocks spam abuse on port 25
+	AllowLoopback   bool // False in production clearnet exits; true for mesh/testing
+}
+
+// ExitServer is a RAM-only Q-Veil Hop-2 Exit Node that terminates the inner E2E QIP-01 session
+// and multiplexes outbound TCP streams.
+type ExitServer struct {
+	Identity *ScopedIdentity
+	Listener net.Listener
+	Policy   ExitPolicy
+	PadCells bool
+}
+
+func StartExit(listenAddr string, policy ExitPolicy, padCells bool) (*ExitServer, error) {
+	id, err := GenerateScopedIdentity("exit_node")
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return nil, err
+	}
+	e := &ExitServer{Identity: id, Listener: ln, Policy: policy, PadCells: padCells}
+	go e.serve()
+	return e, nil
+}
+
+func (e *ExitServer) Close() error { return e.Listener.Close() }
+
+func (e *ExitServer) serve() {
+	for {
+		conn, err := e.Listener.Accept()
+		if err != nil {
+			return
+		}
+		go e.handleSession(conn)
+	}
+}
+
+func (e *ExitServer) checkTargetAllowed(targetAddr string) error {
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		return errors.New("invalid target host:port")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("invalid target port")
+	}
+	if e.Policy.BlockSMTPPort25 && port == 25 {
+		return errors.New("policy blocked: SMTP port 25 disabled on Q-Veil exit")
+	}
+	if !e.Policy.AllowLoopback {
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return errors.New("policy blocked: loopback access disabled on clearnet exit")
+		}
+	}
+	return nil
+}
+
+func (e *ExitServer) handleSession(conn net.Conn) {
+	defer conn.Close()
+	sess, err := HandshakeResponder(conn, e.Identity, e.PadCells)
+	if err != nil {
+		return
+	}
+	defer sess.Close()
+
+	var mu sync.Mutex
+	streams := make(map[uint32]net.Conn)
+	closeAll := func() {
+		mu.Lock()
+		for id, c := range streams {
+			_ = c.Close()
+			delete(streams, id)
+		}
+		mu.Unlock()
+	}
+	defer closeAll()
+
+	for {
+		mt, sid, payload, _, err := sess.RecvFrame()
+		if err != nil {
+			return
+		}
+		switch mt {
+		case MsgStreamOpen:
+			target := string(payload)
+			if err := e.checkTargetAllowed(target); err != nil {
+				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
+				continue
+			}
+			go func(streamID uint32, dest string) {
+				targetConn, err := net.DialTimeout("tcp", dest, 10*time.Second)
+				if err != nil {
+					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
+					return
+				}
+				mu.Lock()
+				streams[streamID] = targetConn
+				mu.Unlock()
+				if err := sess.SendFrame(MsgStreamOpenOK, streamID, nil); err != nil {
+					_ = targetConn.Close()
+					return
+				}
+				buf := make([]byte, 3072)
+				for {
+					n, rErr := targetConn.Read(buf)
+					if n > 0 {
+						if wErr := sess.SendFrame(MsgStreamData, streamID, buf[:n]); wErr != nil {
+							break
+						}
+					}
+					if rErr != nil {
+						break
+					}
+				}
+				mu.Lock()
+				delete(streams, streamID)
+				mu.Unlock()
+				_ = targetConn.Close()
+				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
+			}(sid, target)
+
+		case MsgStreamData:
+			mu.Lock()
+			tc := streams[sid]
+			mu.Unlock()
+			if tc != nil {
+				_, _ = tc.Write(payload)
+			}
+
+		case MsgStreamClose:
+			mu.Lock()
+			tc := streams[sid]
+			delete(streams, sid)
+			mu.Unlock()
+			if tc != nil {
+				_ = tc.Close()
+			}
+		}
+	}
+}
+
+// ClientVPN maintains a persistent 2-hop Q-Veil circuit (Client -> Guard -> Exit)
+// and exposes an RFC 1928 SOCKS5 proxy with a strict fail-closed kill switch.
+type ClientVPN struct {
+	Identity     *ScopedIdentity
+	SOCKSAddr    string
+	Listener     net.Listener
+	innerSess    *Session
+	outerSess    *Session
+	nextStreamID atomic.Uint32
+	alive        atomic.Bool
+
+	mu       sync.Mutex
+	openWait map[uint32]chan error
+	streams  map[uint32]net.Conn
+}
+
+func StartClientSOCKS5(socksListen, guardAddr, exitAddr string, padCells bool) (*ClientVPN, error) {
+	if guardAddr == "" || exitAddr == "" || guardAddr == exitAddr {
+		return nil, errors.New("FAIL-CLOSED: Q-Veil 2-hop VPN requires distinct guardAddr and exitAddr")
+	}
+	id, err := GenerateScopedIdentity("vpn_client")
+	if err != nil {
+		return nil, err
+	}
+
+	// Hop 1: Persistent QIP-01 outer session to Guard
+	rawGuard, err := net.DialTimeout("tcp", guardAddr, 10*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("dial guard: %w", err)
+	}
+	outerSess, err := HandshakeInitiator(rawGuard, id, padCells)
+	if err != nil {
+		_ = rawGuard.Close()
+		return nil, fmt.Errorf("guard handshake: %w", err)
+	}
+	if err := outerSess.SendFrame(MsgGuardDialExit, 0, []byte(exitAddr)); err != nil {
+		_ = outerSess.Close()
+		return nil, err
+	}
+	mt, _, _, _, err := outerSess.RecvFrame()
+	if err != nil || mt != MsgGuardExitReady {
+		_ = outerSess.Close()
+		return nil, errors.New("guard failed to connect to exit")
+	}
+
+	// Hop 2: Full E2E QIP-01 inner session to Exit tunneled INSIDE Guard's encrypted session!
+	pipe := &sessionPipe{sess: outerSess}
+	innerSess, err := HandshakeInitiator(pipe, id, padCells)
+	if err != nil {
+		_ = outerSess.Close()
+		return nil, fmt.Errorf("exit E2E handshake: %w", err)
+	}
+
+	ln, err := net.Listen("tcp", socksListen)
+	if err != nil {
+		_ = innerSess.Close()
+		return nil, err
+	}
+
+	c := &ClientVPN{
+		Identity:  id,
+		SOCKSAddr: ln.Addr().String(),
+		Listener:  ln,
+		innerSess: innerSess,
+		outerSess: outerSess,
+		openWait:  make(map[uint32]chan error),
+		streams:   make(map[uint32]net.Conn),
+	}
+	c.alive.Store(true)
+	go c.rxLoop()
+	go c.acceptSOCKS()
+	return c, nil
+}
+
+func (c *ClientVPN) Close() error {
+	c.alive.Store(false)
+	_ = c.Listener.Close()
+	_ = c.innerSess.Close()
+	return c.outerSess.Close()
+}
+
+func (c *ClientVPN) rxLoop() {
+	defer func() {
+		c.alive.Store(false)
+		c.mu.Lock()
+		for sid, ch := range c.openWait {
+			ch <- errors.New("Q-Veil circuit dropped (fail-closed kill switch)")
+			delete(c.openWait, sid)
+		}
+		for sid, conn := range c.streams {
+			_ = conn.Close()
+			delete(c.streams, sid)
+		}
+		c.mu.Unlock()
+	}()
+
+	for {
+		mt, sid, payload, _, err := c.innerSess.RecvFrame()
+		if err != nil {
+			return
+		}
+		switch mt {
+		case MsgStreamOpenOK:
+			c.mu.Lock()
+			if ch, ok := c.openWait[sid]; ok {
+				ch <- nil
+				delete(c.openWait, sid)
+			}
+			c.mu.Unlock()
+		case MsgStreamOpenEr:
+			c.mu.Lock()
+			if ch, ok := c.openWait[sid]; ok {
+				ch <- errors.New(string(payload))
+				delete(c.openWait, sid)
+			}
+			c.mu.Unlock()
+		case MsgStreamData:
+			c.mu.Lock()
+			conn := c.streams[sid]
+			c.mu.Unlock()
+			if conn != nil {
+				_, _ = conn.Write(payload)
+			}
+		case MsgStreamClose:
+			c.mu.Lock()
+			conn := c.streams[sid]
+			delete(c.streams, sid)
+			c.mu.Unlock()
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}
+}
+
+func (c *ClientVPN) acceptSOCKS() {
+	for {
+		conn, err := c.Listener.Accept()
+		if err != nil {
+			return
+		}
+		go c.handleSOCKS5(conn)
+	}
+}
+
+// RFC 1928 SOCKS5 server (NO AUTH + CONNECT IPv4/Domain/IPv6) with fail-closed kill switch.
+func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
+	defer conn.Close()
+	if !c.alive.Load() {
+		return // Fail-closed kill switch: never allow traffic when Q-Veil circuit is down
+	}
+
+	// 1. Greeting: [VER=5 | NMETHODS | METHODS...]
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(conn, hdr); err != nil || hdr[0] != 5 {
+		return
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return
+	}
+	if _, err := conn.Write([]byte{5, 0}); err != nil { // NO AUTH
+		return
+	}
+
+	// 2. Request: [VER=5 | CMD=1(CONNECT) | RSV=0 | ATYP | DST.ADDR | DST.PORT]
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(conn, req); err != nil || req[0] != 5 || req[1] != 1 {
+		_, _ = conn.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	var host string
+	switch req[3] {
+	case 1: // IPv4
+		ip := make([]byte, 4)
+		if _, err := io.ReadFull(conn, ip); err != nil {
+			return
+		}
+		host = net.IP(ip).String()
+	case 3: // Domain
+		lb := make([]byte, 1)
+		if _, err := io.ReadFull(conn, lb); err != nil {
+			return
+		}
+		dom := make([]byte, lb[0])
+		if _, err := io.ReadFull(conn, dom); err != nil {
+			return
+		}
+		host = string(dom)
+	case 4: // IPv6
+		ip := make([]byte, 16)
+		if _, err := io.ReadFull(conn, ip); err != nil {
+			return
+		}
+		host = net.IP(ip).String()
+	default:
+		_, _ = conn.Write([]byte{5, 8, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	portBuf := make([]byte, 2)
+	if _, err := io.ReadFull(conn, portBuf); err != nil {
+		return
+	}
+	port := binary.BigEndian.Uint16(portBuf)
+	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+
+	// 3. Open multiplexed stream inside the live 2-hop Q-Veil circuit
+	sid := c.nextStreamID.Add(1)
+	ch := make(chan error, 1)
+	c.mu.Lock()
+	c.openWait[sid] = ch
+	c.streams[sid] = conn
+	c.mu.Unlock()
+
+	if err := c.innerSess.SendFrame(MsgStreamOpen, sid, []byte(target)); err != nil {
+		c.mu.Lock()
+		delete(c.openWait, sid)
+		delete(c.streams, sid)
+		c.mu.Unlock()
+		_, _ = conn.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+
+	if err := <-ch; err != nil {
+		c.mu.Lock()
+		delete(c.streams, sid)
+		c.mu.Unlock()
+		_, _ = conn.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0}) // Connection not allowed / failed
+		return
+	}
+
+	// SOCKS5 success reply
+	if _, err := conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		return
+	}
+
+	// Pump local app bytes -> encrypted Q-Veil stream
+	buf := make([]byte, 3072)
+	for {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			if wErr := c.innerSess.SendFrame(MsgStreamData, sid, buf[:n]); wErr != nil {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	c.mu.Lock()
+	delete(c.streams, sid)
+	c.mu.Unlock()
+	_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
+}
+
+// InnerSession returns the end-to-end encrypted Client <-> Exit QIP-01 session.
+func (c *ClientVPN) InnerSession() *Session { return c.innerSess }
+
+// OuterSession returns the outer Client <-> Guard QIP-01 session.
+func (c *ClientVPN) OuterSession() *Session { return c.outerSess }
+
+// TriggerRekey initiates an in-band SPQR post-quantum epoch ratchet on the inner E2E Exit session.
+func (c *ClientVPN) TriggerRekey() error {
+	if !c.alive.Load() {
+		return errors.New("Q-Veil circuit is closed")
+	}
+	return c.innerSess.InitiateRekey()
+}
+
+// Dial opens a multiplexed TCP stream to target through the 2-hop Q-Veil circuit and returns a standard net.Conn.
+func (c *ClientVPN) Dial(target string) (net.Conn, error) {
+	if !c.alive.Load() {
+		return nil, errors.New("FAIL-CLOSED: Q-Veil circuit is down")
+	}
+	clientSide, tunnelSide := net.Pipe()
+	sid := c.nextStreamID.Add(1)
+	ch := make(chan error, 1)
+
+	c.mu.Lock()
+	c.openWait[sid] = ch
+	c.streams[sid] = tunnelSide
+	c.mu.Unlock()
+
+	if err := c.innerSess.SendFrame(MsgStreamOpen, sid, []byte(target)); err != nil {
+		c.mu.Lock()
+		delete(c.openWait, sid)
+		delete(c.streams, sid)
+		c.mu.Unlock()
+		_ = clientSide.Close()
+		_ = tunnelSide.Close()
+		return nil, err
+	}
+	if err := <-ch; err != nil {
+		c.mu.Lock()
+		delete(c.streams, sid)
+		c.mu.Unlock()
+		_ = clientSide.Close()
+		_ = tunnelSide.Close()
+		return nil, err
+	}
+
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.streams, sid)
+			c.mu.Unlock()
+			_ = tunnelSide.Close()
+			_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
+		}()
+		buf := make([]byte, 3072)
+		for {
+			n, err := tunnelSide.Read(buf)
+			if n > 0 {
+				if wErr := c.innerSess.SendFrame(MsgStreamData, sid, buf[:n]); wErr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	return clientSide, nil
+}

@@ -75,13 +75,15 @@ jobs:
           grep -q "is true." /tmp/pv.out
 
   go-interop:
-    name: Go Interop — Cloudflare circl <-> Moonlab 69 KB WASM Vectors
+    name: Go Q-Veil VPN & Interop — ML-KEM-1024 + ML-DSA-87 + QUIC + TUN + RFC 9474
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
-      - name: Verify bit-exact FIPS-202/203/204 interop in Go
+          go-version-file: interop/go/go.mod
+      - name: Verify FIPS-202/203/204 interop, 10 MiB 2-hop SOCKS5 VPN, SPQR rekey, DAITA, DNS, QUIC/TUN & RFC 9474 vouchers
         working-directory: interop/go
-        run: go test -v ./...
+        run: |
+          go test -v -race ./...
+          go build -o /tmp/qveild ./cmd/qveild

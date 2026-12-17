@@ -1,0 +1,846 @@
+package qveil
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha3"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cloudflare/circl/kem/mlkem/mlkem1024"
+	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
+)
+
+const (
+	ProtocolID   = "QIP-01/QVEIL-GO-V1"
+	MaxWireFrame = 4 * 1024 * 1024
+	CellSize     = 4096 // Uniform padded cell payload size for Q-Veil traffic analysis defense
+
+	// Internal transport-layer control frames (>= 0xF0, transparent to tunnel callers)
+	MsgPadding   byte = 0xF0 // DAITA decoy cell
+	MsgRekeyInit byte = 0xF1 // SPQR ephemeral X25519 + ML-KEM-1024 rekey init
+	MsgRekeyResp byte = 0xF2 // SPQR ephemeral X25519 + ML-KEM-1024 rekey response
+)
+
+// ScopedIdentity holds a dual classical (Ed25519) + post-quantum (FIPS-204 ML-DSA-87) node identity.
+type ScopedIdentity struct {
+	Role    string
+	IDHex   string
+	EdPub   ed25519.PublicKey
+	EdPriv  ed25519.PrivateKey
+	DsaPub  *mldsa87.PublicKey
+	DsaPriv *mldsa87.PrivateKey
+}
+
+// PublicIdentity is the wire-serialized public identity bundle.
+type PublicIdentity struct {
+	Role   string `json:"role"`
+	IDHex  string `json:"idHex"`
+	EdPub  []byte `json:"edPub"`
+	DsaPub []byte `json:"dsaPub"`
+}
+
+func GenerateScopedIdentity(role string) (*ScopedIdentity, error) {
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	var xi [mldsa87.SeedSize]byte
+	if _, err := io.ReadFull(rand.Reader, xi[:]); err != nil {
+		return nil, err
+	}
+	dsaPub, dsaPriv := mldsa87.NewKeyFromSeed(&xi)
+	zeroBytes(xi[:])
+
+	h := sha3.New256()
+	h.Write([]byte("qveil-id:" + role + ":"))
+	h.Write(edPub)
+	h.Write(dsaPub.Bytes())
+	idHex := fmt.Sprintf("%x", h.Sum(nil))
+
+	return &ScopedIdentity{
+		Role:    role,
+		IDHex:   idHex,
+		EdPub:   edPub,
+		EdPriv:  edPriv,
+		DsaPub:  dsaPub,
+		DsaPriv: dsaPriv,
+	}, nil
+}
+
+func (id *ScopedIdentity) Public() PublicIdentity {
+	return PublicIdentity{
+		Role:   id.Role,
+		IDHex:  id.IDHex,
+		EdPub:  append([]byte(nil), id.EdPub...),
+		DsaPub: id.DsaPub.Bytes(),
+	}
+}
+
+type DualSig struct {
+	EdSig  []byte `json:"edSig"`
+	DsaSig []byte `json:"dsaSig"`
+}
+
+func (id *ScopedIdentity) DualSign(digest []byte) DualSig {
+	edSig := ed25519.Sign(id.EdPriv, digest)
+	dsaSig := make([]byte, mldsa87.SignatureSize)
+	mldsa87.SignTo(id.DsaPriv, digest, nil, false, dsaSig)
+	return DualSig{EdSig: edSig, DsaSig: dsaSig}
+}
+
+func DualVerify(pub PublicIdentity, digest []byte, sig DualSig) error {
+	if len(pub.EdPub) != ed25519.PublicKeySize || !ed25519.Verify(ed25519.PublicKey(pub.EdPub), digest, sig.EdSig) {
+		return errors.New("invalid Ed25519 signature")
+	}
+	var dsaPk mldsa87.PublicKey
+	if err := dsaPk.UnmarshalBinary(pub.DsaPub); err != nil {
+		return fmt.Errorf("invalid ML-DSA-87 public key: %w", err)
+	}
+	if len(sig.DsaSig) != mldsa87.SignatureSize || !mldsa87.Verify(&dsaPk, digest, nil, sig.DsaSig) {
+		return errors.New("invalid FIPS-204 ML-DSA-87 signature")
+	}
+	return nil
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func newSha3Hash() hash.Hash {
+	return sha3.New256()
+}
+
+func hkdfSha3(ikm, salt []byte, info string, length int) []byte {
+	mac := hmac.New(newSha3Hash, salt)
+	mac.Write(ikm)
+	prk := mac.Sum(nil)
+
+	var out, prev []byte
+	for counter := byte(1); len(out) < length; counter++ {
+		m := hmac.New(newSha3Hash, prk)
+		m.Write(prev)
+		m.Write([]byte(info))
+		m.Write([]byte{counter})
+		prev = m.Sum(nil)
+		out = append(out, prev...)
+	}
+	zeroBytes(prk)
+	return out[:length]
+}
+
+// Wire handshake messages for 3-message Mutual Ephemeral PQ-Noise XX
+type hsMsg1 struct {
+	Protocol string `json:"protocol"`
+	EphX25519 []byte `json:"ephX25519"`
+	EphMlKem  []byte `json:"ephMlKem"`
+	Nonce     []byte `json:"nonce"`
+}
+
+type hsMsg2Body struct {
+	Protocol   string         `json:"protocol"`
+	RespX25519 []byte         `json:"respX25519"`
+	MlKemCt    []byte         `json:"mlKemCt"`
+	Nonce      []byte         `json:"nonce"`
+	RespID     PublicIdentity `json:"respId"`
+}
+
+type hsMsg2 struct {
+	Body hsMsg2Body `json:"body"`
+	Sigs DualSig    `json:"sigs"`
+}
+
+type hsMsg3Body struct {
+	Protocol string         `json:"protocol"`
+	InitID   PublicIdentity `json:"initId"`
+}
+
+type hsMsg3 struct {
+	Body hsMsg3Body `json:"body"`
+	Sigs DualSig    `json:"sigs"`
+}
+
+func writeJSONFrame(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if len(b) > MaxWireFrame {
+		return errors.New("handshake frame too large")
+	}
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(b)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err = w.Write(b)
+	return err
+}
+
+func readJSONFrame(r io.Reader, dst any) error {
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return err
+	}
+	n := binary.BigEndian.Uint32(hdr[:])
+	if n == 0 || n > MaxWireFrame {
+		return fmt.Errorf("invalid frame length: %d", n)
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return err
+	}
+	return json.Unmarshal(buf, dst)
+}
+
+type spqrPending struct {
+	ephX   *ecdh.PrivateKey
+	ephKem *mlkem1024.PrivateKey
+	nonce1 []byte
+}
+
+type spqrNextRx struct {
+	epoch   uint32
+	aead    cipher.AEAD
+	prefix  [4]byte
+	rootKey []byte
+}
+
+// Session is a persistent, goroutine-safe, AEAD-encrypted QIP-01 transport over an io.ReadWriteCloser.
+type Session struct {
+	conn       io.ReadWriteCloser
+	role       string
+	RemoteID   PublicIdentity
+	Transcript []byte
+	padCells   bool
+
+	rkMu         sync.Mutex
+	rootKey      []byte
+	pendingRekey *spqrPending
+	nextRx       *spqrNextRx
+
+	rekeyCount   atomic.Uint64
+	daitaTxCells atomic.Uint64
+	daitaRxCells atomic.Uint64
+
+	txMu     sync.Mutex
+	txAEAD   cipher.AEAD
+	txPrefix [4]byte
+	txEpoch  uint32
+	txSeq    uint64
+
+	rxMu      sync.Mutex
+	rxAEAD    cipher.AEAD
+	rxPrefix  [4]byte
+	rxEpoch   uint32
+	rxHighest int64
+}
+
+func newSession(conn io.ReadWriteCloser, role string, remoteID PublicIdentity, xShared, kemShared, salt []byte, padCells bool) (*Session, error) {
+	ikm := append(append([]byte(nil), xShared...), kemShared...)
+	defer zeroBytes(ikm)
+
+	rootKey := hkdfSha3(ikm, salt, "qveil-go/epoch0/root", 32)
+	i2rKey := hkdfSha3(ikm, salt, "qveil-go/epoch0/i2r/key", 32)
+	r2iKey := hkdfSha3(ikm, salt, "qveil-go/epoch0/r2i/key", 32)
+	i2rPref := hkdfSha3(ikm, salt, "qveil-go/epoch0/i2r/iv", 4)
+	r2iPref := hkdfSha3(ikm, salt, "qveil-go/epoch0/r2i/iv", 4)
+	defer zeroBytes(i2rKey)
+	defer zeroBytes(r2iKey)
+
+	txRaw, rxRaw := i2rKey, r2iKey
+	txPref, rxPref := i2rPref, r2iPref
+	if role == "responder" {
+		txRaw, rxRaw = r2iKey, i2rKey
+		txPref, rxPref = r2iPref, i2rPref
+	}
+
+	txBlk, err := aes.NewCipher(txRaw)
+	if err != nil {
+		return nil, err
+	}
+	txAEAD, err := cipher.NewGCM(txBlk)
+	if err != nil {
+		return nil, err
+	}
+	rxBlk, err := aes.NewCipher(rxRaw)
+	if err != nil {
+		return nil, err
+	}
+	rxAEAD, err := cipher.NewGCM(rxBlk)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Session{
+		conn:       conn,
+		role:       role,
+		RemoteID:   remoteID,
+		Transcript: append([]byte(nil), salt...),
+		padCells:   padCells,
+		rootKey:    rootKey,
+		txAEAD:     txAEAD,
+		rxAEAD:     rxAEAD,
+		rxHighest:  -1,
+	}
+	copy(s.txPrefix[:], txPref)
+	copy(s.rxPrefix[:], rxPref)
+	return s, nil
+}
+
+// HandshakeInitiator performs the 3-message mutual ephemeral X25519 + ML-KEM-1024 + Ed25519 + ML-DSA-87 handshake.
+func HandshakeInitiator(conn io.ReadWriteCloser, localID *ScopedIdentity, padCells bool) (*Session, error) {
+	ephX, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	var kemSeed [mlkem1024.KeySeedSize]byte
+	if _, err := io.ReadFull(rand.Reader, kemSeed[:]); err != nil {
+		return nil, err
+	}
+	kemPk, kemSk := mlkem1024.NewKeyFromSeed(kemSeed[:])
+	zeroBytes(kemSeed[:])
+	kemPkBytes, _ := kemPk.MarshalBinary()
+
+	nonce1 := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, nonce1); err != nil {
+		return nil, err
+	}
+
+	m1 := hsMsg1{
+		Protocol:  ProtocolID,
+		EphX25519: ephX.PublicKey().Bytes(),
+		EphMlKem:  kemPkBytes,
+		Nonce:     nonce1,
+	}
+	if err := writeJSONFrame(conn, m1); err != nil {
+		return nil, err
+	}
+
+	var m2 hsMsg2
+	if err := readJSONFrame(conn, &m2); err != nil {
+		return nil, err
+	}
+	if m2.Body.Protocol != ProtocolID {
+		return nil, errors.New("protocol mismatch in hsMsg2")
+	}
+
+	t12 := hashPair(m1, m2.Body)
+	if err := DualVerify(m2.Body.RespID, t12, m2.Sigs); err != nil {
+		return nil, fmt.Errorf("responder auth failed: %w", err)
+	}
+
+	respXPub, err := ecdh.X25519().NewPublicKey(m2.Body.RespX25519)
+	if err != nil {
+		return nil, err
+	}
+	xShared, err := ephX.ECDH(respXPub)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(xShared)
+
+	if len(m2.Body.MlKemCt) != mlkem1024.CiphertextSize {
+		return nil, errors.New("invalid ML-KEM-1024 ciphertext size")
+	}
+	kemShared := make([]byte, mlkem1024.SharedKeySize)
+	kemSk.DecapsulateTo(kemShared, m2.Body.MlKemCt)
+	defer zeroBytes(kemShared)
+
+	m3Body := hsMsg3Body{Protocol: ProtocolID, InitID: localID.Public()}
+	t123 := hashPair(t12, m3Body)
+	m3 := hsMsg3{Body: m3Body, Sigs: localID.DualSign(t123)}
+	if err := writeJSONFrame(conn, m3); err != nil {
+		return nil, err
+	}
+
+	return newSession(conn, "initiator", m2.Body.RespID, xShared, kemShared, t123, padCells)
+}
+
+// HandshakeResponder accepts a 3-message mutual ephemeral QIP-01 handshake over conn.
+func HandshakeResponder(conn io.ReadWriteCloser, localID *ScopedIdentity, padCells bool) (*Session, error) {
+	var m1 hsMsg1
+	if err := readJSONFrame(conn, &m1); err != nil {
+		return nil, err
+	}
+	if m1.Protocol != ProtocolID {
+		return nil, errors.New("protocol mismatch in hsMsg1")
+	}
+
+	initXPub, err := ecdh.X25519().NewPublicKey(m1.EphX25519)
+	if err != nil {
+		return nil, err
+	}
+	ephX, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	xShared, err := ephX.ECDH(initXPub)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(xShared)
+
+	var kemPk mlkem1024.PublicKey
+	if err := kemPk.Unpack(m1.EphMlKem); err != nil {
+		return nil, fmt.Errorf("invalid ML-KEM-1024 public key: %w", err)
+	}
+	var mSeed [mlkem1024.EncapsulationSeedSize]byte
+	if _, err := io.ReadFull(rand.Reader, mSeed[:]); err != nil {
+		return nil, err
+	}
+	ct := make([]byte, mlkem1024.CiphertextSize)
+	kemShared := make([]byte, mlkem1024.SharedKeySize)
+	kemPk.EncapsulateTo(ct, kemShared, mSeed[:])
+	zeroBytes(mSeed[:])
+	defer zeroBytes(kemShared)
+
+	nonce2 := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, nonce2); err != nil {
+		return nil, err
+	}
+
+	m2Body := hsMsg2Body{
+		Protocol:   ProtocolID,
+		RespX25519: ephX.PublicKey().Bytes(),
+		MlKemCt:    ct,
+		Nonce:      nonce2,
+		RespID:     localID.Public(),
+	}
+	t12 := hashPair(m1, m2Body)
+	m2 := hsMsg2{Body: m2Body, Sigs: localID.DualSign(t12)}
+	if err := writeJSONFrame(conn, m2); err != nil {
+		return nil, err
+	}
+
+	var m3 hsMsg3
+	if err := readJSONFrame(conn, &m3); err != nil {
+		return nil, err
+	}
+	if m3.Body.Protocol != ProtocolID {
+		return nil, errors.New("protocol mismatch in hsMsg3")
+	}
+	t123 := hashPair(t12, m3.Body)
+	if err := DualVerify(m3.Body.InitID, t123, m3.Sigs); err != nil {
+		return nil, fmt.Errorf("initiator auth failed: %w", err)
+	}
+
+	return newSession(conn, "responder", m3.Body.InitID, xShared, kemShared, t123, padCells)
+}
+
+func hashPair(a, b any) []byte {
+	ba, _ := json.Marshal(a)
+	bb, _ := json.Marshal(b)
+	h := sha3.New256()
+	h.Write(ba)
+	h.Write(bb)
+	return h.Sum(nil)
+}
+
+// Frame header: [Flags(1) | MsgType(1) | StreamID(4) | Epoch(4) | Seq(8) | CipherLen(4)] = 22 bytes
+const binHeaderLen = 22
+
+// SendFrame encrypts and writes a multiplexed frame. If padCells is true and payload fits inside
+// CellSize-4, it pads plaintext to exactly CellSize bytes with random padding (uniform wire size!).
+func (s *Session) SendFrame(msgType byte, streamID uint32, payload []byte) error {
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	return s.sendFrameLocked(msgType, streamID, payload)
+}
+
+func (s *Session) sendFrameLocked(msgType byte, streamID uint32, payload []byte) error {
+	seq := s.txSeq
+	s.txSeq++
+
+	var flags byte
+	pt := payload
+	if s.padCells && len(payload)+4 <= CellSize {
+		flags = 1
+		pt = make([]byte, CellSize)
+		binary.BigEndian.PutUint32(pt[:4], uint32(len(payload)))
+		copy(pt[4:], payload)
+		if len(payload)+4 < CellSize {
+			_, _ = io.ReadFull(rand.Reader, pt[4+len(payload):])
+		}
+	}
+
+	var nonce [12]byte
+	copy(nonce[:4], s.txPrefix[:])
+	binary.BigEndian.PutUint64(nonce[4:], seq)
+
+	var hdr [binHeaderLen]byte
+	hdr[0] = flags
+	hdr[1] = msgType
+	binary.BigEndian.PutUint32(hdr[2:6], streamID)
+	binary.BigEndian.PutUint32(hdr[6:10], s.txEpoch)
+	binary.BigEndian.PutUint64(hdr[10:18], seq)
+
+	ct := s.txAEAD.Seal(nil, nonce[:], pt, hdr[:18])
+	binary.BigEndian.PutUint32(hdr[18:22], uint32(len(ct)))
+
+	if _, err := s.conn.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err := s.conn.Write(ct)
+	return err
+}
+
+// RekeyCount returns the number of completed SPQR post-quantum epoch ratchets on this session.
+func (s *Session) RekeyCount() uint64 { return s.rekeyCount.Load() }
+
+// DAITACounts returns the number of transmitted and received DAITA decoy cover cells.
+func (s *Session) DAITACounts() (tx, rx uint64) { return s.daitaTxCells.Load(), s.daitaRxCells.Load() }
+
+// StartDAITA launches a background goroutine that injects uniform padded decoy cells on jittered intervals.
+func (s *Session) StartDAITA(interval time.Duration, stopCh <-chan struct{}) {
+	if interval <= 0 {
+		return
+	}
+	go func() {
+		decoy := make([]byte, 64)
+		for {
+			var jitter [2]byte
+			_, _ = io.ReadFull(rand.Reader, jitter[:])
+			// Jitter in [0.5 * interval, 1.5 * interval]
+			mult := 0.5 + float64(binary.BigEndian.Uint16(jitter[:]))/65535.0
+			wait := time.Duration(float64(interval) * mult)
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(wait):
+				_, _ = io.ReadFull(rand.Reader, decoy)
+				if err := s.SendFrame(MsgPadding, 0, decoy); err != nil {
+					return
+				}
+				s.daitaTxCells.Add(1)
+			}
+		}
+	}()
+}
+
+// InitiateRekey performs an in-band SPQR post-quantum epoch ratchet (fresh ephemeral X25519 + ML-KEM-1024)
+// without stalling or dropping any in-flight multiplexed frames.
+func (s *Session) InitiateRekey() error {
+	s.rkMu.Lock()
+	if s.pendingRekey != nil {
+		s.rkMu.Unlock()
+		return errors.New("rekey already in flight")
+	}
+	ephX, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		s.rkMu.Unlock()
+		return err
+	}
+	var seed64 [mlkem1024.KeySeedSize]byte
+	if _, err := io.ReadFull(rand.Reader, seed64[:]); err != nil {
+		s.rkMu.Unlock()
+		return err
+	}
+	ephKemPk, ephKemSk := mlkem1024.NewKeyFromSeed(seed64[:])
+	zeroBytes(seed64[:])
+
+	nonce1 := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, nonce1); err != nil {
+		s.rkMu.Unlock()
+		return err
+	}
+	kemPkBytes, err := ephKemPk.MarshalBinary()
+	if err != nil {
+		s.rkMu.Unlock()
+		return err
+	}
+
+	s.pendingRekey = &spqrPending{ephX: ephX, ephKem: ephKemSk, nonce1: nonce1}
+	s.rkMu.Unlock()
+
+	payload := make([]byte, 0, 32+len(kemPkBytes)+32)
+	payload = append(payload, ephX.PublicKey().Bytes()...)
+	payload = append(payload, kemPkBytes...)
+	payload = append(payload, nonce1...)
+	return s.SendFrame(MsgRekeyInit, 0, payload)
+}
+
+func deriveSpqrEpoch(rootKey, xShared, kemShared, nonce1, nonce2 []byte, nextEpoch uint32) (nextRoot []byte, i2rAEAD, r2iAEAD cipher.AEAD, i2rPref, r2iPref [4]byte, err error) {
+	ikm := make([]byte, 0, len(rootKey)+len(xShared)+len(kemShared))
+	ikm = append(ikm, rootKey...)
+	ikm = append(ikm, xShared...)
+	ikm = append(ikm, kemShared...)
+	defer zeroBytes(ikm)
+
+	salt := append(append([]byte(nil), nonce1...), nonce2...)
+	infoPrefix := fmt.Sprintf("qveil-go/spqr/epoch%d/", nextEpoch)
+
+	nextRoot = hkdfSha3(ikm, salt, infoPrefix+"root", 32)
+	i2rKey := hkdfSha3(ikm, salt, infoPrefix+"i2r/key", 32)
+	r2iKey := hkdfSha3(ikm, salt, infoPrefix+"r2i/key", 32)
+	i2rIv := hkdfSha3(ikm, salt, infoPrefix+"i2r/iv", 4)
+	r2iIv := hkdfSha3(ikm, salt, infoPrefix+"r2i/iv", 4)
+	defer zeroBytes(i2rKey)
+	defer zeroBytes(r2iKey)
+
+	blk1, err := aes.NewCipher(i2rKey)
+	if err != nil {
+		return nil, nil, nil, i2rPref, r2iPref, err
+	}
+	i2rAEAD, err = cipher.NewGCM(blk1)
+	if err != nil {
+		return nil, nil, nil, i2rPref, r2iPref, err
+	}
+	blk2, err := aes.NewCipher(r2iKey)
+	if err != nil {
+		return nil, nil, nil, i2rPref, r2iPref, err
+	}
+	r2iAEAD, err = cipher.NewGCM(blk2)
+	if err != nil {
+		return nil, nil, nil, i2rPref, r2iPref, err
+	}
+	copy(i2rPref[:], i2rIv)
+	copy(r2iPref[:], r2iIv)
+	return nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, nil
+}
+
+func (s *Session) handleRekeyInitLocked(pt []byte) error {
+	wantLen := 32 + mlkem1024.PublicKeySize + 32
+	if len(pt) != wantLen {
+		return fmt.Errorf("invalid SPQR rekey init length: %d", len(pt))
+	}
+	initXPub, err := ecdh.X25519().NewPublicKey(pt[:32])
+	if err != nil {
+		return err
+	}
+	var kemPk mlkem1024.PublicKey
+	if err := kemPk.Unpack(pt[32 : 32+mlkem1024.PublicKeySize]); err != nil {
+		return err
+	}
+	nonce1 := pt[32+mlkem1024.PublicKeySize:]
+
+	ephX, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	xShared, err := ephX.ECDH(initXPub)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(xShared)
+
+	var mSeed [mlkem1024.EncapsulationSeedSize]byte
+	if _, err := io.ReadFull(rand.Reader, mSeed[:]); err != nil {
+		return err
+	}
+	ct := make([]byte, mlkem1024.CiphertextSize)
+	kemShared := make([]byte, mlkem1024.SharedKeySize)
+	kemPk.EncapsulateTo(ct, kemShared, mSeed[:])
+	zeroBytes(mSeed[:])
+	defer zeroBytes(kemShared)
+
+	nonce2 := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, nonce2); err != nil {
+		return err
+	}
+
+	s.rkMu.Lock()
+	nextEpoch := s.rxEpoch + 1
+	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(s.rootKey, xShared, kemShared, nonce1, nonce2, nextEpoch)
+	if err != nil {
+		s.rkMu.Unlock()
+		return err
+	}
+	// Responder's TX is r2i, RX is i2r (or vice-versa if initiator responded)
+	nextTxAEAD, nextRxAEAD := r2iAEAD, i2rAEAD
+	nextTxPref, nextRxPref := r2iPref, i2rPref
+	if s.role == "initiator" {
+		nextTxAEAD, nextRxAEAD = i2rAEAD, r2iAEAD
+		nextTxPref, nextRxPref = i2rPref, r2iPref
+	}
+	s.nextRx = &spqrNextRx{epoch: nextEpoch, aead: nextRxAEAD, prefix: nextRxPref, rootKey: nextRoot}
+	s.rkMu.Unlock()
+
+	respPayload := make([]byte, 0, 32+len(ct)+32)
+	respPayload = append(respPayload, ephX.PublicKey().Bytes()...)
+	respPayload = append(respPayload, ct...)
+	respPayload = append(respPayload, nonce2...)
+
+	// Atomically send MsgRekeyResp under old epoch and switch TX to nextEpoch!
+	s.txMu.Lock()
+	err = s.sendFrameLocked(MsgRekeyResp, 0, respPayload)
+	if err == nil {
+		s.txEpoch = nextEpoch
+		s.txSeq = 0
+		s.txAEAD = nextTxAEAD
+		s.txPrefix = nextTxPref
+	}
+	s.txMu.Unlock()
+	return err
+}
+
+func (s *Session) handleRekeyRespLocked(pt []byte) error {
+	wantLen := 32 + mlkem1024.CiphertextSize + 32
+	if len(pt) != wantLen {
+		return fmt.Errorf("invalid SPQR rekey resp length: %d", len(pt))
+	}
+	s.rkMu.Lock()
+	pending := s.pendingRekey
+	s.pendingRekey = nil
+	rootCopy := append([]byte(nil), s.rootKey...)
+	s.rkMu.Unlock()
+	if pending == nil {
+		return errors.New("unexpected SPQR rekey response")
+	}
+
+	respXPub, err := ecdh.X25519().NewPublicKey(pt[:32])
+	if err != nil {
+		return err
+	}
+	xShared, err := pending.ephX.ECDH(respXPub)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(xShared)
+
+	kemShared := make([]byte, mlkem1024.SharedKeySize)
+	pending.ephKem.DecapsulateTo(kemShared, pt[32:32+mlkem1024.CiphertextSize])
+	defer zeroBytes(kemShared)
+	nonce2 := pt[32+mlkem1024.CiphertextSize:]
+
+	nextEpoch := s.rxEpoch + 1
+	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(rootCopy, xShared, kemShared, pending.nonce1, nonce2, nextEpoch)
+	zeroBytes(rootCopy)
+	if err != nil {
+		return err
+	}
+	nextTxAEAD, nextRxAEAD := i2rAEAD, r2iAEAD
+	nextTxPref, nextRxPref := i2rPref, r2iPref
+	if s.role == "responder" {
+		nextTxAEAD, nextRxAEAD = r2iAEAD, i2rAEAD
+		nextTxPref, nextRxPref = r2iPref, i2rPref
+	}
+
+	// Responder switched its TX immediately after sending MsgRekeyResp, so switch RX now
+	s.rxEpoch = nextEpoch
+	s.rxHighest = -1
+	s.rxAEAD = nextRxAEAD
+	s.rxPrefix = nextRxPref
+
+	// Switch Initiator TX immediately to nextEpoch
+	s.txMu.Lock()
+	s.txEpoch = nextEpoch
+	s.txSeq = 0
+	s.txAEAD = nextTxAEAD
+	s.txPrefix = nextTxPref
+	s.txMu.Unlock()
+
+	s.rkMu.Lock()
+	zeroBytes(s.rootKey)
+	s.rootKey = nextRoot
+	s.rkMu.Unlock()
+
+	s.rekeyCount.Add(1)
+	return nil
+}
+
+// RecvFrame reads, authenticates, replay-checks, and unpads a multiplexed frame.
+// Transparently handles DAITA decoy padding frames and SPQR post-quantum epoch ratchets.
+func (s *Session) RecvFrame() (msgType byte, streamID uint32, payload []byte, wireCipherLen int, err error) {
+	s.rxMu.Lock()
+	defer s.rxMu.Unlock()
+
+	for {
+		var hdr [binHeaderLen]byte
+		if _, err = io.ReadFull(s.conn, hdr[:]); err != nil {
+			return 0, 0, nil, 0, err
+		}
+		flags := hdr[0]
+		msgType = hdr[1]
+		streamID = binary.BigEndian.Uint32(hdr[2:6])
+		epoch := binary.BigEndian.Uint32(hdr[6:10])
+		seq := binary.BigEndian.Uint64(hdr[10:18])
+		cLen := binary.BigEndian.Uint32(hdr[18:22])
+
+		// Seamless SPQR RX epoch promotion when peer begins sending on nextEpoch
+		if epoch != s.rxEpoch {
+			s.rkMu.Lock()
+			if s.nextRx != nil && epoch == s.nextRx.epoch {
+				s.rxEpoch = s.nextRx.epoch
+				s.rxHighest = -1
+				s.rxAEAD = s.nextRx.aead
+				s.rxPrefix = s.nextRx.prefix
+				zeroBytes(s.rootKey)
+				s.rootKey = s.nextRx.rootKey
+				s.nextRx = nil
+				s.rekeyCount.Add(1)
+				s.rkMu.Unlock()
+			} else {
+				s.rkMu.Unlock()
+				return 0, 0, nil, 0, fmt.Errorf("epoch mismatch: got %d want %d", epoch, s.rxEpoch)
+			}
+		}
+		if int64(seq) <= s.rxHighest {
+			return 0, 0, nil, 0, fmt.Errorf("replay rejected: seq=%d highest=%d", seq, s.rxHighest)
+		}
+		if cLen == 0 || cLen > MaxWireFrame {
+			return 0, 0, nil, 0, fmt.Errorf("invalid cipher length: %d", cLen)
+		}
+
+		ct := make([]byte, cLen)
+		if _, err = io.ReadFull(s.conn, ct); err != nil {
+			return 0, 0, nil, 0, err
+		}
+
+		var nonce [12]byte
+		copy(nonce[:4], s.rxPrefix[:])
+		binary.BigEndian.PutUint64(nonce[4:], seq)
+
+		pt, err := s.rxAEAD.Open(nil, nonce[:], ct, hdr[:18])
+		if err != nil {
+			return 0, 0, nil, 0, fmt.Errorf("AEAD authentication failed: %w", err)
+		}
+		s.rxHighest = int64(seq)
+
+		if flags == 1 {
+			if len(pt) < 4 {
+				return 0, 0, nil, 0, errors.New("truncated padded cell")
+			}
+			realLen := binary.BigEndian.Uint32(pt[:4])
+			if int(realLen)+4 > len(pt) {
+				return 0, 0, nil, 0, errors.New("corrupt cell padding length")
+			}
+			pt = pt[4 : 4+realLen]
+		}
+
+		switch msgType {
+		case MsgPadding:
+			s.daitaRxCells.Add(1)
+			continue
+		case MsgRekeyInit:
+			if err := s.handleRekeyInitLocked(pt); err != nil {
+				return 0, 0, nil, 0, err
+			}
+			continue
+		case MsgRekeyResp:
+			if err := s.handleRekeyRespLocked(pt); err != nil {
+				return 0, 0, nil, 0, err
+			}
+			continue
+		default:
+			return msgType, streamID, pt, int(cLen), nil
+		}
+	}
+}
+
+func (s *Session) Close() error {
+	return s.conn.Close()
+}
