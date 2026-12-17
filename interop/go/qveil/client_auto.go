@@ -19,6 +19,7 @@ type AutoConnectConfig struct {
 	PaymentReceipt          string
 	PreferGuardJurisdiction string
 	PreferExitJurisdiction  string
+	Hops                    int // 2 (default) or 3 (Guard -> Middle -> Exit)
 	SOCKSListen             string
 	DNSListen               string
 	DNSUpstream             string
@@ -76,8 +77,13 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		return nil, fmt.Errorf("directory signature verification failed: %w", err)
 	}
 
-	// 2. Select jurisdiction- and ASN-separated 2-hop circuit
-	guard, exit, err := SelectTwoHopCircuit(&signedDir.Payload, cfg.PreferGuardJurisdiction, cfg.PreferExitJurisdiction)
+	// 2. Select jurisdiction- and ASN-separated 2-hop or 3-hop circuit
+	var guard, middle, exit RelayDescriptor
+	if cfg.Hops == 3 {
+		guard, middle, exit, err = SelectThreeHopCircuit(&signedDir.Payload)
+	} else {
+		guard, exit, err = SelectTwoHopCircuit(&signedDir.Payload, cfg.PreferGuardJurisdiction, cfg.PreferExitJurisdiction)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +142,15 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		PinnedExitIDHex:  exit.Identity.IDHex,
 	}
 	var vpn *ClientVPN
-	if guard.QuicAddr != "" && exit.QuicAddr != "" {
+	if cfg.Hops == 3 {
+		vpn, err = StartClient3HopSOCKS5(cfg.SOCKSListen, guard.Addr, middle.Addr, exit.Addr, ThreeHopOptions{
+			PadCells:          cfg.PadCells,
+			Voucher:           voucher,
+			PinnedGuardIDHex:  guard.Identity.IDHex,
+			PinnedMiddleIDHex: middle.Identity.IDHex,
+			PinnedExitIDHex:   exit.Identity.IDHex,
+		})
+	} else if guard.QuicAddr != "" && exit.QuicAddr != "" {
 		vpn, err = StartClientSOCKS5Quic(ctx, cfg.SOCKSListen, guard.QuicAddr, exit.QuicAddr, opts)
 	} else {
 		vpn, err = StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, opts)

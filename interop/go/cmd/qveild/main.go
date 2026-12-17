@@ -20,7 +20,9 @@ func main() {
 	mode := flag.String("mode", "", "Node mode: guard | exit | client | auto")
 	listen := flag.String("listen", "127.0.0.1:9101", "Listen address (guard/exit) or SOCKS5 bind address (client/auto)")
 	guardAddr := flag.String("guard", "", "Guard relay host:port (client mode)")
+	middleAddr := flag.String("middle", "", "Optional Middle relay host:port for 3-hop Q-Veil (client mode)")
 	exitAddr := flag.String("exit", "", "Exit node host:port (client mode)")
+	hops := flag.Int("hops", 2, "Hop count for auto mode: 2 (Guard->Exit) or 3 (Guard->Middle->Exit)")
 	issuerURL := flag.String("issuer", "", "Commercial Issuer & Directory URL (auto mode)")
 	authorityID := flag.String("authority", "", "Pinned Ed25519+ML-DSA-87 Directory Authority IDHex (auto mode)")
 	receipt := flag.String("receipt", "", "Payment receipt / Solana $TSOTCHKE tx signature (auto mode)")
@@ -119,7 +121,9 @@ func main() {
 	case "client":
 		var c *qveil.ClientVPN
 		var err error
-		if *useQuic {
+		if *middleAddr != "" {
+			c, err = qveil.StartClient3HopSOCKS5(*listen, *guardAddr, *middleAddr, *exitAddr, qveil.ThreeHopOptions{PadCells: *padCells})
+		} else if *useQuic {
 			c, err = qveil.StartClientSOCKS5Quic(context.Background(), *listen, *guardAddr, *exitAddr, qveil.ClientCircuitOptions{PadCells: *padCells})
 		} else {
 			c, err = qveil.StartClientSOCKS5(*listen, *guardAddr, *exitAddr, *padCells)
@@ -183,6 +187,7 @@ func main() {
 			PaymentReceipt:          *receipt,
 			PreferGuardJurisdiction: *preferGuard,
 			PreferExitJurisdiction:  *preferExit,
+			Hops:                    *hops,
 			SOCKSListen:             *listen,
 			DNSListen:               *dnsListen,
 			DNSUpstream:             *dnsUpstream,

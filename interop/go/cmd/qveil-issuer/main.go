@@ -31,6 +31,7 @@ func main() {
 	relaysFile := flag.String("relays", "", "Optional JSON file listing RelayDescriptor entries")
 	solanaRPC := flag.String("solana-rpc", "", "Solana JSON-RPC URL for live $TSOTCHKE Squads treasury verification")
 	treasury := flag.String("treasury", "3vuKcjP2p6fW9jY9qW7k8v9L2m8nN5o6P7q8R9s0T1u2", "Squads treasury address for Solana payment verification")
+	stripeSecret := flag.String("stripe-secret", "", "HMAC-SHA256 signing secret for commercial Stripe checkout receipts")
 	devPrefix := flag.String("dev-receipt-prefix", "", "Optional dev/staging receipt prefix (disabled if empty)")
 	flag.Parse()
 
@@ -54,18 +55,24 @@ func main() {
 		}
 	}
 
-	var verifier qveil.PaymentVerifier
+	var verifiers []qveil.PaymentVerifier
+	if *stripeSecret != "" {
+		verifiers = append(verifiers, &qveil.StripeReceiptVerifier{SigningSecret: []byte(*stripeSecret)})
+	}
 	if *solanaRPC != "" {
-		verifier = &qveil.SolanaTreasuryVerifier{
+		verifiers = append(verifiers, &qveil.SolanaTreasuryVerifier{
 			RPCURL:          *solanaRPC,
 			TreasuryAddress: *treasury,
 			VouchersPerTx:   10,
-		}
-	} else if *devPrefix != "" {
-		verifier = &devReceiptVerifier{prefix: *devPrefix}
-	} else {
-		log.Fatal("must specify either -solana-rpc or -dev-receipt-prefix")
+		})
 	}
+	if *devPrefix != "" {
+		verifiers = append(verifiers, &devReceiptVerifier{prefix: *devPrefix})
+	}
+	if len(verifiers) == 0 {
+		log.Fatal("must specify at least one payment rail: -stripe-secret, -solana-rpc, or -dev-receipt-prefix")
+	}
+	verifier := &qveil.CompositePaymentVerifier{Verifiers: verifiers}
 
 	srv, err := qveil.NewIssuerHTTPServer(issuer, authority, relays, verifier, 24*time.Hour)
 	if err != nil {

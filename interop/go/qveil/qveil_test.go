@@ -1091,3 +1091,38 @@ func TestQVeil3HopNestedAndL3NATRouter(t *testing.T) {
 
 	t.Logf("[MEASURED 3-HOP + L3 NAT] 3-Hop(CH->IS->SE) Triple-Hybrid SOCKS5 + ICMP Gateway Ping + Stateful IPv4/UDP NAT Masquerade PASS")
 }
+
+func TestQVeilStripeDualRailBillingAndOSNetworkPlans(t *testing.T) {
+	// 1. Stripe HMAC-SHA256 receipt verifier + Composite dual-rail billing
+	secret := []byte("super-secret-stripe-webhook-signing-key-2026")
+	sv := &StripeReceiptVerifier{SigningSecret: secret}
+	comp := &CompositePaymentVerifier{Verifiers: []PaymentVerifier{sv, &mockPaidReceiptVerifier{}}}
+
+	validReceipt := SignStripeReceipt(secret, "cs_live_a1b2c3d4", 8)
+	quota, id, err := comp.VerifyPayment(context.Background(), validReceipt)
+	if err != nil || quota != 8 || id != "stripe:cs_live_a1b2c3d4" {
+		t.Fatalf("Stripe dual-rail verification failed: quota=%d id=%q err=%v", quota, id, err)
+	}
+	if _, _, err := comp.VerifyPayment(context.Background(), validReceipt+"tamper"); err == nil {
+		t.Fatal("expected tampered Stripe receipt to be rejected")
+	}
+
+	// 2. macOS + Linux L3 client route plans & Linux Exit kernel NAT MASQUERADE plan
+	macPlan, err := PlanClientL3Network("darwin", "utun7", "10.77.0.2", "10.77.0.1", "198.51.100.10")
+	if err != nil || len(macPlan.SetupCommands) != 3 || len(macPlan.TeardownCommands) != 3 {
+		t.Fatalf("unexpected macOS L3 plan: err=%v plan=%+v", err, macPlan)
+	}
+	linPlan, err := PlanClientL3Network("linux", "qveil0", "10.77.0.2", "10.77.0.1", "198.51.100.10")
+	if err != nil || len(linPlan.SetupCommands) != 4 {
+		t.Fatalf("unexpected Linux L3 plan: err=%v plan=%+v", err, linPlan)
+	}
+	nft, cmds, err := PlanLinuxExitNATMasquerade("qveil0", "eth0", "10.77.0.0/24")
+	if err != nil || !strings.Contains(nft, "masquerade") || !strings.Contains(nft, "tcp dport 25 drop") || !strings.Contains(nft, "169.254.0.0/16") || len(cmds) != 3 {
+		t.Fatalf("unexpected Exit NAT plan: err=%v nft=%s", err, nft)
+	}
+	if _, _, err := PlanLinuxExitNATMasquerade("qveil0;rm -rf /", "eth0", "10.77.0.0/24"); err == nil {
+		t.Fatal("expected injection in Exit NAT tunIf to be rejected")
+	}
+
+	t.Logf("[MEASURED DUAL-RAIL BILLING + OS L3 PLANS] Stripe HMAC + Composite Billing + macOS/Linux TUN Plans + Linux Exit Kernel NAT MASQUERADE PASS")
+}
