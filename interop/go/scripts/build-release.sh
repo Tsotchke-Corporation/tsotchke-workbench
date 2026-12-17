@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+OUT_DIR="${1:-$ROOT_DIR/dist}"
+mkdir -p "$OUT_DIR"
+
+TARGETS=(
+  "darwin/arm64"
+  "darwin/amd64"
+  "linux/amd64"
+  "linux/arm64"
+  "windows/amd64"
+)
+
+cd "$ROOT_DIR"
+for target in "${TARGETS[@]}"; do
+  GOOS="${target%/*}"
+  GOARCH="${target#*/}"
+  EXT=""
+  if [[ "$GOOS" == "windows" ]]; then
+    EXT=".exe"
+  fi
+  BIN="$OUT_DIR/qveild-${GOOS}-${GOARCH}${EXT}"
+  echo "Building $BIN ..."
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "$BIN" ./cmd/qveild
+done
+
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/qveil-issuer-linux-amd64" ./cmd/qveil-issuer
+
+(cd "$OUT_DIR" && shasum -a 256 qveild-* qveil-issuer-* > SHA256SUMS.txt)
+cat "$OUT_DIR/SHA256SUMS.txt"

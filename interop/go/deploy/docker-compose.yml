@@ -1,0 +1,35 @@
+# Local / Staging RAM-only Q-Veil 2-Hop Fleet (read_only rootfs, zero persistent disk logs)
+services:
+  qveil-guard:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.qveild
+    command: ["-mode", "guard", "-listen", "0.0.0.0:9101", "-pad-cells=true"]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    ports:
+      - "9101:9101"
+    logging:
+      driver: "none"
+
+  qveil-exit:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.qveild
+    command: ["-mode", "exit", "-listen", "0.0.0.0:9102", "-pad-cells=true"]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    ports:
+      - "9102:9102"
+    logging:
+      driver: "none"

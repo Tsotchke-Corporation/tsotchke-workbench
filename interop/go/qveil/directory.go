@@ -1,0 +1,162 @@
+package qveil
+
+import (
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// RelayDescriptor describes a single RAM-only Q-Veil Guard or Exit relay in the signed directory.
+type RelayDescriptor struct {
+	Role         string         `json:"role"`         // "guard" or "exit"
+	Addr         string         `json:"addr"`         // host:port (TCP)
+	QuicAddr     string         `json:"quicAddr"`     // optional host:port (UDP QUIC)
+	Region       string         `json:"region"`       // e.g. "eu-zurich", "is-reykjavik", "us-va"
+	Jurisdiction string         `json:"jurisdiction"` // ISO-3166-1 alpha-2, e.g. "CH", "IS", "SE"
+	ASN          uint32         `json:"asn"`          // Autonomous System Number (enforces distinct network operators)
+	Identity     PublicIdentity `json:"identity"`
+}
+
+// DirectoryPayload is the canonical body signed by the Directory Authority's Ed25519 + ML-DSA-87 keys.
+type DirectoryPayload struct {
+	Version          string            `json:"version"`
+	Epoch            string            `json:"epoch"`
+	IssuedAtUnix     int64             `json:"issuedAtUnix"`
+	ExpiresAtUnix    int64             `json:"expiresAtUnix"`
+	IssuerRSAPubDER  string            `json:"issuerRsaPubDer"` // base64 PKIX DER for RFC 9474 voucher blinding
+	Relays           []RelayDescriptor `json:"relays"`
+}
+
+// SignedDirectory wraps a DirectoryPayload with a dual classical (Ed25519) + post-quantum (ML-DSA-87) signature.
+type SignedDirectory struct {
+	Payload   DirectoryPayload `json:"payload"`
+	Authority PublicIdentity   `json:"authority"`
+	Sigs      DualSig          `json:"sigs"`
+}
+
+// SignDirectory signs a DirectoryPayload using the Directory Authority's dual Ed25519 + ML-DSA-87 keys.
+func SignDirectory(payload DirectoryPayload, authority *ScopedIdentity) (*SignedDirectory, error) {
+	if authority == nil {
+		return nil, errors.New("missing directory authority identity")
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	sigs := authority.DualSign(raw)
+	return &SignedDirectory{
+		Payload:   payload,
+		Authority: authority.Public(),
+		Sigs:      sigs,
+	}, nil
+}
+
+// VerifyDirectory verifies the dual Ed25519 + ML-DSA-87 signature against a pinned Directory Authority key
+// and enforces expiration. Never trusts unpinned authorities.
+func VerifyDirectory(sd *SignedDirectory, pinnedAuthorityIDHex string, now time.Time) (*rsa.PublicKey, error) {
+	if sd == nil {
+		return nil, errors.New("nil signed directory")
+	}
+	if pinnedAuthorityIDHex == "" {
+		return nil, errors.New("FAIL-CLOSED: pinnedAuthorityIDHex is required")
+	}
+	if sd.Authority.IDHex != pinnedAuthorityIDHex {
+		return nil, fmt.Errorf("directory authority mismatch: got %s want pinned %s", sd.Authority.IDHex, pinnedAuthorityIDHex)
+	}
+	if now.Unix() > sd.Payload.ExpiresAtUnix {
+		return nil, errors.New("signed directory has expired")
+	}
+	raw, err := json.Marshal(sd.Payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := DualVerify(sd.Authority, raw, sd.Sigs); err != nil {
+		return nil, fmt.Errorf("directory dual signature invalid: %w", err)
+	}
+
+	var rsaPub *rsa.PublicKey
+	if sd.Payload.IssuerRSAPubDER != "" {
+		der, err := base64.StdEncoding.DecodeString(sd.Payload.IssuerRSAPubDER)
+		if err != nil {
+			return nil, fmt.Errorf("decode issuer RSA pubkey: %w", err)
+		}
+		pubAny, err := x509.ParsePKIXPublicKey(der)
+		if err != nil {
+			return nil, fmt.Errorf("parse issuer RSA pubkey: %w", err)
+		}
+		var ok bool
+		rsaPub, ok = pubAny.(*rsa.PublicKey)
+		if !ok {
+			return nil, errors.New("issuer public key is not RSA")
+		}
+	}
+	return rsaPub, nil
+}
+
+// EncodeRSAPublicKeyDER encodes an *rsa.PublicKey as base64 PKIX DER for inclusion in DirectoryPayload.
+func EncodeRSAPublicKeyDER(pk *rsa.PublicKey) (string, error) {
+	der, err := x509.MarshalPKIXPublicKey(pk)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(der), nil
+}
+
+// SelectTwoHopCircuit picks a (Guard, Exit) pair from a verified directory while strictly enforcing:
+// 1. Distinct NodeIDs (Guard.Identity.IDHex != Exit.Identity.IDHex)
+// 2. Distinct Jurisdictions (Guard.Jurisdiction != Exit.Jurisdiction)
+// 3. Distinct Network Operators / ASNs (Guard.ASN != Exit.ASN)
+// Fails closed if no compliant 2-hop pair exists.
+func SelectTwoHopCircuit(dir *DirectoryPayload, preferGuardJurisdiction, preferExitJurisdiction string) (guard RelayDescriptor, exit RelayDescriptor, err error) {
+	if dir == nil {
+		return guard, exit, errors.New("nil directory payload")
+	}
+	var guards, exits []RelayDescriptor
+	for _, r := range dir.Relays {
+		switch r.Role {
+		case "guard":
+			guards = append(guards, r)
+		case "exit":
+			exits = append(exits, r)
+		}
+	}
+	if len(guards) == 0 || len(exits) == 0 {
+		return guard, exit, errors.New("FAIL-CLOSED: directory must contain at least one guard and one exit")
+	}
+
+	// Score pairs: prefer requested jurisdictions, strictly reject any pair sharing ID, Addr, Jurisdiction, or ASN.
+	bestScore := -1
+	for _, g := range guards {
+		for _, e := range exits {
+			if g.Addr == e.Addr || g.Identity.IDHex == e.Identity.IDHex {
+				continue
+			}
+			if g.Jurisdiction == "" || e.Jurisdiction == "" || g.Jurisdiction == e.Jurisdiction {
+				continue
+			}
+			if g.ASN == 0 || e.ASN == 0 || g.ASN == e.ASN {
+				continue
+			}
+			score := 0
+			if preferGuardJurisdiction != "" && g.Jurisdiction == preferGuardJurisdiction {
+				score += 2
+			}
+			if preferExitJurisdiction != "" && e.Jurisdiction == preferExitJurisdiction {
+				score += 2
+			}
+			if score > bestScore {
+				bestScore = score
+				guard = g
+				exit = e
+			}
+		}
+	}
+	if bestScore < 0 {
+		return guard, exit, errors.New("FAIL-CLOSED: no 2-hop circuit satisfies distinct Jurisdiction + distinct ASN + distinct NodeID")
+	}
+	return guard, exit, nil
+}

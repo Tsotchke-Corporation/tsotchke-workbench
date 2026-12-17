@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -456,4 +458,166 @@ func TestQVeilRFC9474BlindVoucherUnlinkableAdmission(t *testing.T) {
 	}
 
 	t.Logf("[MEASURED RFC 9474 BLIND VOUCHER] RSABSSA-SHA384-PSS-Randomized mint/unblind/redeem PASS + double-spend & forgery REJECTED")
+}
+
+type mockPaidReceiptVerifier struct{}
+
+func (m *mockPaidReceiptVerifier) VerifyPayment(_ context.Context, receipt string) (int, string, error) {
+	if !strings.HasPrefix(receipt, "paid-tx-") {
+		return 0, "", fmt.Errorf("unpaid receipt")
+	}
+	return 2, receipt, nil
+}
+
+func TestQVeilEndToEndCommercialFlow(t *testing.T) {
+	// 1. Initialize Commercial Issuer + Directory Authority + VoucherVerifier
+	issuer, err := NewVoucherIssuer("2026-12", 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority, err := GenerateScopedIdentity("directory_authority")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vv, err := NewVoucherVerifier("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Start voucher-gated Guard (Switzerland CH, AS64501) and Exit (Iceland IS, AS64502)
+	guard, err := StartGuardWithVoucherVerifier("127.0.0.1:0", true, vv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+
+	exit, err := StartExit("127.0.0.1:0", ExitPolicy{BlockSMTPPort25: true, AllowLoopback: true}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exit.Close()
+
+	relays := []RelayDescriptor{
+		{
+			Role: "guard", Addr: guard.Listener.Addr().String(),
+			Region: "eu-zurich", Jurisdiction: "CH", ASN: 64501, Identity: guard.Identity.Public(),
+		},
+		{
+			Role: "exit", Addr: exit.Listener.Addr().String(),
+			Region: "is-reykjavik", Jurisdiction: "IS", ASN: 64502, Identity: exit.Identity.Public(),
+		},
+	}
+
+	// 3. Start commercial HTTP Blind-Voucher Issuer + Signed Relay Directory server
+	issuerSrv, err := NewIssuerHTTPServer(issuer, authority, relays, &mockPaidReceiptVerifier{}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := httptest.NewServer(issuerSrv.Handler())
+	defer httpSrv.Close()
+
+	// 4. Client fetches and verifies dual-signed (Ed25519 + ML-DSA-87) Relay Directory against pinned Authority ID
+	dirResp, err := http.Get(httpSrv.URL + "/v1/directory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirResp.Body.Close()
+	var signedDir SignedDirectory
+	if err := json.NewDecoder(dirResp.Body).Decode(&signedDir); err != nil {
+		t.Fatal(err)
+	}
+	issuerRSAPub, err := VerifyDirectory(&signedDir, authority.IDHex, time.Now())
+	if err != nil {
+		t.Fatalf("VerifyDirectory failed: %v", err)
+	}
+
+	// Select jurisdiction- & ASN-separated 2-hop circuit (CH -> IS)
+	selGuard, selExit, err := SelectTwoHopCircuit(&signedDir.Payload, "CH", "IS")
+	if err != nil {
+		t.Fatalf("SelectTwoHopCircuit failed: %v", err)
+	}
+	if selGuard.Jurisdiction == selExit.Jurisdiction || selGuard.ASN == selExit.ASN {
+		t.Fatalf("anti-correlation failed: guard=%+v exit=%+v", selGuard, selExit)
+	}
+
+	// 5. Client blinds a random nullifier locally and buys a blind signature via POST /v1/vouchers/blind-sign
+	blindedMsg, pending, err := NewBlindedVoucherRequest(signedDir.Payload.Epoch, issuerRSAPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqBody, _ := json.Marshal(map[string]any{
+		"paymentReceipt":  "paid-tx-tsotchke-001",
+		"blindedMessages": []string{base64.StdEncoding.EncodeToString(blindedMsg)},
+	})
+	signResp, err := http.Post(httpSrv.URL+"/v1/vouchers/blind-sign", "application/json", bytes.NewReader(reqBody))
+	if err != nil || signResp.StatusCode != http.StatusOK {
+		t.Fatalf("blind-sign HTTP failed: err=%v status=%v", err, signResp)
+	}
+	var signOut struct {
+		Epoch           string   `json:"epoch"`
+		BlindSignatures []string `json:"blindSignatures"`
+	}
+	if err := json.NewDecoder(signResp.Body).Decode(&signOut); err != nil {
+		t.Fatal(err)
+	}
+	signResp.Body.Close()
+
+	// Replay of the same payment receipt MUST be rejected (409 Conflict)
+	replayResp, err := http.Post(httpSrv.URL+"/v1/vouchers/blind-sign", "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on payment receipt replay, got %d", replayResp.StatusCode)
+	}
+
+	blindSig, _ := base64.StdEncoding.DecodeString(signOut.BlindSignatures[0])
+	voucher, err := pending.Finalize(blindSig)
+	if err != nil {
+		t.Fatalf("Finalize blind voucher: %v", err)
+	}
+
+	// 6. Client WITHOUT a voucher MUST be rejected by commercial Guard
+	if _, err := StartClientSOCKS5("127.0.0.1:0", selGuard.Addr, selExit.Addr, true); err == nil {
+		t.Fatal("expected voucher-gated Guard to reject unauthenticated client without voucher")
+	}
+
+	// 7. Client WITH valid unblinded RFC 9474 voucher connects CH Guard -> IS Exit and streams HTTP
+	clientVPN, err := StartClientSOCKS5WithVoucher("127.0.0.1:0", selGuard.Addr, selExit.Addr, true, voucher)
+	if err != nil {
+		t.Fatalf("StartClientSOCKS5WithVoucher failed: %v", err)
+	}
+	defer clientVPN.Close()
+
+	// 8. Second client trying to double-spend the same voucher MUST be rejected by Guard
+	if _, err := StartClientSOCKS5WithVoucher("127.0.0.1:0", selGuard.Addr, selExit.Addr, true, voucher); err == nil {
+		t.Fatal("expected voucher-gated Guard to reject double-spent blind voucher")
+	}
+
+	// 9. Verify live HTTP traffic flows end-to-end through the voucher-authenticated CH -> IS Q-Veil tunnel
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("Q-VEIL-COMMERCIAL-END-TO-END-OK"))
+	}))
+	defer targetSrv.Close()
+	tu, _ := url.Parse(targetSrv.URL)
+	hc := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				return dialSOCKS5(clientVPN.SOCKSAddr, addr)
+			},
+		},
+		Timeout: 10 * time.Second,
+	}
+	res, err := hc.Get("http://" + tu.Host + "/")
+	if err != nil {
+		t.Fatalf("commercial tunnel HTTP GET failed: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if string(body) != "Q-VEIL-COMMERCIAL-END-TO-END-OK" {
+		t.Fatalf("unexpected commercial tunnel body: %q", string(body))
+	}
+
+	t.Logf("[MEASURED COMMERCIAL E2E] Signed Dir(Ed25519+ML-DSA-87) -> Anti-Corr(CH/AS64501->IS/AS64502) -> HTTP RFC9474 Blind Mint -> Voucher-Gated 2-Hop SOCKS5 PASS (no-voucher & double-spend REJECTED)")
 }

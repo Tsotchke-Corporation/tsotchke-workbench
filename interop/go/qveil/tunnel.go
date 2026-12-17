@@ -3,6 +3,7 @@ package qveil
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,9 +16,12 @@ import (
 
 // Multiplexed frame message types
 const (
-	MsgGuardDialExit  byte = 0x01 // Client -> Guard: payload = "exitHost:exitPort"
-	MsgGuardExitReady byte = 0x02 // Guard -> Client: exit connected
-	MsgGuardTunnelRaw byte = 0x03 // Bidirectional opaque inner Q-Veil bytes between Client and Exit
+	MsgGuardDialExit   byte = 0x01 // Client -> Guard: payload = "exitHost:exitPort"
+	MsgGuardExitReady  byte = 0x02 // Guard -> Client: exit connected
+	MsgGuardTunnelRaw  byte = 0x03 // Bidirectional opaque inner Q-Veil bytes between Client and Exit
+	MsgVoucherPresent  byte = 0x05 // Client -> Guard: JSON-encoded RFC 9474 AccessVoucher
+	MsgVoucherAccepted byte = 0x06 // Guard -> Client: blind voucher verified & nullifier spent
+	MsgVoucherRejected byte = 0x07 // Guard -> Client: blind voucher rejected (error payload)
 
 	MsgStreamOpen   byte = 0x10 // Client -> Exit: payload = "targetHost:targetPort"
 	MsgStreamOpenOK byte = 0x11 // Exit -> Client: stream established
@@ -78,12 +82,17 @@ func (p *sessionPipe) Close() error {
 // GuardServer is a RAM-only Q-Veil Hop-1 Guard Relay.
 // It sees ONLY (Client IP, Exit Address) and opaque encrypted bytes—never destination or plaintext.
 type GuardServer struct {
-	Identity *ScopedIdentity
-	Listener net.Listener
-	PadCells bool
+	Identity        *ScopedIdentity
+	Listener        net.Listener
+	PadCells        bool
+	VoucherVerifier *VoucherVerifier // Optional: if non-nil, requires valid RFC 9474 blind voucher before dialing Exit
 }
 
 func StartGuard(listenAddr string, padCells bool) (*GuardServer, error) {
+	return StartGuardWithVoucherVerifier(listenAddr, padCells, nil)
+}
+
+func StartGuardWithVoucherVerifier(listenAddr string, padCells bool, vv *VoucherVerifier) (*GuardServer, error) {
 	id, err := GenerateScopedIdentity("guard_relay")
 	if err != nil {
 		return nil, err
@@ -92,7 +101,7 @@ func StartGuard(listenAddr string, padCells bool) (*GuardServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	g := &GuardServer{Identity: id, Listener: ln, PadCells: padCells}
+	g := &GuardServer{Identity: id, Listener: ln, PadCells: padCells, VoucherVerifier: vv}
 	go g.serve()
 	return g, nil
 }
@@ -117,7 +126,31 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	}
 	defer sess.Close()
 
-	// First frame must be MsgGuardDialExit with target Exit host:port
+	// If commercial RFC 9474 blind voucher admission is enabled, enforce it strictly before dialing Exit.
+	if g.VoucherVerifier != nil {
+		mt, _, payload, _, err := sess.RecvFrame()
+		if err != nil {
+			return
+		}
+		if mt != MsgVoucherPresent {
+			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("RFC 9474 blind voucher required"))
+			return
+		}
+		var voucher AccessVoucher
+		if err := json.Unmarshal(payload, &voucher); err != nil {
+			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("malformed access voucher"))
+			return
+		}
+		if err := g.VoucherVerifier.Redeem(&voucher); err != nil {
+			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(err.Error()))
+			return
+		}
+		if err := sess.SendFrame(MsgVoucherAccepted, 0, nil); err != nil {
+			return
+		}
+	}
+
+	// Next frame must be MsgGuardDialExit with target Exit host:port
 	mt, _, payload, _, err := sess.RecvFrame()
 	if err != nil || mt != MsgGuardDialExit {
 		return
@@ -335,6 +368,10 @@ type ClientVPN struct {
 }
 
 func StartClientSOCKS5(socksListen, guardAddr, exitAddr string, padCells bool) (*ClientVPN, error) {
+	return StartClientSOCKS5WithVoucher(socksListen, guardAddr, exitAddr, padCells, nil)
+}
+
+func StartClientSOCKS5WithVoucher(socksListen, guardAddr, exitAddr string, padCells bool, voucher *AccessVoucher) (*ClientVPN, error) {
 	if guardAddr == "" || exitAddr == "" || guardAddr == exitAddr {
 		return nil, errors.New("FAIL-CLOSED: Q-Veil 2-hop VPN requires distinct guardAddr and exitAddr")
 	}
@@ -353,13 +390,36 @@ func StartClientSOCKS5(socksListen, guardAddr, exitAddr string, padCells bool) (
 		_ = rawGuard.Close()
 		return nil, fmt.Errorf("guard handshake: %w", err)
 	}
+	if voucher != nil {
+		rawV, err := json.Marshal(voucher)
+		if err != nil {
+			_ = outerSess.Close()
+			return nil, err
+		}
+		if err := outerSess.SendFrame(MsgVoucherPresent, 0, rawV); err != nil {
+			_ = outerSess.Close()
+			return nil, err
+		}
+		vmt, _, vPayload, _, err := outerSess.RecvFrame()
+		if err != nil {
+			_ = outerSess.Close()
+			return nil, fmt.Errorf("guard voucher handshake failed: %w", err)
+		}
+		if vmt != MsgVoucherAccepted {
+			_ = outerSess.Close()
+			return nil, fmt.Errorf("guard rejected blind voucher: %s", string(vPayload))
+		}
+	}
 	if err := outerSess.SendFrame(MsgGuardDialExit, 0, []byte(exitAddr)); err != nil {
 		_ = outerSess.Close()
 		return nil, err
 	}
-	mt, _, _, _, err := outerSess.RecvFrame()
+	mt, _, payload, _, err := outerSess.RecvFrame()
 	if err != nil || mt != MsgGuardExitReady {
 		_ = outerSess.Close()
+		if mt == MsgVoucherRejected {
+			return nil, fmt.Errorf("guard rejected access: %s", string(payload))
+		}
 		return nil, errors.New("guard failed to connect to exit")
 	}
 

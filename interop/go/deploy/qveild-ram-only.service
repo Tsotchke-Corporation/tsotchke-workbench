@@ -1,0 +1,26 @@
+[Unit]
+Description=Q-Veil RAM-Only Post-Quantum VPN Relay (qveild)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/local/bin/qveild -mode guard -listen 0.0.0.0:9101 -pad-cells=true
+Restart=always
+RestartSec=2s
+
+# Strict RAM-only / zero-disk-log hardening
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+MemoryDenyWriteExecute=true
+ReadOnlyPaths=/
+StandardOutput=null
+StandardError=null
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

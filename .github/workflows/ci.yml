@@ -87,3 +87,4 @@ jobs:
         run: |
           go test -v -race ./...
           go build -o /tmp/qveild ./cmd/qveild
+          go build -o /tmp/qveil-issuer ./cmd/qveil-issuer

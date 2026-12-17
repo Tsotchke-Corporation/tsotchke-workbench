@@ -1,0 +1,14 @@
+# syntax=docker/dockerfile:1
+# Multi-stage static build for RAM-only Q-Veil Guard/Exit/Client daemon (qveild)
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/qveild ./cmd/qveild
+
+FROM scratch
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=builder /out/qveild /qveild
+USER 65532:65532
+ENTRYPOINT ["/qveild"]
