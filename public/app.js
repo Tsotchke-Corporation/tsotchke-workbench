@@ -1,0 +1,295 @@
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const state = { fixtures: [], activeCard: null };
+
+  const PREVIEW_DESCRIPTIONS = {
+    z_vs_identity: {
+      left: 'Reference: Z on q0\nBasis |0> measurement: 100% |0>',
+      right: 'Candidate: I on q0\nBasis |0> measurement: 100% |0>\nQuestion: Do they agree on |+>?',
+    },
+    global_phase_standalone: {
+      left: 'Reference: I on q0',
+      right: 'Candidate: -I (GLOBAL_PHASE pi)\nMode: standalone_global_phase',
+    },
+    global_phase_controlled: {
+      left: 'Reference: Controlled-I',
+      right: 'Candidate: Controlled-(-I)\nControl |+> witness detects Z error!',
+    },
+    hh_vs_identity: {
+      left: 'Reference: H(0) · H(0)',
+      right: 'Candidate: I(0)\nMode: controlled_context',
+    },
+    near_boundary_inconclusive: {
+      left: 'Reference: I(0)',
+      right: 'Candidate: RZ(2e-4) on q0\nTolerance: 1e-4 (guard band 0.5x..1.5x)',
+    },
+    bell_phi_plus_vs_minus: {
+      left: 'Reference: Bell Phi+ (H(0), CX(0,1))\nH = -XX - ZZ => -2',
+      right: 'Candidate: Bell Phi- (X(0), H(0), CX(0,1))\nH = -XX - ZZ => 0 (3,118 shots)',
+    },
+  };
+
+  function renderPreview(id) {
+    const p = PREVIEW_DESCRIPTIONS[id];
+    const box = $('circuit-preview');
+    if (p) {
+      box.innerHTML = `
+        <div class="preview-card"><h4>Reference / Baseline</h4><pre>${esc(p.left)}</pre></div>
+        <div class="preview-card"><h4>Candidate / Check</h4><pre>${esc(p.right)}</pre></div>
+      `;
+    } else {
+      const f = state.fixtures.find((x) => x.id === id);
+      box.innerHTML = `
+        <div class="preview-card"><h4>Selected Profile</h4><pre>${esc(f ? f.jobType : '')}\n${esc(f ? f.title : id)}</pre></div>
+      `;
+    }
+  }
+
+  function renderCard(card, verifyRes, prediction) {
+    state.activeCard = card;
+    $('card-section').classList.remove('hidden');
+    $('download-card-btn').disabled = false;
+    $('fork-controlled-btn').disabled = card.job.jobType !== 'quantum_preflight/v1';
+
+    const status = card.verifierVerdict.status;
+    const predEl = $('prediction-feedback');
+    if (prediction) {
+      const hit = prediction === status;
+      predEl.textContent = hit ? `✓ Prediction matched (${status})` : `✗ Predicted ${prediction}, verifier returned ${status}`;
+      predEl.className = `tag ${hit ? 'v-accepted' : 'v-rejected'}`;
+    } else {
+      predEl.textContent = 'Loaded external card';
+      predEl.className = 'tag tag-neutral';
+    }
+
+    const vBadge = $('verdict-badge');
+    const icon = status === 'accepted' ? '✓' : status === 'rejected' ? '✕' : '?';
+    vBadge.textContent = `${icon} ${status}`;
+    vBadge.className = `verdict-badge v-${status}`;
+    $('verdict-reason').textContent = card.verifierVerdict.reason;
+
+    const r = card.providerResult.result || {};
+    const metricItems = [];
+    if (r.score != null) metricItems.push(['Frobenius Distance', Number(r.score).toExponential(3)]);
+    if (r.metrics?.controlledPlusWitnessFidelity != null) {
+      metricItems.push(['|+> Control Fidelity', Number(r.metrics.controlledPlusWitnessFidelity).toFixed(4)]);
+    }
+    if (r.bellShotPlan) metricItems.push(['Hoeffding Shot Plan', `${r.bellShotPlan.totalShots} total (${r.bellShotPlan.shotsPerBasis}/basis)`]);
+    if (r.conservativeLowerFidelity != null) metricItems.push(['95% Lower Fidelity', r.conservativeLowerFidelity.toFixed(7)]);
+    if (r.expected?.berryCurvatureOmegaUV != null) metricItems.push(['Berry Curvature Ω_uv', String(r.expected.berryCurvatureOmegaUV)]);
+    if (r.tier) metricItems.push(['Handoff Tier', `Tier ${r.tier} (Tier W=${r.tierWPassed})`]);
+    $('verdict-metrics').innerHTML = metricItems.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+
+    const isPuc = card.settlement?.rail === 'puc-devnet-1';
+    $('exec-badge').textContent = isPuc ? 'PUC Testnet (No Funds)' : 'Local Simulation';
+    $('exec-details').innerHTML = `
+      <dt>Job ID</dt><dd>${esc(card.jobId)}</dd>
+      <dt>Execution ID</dt><dd>${esc(card.executionId)}</dd>
+      <dt>Parent Job ID</dt><dd>${esc(card.parentJobId || 'none (root)')}</dd>
+      <dt>Provider</dt><dd>${esc(card.providerResult.providerId)}</dd>
+      <dt>Verifier</dt><dd>${esc(card.verifierVerdict.verifierId)}</dd>
+    `;
+    $('exec-disclosure').textContent = card.settlement?.honestScopeDisclosure || card.verifierVerdict.declaredScope;
+
+    $('comm-badge').textContent = card.settlement?.status === 'settled_devnet_no_real_funds' ? 'PUC Devnet Receipt' : 'No Payment';
+    $('comm-details').innerHTML = `
+      <dt>Settlement Rail</dt><dd>${esc(card.settlement?.rail || 'none')}</dd>
+      <dt>Commercial Status</dt><dd>${esc(card.settlement?.status || 'no_payment_required')}</dd>
+      <dt>Existence Attestation</dt><dd>${esc(card.attestation?.type || 'none')}</dd>
+    `;
+
+    const offBadge = $('offline-verify-badge');
+    const nChecks = (verifyRes.checks || []).length;
+    const cliffNote = verifyRes.cliffordCrossCheck?.applicable ? ' + Exact Clifford Tableau' : '';
+    offBadge.textContent = verifyRes.valid ? `✓ ${nChecks}/${nChecks} Offline Checks PASS${cliffNote}` : '✕ Offline Verify FAILED';
+    offBadge.className = `verdict-badge ${verifyRes.valid ? 'v-accepted' : 'v-rejected'}`;
+
+    // Three strictly separated badges (Artifact Integrity / Execution Attestation / Independent Math Check)
+    const bInt = $('badge-artifact-integrity');
+    const bAtt = $('badge-exec-attestation');
+    const bMath = $('badge-independent-math');
+    const hashOk = (verifyRes.checks || []).some((c) => c.name === 'input_commitment_match' && c.ok);
+    const sigOk = (verifyRes.checks || []).some((c) => c.name === 'verifier_signature_valid' && c.ok);
+    const replayOk = (verifyRes.checks || []).some((c) => c.name === 'independent_math_replay' && c.ok);
+    if (bInt) {
+      bInt.textContent = hashOk ? '1. Artifact Integrity: ✓ SHA-256 Verified' : '1. Artifact Integrity: ✕ Mismatch';
+      bInt.className = `tag ${hashOk ? 'v-accepted' : 'v-rejected'}`;
+    }
+    if (bAtt) {
+      bAtt.textContent = sigOk
+        ? `2. Execution Attestation: Signed by ${card.providerResult.providerId} (unpinned local key — not global CA trust)`
+        : '2. Execution Attestation: ✕ Unverified';
+      bAtt.className = `tag ${sigOk ? 'tag-sim' : 'v-rejected'}`;
+    }
+    if (bMath) {
+      bMath.textContent = replayOk
+        ? `3. Independent Math Check: ✓ Recomputed (${card.verifierVerdict.status}${cliffNote})`
+        : '3. Independent Math Check: ✕ Replay Failed';
+      bMath.className = `tag ${replayOk ? 'v-accepted' : 'v-rejected'}`;
+    }
+    $('cli-snippet').textContent = `node bin/cli.js verify ${card.jobId}.json`;
+    $('raw-card-json').textContent = JSON.stringify({ offlineVerification: verifyRes, card }, null, 2);
+
+    // Automatically cross-check Q0/Q1/Q2 locally in-browser via compiled Eshkol v1.4.0 WASM
+    if (window.TsotchkeEshkolWasm && card.job.jobType !== 'model_handoff_drill/v1') {
+      runClientEshkolWasm(card.job.jobType);
+    } else {
+      $('eshkol-wasm-badge').textContent = 'Eshkol WASM Ready (click to run Q0/Q1/Q2 WASM)';
+      $('eshkol-wasm-badge').className = 'tag tag-neutral';
+      $('eshkol-wasm-metrics').innerHTML = '';
+    }
+  }
+
+  async function runClientEshkolWasm(jobType) {
+    const badge = $('eshkol-wasm-badge');
+    const metricsEl = $('eshkol-wasm-metrics');
+    if (!window.TsotchkeEshkolWasm) {
+      badge.textContent = 'Eshkol WASM runtime not loaded';
+      badge.className = 'tag v-rejected';
+      return;
+    }
+    badge.textContent = 'Running Eshkol v1.4.0 .wasm in browser...';
+    badge.className = 'tag tag-sim';
+    try {
+      const isQgt = jobType === 'qgt_witness/v1';
+      const res = isQgt
+        ? await window.TsotchkeEshkolWasm.runQgtAdWasm()
+        : await window.TsotchkeEshkolWasm.runQuantumWitnessWasm();
+
+      badge.textContent = res.passed
+        ? `✓ Eshkol WASM PASS (${res.module}, ${res.elapsedMs} ms, client-side)`
+        : `✕ Eshkol WASM Mismatch (${res.module})`;
+      badge.className = `tag ${res.passed ? 'v-accepted' : 'v-rejected'}`;
+
+      const rows = isQgt
+        ? [
+            ['WASM Engine', res.engine],
+            ['Q_uu (AD)', String(res.metrics.Q_uu)],
+            ['Q_vv (AD)', String(res.metrics.Q_vv)],
+            ['Q_uv (AD)', `${res.metrics.Q_uv_re.toExponential(2)} + (${res.metrics.Q_uv_im})i`],
+            ['Berry Curvature Ω_uv (AD)', String(res.metrics.berryCurvatureOmegaUV)],
+          ]
+        : [
+            ['WASM Engine', res.engine],
+            ['H·H vs I Distance', res.metrics.hhVsIdentityDist.toExponential(2)],
+            ['Z vs I Distance', res.metrics.zVsIdentityDist.toFixed(12)],
+            ['Ctrl(-I) |+> Fidelity', String(res.metrics.controlledMinusIFidelity)],
+            ['Bell Hoeffding Shots', `${res.metrics.bellTotalShots} (${res.metrics.bellShotsPerBasis}/basis)`],
+            ['GHZ 144-shot 95% LB', res.metrics.ghz144LowerBound95.toFixed(10)],
+          ];
+      metricsEl.innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+    } catch (err) {
+      badge.textContent = `Eshkol WASM error: ${err.message}`;
+      badge.className = 'tag v-rejected';
+    }
+  }
+
+  async function init() {
+    const desc = await fetch('/api/describe').then((r) => r.json());
+    state.fixtures = desc.fixtures || [];
+    const sel = $('fixture-select');
+    sel.innerHTML = state.fixtures.map((f) => `<option value="${esc(f.id)}">${esc(f.title)}</option>`).join('');
+    // Default to the most memorable "Same Circuit?" surprise: Z vs I
+    if (state.fixtures.some((f) => f.id === 'z_vs_identity')) sel.value = 'z_vs_identity';
+    renderPreview(sel.value);
+    sel.addEventListener('change', () => renderPreview(sel.value));
+  }
+
+  $('run-check-btn').addEventListener('click', async () => {
+    const fixtureId = $('fixture-select').value;
+    const pred = document.querySelector('input[name="prediction"]:checked')?.value;
+    const card = await fetch('/api/run', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fixtureId }),
+    }).then((r) => r.json());
+    const verifyRes = await fetch('/api/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ card }),
+    }).then((r) => r.json());
+    renderCard(card, verifyRes, pred);
+  });
+
+  $('fork-controlled-btn').addEventListener('click', async () => {
+    if (!state.activeCard) return;
+    const card = await fetch('/api/fork', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ card: state.activeCard, specPatch: { equivalenceMode: 'controlled_context' } }),
+    }).then((r) => r.json());
+    const verifyRes = await fetch('/api/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ card }),
+    }).then((r) => r.json());
+    renderCard(card, verifyRes, null);
+  });
+
+  $('load-puc-example-btn').addEventListener('click', async () => {
+    const res = await fetch('/api/examples/puc-card');
+    if (!res.ok) return alert('PUC example card not found on server.');
+    const card = await res.json();
+    const verifyRes = await fetch('/api/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ card }),
+    }).then((r) => r.json());
+    renderCard(card, verifyRes, null);
+  });
+
+  $('download-card-btn').addEventListener('click', () => {
+    if (!state.activeCard) return;
+    const blob = new Blob([JSON.stringify(state.activeCard, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${state.activeCard.jobId}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  $('upload-verify-input').addEventListener('change', (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const card = JSON.parse(String(reader.result || '{}'));
+        const verifyRes = await fetch('/api/verify', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ card }),
+        }).then((r) => r.json());
+        renderCard(card, verifyRes, null);
+      } catch (err) {
+        alert('Invalid card JSON: ' + err.message);
+      }
+    };
+    reader.readAsText(file);
+  });
+
+  $('run-qasm-btn').addEventListener('click', async () => {
+    const res = await fetch('/api/run-qasm', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        referenceQasm: $('qasm-ref').value,
+        candidateQasm: $('qasm-cand').value,
+        equivalenceMode: $('qasm-mode').value,
+      }),
+    });
+    const card = await res.json();
+    if (!res.ok) return alert('OpenQASM error: ' + (card.error || 'Parse failed'));
+    const verifyRes = await fetch('/api/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ card }),
+    }).then((r) => r.json());
+    renderCard(card, verifyRes, null);
+  });
+
+  $('run-eshkol-wasm-btn').addEventListener('click', () => {
+    const jt = state.activeCard?.job?.jobType || 'quantum_preflight/v1';
+    runClientEshkolWasm(jt);
+  });
+
+  init();
+})();

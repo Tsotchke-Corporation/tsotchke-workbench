@@ -1,0 +1,15 @@
+{
+  "name": "tsotchke-workbench",
+  "version": "0.1.0",
+  "description": "Tsotchke Workbench — offline-verifiable scientific compute cards (Quantum Preflight & Model Handoff Drill) with optional PUC and PQ-TSA receipts.",
+  "type": "commonjs",
+  "bin": {
+    "tsotchke-workbench": "./bin/cli.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

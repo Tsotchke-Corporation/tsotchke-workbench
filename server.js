@@ -1,0 +1,248 @@
+'use strict';
+
+/**
+ * Tsotchke Workbench — Zero-Dependency Public HTTP Server
+ * Serves the keyboard-accessible 'Same Circuit?' web app + read-only/bounded JSON API.
+ * Zero wallet, zero login, zero tracking pixels.
+ */
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { MAX_QUBITS, MAX_OPS, ALLOWED_GATES } = require('./src/quantum_preflight');
+const { parseOpenQasm } = require('./src/openqasm');
+const { SCHEMA_VERSION, planJob, executeAndBuildCard, verifyCardOffline, forkCard } = require('./src/card');
+const { QUANTUM_PREFLIGHT_FIXTURES } = require('./src/fixtures');
+const { createInitialGoldenState, stepGoldenTrainer } = require('./src/model_handoff');
+
+const PORT = Number(process.env.PORT || 3000);
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const EXAMPLES_DIR = path.join(__dirname, 'examples');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+};
+
+function buildAllGalleryFixtures() {
+  const refCkpt = stepGoldenTrainer(createInitialGoldenState(), 5);
+  const weightsOnly = {
+    trainerVersion: refCkpt.trainerVersion,
+    weights: structuredClone(refCkpt.weights),
+    declaredTies: structuredClone(refCkpt.declaredTies),
+  };
+
+  return {
+    ...QUANTUM_PREFLIGHT_FIXTURES,
+    reset_vs_gate_body: {
+      jobType: 'quantum_preflight/v1',
+      title: 'Q0: Reset-to-|0> Full-Program Channel (reset; I vs reset; Z -> Accepted on |0>, Rejected as Gate Body)',
+      spec: {
+        programScope: 'full_program_reset_zero',
+        equivalenceMode: 'standalone_global_phase',
+        tolerance: 1e-6,
+        referenceCircuit: { numQubits: 1, ops: [{ gate: 'I', qubits: [0] }] },
+        candidateCircuit: { numQubits: 1, ops: [{ gate: 'Z', qubits: [0] }] },
+      },
+    },
+    swap_with_manifest: {
+      jobType: 'quantum_preflight/v1',
+      title: 'Q0: SWAP-routed CX with declared terminal permutation [1,0]',
+      spec: {
+        equivalenceMode: 'controlled_context',
+        tolerance: 1e-6,
+        terminalPermutation: [1, 0],
+        referenceCircuit: { numQubits: 2, ops: [{ gate: 'CX', qubits: [0, 1] }] },
+        candidateCircuit: { numQubits: 2, ops: [{ gate: 'CX', qubits: [0, 1] }, { gate: 'SWAP', qubits: [0, 1] }] },
+      },
+    },
+    ghz3_144_shots: {
+      jobType: 'ghz_witness/v1',
+      title: 'Q1: Three Qubits, Two Questions — 144-shot (72/basis) 95% lower bound',
+      spec: { mode: 'finite_shots', zShots: 72, zFailures: 0, xShots: 72, xFailures: 0, targetFidelity: 0.9, alpha: 0.05 },
+    },
+    ghz3_minus_fails_x: {
+      jobType: 'ghz_witness/v1',
+      title: 'Q1: GHZ- vs GHZ+ (identical Z histogram, rejected by X parity)',
+      spec: { mode: 'analytic', stateLabel: 'GHZ-', targetFidelity: 0.9 },
+    },
+    qgt_gauge_invariance: {
+      jobType: 'qgt_witness/v1',
+      title: 'Q2: QGT Coordinate Transform (θ=2u, φ=-3v) & Pure Gauge Invariance',
+      spec: {
+        theta: Math.PI / 2, a: 2, b: -3, gaugeAlpha: 1, gaugeBeta: 2,
+        candidateQgt: { Q_uu: [1, 0], Q_vv: [2.25, 0], Q_uv: [0, -1.5], berryCurvatureOmegaUV: 3 },
+      },
+    },
+    qgt_conjugation_bug: {
+      jobType: 'qgt_witness/v1',
+      title: 'Q2: QGT Conjugation Bug (metric matches, Berry curvature Ω sign flipped)',
+      spec: {
+        theta: Math.PI / 2, a: 2, b: -3,
+        candidateQgt: { Q_uu: [1, 0], Q_vv: [2.25, 0], Q_uv: [0, 1.5], berryCurvatureOmegaUV: -3 },
+      },
+    },
+    handoff_weights_only_tier_s: {
+      jobType: 'model_handoff_drill/v1',
+      title: 'H0: Model Handoff Drill — Weights-only export evaluated at Tier S (rejected)',
+      spec: { targetTier: 'S', referenceCheckpoint: refCkpt, exportedCheckpoint: weightsOnly, continuationSteps: 3 },
+    },
+    handoff_full_tier_s: {
+      jobType: 'model_handoff_drill/v1',
+      title: 'H0: Model Handoff Drill — Full checkpoint Tier S bit-exact continuation',
+      spec: { targetTier: 'S', referenceCheckpoint: refCkpt, exportedCheckpoint: structuredClone(refCkpt), continuationSteps: 3 },
+    },
+  };
+}
+
+const GALLERY = buildAllGalleryFixtures();
+
+function readJsonBody(req, maxBytes = 128 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function createWorkbenchServer() {
+  return http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const pathname = urlObj.pathname;
+
+    try {
+      if (req.method === 'GET' && pathname === '/api/describe') {
+        return sendJson(res, 200, {
+          service: 'tsotchke-workbench',
+          schemaVersion: SCHEMA_VERSION,
+          walletRequired: false,
+          apiKeyRequired: false,
+          profiles: ['quantum_preflight/v1', 'ghz_witness/v1', 'qgt_witness/v1', 'model_handoff_drill/v1'],
+          clientWasmVerifiers: [
+            { id: 'eshkol_quantum_witness', path: '/wasm/eshkol_quantum_witness.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM' },
+            { id: 'eshkol_qgt_ad', path: '/wasm/eshkol_qgt_ad.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM (Forward-Mode Dual AD)' },
+          ],
+          peerComputeTransport: {
+            protocol: 'TSOTCHKE-HYBRID-PQC-E2E-v1',
+            kem: 'X25519 + FIPS-203 ML-KEM-1024',
+            signature: 'Ed25519 + FIPS-204 ML-DSA-87',
+            aead: 'AES-256-GCM (HKDF-SHA3-256)',
+            honestScope: 'Post-Quantum Cryptography (PQC) over classical P2P transport (not optical QKD)',
+          },
+          quantumPreflightLimits: { maxQubits: MAX_QUBITS, maxOps: MAX_OPS, allowedGates: ALLOWED_GATES },
+          fixtures: Object.entries(GALLERY).map(([id, f]) => ({ id, jobType: f.jobType, title: f.title })),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/examples/puc-card') {
+        const d1Path = path.join(EXAMPLES_DIR, 'puc_d1_verified_card.json');
+        const legacyPath = path.join(EXAMPLES_DIR, 'quantum_preflight_puc_verified_card.json');
+        const p = fs.existsSync(d1Path) ? d1Path : legacyPath;
+        if (!fs.existsSync(p)) return sendJson(res, 404, { error: 'PUC example card not generated yet' });
+        return sendJson(res, 200, JSON.parse(fs.readFileSync(p, 'utf8')));
+      }
+
+      if (req.method === 'POST' && pathname === '/api/run-qasm') {
+        const body = await readJsonBody(req);
+        const refCircuit = parseOpenQasm(body.referenceQasm);
+        const candCircuit = parseOpenQasm(body.candidateQasm);
+        const planned = planJob({
+          jobType: 'quantum_preflight/v1',
+          title: String(body.title || 'Custom OpenQASM Circuit Comparison'),
+          spec: {
+            equivalenceMode: body.equivalenceMode === 'controlled_context' ? 'controlled_context' : 'standalone_global_phase',
+            tolerance: Number(body.tolerance || 1e-6),
+            referenceCircuit: refCircuit,
+            candidateCircuit: candCircuit,
+          },
+        });
+        const card = executeAndBuildCard(planned);
+        return sendJson(res, 200, card);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/run') {
+        const body = await readJsonBody(req);
+        const jobInput = body.fixtureId && GALLERY[body.fixtureId] ? GALLERY[body.fixtureId] : body;
+        if (!jobInput || !jobInput.spec) return sendJson(res, 400, { error: 'fixtureId or { jobType, spec } required' });
+        const planned = planJob(jobInput);
+        const card = executeAndBuildCard(planned);
+        return sendJson(res, 200, card);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/fork') {
+        const body = await readJsonBody(req);
+        if (!body.card || !body.card.job) return sendJson(res, 400, { error: 'card object required' });
+        const forkedPlan = forkCard(body.card, body.specPatch || {}, body.title);
+        const forkedCard = executeAndBuildCard(forkedPlan);
+        return sendJson(res, 200, forkedCard);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/verify') {
+        const body = await readJsonBody(req);
+        const card = body.card || body;
+        if (!card || !card.job) return sendJson(res, 400, { error: 'card object required' });
+        return sendJson(res, 200, verifyCardOffline(card));
+      }
+
+      // Static files
+      const safePath = pathname === '/' || pathname === '/gallery' || pathname === '/docs'
+        ? '/index.html'
+        : pathname;
+      const filePath = path.normalize(path.join(PUBLIC_DIR, safePath));
+      if (!filePath.startsWith(PUBLIC_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Not found');
+      }
+      const ext = path.extname(filePath);
+      res.writeHead(200, {
+        'Content-Type': MIME[ext] || 'application/octet-stream',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'",
+      });
+      fs.createReadStream(filePath).pipe(res);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+  });
+}
+
+if (require.main === module) {
+  const srv = createWorkbenchServer();
+  srv.listen(PORT, () => {
+    console.log(`Tsotchke Workbench listening on :${PORT} (zero wallet, zero login)`);
+  });
+}
+
+module.exports = { createWorkbenchServer, GALLERY };

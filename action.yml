@@ -1,0 +1,32 @@
+name: 'Tsotchke Workbench Verify'
+description: 'Run and independently verify Tsotchke Workbench Q0/Q1/Q2/H0 cards offline in CI with zero wallets or API keys.'
+inputs:
+  card:
+    description: 'Path to a Tsotchke Workbench card JSON to verify offline'
+    required: false
+  fixture:
+    description: 'Optional built-in fixture ID to run and verify (e.g. hh_vs_identity, z_vs_identity)'
+    required: false
+outputs:
+  verdict:
+    description: 'Verified verdict status (accepted, rejected, inconclusive, unsupported)'
+    value: ${{ steps.run.outputs.verdict }}
+runs:
+  using: 'composite'
+  steps:
+    - id: run
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.card }}" ]; then
+          OUT=$(node "${{ github.action_path }}/bin/cli.js" verify "${{ inputs.card }}")
+        else
+          TMP_CARD=$(mktemp /tmp/tw-card-XXXXXX.json)
+          node "${{ github.action_path }}/bin/cli.js" run "${{ inputs.fixture || 'hh_vs_identity' }}" "$TMP_CARD"
+          OUT=$(node "${{ github.action_path }}/bin/cli.js" verify "$TMP_CARD")
+        fi
+        VERDICT=$(echo "$OUT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.verdictStatus);")
+        echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
+        echo "### Tsotchke Workbench Offline Verification" >> "$GITHUB_STEP_SUMMARY"
+        echo '```json' >> "$GITHUB_STEP_SUMMARY"
+        echo "$OUT" >> "$GITHUB_STEP_SUMMARY"
+        echo '```' >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,84 @@
+;; Tsotchke Workbench — Native Eshkol v1.4.0 WebAssembly Dual-Number AD QGT Verifier
+;;
+;; Compiled with `eshkol-run --wasm` to execute directly in Chrome/Safari/Firefox!
+;; Uses exact forward-mode dual numbers (val . deriv) in pure Eshkol to compute
+;; Q_ij = <d_i psi | (I - |psi><psi|) | d_j psi> for:
+;;   psi(u, v) = e^{i*(g_alpha*u + g_beta*v)} * (cos(a*u/2), e^{i*b*v} * sin(a*u/2))
+;; at (u = pi/4, v = 0), a=2, b=-3, pure gauge g_alpha=1, g_beta=2.
+
+(define pi 3.141592653589793)
+(define u0 (/ pi 4.0))
+(define v0 0.0)
+(define a 2.0)
+(define b -3.0)
+(define g-alpha 1.0)
+(define g-beta 2.0)
+
+;; Exact forward-mode dual-number algebra: (val . deriv)
+(define (d-val x) (car x))
+(define (d-der x) (cdr x))
+(define (d-add x y) (cons (+ (car x) (car y)) (+ (cdr x) (cdr y))))
+(define (d-mul x y) (cons (* (car x) (car y)) (+ (* (cdr x) (car y)) (* (car x) (cdr y)))))
+(define (d-scale k x) (cons (* k (car x)) (* k (cdr x))))
+(define (d-cos x) (cons (cos (car x)) (* (- 0.0 (sin (car x))) (cdr x))))
+(define (d-sin x) (cons (sin (car x)) (* (cos (car x)) (cdr x))))
+
+;; Evaluate 4 real components of psi(u, v) with dual inputs u, v
+(define (eval-psi du dv)
+  (let* ((half-theta (d-scale (/ a 2.0) du))
+         (chi (d-add (d-scale g-alpha du) (d-scale g-beta dv)))
+         (phi-chi (d-add (d-scale b dv) chi))
+         (c-ht (d-cos half-theta))
+         (s-ht (d-sin half-theta)))
+    (list (d-mul c-ht (d-cos chi))
+          (d-mul c-ht (d-sin chi))
+          (d-mul s-ht (d-cos phi-chi))
+          (d-mul s-ht (d-sin phi-chi)))))
+
+;; Pass 1: seed du = (u0 . 1.0), dv = (v0 . 0.0) -> exact value + d/du
+(define pass-u (eval-psi (cons u0 1.0) (cons v0 0.0)))
+;; Pass 2: seed du = (u0 . 0.0), dv = (v0 . 1.0) -> exact value + d/dv
+(define pass-v (eval-psi (cons u0 0.0) (cons v0 1.0)))
+
+(define p-r0 (d-val (list-ref pass-u 0)))
+(define p-i0 (d-val (list-ref pass-u 1)))
+(define p-r1 (d-val (list-ref pass-u 2)))
+(define p-i1 (d-val (list-ref pass-u 3)))
+
+(define du-r0 (d-der (list-ref pass-u 0)))
+(define du-i0 (d-der (list-ref pass-u 1)))
+(define du-r1 (d-der (list-ref pass-u 2)))
+(define du-i1 (d-der (list-ref pass-u 3)))
+
+(define dv-r0 (d-der (list-ref pass-v 0)))
+(define dv-i0 (d-der (list-ref pass-v 1)))
+(define dv-r1 (d-der (list-ref pass-v 2)))
+(define dv-i1 (d-der (list-ref pass-v 3)))
+
+(define (ip-re ar0 ai0 ar1 ai1 br0 bi0 br1 bi1)
+  (+ (* ar0 br0) (* ai0 bi0) (* ar1 br1) (* ai1 bi1)))
+(define (ip-im ar0 ai0 ar1 ai1 br0 bi0 br1 bi1)
+  (+ (- (* ar0 bi0) (* ai0 br0)) (- (* ar1 bi1) (* ai1 br1))))
+
+(define dup-re (ip-re du-r0 du-i0 du-r1 du-i1 p-r0 p-i0 p-r1 p-i1))
+(define dup-im (ip-im du-r0 du-i0 du-r1 du-i1 p-r0 p-i0 p-r1 p-i1))
+(define dvp-re (ip-re dv-r0 dv-i0 dv-r1 dv-i1 p-r0 p-i0 p-r1 p-i1))
+(define dvp-im (ip-im dv-r0 dv-i0 dv-r1 dv-i1 p-r0 p-i0 p-r1 p-i1))
+(define pdv-re dvp-re)
+(define pdv-im (- 0.0 dvp-im))
+
+(define q-uu (- (ip-re du-r0 du-i0 du-r1 du-i1 du-r0 du-i0 du-r1 du-i1)
+                (+ (* dup-re dup-re) (* dup-im dup-im))))
+(define q-vv (- (ip-re dv-r0 dv-i0 dv-r1 dv-i1 dv-r0 dv-i0 dv-r1 dv-i1)
+                (+ (* dvp-re dvp-re) (* dvp-im dvp-im))))
+(define q-uv-re (- (ip-re du-r0 du-i0 du-r1 du-i1 dv-r0 dv-i0 dv-r1 dv-i1)
+                   (- (* dup-re pdv-re) (* dup-im pdv-im))))
+(define q-uv-im (- (ip-im du-r0 du-i0 du-r1 du-i1 dv-r0 dv-i0 dv-r1 dv-i1)
+                   (+ (* dup-re pdv-im) (* dup-im pdv-re))))
+(define omega-uv (* -2.0 q-uv-im))
+
+(display q-uu)
+(display q-vv)
+(display q-uv-re)
+(display q-uv-im)
+(display omega-uv)

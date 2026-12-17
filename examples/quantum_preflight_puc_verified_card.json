@@ -1,0 +1,151 @@
+{
+  "schemaVersion": "tsotchke-workbench-card/v1",
+  "jobId": "job_c847e0024c96a319",
+  "executionId": "exec_543b7488ac2b6d88",
+  "parentJobId": null,
+  "job": {
+    "jobType": "quantum_preflight/v1",
+    "title": "H*H optimization to Identity (passes standalone & controlled)",
+    "inputCommitmentSha256": "c847e0024c96a319018ba039ce551ef719d42a9314942f175f730554d10eae4f",
+    "spec": {
+      "equivalenceMode": "controlled_context",
+      "tolerance": 0.000001,
+      "referenceCircuit": {
+        "numQubits": 1,
+        "ops": [
+          {
+            "gate": "H",
+            "qubits": [
+              0
+            ]
+          },
+          {
+            "gate": "H",
+            "qubits": [
+              0
+            ]
+          }
+        ]
+      },
+      "candidateCircuit": {
+        "numQubits": 1,
+        "ops": [
+          {
+            "gate": "I",
+            "qubits": [
+              0
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "providerResult": {
+    "executionId": "exec_543b7488ac2b6d88",
+    "jobId": "job_c847e0024c96a319",
+    "providerId": "puc-devnet-provider/v0.1",
+    "executedAt": "2026-12-17T02:27:37.992Z",
+    "inputCommitmentSha256": "c847e0024c96a319018ba039ce551ef719d42a9314942f175f730554d10eae4f",
+    "result": {
+      "status": "accepted",
+      "equivalenceMode": "controlled_context",
+      "score": 2.220446049250313e-16,
+      "tolerance": 0.000001,
+      "guardBand": [
+        5e-7,
+        0.0000015
+      ],
+      "reason": "Circuits agree in controlled context (direct Frobenius distance 2.220e-16 < lower guard 5.000e-7).",
+      "metrics": {
+        "dimension": 2,
+        "globalPhaseDistance": 2.220446049250313e-16,
+        "closedFormGlobalPhaseDistance": 0,
+        "directUnitaryDistance": 2.220446049250313e-16,
+        "inferredGlobalPhaseRad": 0,
+        "basisZeroMaxProbDiff": 4.440892098500626e-16,
+        "controlledPlusWitnessFidelity": 1
+      },
+      "circuitStats": {
+        "numQubits": 1,
+        "referenceOps": 2,
+        "candidateOps": 1,
+        "opsDelta": -1
+      },
+      "bellShotPlan": null
+    }
+  },
+  "verifierVerdict": {
+    "executionId": "exec_543b7488ac2b6d88",
+    "jobId": "job_c847e0024c96a319",
+    "verifierId": "tsotchke-offline-verifier/v0.1",
+    "verifiedAt": "2026-12-17T02:27:37.995Z",
+    "providerDigestSha256": "356d6f18f3e9c72c81032c09cb7acc743284b16a86b35b3edcc212ae42ce1fb5",
+    "status": "accepted",
+    "matchesProviderStatus": true,
+    "reason": "Circuits agree in controlled context (direct Frobenius distance 2.220e-16 < lower guard 5.000e-7).",
+    "declaredScope": "Bounded exact unitary check (<=4 qubits, <=200 ops, mode=controlled_context)"
+  },
+  "attestation": {
+    "type": "none",
+    "note": "No external timestamp attached. Note: an RFC-3161 or ML-DSA-87 timestamp attests evidence existence only, never mathematical correctness."
+  },
+  "settlement": {
+    "rail": "puc-devnet-1",
+    "consensusProfile": "PUC-PQ3-HYBRID-1 (Composite Ed25519 + ML-DSA-65)",
+    "status": "settled_devnet_no_real_funds",
+    "pucSettlementRecord": {
+      "chain_id": "puc-devnet-1",
+      "initial_height": 2,
+      "final_height": 21,
+      "transaction_count": 14,
+      "requester_address": "puc1ckth9vpc02v9qjgy4f8nqxu6zhmxa3mx7tr5pf",
+      "provider_address": "puc1jxuhv2gzlyyrerdtverjn9vdn85avklqpuur92",
+      "provider_root_hex": "e12f794e1192984e79593ccc352f16b342a5b7bb6e00ecdc1893ad99ed0c4f4885c93d60bbb0831e59f063c14e7f1233",
+      "job_id_hex": "48751b4713a4036613431a8bb34379029b019cc7cc9fa78f2b53df65fec25df7b1e80bd0a96808d1f8a7352635a7e30e",
+      "eligible_set_root_hex": "96a4926a162694cb203e9e9235fc972054184a9dd10280af930d1c986e07a8eb403981cbdab53384fd24dca85126737c",
+      "selection_commitment_hex": "83d882b69289d30935c08b0d91b6c7a737ac454571f04df3978b5e028873732d6af67f8c715a35898d64ae55c5b5d728",
+      "manifest_root_hex": "28dbd1eedfc7c71ebd049941367ccf74cddaafbb02ccdec291a25288fd2062337837b0af87178a8e650953d457db36f1",
+      "output_root_hex": "96ed74f4a8d2d58961ad6091affbfab646aa371cdf970455883057d0006aafd17c9173d9c8d265f03a6b06398470060d",
+      "evidence_root_hex": "4defa89745b40740717fb5902ace87d13310ccff6e7664d413659a2c8f6e9b1fa1670095375df6b4b5e9937f850052b8",
+      "statement_root_hex": "ac33f0b83752cae132c413cfd9dd3c5f636f7e2a937d7be517b17acd50d915d9436e342ee5f38b0b83c1a5877c626b8c",
+      "receipt_root_hex": "65b01c80b481b2438e606e57b700580bc184370d22df5a2df94eac8c2bb7c34abed4e63f7c6397f3523a2477f26d70b3",
+      "reproducibility_packet_root_hex": "043769089cdee1d258b79733a3265d3d2f0b07735198bd9805bd478b95b1175c0392330624841453f4e3f573bbe02f99",
+      "workload_schema": "puc.monte_carlo_pi_job.v1",
+      "workload_profile": "PUC-MC-PI-INTEGER-1",
+      "workload_samples": 10000,
+      "workload_inside": 7844,
+      "exact_replay_match": true,
+      "mutated_output_rejected": true,
+      "job_state": "JOB_STATE_FINALIZED",
+      "receipt_state": "RECEIPT_STATUS_VERIFIED",
+      "jobs_escrow_apuc": "0",
+      "provider_module_apuc": "3000",
+      "fee_collector_apuc": "0",
+      "reserved_execution_apuc": "0",
+      "available_execution_apuc": "500",
+      "replay_rejected": true,
+      "provider_payout_apuc": "900",
+      "requester_net_spend_apuc": "1000",
+      "attestor_address": "puc1fr4hgkg6kex05e0cyhmshf5dkpncey775p6jnc",
+      "attestor_provider_root_hex": "81a3bc649077b454aefec82163efe1cc038b3b0e45b8e4c785e07c17a67fa407ff64fc8e83140bbcc8247452881d8050",
+      "attestation_count": 1
+    },
+    "honestScopeDisclosure": "PUC recorded and settled this devnet execution receipt under composite PQ consensus. PUC validators do NOT execute or verify quantum circuit equivalence; mathematical equivalence is verified independently offline by verifierVerdict."
+  },
+  "signatures": {
+    "provider": {
+      "algorithm": "Ed25519",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAkRcfWQ2034egUzT8fSXzS/nUFZA1lvqJkLPtMPC7xqM=\n-----END PUBLIC KEY-----\n",
+      "domain": "TSOTCHKE-WORKBENCH-PROVIDER-V1",
+      "digestSha256": "6c3bc6e917c9c18fd61a1fd4b37881f89a39dc4dfd9994a90513643c2f3346a6",
+      "signatureHex": "e4eb6690f5a6d829d8fcac0bf9f4e0cfec5e904779bd6c743050ef64334166584cf38a2f0389ef90dac988f73d05da27e7a4065062f73f09273147fcdb5fce00"
+    },
+    "verifier": {
+      "algorithm": "Ed25519",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8qKTHxjg1yOTiCDKa6kenyN0kXzzbIu+nli2S9p8UyM=\n-----END PUBLIC KEY-----\n",
+      "domain": "TSOTCHKE-WORKBENCH-VERIFIER-V1",
+      "digestSha256": "65729382890fac53449163a112e5a98085c187fed902fc04b2e57da106f32aa1",
+      "signatureHex": "ef610c8c062944bba5671311d03af26c8631d766afb4251fd37e9d4f4278136dbd7a8fac01407ef49325c98b3b388a73912b66f2985cb00529e00daecf372404"
+    }
+  }
+}

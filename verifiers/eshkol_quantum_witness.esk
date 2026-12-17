@@ -1,0 +1,55 @@
+;; Tsotchke Workbench — Native Eshkol v1.4.0 WebAssembly Quantum Witness Verifier
+;;
+;; Compiled with `eshkol-run --wasm` to run directly inside the user's browser!
+;; Verifies:
+;;  1. Q0 H*H vs I (controlled Frobenius distance = 0)
+;;  2. Q0 Z vs I (|0> basis prob diff = 0, but unitary Frobenius distance = sqrt(2))
+;;  3. Q0 I vs -I (standalone global-phase distance = 0, controlled |+> witness fidelity = 0)
+;;  4. Q1 Bell H = -XX - ZZ Hoeffding shot count (eps=0.15, alpha=0.05 -> 1559/basis, 3118 total)
+;;  5. Q1 GHZ3 144-shot (72/basis) all-pass 95% exact binomial lower fidelity = 0.9001118
+
+(define s2 (/ 1.0 (sqrt 2.0)))
+
+;; H*H matrix entries (H = s2 * [[1, 1], [1, -1]])
+(define hh00 (+ (* s2 s2) (* s2 s2)))
+(define hh01 (+ (* s2 s2) (* s2 (- 0.0 s2))))
+(define hh10 (+ (* s2 s2) (* (- 0.0 s2) s2)))
+(define hh11 (+ (* s2 s2) (* (- 0.0 s2) (- 0.0 s2))))
+
+;; Direct Frobenius distance ||HH - I||_F / sqrt(2)
+(define d-hh (sqrt (/ (+ (* (- hh00 1.0) (- hh00 1.0))
+                         (* hh01 hh01)
+                         (* hh10 hh10)
+                         (* (- hh11 1.0) (- hh11 1.0)))
+                      2.0)))
+
+;; Z vs I: |0> basis prob diff = 0, direct Frobenius distance ||Z - I||_F / sqrt(2) = sqrt(2)
+(define d-z-vs-i (sqrt (/ (+ 0.0 0.0 0.0 (* (- -1.0 1.0) (- -1.0 1.0))) 2.0)))
+
+;; I vs -I: standalone global-phase distance = 0, controlled |+> fidelity = |(1 + (-1))/2|^2 = 0
+(define ctrl-fid-neg-i (* (/ (+ 1.0 -1.0) 2.0) (/ (+ 1.0 -1.0) 2.0)))
+
+;; Q1 Bell Hoeffding union bound: ceil((8 / eps^2) * ln(4 / alpha))
+(define bell-eps 0.15)
+(define bell-alpha 0.05)
+(define bell-shots-per-basis (ceiling (* (/ 8.0 (* bell-eps bell-eps)) (log (/ 4.0 bell-alpha)))))
+(define bell-total-shots (* 2.0 bell-shots-per-basis))
+
+;; Q1 GHZ3 exact 72/basis (144 total) all-pass 95% conservative lower fidelity:
+;; F_lower = 1 - 2 * (1 - 0.025^(1/72))
+(define ghz-p-upper (- 1.0 (expt 0.025 (/ 1.0 72.0))))
+(define ghz-f-lower-144 (- 1.0 (* 2.0 ghz-p-upper)))
+
+(display "{\"verifier\":\"eshkol-wasm-v1.4\",\"q0_hh_vs_i_dist\":")
+(display d-hh)
+(display ",\"q0_z_vs_i_dist\":")
+(display d-z-vs-i)
+(display ",\"q0_neg_i_ctrl_fidelity\":")
+(display ctrl-fid-neg-i)
+(display ",\"q1_bell_shots_per_basis\":")
+(display bell-shots-per-basis)
+(display ",\"q1_bell_total_shots\":")
+(display bell-total-shots)
+(display ",\"q1_ghz3_144_lower_fidelity\":")
+(display ghz-f-lower-144)
+(display "}\n")

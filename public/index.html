@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tsotchke Workbench — Same Circuit? Offline-Verifiable Scientific Checks</title>
+  <meta name="description" content="Run, check, fork, and independently verify bounded quantum circuit equivalence, GHZ/QGT witnesses, and ML checkpoint handoff drills—with no wallet or login required." />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-badge" aria-hidden="true">TW</span>
+        <div>
+          <strong>Tsotchke Workbench</strong>
+          <small>Simulation · Offline-Verifiable Cards · Zero Wallet</small>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <span class="tag tag-neutral">No Login / No Wallet</span>
+        <span class="tag tag-sim">Eshkol v1.4.0 WASM (In-Browser)</span>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <!-- SCREEN 1: SAME CIRCUIT? INTERACTIVE CHALLENGE -->
+    <section class="hero" aria-labelledby="hero-title">
+      <p class="eyebrow">QUANTUM PREFLIGHT (Q0) · DETERMINISTIC SIMULATION</p>
+      <h1 id="hero-title">Same Circuit?</h1>
+      <p class="lead">
+        This optimizer says two circuits are equivalent. <strong>Pick the observation that catches the difference</strong>, run the deterministic check locally, then export and verify the card completely offline—without trusting our server.
+      </p>
+
+      <div class="challenge-box">
+        <div class="toolbar">
+          <label for="fixture-select"><strong>Select Recipe / Profile</strong></label>
+          <select id="fixture-select" class="select"></select>
+          <button id="load-puc-example-btn" class="btn btn-ghost" type="button">Load PUC Devnet Verified Card</button>
+        </div>
+
+        <div id="circuit-preview" class="preview-grid" aria-live="polite"></div>
+
+        <fieldset class="predict-group">
+          <legend>Step 1 — Your Prediction (before running):</legend>
+          <div class="radio-row">
+            <label class="radio-pill"><input type="radio" name="prediction" value="accepted" checked /> Equivalent (Accepted)</label>
+            <label class="radio-pill"><input type="radio" name="prediction" value="rejected" /> Different (Rejected)</label>
+            <label class="radio-pill"><input type="radio" name="prediction" value="inconclusive" /> Inconclusive (Boundary)</label>
+          </div>
+        </fieldset>
+
+        <div class="action-row">
+          <button id="run-check-btn" class="btn btn-primary" type="button">Run Deterministic Check</button>
+          <button id="fork-controlled-btn" class="btn btn-secondary" type="button" disabled>Fork as Controlled Context</button>
+          <button id="download-card-btn" class="btn btn-ghost" type="button" disabled>Download Offline Card JSON</button>
+          <label class="btn btn-ghost file-btn">
+            Verify Uploaded Card Offline
+            <input id="upload-verify-input" type="file" accept=".json,application/json" class="sr-only" />
+          </label>
+        </div>
+
+        <details class="details-raw" style="margin-top:16px;">
+          <summary><strong>Check My Own OpenQASM Circuit (Q0 Live Editor)</strong></summary>
+          <div class="preview-grid" style="margin-top:10px;">
+            <div class="preview-card">
+              <label for="qasm-ref"><h4>Reference Circuit (OpenQASM 2.0/3.0)</h4></label>
+              <textarea id="qasm-ref" class="code-block" rows="5" style="width:100%;">OPENQASM 2.0;
+qreg q[2];
+h q[0];
+cx q[0], q[1];</textarea>
+            </div>
+            <div class="preview-card">
+              <label for="qasm-cand"><h4>Candidate Circuit (OpenQASM 2.0/3.0)</h4></label>
+              <textarea id="qasm-cand" class="code-block" rows="5" style="width:100%;">OPENQASM 2.0;
+qreg q[2];
+h q[0];
+cx q[0], q[1];
+z q[0];</textarea>
+            </div>
+          </div>
+          <div class="toolbar">
+            <label for="qasm-mode">Mode</label>
+            <select id="qasm-mode" class="select" style="max-width:280px;">
+              <option value="standalone_global_phase">Standalone (modulo global phase)</option>
+              <option value="controlled_context">Controlled Context (phase-sensitive)</option>
+            </select>
+            <button id="run-qasm-btn" class="btn btn-primary" type="button">Run OpenQASM Check</button>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- SCREEN 2: THREE STRICTLY SEPARATED OUTCOMES -->
+    <section id="card-section" class="outcomes hidden" aria-labelledby="outcomes-title" aria-live="polite">
+      <div class="section-head">
+        <h2 id="outcomes-title">Runnable Card Outcomes (Three Separated Records)</h2>
+        <span id="prediction-feedback" class="tag"></span>
+      </div>
+
+      <div class="outcome-grid">
+        <article class="panel" id="panel-technical">
+          <div class="panel-head">
+            <h3>1. Technical Verdict</h3>
+            <span id="verdict-badge" class="verdict-badge">—</span>
+          </div>
+          <p id="verdict-reason" class="panel-body"></p>
+          <dl id="verdict-metrics" class="dl-grid"></dl>
+        </article>
+
+        <article class="panel" id="panel-execution">
+          <div class="panel-head">
+            <h3>2. Execution &amp; Provenance</h3>
+            <span id="exec-badge" class="tag tag-sim">Local</span>
+          </div>
+          <dl id="exec-details" class="dl-grid"></dl>
+          <p id="exec-disclosure" class="disclosure"></p>
+        </article>
+
+        <article class="panel" id="panel-commercial">
+          <div class="panel-head">
+            <h3>3. Commercial &amp; Attestation</h3>
+            <span id="comm-badge" class="tag tag-neutral">No Payment</span>
+          </div>
+          <dl id="comm-details" class="dl-grid"></dl>
+          <p class="disclosure">
+            Signatures authenticate bytes under declared key roles. Timestamps attest existence only—never mathematical correctness.
+          </p>
+        </article>
+      </div>
+
+      <!-- SCREEN 3: UNPLUG THE VENDOR (OFFLINE REPLAY) -->
+      <article class="panel unplug-panel">
+        <div class="panel-head">
+          <h3>Unplug the Vendor — Three Separated Verification Badges</h3>
+          <span id="offline-verify-badge" class="verdict-badge">—</span>
+        </div>
+        <div class="action-row" style="margin-bottom:10px;">
+          <span id="badge-artifact-integrity" class="tag tag-neutral">1. Artifact Integrity: —</span>
+          <span id="badge-exec-attestation" class="tag tag-neutral">2. Execution Attestation: —</span>
+          <span id="badge-independent-math" class="tag tag-neutral">3. Independent Math Check: —</span>
+        </div>
+        <p class="panel-body">
+          Any developer or AI agent can download this card, disconnect from the internet, and independently re-verify both signatures and the full mathematical replay with zero API keys or wallets—or execute Tsotchke's compiled <strong>Eshkol v1.4.0 WebAssembly</strong> verifiers directly in your browser right now:
+        </p>
+        <div class="action-row" style="margin-bottom:12px;">
+          <button id="run-eshkol-wasm-btn" class="btn btn-secondary" type="button">Run Eshkol WASM Verifier (In-Browser, Zero Server)</button>
+          <span id="eshkol-wasm-badge" class="tag tag-neutral">Eshkol WASM Ready</span>
+        </div>
+        <dl id="eshkol-wasm-metrics" class="dl-grid"></dl>
+        <pre id="cli-snippet" class="code-block">node bin/cli.js verify card.json</pre>
+        <details class="details-raw">
+          <summary>Inspect Raw Canonical Card JSON &amp; Verification Checks</summary>
+          <pre id="raw-card-json" class="code-block"></pre>
+        </details>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>
+      <strong>Scope &amp; Honest Limits:</strong> Bounded exact/numeric simulation (<code>Q0</code> ≤4 qubits, ≤200 ops; <code>Q1</code> GHZ/Bell witnesses; <code>Q2</code> analytic QGT; <code>H0</code> CPU Model Handoff Drill). No QPU hardware claim, no quantum advantage claim, no wallet or token required.
+    </p>
+  </footer>
+
+  <script src="/vendor/eshkol-runtime.js"></script>
+  <script src="/eshkol_wasm_runner.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

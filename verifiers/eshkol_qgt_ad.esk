@@ -1,0 +1,87 @@
+;; Tsotchke Workbench — Native Eshkol v1.4.0 Automatic Differentiation QGT Verifier
+;;
+;; Independently computes the Quantum Geometric Tensor Q_ij = <d_i psi | (I - |psi><psi|) | d_j psi>
+;; for psi(u, v) = e^{i*(alpha*u + beta*v)} * (cos(a*u/2), e^{i*b*v} * sin(a*u/2))
+;; at (u = pi/4, v = 0) with a=2, b=-3, pure gauge phase alpha=1, beta=2,
+;; using Eshkol's native compiled forward-mode automatic differentiation (`derivative`)!
+;;
+;; Expected exact result:
+;;   Q_uu = 1.0, Q_vv = 2.25, Q_uv_re = 0.0, Q_uv_im = -1.5, Omega_uv = 3.0
+
+(define pi 3.141592653589793)
+(define u0 (/ pi 4.0))
+(define v0 0.0)
+(define a 2.0)
+(define b -3.0)
+(define g-alpha 1.0)
+(define g-beta 2.0)
+
+;; 4 real components of psi(u, v) = (r0 + i*i0, r1 + i*i1)
+;; Including pure gauge phase chi(u, v) = g-alpha*u + g-beta*v
+(define (psi-r0 u v) (* (cos (/ (* a u) 2.0)) (cos (+ (* g-alpha u) (* g-beta v)))))
+(define (psi-i0 u v) (* (cos (/ (* a u) 2.0)) (sin (+ (* g-alpha u) (* g-beta v)))))
+(define (psi-r1 u v) (* (sin (/ (* a u) 2.0)) (cos (+ (* b v) (* g-alpha u) (* g-beta v)))))
+(define (psi-i1 u v) (* (sin (/ (* a u) 2.0)) (sin (+ (* b v) (* g-alpha u) (* g-beta v)))))
+
+;; Value of psi at (u0, v0)
+(define p-r0 (psi-r0 u0 v0))
+(define p-i0 (psi-i0 u0 v0))
+(define p-r1 (psi-r1 u0 v0))
+(define p-i1 (psi-i1 u0 v0))
+
+;; Exact derivatives via Eshkol compiled forward-mode AD (`derivative`)
+(define du-r0 ((derivative (lambda (u) (psi-r0 u v0))) u0))
+(define du-i0 ((derivative (lambda (u) (psi-i0 u v0))) u0))
+(define du-r1 ((derivative (lambda (u) (psi-r1 u v0))) u0))
+(define du-i1 ((derivative (lambda (u) (psi-i1 u v0))) u0))
+
+(define dv-r0 ((derivative (lambda (v) (psi-r0 u0 v))) v0))
+(define dv-i0 ((derivative (lambda (v) (psi-i0 u0 v))) v0))
+(define dv-r1 ((derivative (lambda (v) (psi-r1 u0 v))) v0))
+(define dv-i1 ((derivative (lambda (v) (psi-i1 u0 v))) v0))
+
+;; Complex inner product <A | B> = sum_k conj(A_k) * B_k
+(define (ip-re ar0 ai0 ar1 ai1 br0 bi0 br1 bi1)
+  (+ (* ar0 br0) (* ai0 bi0) (* ar1 br1) (* ai1 bi1)))
+(define (ip-im ar0 ai0 ar1 ai1 br0 bi0 br1 bi1)
+  (+ (- (* ar0 bi0) (* ai0 br0)) (- (* ar1 bi1) (* ai1 br1))))
+
+;; <d_u psi | psi> and <psi | d_u psi>, <d_v psi | psi> and <psi | d_v psi>
+(define dup-re (ip-re du-r0 du-i0 du-r1 du-i1 p-r0 p-i0 p-r1 p-i1))
+(define dup-im (ip-im du-r0 du-i0 du-r1 du-i1 p-r0 p-i0 p-r1 p-i1))
+(define pdu-re dup-re)
+(define pdu-im (- 0.0 dup-im))
+
+(define dvp-re (ip-re dv-r0 dv-i0 dv-r1 dv-i1 p-r0 p-i0 p-r1 p-i1))
+(define dvp-im (ip-im dv-r0 dv-i0 dv-r1 dv-i1 p-r0 p-i0 p-r1 p-i1))
+(define pdv-re dvp-re)
+(define pdv-im (- 0.0 dvp-im))
+
+;; Q_uu = <d_u psi | d_u psi> - |<d_u psi | psi>|^2
+(define q-uu (- (ip-re du-r0 du-i0 du-r1 du-i1 du-r0 du-i0 du-r1 du-i1)
+                (+ (* dup-re dup-re) (* dup-im dup-im))))
+
+;; Q_vv = <d_v psi | d_v psi> - |<d_v psi | psi>|^2
+(define q-vv (- (ip-re dv-r0 dv-i0 dv-r1 dv-i1 dv-r0 dv-i0 dv-r1 dv-i1)
+                (+ (* dvp-re dvp-re) (* dvp-im dvp-im))))
+
+;; Q_uv = <d_u psi | d_v psi> - <d_u psi | psi> * <psi | d_v psi>
+(define q-uv-re (- (ip-re du-r0 du-i0 du-r1 du-i1 dv-r0 dv-i0 dv-r1 dv-i1)
+                   (- (* dup-re pdv-re) (* dup-im pdv-im))))
+(define q-uv-im (- (ip-im du-r0 du-i0 du-r1 du-i1 dv-r0 dv-i0 dv-r1 dv-i1)
+                   (+ (* dup-re pdv-im) (* dup-im pdv-re))))
+
+;; Berry curvature Omega_uv = -2 * Im(Q_uv)
+(define omega-uv (* -2.0 q-uv-im))
+
+(display "{\"verifier\":\"eshkol-ad-v1.4\",\"Q_uu\":")
+(display q-uu)
+(display ",\"Q_vv\":")
+(display q-vv)
+(display ",\"Q_uv_re\":")
+(display q-uv-re)
+(display ",\"Q_uv_im\":")
+(display q-uv-im)
+(display ",\"berryCurvatureOmegaUV\":")
+(display omega-uv)
+(display "}\n")
