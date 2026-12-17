@@ -1124,5 +1124,45 @@ func TestQVeilStripeDualRailBillingAndOSNetworkPlans(t *testing.T) {
 		t.Fatal("expected injection in Exit NAT tunIf to be rejected")
 	}
 
-	t.Logf("[MEASURED DUAL-RAIL BILLING + OS L3 PLANS] Stripe HMAC + Composite Billing + macOS/Linux TUN Plans + Linux Exit Kernel NAT MASQUERADE PASS")
+	// 3. Mothra / API Gateway POST /v1/vouchers/verify HTTP endpoint (Zero-Knowledge Inference admission)
+	issuer, err := NewVoucherIssuer("2026-12", 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := GenerateScopedIdentity("dir_auth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewIssuerHTTPServer(issuer, auth, nil, comp, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	blinded, pending, err := NewBlindedVoucherRequest("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bsig, err := issuer.BlindSign(blinded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voucher, err := pending.Finalize(bsig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vBytes, _ := json.Marshal(voucher)
+	vr1, err := http.Post(ts.URL+"/v1/vouchers/verify", "application/json", bytes.NewReader(vBytes))
+	if err != nil || vr1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on first /v1/vouchers/verify, got err=%v status=%v", err, vr1)
+	}
+	vr1.Body.Close()
+	vr2, err := http.Post(ts.URL+"/v1/vouchers/verify", "application/json", bytes.NewReader(vBytes))
+	if err != nil || vr2.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on double-spent /v1/vouchers/verify, got err=%v status=%v", err, vr2)
+	}
+	vr2.Body.Close()
+
+	t.Logf("[MEASURED DUAL-RAIL BILLING + MOTHRA ZK-VOUCHER API + OS L3 PLANS] Stripe HMAC + POST /v1/vouchers/verify + macOS/Linux TUN Plans + Linux Exit Kernel NAT MASQUERADE PASS")
 }

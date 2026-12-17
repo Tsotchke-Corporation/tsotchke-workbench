@@ -87,9 +87,10 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 // IssuerHTTPServer serves the dual-signed (Ed25519 + ML-DSA-87) Relay Directory and the
 // RFC 9474 blind-voucher minting API. It never stores user identities or unblinded vouchers.
 type IssuerHTTPServer struct {
-	Issuer    *VoucherIssuer
-	Authority *ScopedIdentity
-	Verifier  PaymentVerifier
+	Issuer          *VoucherIssuer
+	Authority       *ScopedIdentity
+	Verifier        PaymentVerifier
+	VoucherVerifier *VoucherVerifier // RAM-only verifier for POST /v1/vouchers/verify (Mothra / API gateway integration)
 
 	mu          sync.RWMutex
 	signedDir   *SignedDirectory
@@ -120,12 +121,17 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 	if err != nil {
 		return nil, err
 	}
+	vv, err := NewVoucherVerifier(issuer.Epoch, issuer.PublicKey())
+	if err != nil {
+		return nil, err
+	}
 	return &IssuerHTTPServer{
-		Issuer:      issuer,
-		Authority:   authority,
-		Verifier:    verifier,
-		signedDir:   sd,
-		usedReceipt: make(map[string]struct{}),
+		Issuer:          issuer,
+		Authority:       authority,
+		Verifier:        verifier,
+		VoucherVerifier: vv,
+		signedDir:       sd,
+		usedReceipt:     make(map[string]struct{}),
 	}, nil
 }
 
@@ -134,7 +140,33 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)
+	mux.HandleFunc("/v1/vouchers/verify", s.handleVoucherVerify)
 	return mux
+}
+
+// handleVoucherVerify allows downstream services (e.g. Mothra api.tsotchke.ai/v1 Zero-Knowledge Inference)
+// to verify and redeem an unblinded RFC 9474 AccessVoucher in RAM without ever learning who paid for it.
+func (s *IssuerHTTPServer) handleVoucherVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var v AccessVoucher
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&v); err != nil {
+		http.Error(w, "invalid voucher json", http.StatusBadRequest)
+		return
+	}
+	if err := s.VoucherVerifier.Redeem(&v); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	nh := sha3.Sum256(v.PreparedMessage)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"valid":         true,
+		"epoch":         v.Epoch,
+		"nullifierHash": hex.EncodeToString(nh[:]),
+	})
 }
 
 func (s *IssuerHTTPServer) handleHealth(w http.ResponseWriter, r *http.Request) {
