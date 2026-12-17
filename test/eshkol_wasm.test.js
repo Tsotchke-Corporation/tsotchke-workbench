@@ -51,9 +51,9 @@ test('Eshkol v1.4.0 WASM end-to-end: HTTP MIME/CSP + live client-side execution 
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. /api/describe advertises both client-side Eshkol WASM verifiers
+    // 1. /api/describe advertises all 3 client-side WASM modules (2 Eshkol + Moonlab PQC)
     const desc = await fetch(`${baseUrl}/api/describe`).then((r) => r.json());
-    assert.equal(desc.clientWasmVerifiers.length, 2);
+    assert.equal(desc.clientWasmVerifiers.length, 3);
 
     // 2. HTML page includes wasm-unsafe-eval CSP and loads vendor runtime + runner
     const htmlRes = await fetch(`${baseUrl}/`);

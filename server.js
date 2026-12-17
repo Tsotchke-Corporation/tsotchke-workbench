@@ -155,6 +155,7 @@ function createWorkbenchServer() {
           clientWasmVerifiers: [
             { id: 'eshkol_quantum_witness', path: '/wasm/eshkol_quantum_witness.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM' },
             { id: 'eshkol_qgt_ad', path: '/wasm/eshkol_qgt_ad.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM (Forward-Mode Dual AD)' },
+            { id: 'moonlab_pqc', path: '/wasm/moonlab_pqc.wasm', engine: 'Moonlab C->WASM (FIPS-203 ML-KEM-1024 + FIPS-204 ML-DSA-87 + FIPS-202 SHA3-256)' },
           ],
           peerComputeTransport: {
             protocol: 'TSOTCHKE-HYBRID-PQC-E2E-v1',

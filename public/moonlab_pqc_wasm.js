@@ -1,0 +1,234 @@
+/* global crypto */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.MoonlabPqcWasm = factory();
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  const MLKEM1024_PK_BYTES = 1568;
+  const MLKEM1024_SK_BYTES = 3168;
+  const MLKEM1024_CT_BYTES = 1568;
+  const MLKEM1024_SS_BYTES = 32;
+
+  const MLDSA87_PK_BYTES = 2592;
+  const MLDSA87_SK_BYTES = 4896;
+  const MLDSA87_SIG_BYTES = 4627;
+
+  function randomBytes(n) {
+    const out = new Uint8Array(n);
+    if (typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+      globalThis.crypto.getRandomValues(out);
+      return out;
+    }
+    throw new Error('WebCrypto crypto.getRandomValues is required for MoonlabPqcWasm entropy');
+  }
+
+  async function loadMoonlabPqcWasm(source) {
+    let bytes;
+    if (source instanceof Uint8Array || Buffer.isBuffer(source)) {
+      bytes = source;
+    } else {
+      const url = typeof source === 'string' ? source : '/wasm/moonlab_pqc.wasm';
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
+      bytes = new Uint8Array(await res.arrayBuffer());
+    }
+
+    const { instance } = await WebAssembly.instantiate(bytes, {
+      env: {
+        emscripten_notify_memory_growth: () => {},
+      },
+    });
+    const ex = instance.exports;
+    if (typeof ex._initialize === 'function') ex._initialize();
+
+    function mem() {
+      return new Uint8Array(ex.memory.buffer);
+    }
+
+    function allocCopy(u8) {
+      const ptr = ex.wasm_alloc(Math.max(1, u8.length));
+      if (!ptr) throw new Error('WASM allocation failed');
+      mem().set(u8, ptr);
+      return ptr;
+    }
+
+    function allocZero(len) {
+      const ptr = ex.wasm_alloc(Math.max(1, len));
+      if (!ptr) throw new Error('WASM allocation failed');
+      mem().fill(0, ptr, ptr + len);
+      return ptr;
+    }
+
+    function freeZero(ptr, len) {
+      if (!ptr) return;
+      if (len > 0) mem().fill(0, ptr, ptr + len);
+      ex.wasm_free(ptr);
+    }
+
+    function readCopy(ptr, len) {
+      return new Uint8Array(ex.memory.buffer.slice(ptr, ptr + len));
+    }
+
+    function mlkem1024Keygen(dOpt, zOpt) {
+      const d = dOpt || randomBytes(32);
+      const z = zOpt || randomBytes(32);
+      const ekPtr = allocZero(MLKEM1024_PK_BYTES);
+      const dkPtr = allocZero(MLKEM1024_SK_BYTES);
+      const dPtr = allocCopy(d);
+      const zPtr = allocCopy(z);
+      try {
+        const rc = ex.wasm_mlkem1024_keygen(ekPtr, dkPtr, dPtr, zPtr);
+        if (rc !== 0) throw new Error(`ML-KEM-1024 keygen failed (rc=${rc})`);
+        return {
+          publicKey: readCopy(ekPtr, MLKEM1024_PK_BYTES),
+          secretKey: readCopy(dkPtr, MLKEM1024_SK_BYTES),
+        };
+      } finally {
+        freeZero(ekPtr, MLKEM1024_PK_BYTES);
+        freeZero(dkPtr, MLKEM1024_SK_BYTES);
+        freeZero(dPtr, 32);
+        freeZero(zPtr, 32);
+      }
+    }
+
+    function mlkem1024Encaps(publicKey, mOpt) {
+      if (!(publicKey instanceof Uint8Array) || publicKey.length !== MLKEM1024_PK_BYTES) {
+        throw new Error(`ML-KEM-1024 publicKey must be ${MLKEM1024_PK_BYTES} bytes`);
+      }
+      const m = mOpt || randomBytes(32);
+      const ctPtr = allocZero(MLKEM1024_CT_BYTES);
+      const ssPtr = allocZero(MLKEM1024_SS_BYTES);
+      const ekPtr = allocCopy(publicKey);
+      const mPtr = allocCopy(m);
+      try {
+        const rc = ex.wasm_mlkem1024_encaps(ctPtr, ssPtr, ekPtr, mPtr);
+        if (rc !== 0) throw new Error(`ML-KEM-1024 encaps failed (rc=${rc})`);
+        return {
+          ciphertext: readCopy(ctPtr, MLKEM1024_CT_BYTES),
+          sharedSecret: readCopy(ssPtr, MLKEM1024_SS_BYTES),
+        };
+      } finally {
+        freeZero(ctPtr, MLKEM1024_CT_BYTES);
+        freeZero(ssPtr, MLKEM1024_SS_BYTES);
+        freeZero(ekPtr, MLKEM1024_PK_BYTES);
+        freeZero(mPtr, 32);
+      }
+    }
+
+    function mlkem1024Decaps(ciphertext, secretKey) {
+      if (!(ciphertext instanceof Uint8Array) || ciphertext.length !== MLKEM1024_CT_BYTES) {
+        throw new Error(`ML-KEM-1024 ciphertext must be ${MLKEM1024_CT_BYTES} bytes`);
+      }
+      if (!(secretKey instanceof Uint8Array) || secretKey.length !== MLKEM1024_SK_BYTES) {
+        throw new Error(`ML-KEM-1024 secretKey must be ${MLKEM1024_SK_BYTES} bytes`);
+      }
+      const ssPtr = allocZero(MLKEM1024_SS_BYTES);
+      const ctPtr = allocCopy(ciphertext);
+      const dkPtr = allocCopy(secretKey);
+      try {
+        const rc = ex.wasm_mlkem1024_decaps(ssPtr, ctPtr, dkPtr);
+        if (rc !== 0) throw new Error(`ML-KEM-1024 decaps failed (rc=${rc})`);
+        return readCopy(ssPtr, MLKEM1024_SS_BYTES);
+      } finally {
+        freeZero(ssPtr, MLKEM1024_SS_BYTES);
+        freeZero(ctPtr, MLKEM1024_CT_BYTES);
+        freeZero(dkPtr, MLKEM1024_SK_BYTES);
+      }
+    }
+
+    function mldsa87Keygen(xiOpt) {
+      const xi = xiOpt || randomBytes(32);
+      const xiPtr = allocCopy(xi);
+      const pkPtr = allocZero(MLDSA87_PK_BYTES);
+      const skPtr = allocZero(MLDSA87_SK_BYTES);
+      try {
+        const rc = ex.wasm_mldsa87_keygen(xiPtr, pkPtr, skPtr);
+        if (rc !== 0) throw new Error(`ML-DSA-87 keygen failed (rc=${rc})`);
+        return {
+          publicKey: readCopy(pkPtr, MLDSA87_PK_BYTES),
+          secretKey: readCopy(skPtr, MLDSA87_SK_BYTES),
+        };
+      } finally {
+        freeZero(xiPtr, 32);
+        freeZero(pkPtr, MLDSA87_PK_BYTES);
+        freeZero(skPtr, MLDSA87_SK_BYTES);
+      }
+    }
+
+    function mldsa87Sign(secretKey, msgBytes, rndOpt) {
+      if (!(secretKey instanceof Uint8Array) || secretKey.length !== MLDSA87_SK_BYTES) {
+        throw new Error(`ML-DSA-87 secretKey must be ${MLDSA87_SK_BYTES} bytes`);
+      }
+      const msg = msgBytes instanceof Uint8Array ? msgBytes : new TextEncoder().encode(String(msgBytes));
+      const rnd = rndOpt || randomBytes(32);
+      const skPtr = allocCopy(secretKey);
+      const msgPtr = allocCopy(msg);
+      const rndPtr = allocCopy(rnd);
+      const sigPtr = allocZero(MLDSA87_SIG_BYTES);
+      try {
+        const rc = ex.wasm_mldsa87_sign(skPtr, msgPtr, msg.length, rndPtr, sigPtr);
+        if (rc !== 0) throw new Error(`ML-DSA-87 sign failed (rc=${rc})`);
+        return readCopy(sigPtr, MLDSA87_SIG_BYTES);
+      } finally {
+        freeZero(skPtr, MLDSA87_SK_BYTES);
+        freeZero(msgPtr, msg.length);
+        freeZero(rndPtr, 32);
+        freeZero(sigPtr, MLDSA87_SIG_BYTES);
+      }
+    }
+
+    function mldsa87Verify(publicKey, msgBytes, signature) {
+      if (!(publicKey instanceof Uint8Array) || publicKey.length !== MLDSA87_PK_BYTES) return false;
+      if (!(signature instanceof Uint8Array) || signature.length !== MLDSA87_SIG_BYTES) return false;
+      const msg = msgBytes instanceof Uint8Array ? msgBytes : new TextEncoder().encode(String(msgBytes));
+      const pkPtr = allocCopy(publicKey);
+      const msgPtr = allocCopy(msg);
+      const sigPtr = allocCopy(signature);
+      try {
+        return ex.wasm_mldsa87_verify(pkPtr, msgPtr, msg.length, sigPtr) === 1;
+      } finally {
+        freeZero(pkPtr, MLDSA87_PK_BYTES);
+        freeZero(msgPtr, msg.length);
+        freeZero(sigPtr, MLDSA87_SIG_BYTES);
+      }
+    }
+
+    function sha3_256(msgBytes) {
+      const msg = msgBytes instanceof Uint8Array ? msgBytes : new TextEncoder().encode(String(msgBytes));
+      const outPtr = allocZero(32);
+      const inPtr = allocCopy(msg);
+      try {
+        ex.wasm_sha3_256(outPtr, inPtr, msg.length);
+        return readCopy(outPtr, 32);
+      } finally {
+        freeZero(outPtr, 32);
+        freeZero(inPtr, msg.length);
+      }
+    }
+
+    return {
+      sizes: {
+        MLKEM1024_PK_BYTES,
+        MLKEM1024_SK_BYTES,
+        MLKEM1024_CT_BYTES,
+        MLKEM1024_SS_BYTES,
+        MLDSA87_PK_BYTES,
+        MLDSA87_SK_BYTES,
+        MLDSA87_SIG_BYTES,
+      },
+      mlkem1024Keygen,
+      mlkem1024Encaps,
+      mlkem1024Decaps,
+      mldsa87Keygen,
+      mldsa87Sign,
+      mldsa87Verify,
+      sha3_256,
+    };
+  }
+
+  return { loadMoonlabPqcWasm };
+});
