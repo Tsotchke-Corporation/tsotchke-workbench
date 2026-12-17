@@ -85,7 +85,7 @@ jobs:
       - name: Verify FIPS-202/203/204 interop, 10 MiB 2-hop SOCKS5 VPN, SPQR rekey, DAITA, DNS, QUIC/TUN & RFC 9474 vouchers
         working-directory: interop/go
         run: |
-          go test -v -race ./...
+          go test -v -race -p 1 -timeout 120s ./...
           go build -o /tmp/qveild ./cmd/qveild
           go build -o /tmp/qveil-ui ./cmd/qveil-ui
           go build -o /tmp/qveil-issuer ./cmd/qveil-issuer

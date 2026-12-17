@@ -131,7 +131,7 @@ func (g *GuardServer) serve() {
 
 func (g *GuardServer) handleClient(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 	sess, err := HandshakeResponder(conn, g.Identity, g.PadCells)
 	if err != nil {
 		return
@@ -275,7 +275,7 @@ func (e *ExitServer) checkTargetAllowed(targetAddr string) error {
 
 func (e *ExitServer) handleSession(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 	sess, err := HandshakeResponder(conn, e.Identity, e.PadCells)
 	if err != nil {
 		return
