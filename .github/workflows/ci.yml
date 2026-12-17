@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build ProVerif 2.05 from INRIA source
         run: |
-          sudo apt-get update && sudo apt-get install -y ocaml
+          sudo apt-get update && sudo apt-get install -y ocaml ocaml-findlib
           curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif.tar.gz
           tar -xzf /tmp/proverif.tar.gz -C /tmp
           cd /tmp/proverif2.05 && ./build
