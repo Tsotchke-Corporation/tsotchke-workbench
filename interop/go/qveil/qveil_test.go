@@ -944,3 +944,150 @@ func TestQVeilOperatorSettlementLedger(t *testing.T) {
 	}
 	t.Logf("[MEASURED OPERATOR SETTLEMENT] 2 operators credited, double-claim rejected, SHA3-256 Merkle root=%s...", root[:16])
 }
+
+func TestQVeil3HopNestedAndL3NATRouter(t *testing.T) {
+	// 1. 3-Hop Nested Circuit (Client -> Guard[CH] -> Middle[IS] -> Exit[SE])
+	guard, err := StartGuard("127.0.0.1:0", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	middle, err := StartGuard("127.0.0.1:0", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer middle.Close()
+	exit, err := StartExit("127.0.0.1:0", ExitPolicy{BlockSMTPPort25: true, AllowLoopback: true}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exit.Close()
+
+	dir := &DirectoryPayload{
+		Relays: []RelayDescriptor{
+			{Role: "guard", Addr: guard.Listener.Addr().String(), Region: "eu-zurich", Jurisdiction: "CH", ASN: 64501, Identity: guard.Identity.Public()},
+			{Role: "middle", Addr: middle.Listener.Addr().String(), Region: "is-reykjavik", Jurisdiction: "IS", ASN: 64502, Identity: middle.Identity.Public()},
+			{Role: "exit", Addr: exit.Listener.Addr().String(), Region: "se-stockholm", Jurisdiction: "SE", ASN: 64503, Identity: exit.Identity.Public()},
+		},
+	}
+	selG, selM, selE, err := SelectThreeHopCircuit(dir)
+	if err != nil {
+		t.Fatalf("SelectThreeHopCircuit: %v", err)
+	}
+
+	c3, err := StartClient3HopSOCKS5("127.0.0.1:0", selG.Addr, selM.Addr, selE.Addr, ThreeHopOptions{
+		PadCells:          true,
+		PinnedGuardIDHex:  selG.Identity.IDHex,
+		PinnedMiddleIDHex: selM.Identity.IDHex,
+		PinnedExitIDHex:   selE.Identity.IDHex,
+	})
+	if err != nil {
+		t.Fatalf("StartClient3HopSOCKS5: %v", err)
+	}
+	defer c3.Close()
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("Q-VEIL-3HOP-CH-IS-SE-HQC256-SLHDSA-OK"))
+	}))
+	defer targetSrv.Close()
+	tu, _ := url.Parse(targetSrv.URL)
+	hc := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				return dialSOCKS5(c3.SOCKSAddr, addr)
+			},
+		},
+		Timeout: 10 * time.Second,
+	}
+	res, err := hc.Get("http://" + tu.Host + "/")
+	if err != nil {
+		t.Fatalf("3-hop HTTP GET failed: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if string(body) != "Q-VEIL-3HOP-CH-IS-SE-HQC256-SLHDSA-OK" {
+		t.Fatalf("unexpected 3-hop response: %q", string(body))
+	}
+
+	// 2. Exit Layer-3 IPv4/UDP/ICMP NAT Masquerading Router
+	udpEchoAddr, _ := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
+	udpEcho, err := net.ListenUDP("udp4", udpEchoAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpEcho.Close()
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, rAddr, err := udpEcho.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = udpEcho.WriteToUDP(append([]byte("ECHO:"), buf[:n]...), rAddr)
+		}
+	}()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srvConnCh := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			srvConnCh <- c
+		}
+	}()
+	cliConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvConn := <-srvConnCh
+	idC, _ := GenerateScopedIdentity("l3_client")
+	idE, _ := GenerateScopedIdentity("l3_exit")
+
+	var exitSess *Session
+	errCh := make(chan error, 1)
+	go func() {
+		var e error
+		exitSess, e = HandshakeResponder(srvConn, idE, true)
+		errCh <- e
+	}()
+	cliSess, err := HandshakeInitiator(cliConn, idC, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+
+	natRouter := StartL3NATRouter(exitSess, "10.77.0.1", ExitPolicy{BlockSMTPPort25: true, AllowLoopback: true})
+	defer natRouter.Close()
+	defer cliSess.Close()
+
+	// 2a. ICMP Echo ping to tunnel gateway 10.77.0.1
+	clientIP := net.IPv4(10, 77, 0, 2)
+	gwIP := net.IPv4(10, 77, 0, 1)
+	pingPkt := BuildIPv4ICMPEcho(clientIP, gwIP, 8, 0x1337, 1, []byte("qveil-ping"))
+	if err := cliSess.SendFrame(MsgIPPacket, 0, pingPkt); err != nil {
+		t.Fatal(err)
+	}
+	mt, _, pongPkt, _, err := cliSess.RecvFrame()
+	if err != nil || mt != MsgIPPacket || len(pongPkt) < 28 || pongPkt[20] != 0 || string(pongPkt[28:]) != "qveil-ping" {
+		t.Fatalf("unexpected ICMP gateway reply: err=%v mt=%d pkt=%x", err, mt, pongPkt)
+	}
+
+	// 2b. Stateful UDP NAT masquerade to live UDP echo server
+	echoPort := uint16(udpEcho.LocalAddr().(*net.UDPAddr).Port)
+	udpPkt := BuildIPv4UDPPacket(clientIP, net.IPv4(127, 0, 0, 1), 54321, echoPort, []byte("HQC256-L3-NAT"))
+	if err := cliSess.SendFrame(MsgIPPacket, 0, udpPkt); err != nil {
+		t.Fatal(err)
+	}
+	mt2, _, replyPkt, _, err := cliSess.RecvFrame()
+	if err != nil || mt2 != MsgIPPacket || len(replyPkt) < 28 || string(replyPkt[28:]) != "ECHO:HQC256-L3-NAT" {
+		t.Fatalf("unexpected UDP NAT reply: err=%v mt=%d payload=%q", err, mt2, string(replyPkt[28:]))
+	}
+
+	t.Logf("[MEASURED 3-HOP + L3 NAT] 3-Hop(CH->IS->SE) Triple-Hybrid SOCKS5 + ICMP Gateway Ping + Stateful IPv4/UDP NAT Masquerade PASS")
+}

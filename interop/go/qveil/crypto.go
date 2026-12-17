@@ -242,6 +242,7 @@ func readJSONFrame(r io.Reader, dst any) error {
 type spqrPending struct {
 	ephX   *ecdh.PrivateKey
 	ephKem *mlkem1024.PrivateKey
+	ephHqc []byte
 	nonce1 []byte
 }
 
@@ -587,8 +588,8 @@ func (s *Session) StartDAITA(interval time.Duration, stopCh <-chan struct{}) {
 	}()
 }
 
-// InitiateRekey performs an in-band SPQR post-quantum epoch ratchet (fresh ephemeral X25519 + ML-KEM-1024)
-// without stalling or dropping any in-flight multiplexed frames.
+// InitiateRekey performs an in-band SPQR triple-hybrid post-quantum epoch ratchet
+// (fresh ephemeral X25519 + Code-Based HQC-256 + ML-KEM-1024) without dropping in-flight frames.
 func (s *Session) InitiateRekey() error {
 	s.rkMu.Lock()
 	if s.pendingRekey != nil {
@@ -608,35 +609,47 @@ func (s *Session) InitiateRekey() error {
 	ephKemPk, ephKemSk := mlkem1024.NewKeyFromSeed(seed64[:])
 	zeroBytes(seed64[:])
 
-	nonce1 := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, nonce1); err != nil {
-		s.rkMu.Unlock()
-		return err
-	}
-	kemPkBytes, err := ephKemPk.MarshalBinary()
+	hqcPk, hqcSk, err := HQC256Keygen()
 	if err != nil {
 		s.rkMu.Unlock()
 		return err
 	}
 
-	s.pendingRekey = &spqrPending{ephX: ephX, ephKem: ephKemSk, nonce1: nonce1}
+	nonce1 := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, nonce1); err != nil {
+		zeroBytes(hqcSk)
+		s.rkMu.Unlock()
+		return err
+	}
+	kemPkBytes, err := ephKemPk.MarshalBinary()
+	if err != nil {
+		zeroBytes(hqcSk)
+		s.rkMu.Unlock()
+		return err
+	}
+
+	s.pendingRekey = &spqrPending{ephX: ephX, ephKem: ephKemSk, ephHqc: hqcSk, nonce1: nonce1}
 	s.rkMu.Unlock()
 
-	payload := make([]byte, 0, 32+len(kemPkBytes)+32)
+	payload := make([]byte, 0, 32+len(kemPkBytes)+len(hqcPk)+32)
 	payload = append(payload, ephX.PublicKey().Bytes()...)
 	payload = append(payload, kemPkBytes...)
+	payload = append(payload, hqcPk...)
 	payload = append(payload, nonce1...)
 	return s.SendFrame(MsgRekeyInit, 0, payload)
 }
 
-func deriveSpqrEpoch(rootKey, xShared, kemShared, nonce1, nonce2 []byte, nextEpoch uint32) (nextRoot []byte, i2rAEAD, r2iAEAD cipher.AEAD, i2rPref, r2iPref [4]byte, err error) {
-	ikm := make([]byte, 0, len(rootKey)+len(xShared)+len(kemShared))
-	ikm = append(ikm, rootKey...)
-	ikm = append(ikm, xShared...)
-	ikm = append(ikm, kemShared...)
+func deriveSpqrEpoch(rootKey, xShared, kemShared, hqcShared, nonce1, nonce2 []byte, nextEpoch uint32) (nextRoot []byte, i2rAEAD, r2iAEAD cipher.AEAD, i2rPref, r2iPref [4]byte, err error) {
+	salt := append(append([]byte(nil), nonce1...), nonce2...)
+	triSecret, err := CombineTripleHybridSecrets(xShared, kemShared, hqcShared, salt)
+	if err != nil {
+		return nil, nil, nil, i2rPref, r2iPref, err
+	}
+	defer zeroBytes(triSecret)
+
+	ikm := append(append([]byte(nil), rootKey...), triSecret...)
 	defer zeroBytes(ikm)
 
-	salt := append(append([]byte(nil), nonce1...), nonce2...)
 	infoPrefix := fmt.Sprintf("qveil-go/spqr/epoch%d/", nextEpoch)
 
 	nextRoot = hkdfSha3(ikm, salt, infoPrefix+"root", 32)
@@ -669,7 +682,10 @@ func deriveSpqrEpoch(rootKey, xShared, kemShared, nonce1, nonce2 []byte, nextEpo
 }
 
 func (s *Session) handleRekeyInitLocked(pt []byte) error {
-	wantLen := 32 + mlkem1024.PublicKeySize + 32
+	offKem := 32
+	offHqc := offKem + mlkem1024.PublicKeySize
+	offNonce := offHqc + HQC256PKBytes
+	wantLen := offNonce + 32
 	if len(pt) != wantLen {
 		return fmt.Errorf("invalid SPQR rekey init length: %d", len(pt))
 	}
@@ -678,10 +694,11 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 		return err
 	}
 	var kemPk mlkem1024.PublicKey
-	if err := kemPk.Unpack(pt[32 : 32+mlkem1024.PublicKeySize]); err != nil {
+	if err := kemPk.Unpack(pt[offKem:offHqc]); err != nil {
 		return err
 	}
-	nonce1 := pt[32+mlkem1024.PublicKeySize:]
+	hqcPk := pt[offHqc:offNonce]
+	nonce1 := pt[offNonce:]
 
 	ephX, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -703,6 +720,12 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 	zeroBytes(mSeed[:])
 	defer zeroBytes(kemShared)
 
+	hqcCt, hqcShared, err := HQC256Encaps(hqcPk)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(hqcShared)
+
 	nonce2 := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, nonce2); err != nil {
 		return err
@@ -710,12 +733,11 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 
 	s.rkMu.Lock()
 	nextEpoch := s.rxEpoch + 1
-	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(s.rootKey, xShared, kemShared, nonce1, nonce2, nextEpoch)
+	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(s.rootKey, xShared, kemShared, hqcShared, nonce1, nonce2, nextEpoch)
 	if err != nil {
 		s.rkMu.Unlock()
 		return err
 	}
-	// Responder's TX is r2i, RX is i2r (or vice-versa if initiator responded)
 	nextTxAEAD, nextRxAEAD := r2iAEAD, i2rAEAD
 	nextTxPref, nextRxPref := r2iPref, i2rPref
 	if s.role == "initiator" {
@@ -725,9 +747,10 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 	s.nextRx = &spqrNextRx{epoch: nextEpoch, aead: nextRxAEAD, prefix: nextRxPref, rootKey: nextRoot}
 	s.rkMu.Unlock()
 
-	respPayload := make([]byte, 0, 32+len(ct)+32)
+	respPayload := make([]byte, 0, 32+len(ct)+len(hqcCt)+32)
 	respPayload = append(respPayload, ephX.PublicKey().Bytes()...)
 	respPayload = append(respPayload, ct...)
+	respPayload = append(respPayload, hqcCt...)
 	respPayload = append(respPayload, nonce2...)
 
 	// Atomically send MsgRekeyResp under old epoch and switch TX to nextEpoch!
@@ -744,7 +767,10 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 }
 
 func (s *Session) handleRekeyRespLocked(pt []byte) error {
-	wantLen := 32 + mlkem1024.CiphertextSize + 32
+	offKem := 32
+	offHqc := offKem + mlkem1024.CiphertextSize
+	offNonce := offHqc + HQC256CTBytes
+	wantLen := offNonce + 32
 	if len(pt) != wantLen {
 		return fmt.Errorf("invalid SPQR rekey resp length: %d", len(pt))
 	}
@@ -756,6 +782,7 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	if pending == nil {
 		return errors.New("unexpected SPQR rekey response")
 	}
+	defer zeroBytes(pending.ephHqc)
 
 	respXPub, err := ecdh.X25519().NewPublicKey(pt[:32])
 	if err != nil {
@@ -768,12 +795,18 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	defer zeroBytes(xShared)
 
 	kemShared := make([]byte, mlkem1024.SharedKeySize)
-	pending.ephKem.DecapsulateTo(kemShared, pt[32:32+mlkem1024.CiphertextSize])
+	pending.ephKem.DecapsulateTo(kemShared, pt[offKem:offHqc])
 	defer zeroBytes(kemShared)
-	nonce2 := pt[32+mlkem1024.CiphertextSize:]
+
+	hqcShared, err := HQC256Decaps(pt[offHqc:offNonce], pending.ephHqc)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(hqcShared)
+	nonce2 := pt[offNonce:]
 
 	nextEpoch := s.rxEpoch + 1
-	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(rootCopy, xShared, kemShared, pending.nonce1, nonce2, nextEpoch)
+	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(rootCopy, xShared, kemShared, hqcShared, pending.nonce1, nonce2, nextEpoch)
 	zeroBytes(rootCopy)
 	if err != nil {
 		return err
