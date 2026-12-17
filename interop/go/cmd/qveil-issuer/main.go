@@ -33,13 +33,26 @@ func main() {
 	treasury := flag.String("treasury", "3vuKcjP2p6fW9jY9qW7k8v9L2m8nN5o6P7q8R9s0T1u2", "Squads treasury address for Solana payment verification")
 	stripeSecret := flag.String("stripe-secret", "", "HMAC-SHA256 signing secret for commercial Stripe checkout receipts")
 	devPrefix := flag.String("dev-receipt-prefix", "", "Optional dev/staging receipt prefix (disabled if empty)")
+	authorityKeyFile := flag.String("authority-key", "", "Optional path to persist Ed25519+SLH-DSA+ML-DSA-87 authority key (0600)")
+	issuerKeyFile := flag.String("issuer-key", "", "Optional path to persist RFC 9474 RSA blind-signing PEM key (0600)")
 	flag.Parse()
 
-	issuer, err := qveil.NewVoucherIssuer(*epoch, 2048)
+	var issuer *qveil.VoucherIssuer
+	var err error
+	if *issuerKeyFile != "" {
+		issuer, err = qveil.LoadOrCreateIssuerRSAKey(*issuerKeyFile, *epoch, 2048)
+	} else {
+		issuer, err = qveil.NewVoucherIssuer(*epoch, 2048)
+	}
 	if err != nil {
 		log.Fatalf("voucher issuer init: %v", err)
 	}
-	authority, err := qveil.GenerateScopedIdentity("directory_authority")
+	var authority *qveil.ScopedIdentity
+	if *authorityKeyFile != "" {
+		authority, err = qveil.LoadOrCreateAuthorityKey(*authorityKeyFile, "directory_authority")
+	} else {
+		authority, err = qveil.GenerateScopedIdentity("directory_authority")
+	}
 	if err != nil {
 		log.Fatalf("directory authority init: %v", err)
 	}

@@ -1273,3 +1273,87 @@ func TestQVeilZeroKnowledgeLLMInferenceProxy(t *testing.T) {
 
 	t.Logf("[MEASURED ZK-LLM INFERENCE PROXY] RFC9474 Blind Admission + Header Stripping + 4x 256B Uniform SSE Token-Length Padding + Replay Rejection PASS")
 }
+
+func TestQVeilPersistentKeystoreAndMultiEpochRollover(t *testing.T) {
+	dir := t.TempDir()
+	authPath := dir + "/authority.json"
+	rsaPath := dir + "/issuer_2026_12.pem"
+
+	// 1. Authority key persistence across restarts (Ed25519 + SLH-DSA + ML-DSA-87)
+	id1, err := LoadOrCreateAuthorityKey(authPath, "directory_authority")
+	if err != nil {
+		t.Fatalf("LoadOrCreateAuthorityKey create: %v", err)
+	}
+	id2, err := LoadOrCreateAuthorityKey(authPath, "directory_authority")
+	if err != nil {
+		t.Fatalf("LoadOrCreateAuthorityKey reload: %v", err)
+	}
+	if id1.IDHex != id2.IDHex {
+		t.Fatalf("authority IDHex changed across restart: %s != %s", id1.IDHex, id2.IDHex)
+	}
+	sig := id2.DualSign([]byte("restart-continuity"))
+	if err := DualVerify(id1.Public(), []byte("restart-continuity"), sig); err != nil {
+		t.Fatalf("reloaded authority triple-family signature failed verify: %v", err)
+	}
+
+	// 2. Issuer RSA blind-signing key persistence + Multi-Epoch rollover grace window (2026-12 + 2027-01)
+	issDec1, err := LoadOrCreateIssuerRSAKey(rsaPath, "2026-12", 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blindDec, pendDec, err := NewBlindedVoucherRequest("2026-12", issDec1.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigDec, err := issDec1.BlindSign(blindDec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vDec, err := pendDec.Finalize(sigDec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reload December RSA key (simulating qveil-issuer restart) + create January epoch key
+	issDecReloaded, err := LoadOrCreateIssuerRSAKey(rsaPath, "2026-12", 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issJan, err := NewVoucherIssuer("2027-01", 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blindJan, pendJan, _ := NewBlindedVoucherRequest("2027-01", issJan.PublicKey())
+	sigJan, _ := issJan.BlindSign(blindJan)
+	vJan, _ := pendJan.Finalize(sigJan)
+
+	multi := NewMultiEpochVoucherVerifier()
+	if err := multi.AddEpoch("2026-12", issDecReloaded.PublicKey()); err != nil {
+		t.Fatal(err)
+	}
+	if err := multi.AddEpoch("2027-01", issJan.PublicKey()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both Dec (pre-restart) and Jan vouchers succeed during grace window!
+	if err := multi.Redeem(vDec); err != nil {
+		t.Fatalf("pre-restart Dec voucher failed after reload: %v", err)
+	}
+	if err := multi.Redeem(vJan); err != nil {
+		t.Fatalf("Jan rollover voucher failed: %v", err)
+	}
+	if err := multi.Redeem(vDec); err == nil {
+		t.Fatal("expected double-spend rejection on Dec voucher")
+	}
+
+	// Expire old epoch cleanly
+	multi.RemoveEpoch("2026-12")
+	blindDec2, pendDec2, _ := NewBlindedVoucherRequest("2026-12", issDecReloaded.PublicKey())
+	sigDec2, _ := issDecReloaded.BlindSign(blindDec2)
+	vDec2, _ := pendDec2.Finalize(sigDec2)
+	if err := multi.Redeem(vDec2); err == nil {
+		t.Fatal("expected expired 2026-12 epoch voucher to be rejected after RemoveEpoch")
+	}
+
+	t.Logf("[MEASURED KEYSTORE + MULTI-EPOCH ROLLOVER] Persistent Authority(Ed25519+SLH-DSA+ML-DSA) + RSA PEM Reload + Dual-Epoch Grace Window PASS")
+}
