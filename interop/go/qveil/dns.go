@@ -99,6 +99,6 @@ func (p *DNSProxy) handleQuery(remote *net.UDPAddr, query []byte) {
 		return
 	}
 
-	_, _ = p.conn.WriteToUDP(resp, remote)
 	p.queriesServed.Add(1)
+	_, _ = p.conn.WriteToUDP(resp, remote)
 }
