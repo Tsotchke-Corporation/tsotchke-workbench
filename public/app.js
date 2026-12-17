@@ -309,5 +309,35 @@
     runClientEshkolWasm(jt);
   });
 
+  $('run-qip01-wasm-btn').addEventListener('click', async () => {
+    const badge = $('eshkol-wasm-badge');
+    const metricsEl = $('eshkol-wasm-metrics');
+    if (!window.Qip01Browser) {
+      badge.textContent = 'QIP-01 browser runtime not loaded';
+      badge.className = 'tag v-rejected';
+      return;
+    }
+    badge.textContent = 'Running QIP-01 Moonlab 69 KB WASM handshake + SPQR ratchet + 2-hop PQ-Onion...';
+    badge.className = 'tag tag-sim';
+    try {
+      const res = await window.Qip01Browser.runBrowserQip01SelfTest('/wasm/moonlab_pqc.wasm');
+      badge.textContent = res.passed
+        ? `✓ QIP-01 Browser PQ-Onion PASS (${res.elapsedMs} ms, 0 server calls)`
+        : '✕ QIP-01 Browser Self-Test FAILED';
+      badge.className = `tag ${res.passed ? 'v-accepted' : 'v-rejected'}`;
+      const rows = [
+        ['PQ Engine', res.engine],
+        ['Handshake + Ratchet + 2-Hop Onion', `${res.elapsedMs} ms (in-browser)`],
+        ['Active SPQR Epoch', String(res.epochAfterRatchet)],
+        ['Onion Hops Traversed', `${res.hopsTraversed} (Guard -> Overlay-Exit -> Dest)`],
+        ['Transcript Hash', `${res.transcriptHashPrefix}...`],
+      ];
+      metricsEl.innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+    } catch (err) {
+      badge.textContent = `QIP-01 Browser error: ${err.message}`;
+      badge.className = 'tag v-rejected';
+    }
+  });
+
   init();
 })();
