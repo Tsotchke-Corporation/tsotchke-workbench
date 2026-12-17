@@ -117,6 +117,32 @@ func (p *PendingVoucher) Finalize(blindedSig []byte) (*AccessVoucher, error) {
 	}, nil
 }
 
+// NullifierStore is a pluggable atomic double-spend barrier storing ONLY 64-hex-char SHA3-256 hashes
+// (implemented by crash-safe NullifierJournal WAL, shared MemoryNullifierStore, or distributed Redis/Postgres CAS).
+type NullifierStore interface {
+	MarkSpent(hexKey string) (bool, error)
+}
+
+// MemoryNullifierStore is a thread-safe in-memory NullifierStore usable across multiple in-process relays/proxies.
+type MemoryNullifierStore struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+}
+
+func NewMemoryNullifierStore() *MemoryNullifierStore {
+	return &MemoryNullifierStore{seen: make(map[string]struct{})}
+}
+
+func (m *MemoryNullifierStore) MarkSpent(hexKey string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.seen[hexKey]; exists {
+		return false, nil
+	}
+	m.seen[hexKey] = struct{}{}
+	return true, nil
+}
+
 // NullifierJournal is a crash-safe, append-only WAL storing ONLY 64-hex-char SHA3-256 hashes of
 // spent voucher nullifiers or spent payment receipt IDs (zero IPs, zero user identities).
 // Survives SIGKILL / power-loss restarts and safely ignores any truncated partial trailing line.
@@ -174,13 +200,13 @@ func (j *NullifierJournal) MarkSpent(hexKey string) (bool, error) {
 	return true, nil
 }
 
-// VoucherVerifier runs in RAM on Q-Veil Guard/Exit relays (and optionally backed by a crash-safe
-// NullifierJournal WAL on commercial issuer/proxy gateways) to enforce admission and prevent
-// double-spending across both concurrency and SIGKILL restarts with zero user identity linkage.
+// VoucherVerifier runs in RAM on Q-Veil Guard/Exit relays (and optionally backed by a pluggable
+// atomic NullifierStore such as NullifierJournal WAL or Redis/Postgres CAS) to enforce admission
+// and prevent double-spending across concurrency, multi-replica fleets, and SIGKILL restarts.
 type VoucherVerifier struct {
 	Epoch    string
 	verifier blindrsa.Verifier
-	journal  *NullifierJournal
+	store    NullifierStore
 
 	mu    sync.Mutex
 	spent map[string]struct{}
@@ -198,18 +224,23 @@ func NewVoucherVerifier(epoch string, issuerPK *rsa.PublicKey) (*VoucherVerifier
 	}, nil
 }
 
-// AttachNullifierJournal binds a crash-safe SHA3-256 nullifier WAL to survive SIGKILL restarts.
-func (vv *VoucherVerifier) AttachNullifierJournal(j *NullifierJournal) {
+// AttachNullifierStore binds any pluggable atomic NullifierStore (e.g. NullifierJournal, Redis SETNX, Postgres CAS).
+func (vv *VoucherVerifier) AttachNullifierStore(store NullifierStore) {
 	vv.mu.Lock()
 	defer vv.mu.Unlock()
-	vv.journal = j
-	if j != nil {
+	vv.store = store
+	if j, ok := store.(*NullifierJournal); ok && j != nil {
 		j.mu.Lock()
 		for k := range j.seen {
 			vv.spent[k] = struct{}{}
 		}
 		j.mu.Unlock()
 	}
+}
+
+// AttachNullifierJournal binds a crash-safe SHA3-256 nullifier WAL to survive SIGKILL restarts.
+func (vv *VoucherVerifier) AttachNullifierJournal(j *NullifierJournal) {
+	vv.AttachNullifierStore(j)
 }
 
 // Redeem verifies the RFC 9474 blind signature and marks the voucher's SHA3-256 nullifier as spent.
@@ -231,10 +262,10 @@ func (vv *VoucherVerifier) Redeem(v *AccessVoucher) error {
 	if _, exists := vv.spent[key]; exists {
 		return errors.New("voucher already redeemed (double-spend rejected)")
 	}
-	if vv.journal != nil {
-		ok, err := vv.journal.MarkSpent(key)
+	if vv.store != nil {
+		ok, err := vv.store.MarkSpent(key)
 		if err != nil {
-			return fmt.Errorf("nullifier journal write failed: %w", err)
+			return fmt.Errorf("nullifier store write failed: %w", err)
 		}
 		if !ok {
 			vv.spent[key] = struct{}{}

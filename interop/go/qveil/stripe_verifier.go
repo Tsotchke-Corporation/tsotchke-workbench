@@ -9,7 +9,68 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// VerifyStripeWebhookSignature verifies an official Stripe Checkout webhook `Stripe-Signature` header
+// (`t=<unix>,v1=<hex_hmac_sha256(t + "." + payload)>`) with a strict replay timestamp window (default 5 min).
+func VerifyStripeWebhookSignature(payload []byte, sigHeader string, webhookSecret []byte, now time.Time, maxSkew time.Duration) error {
+	if len(webhookSecret) < 8 {
+		return errors.New("stripe webhook secret not configured")
+	}
+	if maxSkew <= 0 {
+		maxSkew = 5 * time.Minute
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var tsStr string
+	var v1Sigs []string
+	for _, part := range strings.Split(sigHeader, ",") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		switch kv[0] {
+		case "t":
+			tsStr = kv[1]
+		case "v1":
+			v1Sigs = append(v1Sigs, kv[1])
+		}
+	}
+	if tsStr == "" || len(v1Sigs) == 0 {
+		return errors.New("malformed Stripe-Signature header")
+	}
+	tsUnix, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return errors.New("invalid Stripe-Signature timestamp")
+	}
+	skew := now.Sub(time.Unix(tsUnix, 0))
+	if skew < -maxSkew || skew > maxSkew {
+		return errors.New("Stripe-Signature timestamp outside replay window")
+	}
+	mac := hmac.New(sha256.New, webhookSecret)
+	mac.Write([]byte(tsStr))
+	mac.Write([]byte("."))
+	mac.Write(payload)
+	expectedHex := hex.EncodeToString(mac.Sum(nil))
+	for _, cand := range v1Sigs {
+		if hmac.Equal([]byte(cand), []byte(expectedHex)) {
+			return nil
+		}
+	}
+	return errors.New("Stripe-Signature v1 HMAC mismatch")
+}
+
+// SignStripeWebhookForTest generates a valid Stripe-Signature header for testing webhook verification.
+func SignStripeWebhookForTest(payload []byte, webhookSecret []byte, ts time.Time) string {
+	tsStr := strconv.FormatInt(ts.Unix(), 10)
+	mac := hmac.New(sha256.New, webhookSecret)
+	mac.Write([]byte(tsStr))
+	mac.Write([]byte("."))
+	mac.Write(payload)
+	return fmt.Sprintf("t=%s,v1=%s", tsStr, hex.EncodeToString(mac.Sum(nil)))
+}
 
 // StripeReceiptVerifier verifies signed commercial Stripe checkout receipts of the form:
 //   "stripe:<sessionId>:<voucherQuota>:<hmacSha256Hex>"

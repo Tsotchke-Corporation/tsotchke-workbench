@@ -24,14 +24,16 @@ type PaymentVerifier interface {
 }
 
 // SolanaTreasuryVerifier verifies finalized Solana transactions paying the configured treasury address via JSON-RPC.
-// Strictly verifies actual positive SOL lamport delta or SPL token balance delta credited to TreasuryAddress
-// (defeats 0-lamport Memo-spoofing / read-only account-key injection free-mint attacks).
+// Strictly verifies actual positive SOL lamport delta OR pinned SPL token mint balance delta credited to
+// TreasuryAddress (defeats both 0-lamport Memo-spoofing AND worthless fake-SPL scam-token spoofing!).
 type SolanaTreasuryVerifier struct {
-	RPCURL          string
-	TreasuryAddress string
-	MinLamports     uint64 // minimum SOL lamport increase credited to TreasuryAddress (default 1 if MinTokenUnits == 0)
-	VouchersPerTx   int
-	HTTPClient      *http.Client
+	RPCURL           string
+	TreasuryAddress  string
+	TokenMintAddress string // Required exact SPL mint address (e.g. $TSOTCHKE mint) to accept SPL token transfers
+	MinLamports      uint64 // Minimum SOL lamport increase credited to TreasuryAddress (default 1)
+	MinTokenUnits    uint64 // Minimum SPL base-unit increase for TokenMintAddress (defaults to MinLamports if 0)
+	VouchersPerTx    int
+	HTTPClient       *http.Client
 }
 
 func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string) (int, string, error) {
@@ -73,12 +75,14 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 				PreBalances  []uint64 `json:"preBalances"`
 				PostBalances []uint64 `json:"postBalances"`
 				PreTokenBalances []struct {
+					Mint          string `json:"mint"`
 					Owner         string `json:"owner"`
 					UITokenAmount struct {
 						Amount string `json:"amount"`
 					} `json:"uiTokenAmount"`
 				} `json:"preTokenBalances"`
 				PostTokenBalances []struct {
+					Mint          string `json:"mint"`
 					Owner         string `json:"owner"`
 					UITokenAmount struct {
 						Amount string `json:"amount"`
@@ -127,24 +131,29 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 			}
 		}
 	}
-	// Also check SPL token balance credit to TreasuryAddress owner (e.g., $TSOTCHKE SPL transfer)
-	if !credited && len(parsed.Result.Meta.PostTokenBalances) > 0 {
+	// Also check SPL token balance credit to TreasuryAddress ONLY for the pinned TokenMintAddress
+	// (prevents attackers from minting worthless fake SPL scam tokens and sending them to TreasuryAddress!)
+	if !credited && s.TokenMintAddress != "" && len(parsed.Result.Meta.PostTokenBalances) > 0 {
+		minTokens := s.MinTokenUnits
+		if minTokens == 0 {
+			minTokens = minLamports
+		}
 		var preTotal, postTotal uint64
 		for _, b := range parsed.Result.Meta.PreTokenBalances {
-			if b.Owner == s.TreasuryAddress {
+			if b.Owner == s.TreasuryAddress && b.Mint == s.TokenMintAddress {
 				if v, err := strconv.ParseUint(b.UITokenAmount.Amount, 10, 64); err == nil {
 					preTotal += v
 				}
 			}
 		}
 		for _, b := range parsed.Result.Meta.PostTokenBalances {
-			if b.Owner == s.TreasuryAddress {
+			if b.Owner == s.TreasuryAddress && b.Mint == s.TokenMintAddress {
 				if v, err := strconv.ParseUint(b.UITokenAmount.Amount, 10, 64); err == nil {
 					postTotal += v
 				}
 			}
 		}
-		if postTotal > preTotal && (postTotal-preTotal) >= minLamports {
+		if postTotal > preTotal && (postTotal-preTotal) >= minTokens {
 			credited = true
 		}
 	}
@@ -158,36 +167,89 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 	return quota, "solana:" + txSig, nil
 }
 
-// IssuerHTTPServer serves the dual-signed (Ed25519 + ML-DSA-87) Relay Directory and the
-// RFC 9474 blind-voucher minting API. It never stores user identities or unblinded vouchers.
+// IssuerHTTPServer serves the dual-signed (Ed25519 + SLH-DSA + ML-DSA-87) Relay Directory,
+// the RFC 9474 blind-voucher minting/verification API, and the official Stripe Checkout webhook.
 type IssuerHTTPServer struct {
-	Issuer          *VoucherIssuer
-	Authority       *ScopedIdentity
-	Verifier        PaymentVerifier
-	VoucherVerifier *VoucherVerifier // RAM-only verifier for POST /v1/vouchers/verify (Mothra / API gateway integration)
+	Issuer              *VoucherIssuer
+	Authority           *ScopedIdentity
+	Verifier            PaymentVerifier
+	VoucherVerifier     *VoucherVerifier           // Active-epoch verifier
+	MultiEpoch          *MultiEpochVoucherVerifier // Supports live month-end epoch rollover grace windows
+	StripeWebhookSecret []byte                     // Optional whsec_... for POST /v1/billing/stripe-webhook
+	StripeReceiptSecret []byte                     // Optional HMAC key for minting signed stripe:<id>:<quota>:<mac> receipts
+	DefaultStripeQuota  int                        // Default blind voucher quota per paid checkout session (default 10)
 
 	mu             sync.RWMutex
 	signedDir      *SignedDirectory
+	dirTTL         time.Duration
+	relays         []RelayDescriptor
 	usedReceipt    map[string]struct{}
-	receiptJournal *NullifierJournal
+	receiptStore   NullifierStore
+	webhookEvents  map[string]struct{}
+}
+
+// AttachNullifierStores binds pluggable atomic NullifierStores (e.g. NullifierJournal WAL, Redis SETNX,
+// or Postgres CAS) for spent voucher nullifiers and spent payment receipts across multi-replica fleets.
+func (s *IssuerHTTPServer) AttachNullifierStores(voucherStore, receiptStore NullifierStore) {
+	if s.VoucherVerifier != nil && voucherStore != nil {
+		s.VoucherVerifier.AttachNullifierStore(voucherStore)
+	}
+	if s.MultiEpoch != nil && voucherStore != nil {
+		s.MultiEpoch.AttachNullifierStore(voucherStore)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.receiptStore = receiptStore
+	if j, ok := receiptStore.(*NullifierJournal); ok && j != nil {
+		j.mu.Lock()
+		for k := range j.seen {
+			s.usedReceipt[k] = struct{}{}
+		}
+		j.mu.Unlock()
+	}
 }
 
 // AttachNullifierJournals binds crash-safe append-only SHA3-256 WALs for spent voucher nullifiers
 // and spent payment receipts so SIGKILL/power-loss restarts cannot trigger double-spend arbitrage.
 func (s *IssuerHTTPServer) AttachNullifierJournals(voucherWAL, receiptWAL *NullifierJournal) {
-	if s.VoucherVerifier != nil && voucherWAL != nil {
-		s.VoucherVerifier.AttachNullifierJournal(voucherWAL)
+	s.AttachNullifierStores(voucherWAL, receiptWAL)
+}
+
+// RotateEpoch transitions qveil-issuer to a new billing epoch while optionally retaining the previous
+// epoch in MultiEpochVoucherVerifier's grace window and re-signing the Relay Directory.
+func (s *IssuerHTTPServer) RotateEpoch(newIssuer *VoucherIssuer, keepPrevEpoch bool) error {
+	if newIssuer == nil {
+		return errors.New("newIssuer is required")
+	}
+	rsaDER, err := EncodeRSAPublicKeyDER(newIssuer.PublicKey())
+	if err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.receiptJournal = receiptWAL
-	if receiptWAL != nil {
-		receiptWAL.mu.Lock()
-		for k := range receiptWAL.seen {
-			s.usedReceipt[k] = struct{}{}
-		}
-		receiptWAL.mu.Unlock()
+	prevEpoch := s.Issuer.Epoch
+	if err := s.MultiEpoch.AddEpoch(newIssuer.Epoch, newIssuer.PublicKey()); err != nil {
+		return err
 	}
+	if !keepPrevEpoch && prevEpoch != newIssuer.Epoch {
+		s.MultiEpoch.RemoveEpoch(prevEpoch)
+	}
+	now := time.Now().UTC()
+	payload := DirectoryPayload{
+		Version:         "QVEIL-DIR-V1",
+		Epoch:           newIssuer.Epoch,
+		IssuedAtUnix:    now.Unix(),
+		ExpiresAtUnix:   now.Add(s.dirTTL).Unix(),
+		IssuerRSAPubDER: rsaDER,
+		Relays:          s.relays,
+	}
+	sd, err := SignDirectory(payload, s.Authority)
+	if err != nil {
+		return err
+	}
+	s.Issuer = newIssuer
+	s.signedDir = sd
+	return nil
 }
 
 func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relays []RelayDescriptor, verifier PaymentVerifier, dirTTL time.Duration) (*IssuerHTTPServer, error) {
@@ -218,13 +280,22 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 	if err != nil {
 		return nil, err
 	}
+	mev := NewMultiEpochVoucherVerifier()
+	if err := mev.AddEpoch(issuer.Epoch, issuer.PublicKey()); err != nil {
+		return nil, err
+	}
 	return &IssuerHTTPServer{
-		Issuer:          issuer,
-		Authority:       authority,
-		Verifier:        verifier,
-		VoucherVerifier: vv,
-		signedDir:       sd,
-		usedReceipt:     make(map[string]struct{}),
+		Issuer:             issuer,
+		Authority:          authority,
+		Verifier:           verifier,
+		VoucherVerifier:    vv,
+		MultiEpoch:         mev,
+		DefaultStripeQuota: 10,
+		signedDir:          sd,
+		dirTTL:             dirTTL,
+		relays:             relays,
+		usedReceipt:        make(map[string]struct{}),
+		webhookEvents:      make(map[string]struct{}),
 	}, nil
 }
 
@@ -234,11 +305,80 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)
 	mux.HandleFunc("/v1/vouchers/verify", s.handleVoucherVerify)
+	mux.HandleFunc("/v1/billing/stripe-webhook", s.handleStripeWebhook)
 	return mux
 }
 
+// handleStripeWebhook verifies official Stripe Checkout webhooks (Stripe-Signature t=...,v1=... with 5-min replay window),
+// deduplicates event IDs, and returns a signed commercial stripe:<sessionId>:<quota>:<hmac> receipt.
+func (s *IssuerHTTPServer) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if len(s.StripeWebhookSecret) < 8 || len(s.StripeReceiptSecret) < 16 {
+		http.Error(w, "stripe webhook not configured", http.StatusServiceUnavailable)
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 256*1024+1))
+	if err != nil || len(raw) > 256*1024 {
+		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err := VerifyStripeWebhookSignature(raw, r.Header.Get("Stripe-Signature"), s.StripeWebhookSecret, time.Now().UTC(), 5*time.Minute); err != nil {
+		http.Error(w, "webhook signature rejected: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+	var evt struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+		Data struct {
+			Object struct {
+				ID            string `json:"id"`
+				PaymentStatus string `json:"payment_status"`
+				Metadata      struct {
+					VoucherQuota string `json:"voucher_quota"`
+				} `json:"metadata"`
+			} `json:"object"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &evt); err != nil || evt.ID == "" {
+		http.Error(w, "invalid stripe event json", http.StatusBadRequest)
+		return
+	}
+	if evt.Type != "checkout.session.completed" || evt.Data.Object.PaymentStatus != "paid" || evt.Data.Object.ID == "" {
+		http.Error(w, "event ignored: requires paid checkout.session.completed", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	if _, dup := s.webhookEvents[evt.ID]; dup {
+		s.mu.Unlock()
+		http.Error(w, "stripe event already processed", http.StatusConflict)
+		return
+	}
+	s.webhookEvents[evt.ID] = struct{}{}
+	s.mu.Unlock()
+
+	quota := s.DefaultStripeQuota
+	if quota < 1 || quota > 32 {
+		quota = 10
+	}
+	if q, err := strconv.Atoi(evt.Data.Object.Metadata.VoucherQuota); err == nil && q >= 1 && q <= 32 {
+		quota = q
+	}
+	signedReceipt := SignStripeReceipt(s.StripeReceiptSecret, evt.Data.Object.ID, quota)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":             true,
+		"eventId":        evt.ID,
+		"voucherQuota":   quota,
+		"paymentReceipt": signedReceipt,
+	})
+}
+
 // handleVoucherVerify allows downstream services (e.g. Mothra api.tsotchke.ai/v1 Zero-Knowledge Inference)
-// to verify and redeem an unblinded RFC 9474 AccessVoucher in RAM without ever learning who paid for it.
+// to verify and redeem an unblinded RFC 9474 AccessVoucher across active & grace-window epochs.
 func (s *IssuerHTTPServer) handleVoucherVerify(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -249,8 +389,14 @@ func (s *IssuerHTTPServer) handleVoucherVerify(w http.ResponseWriter, r *http.Re
 		http.Error(w, "invalid voucher json", http.StatusBadRequest)
 		return
 	}
-	if err := s.VoucherVerifier.Redeem(&v); err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+	var redeemErr error
+	if s.MultiEpoch != nil {
+		redeemErr = s.MultiEpoch.Redeem(&v)
+	} else {
+		redeemErr = s.VoucherVerifier.Redeem(&v)
+	}
+	if redeemErr != nil {
+		http.Error(w, redeemErr.Error(), http.StatusForbidden)
 		return
 	}
 	nh := sha3.Sum256(v.PreparedMessage)
@@ -263,14 +409,17 @@ func (s *IssuerHTTPServer) handleVoucherVerify(w http.ResponseWriter, r *http.Re
 }
 
 func (s *IssuerHTTPServer) handleHealth(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	epoch := s.Issuer.Epoch
+	s.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":           true,
 		"service":      "qveil-issuer",
-		"epoch":        s.Issuer.Epoch,
+		"epoch":        epoch,
 		"authorityId":  s.Authority.IDHex,
 		"blindScheme":  "RFC9474-RSABSSA-SHA384-PSS-Randomized",
-		"directorySig": "Ed25519+ML-DSA-87",
+		"directorySig": "Ed25519+SLH-DSA+ML-DSA-87",
 	})
 }
 
@@ -335,9 +484,13 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Sign all blinded messages first before committing receipt spend (validates degenerate RSA inputs too)
+	s.mu.RLock()
+	activeIssuer := s.Issuer
+	s.mu.RUnlock()
+
 	sigs := make([]string, 0, len(decodedMsgs))
 	for _, blinded := range decodedMsgs {
-		sig, err := s.Issuer.BlindSign(blinded)
+		sig, err := activeIssuer.BlindSign(blinded)
 		if err != nil {
 			http.Error(w, "blind signing failed: "+err.Error(), http.StatusBadRequest)
 			return
@@ -345,7 +498,7 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
 	}
 
-	// Atomically mark payment receipt spent (RAM + optional crash-safe WAL) ONLY after signing succeeds
+	// Atomically mark payment receipt spent (RAM + optional pluggable NullifierStore) ONLY after signing succeeds
 	rh := sha3.Sum256([]byte(receiptID))
 	receiptKey := hex.EncodeToString(rh[:])
 
@@ -355,11 +508,11 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
 		return
 	}
-	if s.receiptJournal != nil {
-		ok, err := s.receiptJournal.MarkSpent(receiptKey)
+	if s.receiptStore != nil {
+		ok, err := s.receiptStore.MarkSpent(receiptKey)
 		if err != nil {
 			s.mu.Unlock()
-			http.Error(w, "receipt journal write failed", http.StatusInternalServerError)
+			http.Error(w, "receipt store write failed", http.StatusInternalServerError)
 			return
 		}
 		if !ok {
@@ -374,7 +527,7 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(blindSignResp{
-		Epoch:           s.Issuer.Epoch,
+		Epoch:           activeIssuer.Epoch,
 		BlindSignatures: sigs,
 	})
 }

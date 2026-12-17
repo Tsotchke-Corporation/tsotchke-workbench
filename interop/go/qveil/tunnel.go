@@ -82,11 +82,15 @@ func (p *sessionPipe) Close() error {
 // GuardServer is a RAM-only Q-Veil Hop-1 Guard Relay.
 // It sees ONLY (Client IP, Exit Address) and opaque encrypted bytes—never destination or plaintext.
 type GuardServer struct {
-	Identity        *ScopedIdentity
-	Listener        net.Listener
-	PadCells        bool
-	VoucherVerifier *VoucherVerifier // Optional: if non-nil, requires valid RFC 9474 blind voucher before dialing Exit
-	rateLimiter     atomic.Pointer[IPRateLimiter]
+	Identity           *ScopedIdentity
+	Listener           net.Listener
+	PadCells           bool
+	VoucherVerifier    *VoucherVerifier // Optional: if non-nil, requires valid RFC 9474 blind voucher before dialing Exit
+	rateLimiter        atomic.Pointer[IPRateLimiter]
+	handshakeTimeoutNs atomic.Int64
+	maxConcurrentConns atomic.Int64
+	activeConns        atomic.Int64
+	rejectedConns      atomic.Uint64
 }
 
 func StartGuard(listenAddr string, padCells bool) (*GuardServer, error) {
@@ -109,6 +113,8 @@ func StartGuardWithVoucherVerifier(listenAddr string, padCells bool, vv *Voucher
 		VoucherVerifier: vv,
 	}
 	g.rateLimiter.Store(NewIPRateLimiter(20, 40))
+	g.handshakeTimeoutNs.Store(int64(10 * time.Second))
+	g.maxConcurrentConns.Store(4096)
 	go g.serve()
 	return g, nil
 }
@@ -117,6 +123,19 @@ func StartGuardWithVoucherVerifier(listenAddr string, padCells bool, vv *Voucher
 func (g *GuardServer) SetRateLimiter(rl *IPRateLimiter) {
 	g.rateLimiter.Store(rl)
 }
+
+// SetDoSLimits configures handshake timeout and maximum concurrent connections atomically.
+func (g *GuardServer) SetDoSLimits(handshakeTimeout time.Duration, maxConns int64) {
+	if handshakeTimeout > 0 {
+		g.handshakeTimeoutNs.Store(int64(handshakeTimeout))
+	}
+	if maxConns > 0 {
+		g.maxConcurrentConns.Store(maxConns)
+	}
+}
+
+// RejectedConns returns the number of connections dropped by rate-limit or MaxConcurrentConns DoS guards.
+func (g *GuardServer) RejectedConns() uint64 { return g.rejectedConns.Load() }
 
 func (g *GuardServer) Close() error { return g.Listener.Close() }
 
@@ -127,16 +146,31 @@ func (g *GuardServer) serve() {
 			return
 		}
 		if rl := g.rateLimiter.Load(); rl != nil && !rl.Allow(conn.RemoteAddr().String()) {
+			g.rejectedConns.Add(1)
 			_ = conn.Close()
 			continue
 		}
-		go g.handleClient(conn)
+		maxC := g.maxConcurrentConns.Load()
+		if maxC > 0 && g.activeConns.Add(1) > maxC {
+			g.activeConns.Add(-1)
+			g.rejectedConns.Add(1)
+			_ = conn.Close()
+			continue
+		}
+		go func(c net.Conn) {
+			defer g.activeConns.Add(-1)
+			g.handleClient(c)
+		}(conn)
 	}
 }
 
 func (g *GuardServer) handleClient(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	hsTimeout := time.Duration(g.handshakeTimeoutNs.Load())
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+	_ = conn.SetDeadline(time.Now().Add(hsTimeout))
 	sess, err := HandshakeResponder(conn, g.Identity, g.PadCells)
 	if err != nil {
 		return
@@ -233,10 +267,13 @@ type ExitPolicy struct {
 // ExitServer is a RAM-only Q-Veil Hop-2 Exit Node that terminates the inner E2E QIP-01 session
 // and multiplexes outbound TCP streams.
 type ExitServer struct {
-	Identity *ScopedIdentity
-	Listener net.Listener
-	Policy   ExitPolicy
-	PadCells bool
+	Identity           *ScopedIdentity
+	Listener           net.Listener
+	Policy             ExitPolicy
+	PadCells           bool
+	handshakeTimeoutNs atomic.Int64
+	maxConcurrentConns atomic.Int64
+	activeConns        atomic.Int64
 }
 
 func StartExit(listenAddr string, policy ExitPolicy, padCells bool) (*ExitServer, error) {
@@ -249,6 +286,8 @@ func StartExit(listenAddr string, policy ExitPolicy, padCells bool) (*ExitServer
 		return nil, err
 	}
 	e := &ExitServer{Identity: id, Listener: ln, Policy: policy, PadCells: padCells}
+	e.handshakeTimeoutNs.Store(int64(10 * time.Second))
+	e.maxConcurrentConns.Store(4096)
 	go e.serve()
 	return e, nil
 }
@@ -261,7 +300,16 @@ func (e *ExitServer) serve() {
 		if err != nil {
 			return
 		}
-		go e.handleSession(conn)
+		maxC := e.maxConcurrentConns.Load()
+		if maxC > 0 && e.activeConns.Add(1) > maxC {
+			e.activeConns.Add(-1)
+			_ = conn.Close()
+			continue
+		}
+		go func(c net.Conn) {
+			defer e.activeConns.Add(-1)
+			e.handleSession(c)
+		}(conn)
 	}
 }
 

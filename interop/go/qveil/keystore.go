@@ -146,15 +146,25 @@ func LoadOrCreateIssuerRSAKey(path, epoch string, bits int) (*VoucherIssuer, err
 }
 
 // MultiEpochVoucherVerifier supports seamless month-end epoch rollovers (e.g. accepting both 2026-12 and 2027-01
-// during a grace window) while preventing double-spending across all active epochs in RAM.
+// during a grace window) while preventing double-spending across all active epochs via RAM + optional NullifierStore.
 type MultiEpochVoucherVerifier struct {
 	mu        sync.RWMutex
 	verifiers map[string]*VoucherVerifier
+	store     NullifierStore
 }
 
 func NewMultiEpochVoucherVerifier() *MultiEpochVoucherVerifier {
 	return &MultiEpochVoucherVerifier{
 		verifiers: make(map[string]*VoucherVerifier),
+	}
+}
+
+func (m *MultiEpochVoucherVerifier) AttachNullifierStore(store NullifierStore) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.store = store
+	for _, vv := range m.verifiers {
+		vv.AttachNullifierStore(store)
 	}
 }
 
@@ -164,6 +174,9 @@ func (m *MultiEpochVoucherVerifier) AddEpoch(epoch string, issuerPK *rsa.PublicK
 		return err
 	}
 	m.mu.Lock()
+	if m.store != nil {
+		vv.AttachNullifierStore(m.store)
+	}
 	m.verifiers[epoch] = vv
 	m.mu.Unlock()
 	return nil

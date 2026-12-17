@@ -140,9 +140,11 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 	}
 
 	// =========================================================================
-	// 3. SOLANA 0-LAMPORT MEMO-SPOOFING FREE-MINT ATTACK VS REAL BALANCE DELTAS
+	// 3. SOLANA 0-LAMPORT MEMO-SPOOFING & FAKE-SPL SCAM-TOKEN ATTACKS VS REAL BALANCE DELTAS
 	// =========================================================================
 	treasuryAddr := "3vuKcjP2p6fW9jY9qW7k8v9L2m8nN5o6P7q8R9s0T1u2"
+	tsotchkeMint := "TsotchkeMint11111111111111111111111111111111"
+	scamMint := "ScamTokenMint9999999999999999999999999999999"
 	solRPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Params []any `json:"params"`
@@ -165,6 +167,26 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 						"message": map[string]any{
 							"accountKeys": []string{"Attacker11111111111111111111111111111111111", treasuryAddr},
 						},
+					},
+				},
+			})
+		case "fake_spl_scam_token_tx_signature_333333333333333333333333333":
+			// Evil attacker sends 10,000,000 worthless fake SPL scam tokens to TreasuryAddress!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"meta": map[string]any{
+						"err":          nil,
+						"preBalances":  []uint64{1000000},
+						"postBalances": []uint64{995000},
+						"preTokenBalances": []map[string]any{
+							{"mint": scamMint, "owner": treasuryAddr, "uiTokenAmount": map[string]any{"amount": "0"}},
+						},
+						"postTokenBalances": []map[string]any{
+							{"mint": scamMint, "owner": treasuryAddr, "uiTokenAmount": map[string]any{"amount": "10000000"}},
+						},
+					},
+					"transaction": map[string]any{
+						"message": map[string]any{"accountKeys": []string{"Attacker11111111111111111111111111111111111"}},
 					},
 				},
 			})
@@ -194,10 +216,10 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 						"preBalances":  []uint64{1000000},
 						"postBalances": []uint64{995000},
 						"preTokenBalances": []map[string]any{
-							{"owner": treasuryAddr, "uiTokenAmount": map[string]any{"amount": "1000000"}},
+							{"mint": tsotchkeMint, "owner": treasuryAddr, "uiTokenAmount": map[string]any{"amount": "1000000"}},
 						},
 						"postTokenBalances": []map[string]any{
-							{"owner": treasuryAddr, "uiTokenAmount": map[string]any{"amount": "6000000"}},
+							{"mint": tsotchkeMint, "owner": treasuryAddr, "uiTokenAmount": map[string]any{"amount": "6000000"}},
 						},
 					},
 					"transaction": map[string]any{
@@ -210,13 +232,18 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 	defer solRPC.Close()
 
 	solV := &SolanaTreasuryVerifier{
-		RPCURL:          solRPC.URL,
-		TreasuryAddress: treasuryAddr,
-		MinLamports:     1000000,
-		VouchersPerTx:   8,
+		RPCURL:           solRPC.URL,
+		TreasuryAddress:  treasuryAddr,
+		TokenMintAddress: tsotchkeMint,
+		MinLamports:      1000000,
+		MinTokenUnits:    1000000,
+		VouchersPerTx:    8,
 	}
 	if _, _, err := solV.VerifyPayment(context.Background(), "memo_spoof_0_lamport_tx_signature_000000000000000000000000000"); err == nil {
 		t.Fatal("CRITICAL: 0-lamport Solana memo-spoofing attack MUST be rejected!")
+	}
+	if _, _, err := solV.VerifyPayment(context.Background(), "fake_spl_scam_token_tx_signature_333333333333333333333333333"); err == nil {
+		t.Fatal("CRITICAL: worthless fake SPL scam-token spoofing attack MUST be rejected!")
 	}
 	if q, _, err := solV.VerifyPayment(context.Background(), "real_sol_payment_tx_signature_1111111111111111111111111111111"); err != nil || q != 8 {
 		t.Fatalf("real SOL payment should succeed: q=%d err=%v", q, err)
@@ -549,7 +576,138 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 		}
 	}
 
-	t.Logf("[PATHOLOGICAL ADVERSARY SUITE PASS] Malicious Blinding (7 vectors) + ZKP Unlinkability (30x) + SIGKILL Corrupt-WAL Recovery + Solana 0-Lamport Memo Spoof Rejected + Settlement Forgery Rejected + 50x Stripe Race (1/50) + 1-Byte Trickle + %d-Offset Bit-Flip + Cross-Epoch Transplant + Mid-Rekey RST + 30x Slowloris + SSE Injection Immunity PASS!", len(capturedWire)-4)
+	// =========================================================================
+	// 8. MULTI-REPLICA SHARED NULLIFIER STORE + LIVE EPOCH ROLLOVER + STRIPE WEBHOOK + DOS CAPS
+	// =========================================================================
+	sharedStore := NewMemoryNullifierStore()
+	rep1, err := NewVoucherVerifier("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatalf("rep1: %v", err)
+	}
+	rep2, err := NewVoucherVerifier("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatalf("rep2: %v", err)
+	}
+	rep1.AttachNullifierStore(sharedStore)
+	rep2.AttachNullifierStore(sharedStore)
+
+	vReplicaRace := mintOne()
+	var repWins atomic.Int32
+	var rRaceWg sync.WaitGroup
+	for i := 0; i < 40; i++ {
+		rRaceWg.Add(1)
+		go func(idx int) {
+			defer rRaceWg.Done()
+			var err error
+			if idx%2 == 0 {
+				err = rep1.Redeem(vReplicaRace)
+			} else {
+				err = rep2.Redeem(vReplicaRace)
+			}
+			if err == nil {
+				repWins.Add(1)
+			}
+		}(i)
+	}
+	rRaceWg.Wait()
+	if repWins.Load() != 1 {
+		t.Fatalf("CRITICAL: multi-replica double-spend race expected 1/40 wins, got %d", repWins.Load())
+	}
+
+	// Live Epoch Rollover on IssuerHTTPServer (2026-12 -> 2027-01 with grace window)
+	issuerNext, err := NewVoucherIssuer("2027-01", 2048)
+	if err != nil {
+		t.Fatalf("issuerNext: %v", err)
+	}
+	if err := issuerSrv.RotateEpoch(issuerNext, true); err != nil {
+		t.Fatalf("RotateEpoch: %v", err)
+	}
+	vOldGrace := mintOne() // minted under 2026-12 before cutoff
+	bNew, pNew, _ := NewBlindedVoucherRequest("2027-01", issuerNext.PublicKey())
+	bsNew, _ := issuerNext.BlindSign(bNew)
+	vNewEpoch, _ := pNew.Finalize(bsNew)
+	for _, vvTest := range []*AccessVoucher{vOldGrace, vNewEpoch} {
+		rawV, _ := json.Marshal(vvTest)
+		r, err := http.Post(ts.URL+"/v1/vouchers/verify", "application/json", bytes.NewReader(rawV))
+		if err != nil || r.StatusCode != http.StatusOK {
+			t.Fatalf("epoch %s voucher should verify during rollover grace window: err=%v status=%v", vvTest.Epoch, err, r)
+		}
+		_ = r.Body.Close()
+	}
+
+	// Official Stripe-Signature Webhook endpoint: reject forged, reject stale (10m old), accept valid paid, reject replay!
+	whSecret := []byte("whsec_live_tsotchke_test_secret_2026")
+	issuerSrv.StripeWebhookSecret = whSecret
+	issuerSrv.StripeReceiptSecret = stripeSecret
+	evtPayload := []byte(`{"id":"evt_live_001","type":"checkout.session.completed","data":{"object":{"id":"cs_wh_001","payment_status":"paid","metadata":{"voucher_quota":"5"}}}}`)
+
+	// Forged signature -> 401
+	reqForge, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/billing/stripe-webhook", bytes.NewReader(evtPayload))
+	reqForge.Header.Set("Stripe-Signature", "t=1700000000,v1=deadbeef")
+	respForge, _ := http.DefaultClient.Do(reqForge)
+	_ = respForge.Body.Close()
+	if respForge.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("forged Stripe webhook expected 401, got %d", respForge.StatusCode)
+	}
+	// Stale timestamp (10 min old) -> 401
+	staleSig := SignStripeWebhookForTest(evtPayload, whSecret, time.Now().UTC().Add(-10*time.Minute))
+	reqStale, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/billing/stripe-webhook", bytes.NewReader(evtPayload))
+	reqStale.Header.Set("Stripe-Signature", staleSig)
+	respStale, _ := http.DefaultClient.Do(reqStale)
+	_ = respStale.Body.Close()
+	if respStale.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("stale Stripe webhook expected 401, got %d", respStale.StatusCode)
+	}
+	// Valid fresh webhook -> 200 + signed receipt
+	freshSig := SignStripeWebhookForTest(evtPayload, whSecret, time.Now().UTC())
+	reqOk, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/billing/stripe-webhook", bytes.NewReader(evtPayload))
+	reqOk.Header.Set("Stripe-Signature", freshSig)
+	respOk, err := http.DefaultClient.Do(reqOk)
+	if err != nil || respOk.StatusCode != http.StatusOK {
+		t.Fatalf("valid Stripe webhook failed: err=%v", err)
+	}
+	var whResp struct {
+		PaymentReceipt string `json:"paymentReceipt"`
+		VoucherQuota   int    `json:"voucherQuota"`
+	}
+	_ = json.NewDecoder(respOk.Body).Decode(&whResp)
+	_ = respOk.Body.Close()
+	if whResp.VoucherQuota != 5 || !strings.HasPrefix(whResp.PaymentReceipt, "stripe:cs_wh_001:5:") {
+		t.Fatalf("unexpected webhook receipt: %+v", whResp)
+	}
+	// Replay of exact same event.id -> 409 Conflict
+	reqDup, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/billing/stripe-webhook", bytes.NewReader(evtPayload))
+	reqDup.Header.Set("Stripe-Signature", freshSig)
+	respDup, _ := http.DefaultClient.Do(reqDup)
+	_ = respDup.Body.Close()
+	if respDup.StatusCode != http.StatusConflict {
+		t.Fatalf("replayed Stripe webhook expected 409, got %d", respDup.StatusCode)
+	}
+
+	// GuardServer MaxConcurrentConns + fast HandshakeTimeout reaping
+	capGuard, err := StartGuard("127.0.0.1:0", true)
+	if err != nil {
+		t.Fatalf("capGuard: %v", err)
+	}
+	defer capGuard.Close()
+	capGuard.SetRateLimiter(nil)
+	capGuard.SetDoSLimits(200*time.Millisecond, 3)
+	var capConns []net.Conn
+	for i := 0; i < 8; i++ {
+		if c, err := net.DialTimeout("tcp", capGuard.Listener.Addr().String(), time.Second); err == nil {
+			_, _ = c.Write([]byte{0x00})
+			capConns = append(capConns, c)
+		}
+	}
+	time.Sleep(350 * time.Millisecond)
+	for _, c := range capConns {
+		_ = c.Close()
+	}
+	if capGuard.RejectedConns() == 0 {
+		t.Fatal("expected MaxConcurrentConns DoS cap to reject excess Slowloris connections")
+	}
+
+	t.Logf("[PATHOLOGICAL ADVERSARY SUITE PASS] Malicious Blinding (7 vectors) + ZKP Unlinkability (30x) + SIGKILL Corrupt-WAL Recovery + Solana 0-Lamport & Fake-SPL Scam-Token Rejected + Settlement Forgery Rejected + 50x Stripe Race (1/50) + Multi-Replica Race (1/40) + Live Epoch Rollover + Stripe Webhook Replay Guard + MaxConns DoS Cap + 1-Byte Trickle + %d-Offset Bit-Flip + Cross-Epoch Transplant + Mid-Rekey RST + 30x Slowloris + SSE Injection Immunity PASS!", len(capturedWire)-4)
 }
 
 type oneByteTrickleConn struct {
