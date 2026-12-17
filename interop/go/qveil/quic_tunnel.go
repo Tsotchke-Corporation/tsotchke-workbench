@@ -56,11 +56,27 @@ func (g *QuicGuardServer) Close() error {
 
 func (g *QuicGuardServer) serve(ctx context.Context) {
 	for {
-		sess, err := g.ql.AcceptSession(ctx)
+		conn, err := g.ql.ln.Accept(ctx)
 		if err != nil {
-			return
+			if ctx.Err() != nil {
+				return
+			}
+			continue
 		}
-		go g.handleSession(ctx, sess)
+		go func(c *quic.Conn) {
+			stream, err := c.AcceptStream(ctx)
+			if err != nil {
+				_ = c.CloseWithError(1, "accept-stream-failed")
+				return
+			}
+			rwc := &quicStreamConn{stream: stream, conn: c}
+			sess, err := HandshakeResponder(rwc, g.Identity, g.PadCells)
+			if err != nil {
+				_ = rwc.Close()
+				return
+			}
+			g.handleSession(ctx, sess)
+		}(conn)
 	}
 }
 
@@ -190,11 +206,27 @@ func (e *QuicExitServer) Close() error {
 
 func (e *QuicExitServer) serve(ctx context.Context) {
 	for {
-		sess, err := e.ql.AcceptSession(ctx)
+		conn, err := e.ql.ln.Accept(ctx)
 		if err != nil {
-			return
+			if ctx.Err() != nil {
+				return
+			}
+			continue
 		}
-		go e.handleSession(sess)
+		go func(c *quic.Conn) {
+			stream, err := c.AcceptStream(ctx)
+			if err != nil {
+				_ = c.CloseWithError(1, "accept-stream-failed")
+				return
+			}
+			rwc := &quicStreamConn{stream: stream, conn: c}
+			sess, err := HandshakeResponder(rwc, e.Identity, e.PadCells)
+			if err != nil {
+				_ = rwc.Close()
+				return
+			}
+			e.handleSession(sess)
+		}(conn)
 	}
 }
 
