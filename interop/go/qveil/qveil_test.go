@@ -1166,3 +1166,110 @@ func TestQVeilStripeDualRailBillingAndOSNetworkPlans(t *testing.T) {
 
 	t.Logf("[MEASURED DUAL-RAIL BILLING + MOTHRA ZK-VOUCHER API + OS L3 PLANS] Stripe HMAC + POST /v1/vouchers/verify + macOS/Linux TUN Plans + Linux Exit Kernel NAT MASQUERADE PASS")
 }
+
+func TestQVeilZeroKnowledgeLLMInferenceProxy(t *testing.T) {
+	// 1. Mock OpenAI-compatible SSE streaming backend (like Mothra openai_gateway_v1.py)
+	var seenHeaders http.Header
+	llmBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`data: {"choices":[{"delta":{"content":"Post"}}]}`,
+			`data: {"choices":[{"delta":{"content":"-quantum"}}]}`,
+			`data: {"choices":[{"delta":{"content":" zero-knowledge!"}}]}`,
+			`data: [DONE]`,
+		}
+		for _, c := range chunks {
+			_, _ = io.WriteString(w, c+"\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer llmBackend.Close()
+
+	// 2. Mint an RFC 9474 blind voucher via Stripe HMAC receipt
+	issuer, err := NewVoucherIssuer("2026-12", 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vv, err := NewVoucherVerifier("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := NewZKInferenceProxy(llmBackend.URL, vv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(proxy.Handler())
+	defer proxySrv.Close()
+
+	// 3. Unauthenticated request without X-QVeil-Voucher MUST be rejected (401)
+	rNoAuth, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"facet-27b"}`))
+	if err != nil || rNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without blind voucher, got err=%v status=%v", err, rNoAuth)
+	}
+	rNoAuth.Body.Close()
+
+	// 4. Client blinds nullifier, gets blind signature, unblinds, and sends streaming prompt with tracking headers
+	blinded, pending, err := NewBlindedVoucherRequest("2026-12", issuer.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bsig, err := issuer.BlindSign(blinded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voucher, err := pending.Finalize(bsig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vRaw, _ := json.Marshal(voucher)
+	vHdr := base64.StdEncoding.EncodeToString(vRaw)
+
+	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"facet-27b","stream":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-QVeil-Voucher", vHdr)
+	req.Header.Set("X-Forwarded-For", "203.0.113.99")
+	req.Header.Set("Cookie", "session=leaked_identity")
+	req.Header.Set("User-Agent", "FingerprintBrowser/99.0")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("ZK inference request failed: err=%v status=%v", err, resp)
+	}
+	sseBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	// 5. Verify ALL client-identifying headers were stripped before reaching LLM backend!
+	if seenHeaders.Get("X-Forwarded-For") != "" || seenHeaders.Get("Cookie") != "" || seenHeaders.Get("X-QVeil-Voucher") != "" {
+		t.Fatalf("identifying headers leaked to LLM backend: %+v", seenHeaders)
+	}
+	if seenHeaders.Get("X-QVeil-ZK-Verified") != "true" {
+		t.Fatal("missing X-QVeil-ZK-Verified marker on upstream request")
+	}
+
+	// 6. Verify EVERY SSE event chunk is padded to an exact multiple of 256 bytes (anti-token-length side-channel!)
+	events := strings.Split(strings.TrimSuffix(string(sseBody), "\n\n"), "\n\n")
+	if len(events) != 4 {
+		t.Fatalf("expected 4 padded SSE events, got %d", len(events))
+	}
+	for i, ev := range events {
+		fullLen := len(ev) + 2 // include trailing \n\n
+		if fullLen%SSEPadBlockSize != 0 {
+			t.Fatalf("SSE chunk %d length %d is NOT a multiple of %d B!", i, fullLen, SSEPadBlockSize)
+		}
+	}
+
+	// 7. Replaying the same voucher MUST be rejected (403 Forbidden)
+	req2, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"facet-27b"}`))
+	req2.Header.Set("X-QVeil-Voucher", vHdr)
+	rReplay, err := http.DefaultClient.Do(req2)
+	if err != nil || rReplay.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on voucher replay, got err=%v status=%v", err, rReplay)
+	}
+	rReplay.Body.Close()
+
+	t.Logf("[MEASURED ZK-LLM INFERENCE PROXY] RFC9474 Blind Admission + Header Stripping + 4x 256B Uniform SSE Token-Length Padding + Replay Rejection PASS")
+}
