@@ -1,0 +1,30 @@
+{
+  "schema": "qip01.wire-test-vectors.v1",
+  "wasmModuleSha256": "739b7ef06dd34bd4e79d1e048dae4dd30ae60db380978b9a44905acfb3af81cd",
+  "sha3_256": {
+    "inputUtf8": "QIP-01-DETERMINISTIC-TEST-VECTOR-V1",
+    "digestHex": "5a236f9e466297c74fa31c316dbf549db127871b84c69a87f7d6b2b632f494b9"
+  },
+  "mlkem1024": {
+    "dHex": "5be6f2b8b91172015a0f6c5e73aaa3fd41240a29a61278fba0a5e4ac24363fc7",
+    "zHex": "cc1eb5d9a831c3df250e878be38f8197f92fb10d9448efc00a7754a177f5782b",
+    "mHex": "a7c467f71ceea56fb88d8b8e82a2bfbd3573bfb7c72abc950a4256124a4614de",
+    "publicKeyBytes": 1568,
+    "publicKeySha256": "94632c36709541b0b7006c17133df6e2a830673c3bad1c0b5a8a353185f51056",
+    "secretKeyBytes": 3168,
+    "ciphertextBytes": 1568,
+    "ciphertextSha256": "79b0c482659448d041a8f617e27e5e0167ea7bdd64560495c26064363556d918",
+    "sharedSecretHex": "d2daab562651a6d5136ceede51dca36f262c3eeddd0aabdf7bf9984cb778f94c"
+  },
+  "mldsa87": {
+    "xiHex": "7d9ad0f291d16f38894a6a51da915d0e5c80f7137d3ba33b6babda092c2ab2af",
+    "rndHex": "b280c5ede0a2cafa7d8355611860da42e655b857835b698c5f3e14ef90f7f020",
+    "messageUtf8": "QIP-01-DETERMINISTIC-TEST-VECTOR-V1",
+    "publicKeyBytes": 2592,
+    "publicKeySha256": "f732fe7fafcdb6ff16520ffebf2b81f6ae2b3caaf5c6d55e260b40d37e3924ac",
+    "secretKeyBytes": 4896,
+    "signatureBytes": 4627,
+    "signatureSha256": "56daa20ab848bb05a0f3f0e6f6e9ccd02a50d282e70419a12be879d803e025b9",
+    "verified": true
+  }
+}

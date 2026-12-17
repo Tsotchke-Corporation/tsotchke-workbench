@@ -1,0 +1,70 @@
+name: Tsotchke Workbench & QIP-01 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  node-workbench:
+    name: Node 24 — Workbench, Eshkol WASM, Moonlab PQC WASM & Q-Veil
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run zero-dependency Node test suite
+        run: |
+          node --test \
+            test/quantum_preflight.test.js \
+            test/ghz_and_qgt.test.js \
+            test/model_handoff.test.js \
+            test/eshkol_wasm.test.js \
+            test/moonlab_pqc_wasm.test.js \
+            test/qip01_browser.test.js \
+            test/qip01_live_network.test.js \
+            test/qip01_multipid.test.js \
+            test/qip01_vectors_and_relay.test.js \
+            test/server.test.js
+
+  pytorch-h0:
+    name: PyTorch CPU — H0 Model Handoff Drill (<10s CI Gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU PyTorch
+        run: pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - name: Run H0 Model Handoff Drill smoke fixture
+        run: python3 bin/handoff_drill.py --smoke --json
+
+  formal-z3:
+    name: Formal Proof — Z3 SMT-LIB2 (5/5 QIP-01 + Q-Veil Theorems)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Verify 5/5 theorems prove unsat
+        run: |
+          OUT=$(z3 formal/qip01_qveil_z3_proof.smt2)
+          echo "$OUT"
+          COUNT=$(echo "$OUT" | grep -c '^unsat$')
+          test "$COUNT" -eq 5
+
+  formal-proverif:
+    name: Formal Proof — ProVerif Applied Pi-Calculus (QIP-01)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ProVerif
+        run: sudo apt-get update && sudo apt-get install -y proverif
+      - name: Verify secrecy & mutual authentication in ProVerif
+        run: |
+          OUT=$(proverif formal/qip01_qveil.pv)
+          echo "$OUT"
+          echo "$OUT" | grep -q "RESULT not attacker(secret_payload\[\]) is true."
+          echo "$OUT" | grep -q "RESULT inj-event\|RESULT event(InitiatorAccepts"

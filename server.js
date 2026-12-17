@@ -103,6 +103,21 @@ function buildAllGalleryFixtures() {
 
 const GALLERY = buildAllGalleryFixtures();
 
+// Bounded, ephemeral, zero-knowledge Q-Veil opaque-ciphertext relay (60s TTL, max 128 rooms, 32 msgs/room)
+const QVEIL_ROOMS = new Map();
+const QVEIL_MAX_ROOMS = 128;
+const QVEIL_MAX_MSGS_PER_ROOM = 32;
+const QVEIL_TTL_MS = 60 * 1000;
+
+function pruneQveilRooms(now = Date.now()) {
+  for (const [roomId, room] of QVEIL_ROOMS.entries()) {
+    room.messages = room.messages.filter((m) => now - m.ts <= QVEIL_TTL_MS);
+    if (room.messages.length === 0 && now - room.updatedAt > QVEIL_TTL_MS) {
+      QVEIL_ROOMS.delete(roomId);
+    }
+  }
+}
+
 function readJsonBody(req, maxBytes = 128 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -217,6 +232,50 @@ function createWorkbenchServer() {
         const card = body.card || body;
         if (!card || !card.job) return sendJson(res, 400, { error: 'card object required' });
         return sendJson(res, 200, verifyCardOffline(card));
+      }
+
+      if (req.method === 'POST' && pathname === '/api/qveil/relay') {
+        const body = await readJsonBody(req, 64 * 1024);
+        const roomId = String(body.roomId || '').trim();
+        if (!/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
+          return sendJson(res, 400, { error: 'roomId must be 4-64 alphanumeric/_/- characters' });
+        }
+        if (!body.opaqueEnvelope || typeof body.opaqueEnvelope !== 'object') {
+          return sendJson(res, 400, { error: 'opaqueEnvelope object required' });
+        }
+        const now = Date.now();
+        pruneQveilRooms(now);
+        if (!QVEIL_ROOMS.has(roomId)) {
+          if (QVEIL_ROOMS.size >= QVEIL_MAX_ROOMS) {
+            const oldestKey = QVEIL_ROOMS.keys().next().value;
+            QVEIL_ROOMS.delete(oldestKey);
+          }
+          QVEIL_ROOMS.set(roomId, { nextSeq: 1, updatedAt: now, messages: [] });
+        }
+        const room = QVEIL_ROOMS.get(roomId);
+        const seq = room.nextSeq++;
+        room.updatedAt = now;
+        room.messages.push({ seq, ts: now, opaqueEnvelope: body.opaqueEnvelope });
+        if (room.messages.length > QVEIL_MAX_MSGS_PER_ROOM) room.messages.shift();
+        return sendJson(res, 200, {
+          accepted: true,
+          roomId,
+          seq,
+          ttlSeconds: QVEIL_TTL_MS / 1000,
+          honestScope: 'Zero-knowledge opaque relay: server stores ciphertext for 60s max and never holds E2E keys.',
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/qveil/poll') {
+        const roomId = String(urlObj.searchParams.get('roomId') || '').trim();
+        const since = Number(urlObj.searchParams.get('since') || '0');
+        if (!/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
+          return sendJson(res, 400, { error: 'Invalid roomId' });
+        }
+        pruneQveilRooms();
+        const room = QVEIL_ROOMS.get(roomId);
+        const msgs = room ? room.messages.filter((m) => m.seq > since) : [];
+        return sendJson(res, 200, { roomId, messages: msgs });
       }
 
       if (req.method === 'POST' && pathname === '/api/export-intoto') {
