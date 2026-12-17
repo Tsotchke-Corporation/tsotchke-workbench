@@ -69,7 +69,7 @@ jobs:
           sudo cp /tmp/proverif2.05/proverif /usr/local/bin/proverif
       - name: Verify secrecy & mutual authentication in ProVerif
         run: |
-          OUT=$(proverif formal/qip01_qveil.pv)
-          echo "$OUT"
-          echo "$OUT" | grep -q "RESULT not attacker(secret_payload\[\]) is true."
-          echo "$OUT" | grep -q "RESULT event(InitiatorAccepts"
+          proverif formal/qip01_qveil.pv | tee /tmp/pv.out
+          grep -q "RESULT not attacker(secret_payload\[\]) is true." /tmp/pv.out
+          grep -q "RESULT event(InitiatorAccepts" /tmp/pv.out
+          grep -q "is true." /tmp/pv.out

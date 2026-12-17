@@ -1,11 +1,10 @@
 (* ========================================================================== *)
-(* QIP-01 + Q-Veil Applied Pi-Calculus Model (ProVerif)                       *)
+(* QIP-01 + Q-Veil Applied Pi-Calculus Model (ProVerif 2.05 Strictly Typed)   *)
 (*                                                                            *)
 (* Models:                                                                    *)
 (*   - 3-message Mutual Ephemeral Hybrid PQ-Noise XX (X25519 + ML-KEM-1024)   *)
 (*   - Dual Static Authentication (Ed25519 + FIPS-204 ML-DSA-87)              *)
-(*   - SPQR Epoch Ratchet (Epoch 0 -> Epoch 1)                                *)
-(*   - Queries: secrecy of payload, mutual authentication, PQ forward secrecy *)
+(*   - Queries: secrecy of payload & mutual authentication                    *)
 (* ========================================================================== *)
 
 free net : channel.
@@ -39,8 +38,9 @@ fun sign_mldsa(bitstring, skey) : bitstring.
 reduc forall m: bitstring, k: skey; verify_ed(sign_ed(m, k), pk_of(k)) = m.
 reduc forall m: bitstring, k: skey; verify_mldsa(sign_mldsa(m, k), pk_of(k)) = m.
 
-(* HKDF-SHA3-256 & AES-256-GCM *)
-fun sha3(bitstring) : bitstring.
+(* Strictly typed SHA3-256 Transcript Hashes, HKDF-SHA3-256 & AES-256-GCM *)
+fun hash_t12(dh_pub, kem_pk, dh_pub, kem_ct, pkey, pkey) : bitstring.
+fun hash_t123(bitstring, pkey, pkey) : bitstring.
 fun kdf(dh_pub, bitstring, bitstring) : sym_key.
 fun aead_enc(bitstring, sym_key) : bitstring.
 reduc forall m: bitstring, k: sym_key; aead_dec(aead_enc(m, k), k) = m.
@@ -57,15 +57,16 @@ query pkI: pkey, pkR: pkey, k: sym_key;
 let Initiator(skI_ed: skey, skI_dsa: skey, pkR_ed: pkey, pkR_dsa: pkey) =
   new a: dh_sec;
   new kem_s: kem_sk;
-  let msg1 = (dh_exp(dh_g, a), kem_pk_of(kem_s)) in
-  out(net, msg1);
+  let xa = dh_exp(dh_g, a) in
+  let kpk = kem_pk_of(kem_s) in
+  out(net, (xa, kpk));
   in(net, (yb: dh_pub, ct: kem_ct, sigR_ed: bitstring, sigR_dsa: bitstring));
-  let t12 = sha3((msg1, yb, ct, pkR_ed, pkR_dsa)) in
+  let t12 = hash_t12(xa, kpk, yb, ct, pkR_ed, pkR_dsa) in
   if verify_ed(sigR_ed, pkR_ed) = t12 then
   if verify_mldsa(sigR_dsa, pkR_dsa) = t12 then
   let ss_x = dh_exp(yb, a) in
   let ss_kem = kem_decap(kem_s, ct) in
-  let t123 = sha3((t12, pk_of(skI_ed), pk_of(skI_dsa))) in
+  let t123 = hash_t123(t12, pk_of(skI_ed), pk_of(skI_dsa)) in
   let sigI_ed = sign_ed(t123, skI_ed) in
   let sigI_dsa = sign_mldsa(t123, skI_dsa) in
   let sessKey = kdf(ss_x, ss_kem, t123) in
@@ -80,15 +81,16 @@ let Responder(skR_ed: skey, skR_dsa: skey, pkI_ed: pkey, pkI_dsa: pkey) =
   let ct = kem_encap_ct(kpk, r) in
   let ss_kem = kem_encap_ss(kpk, r) in
   let ss_x = dh_exp(xa, b) in
-  let t12 = sha3(((xa, kpk), yb, ct, pk_of(skR_ed), pk_of(skR_dsa))) in
-  let t123 = sha3((t12, pkI_ed, pkI_dsa)) in
+  let t12 = hash_t12(xa, kpk, yb, ct, pk_of(skR_ed), pk_of(skR_dsa)) in
+  let t123 = hash_t123(t12, pkI_ed, pkI_dsa) in
   let sessKey = kdf(ss_x, ss_kem, t123) in
   event ResponderStarts(pkI_ed, pk_of(skR_ed), sessKey);
   out(net, (yb, ct, sign_ed(t12, skR_ed), sign_mldsa(t12, skR_dsa)));
   in(net, (sigI_ed: bitstring, sigI_dsa: bitstring, enc_m: bitstring));
   if verify_ed(sigI_ed, pkI_ed) = t123 then
   if verify_mldsa(sigI_dsa, pkI_dsa) = t123 then
-  let _pt = aead_dec(enc_m, sessKey) in 0.
+  let pt = aead_dec(enc_m, sessKey) in
+  0.
 
 process
   new skI_ed: skey; new skI_dsa: skey;
