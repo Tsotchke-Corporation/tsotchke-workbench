@@ -60,11 +60,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install ProVerif
-        run: sudo apt-get update && sudo apt-get install -y proverif
+      - name: Build ProVerif 2.05 from INRIA source
+        run: |
+          sudo apt-get update && sudo apt-get install -y ocaml-nox
+          curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif.tar.gz
+          tar -xzf /tmp/proverif.tar.gz -C /tmp
+          cd /tmp/proverif2.05 && ./build
+          sudo cp /tmp/proverif2.05/proverif /usr/local/bin/proverif
       - name: Verify secrecy & mutual authentication in ProVerif
         run: |
           OUT=$(proverif formal/qip01_qveil.pv)
           echo "$OUT"
           echo "$OUT" | grep -q "RESULT not attacker(secret_payload\[\]) is true."
-          echo "$OUT" | grep -q "RESULT inj-event\|RESULT event(InitiatorAccepts"
+          echo "$OUT" | grep -q "RESULT event(InitiatorAccepts"
