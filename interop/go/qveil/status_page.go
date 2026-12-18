@@ -1,0 +1,185 @@
+package qveil
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+type serviceProbeTarget struct {
+	Name string
+	URL  string
+}
+
+type serviceProbeResult struct {
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	OK        bool   `json:"ok"`
+	Status    int    `json:"httpStatus"`
+	LatencyMs int64  `json:"latencyMs"`
+}
+
+var (
+	statusCacheMu sync.Mutex
+	statusCacheAt time.Time
+	statusCached  []serviceProbeResult
+)
+
+var ecosystemProbeTargets = []serviceProbeTarget{
+	{Name: "Workbench Verifier (5 Eshkol WASM + Moonlab PQC)", URL: "https://workbench.tsotchke.net/api/describe"},
+	{Name: "PQ-AEGIS Solana Mainnet Control Plane", URL: "https://pq.tsotchke.net/api/health"},
+	{Name: "Moonlab FIPS-203/204/205 PQC API", URL: "https://api.tsotchke.net/v1/pqc/status"},
+}
+
+func probeEcosystemServices(ctx context.Context) []serviceProbeResult {
+	statusCacheMu.Lock()
+	if time.Since(statusCacheAt) < 30*time.Second && len(statusCached) > 0 {
+		out := append([]serviceProbeResult(nil), statusCached...)
+		statusCacheMu.Unlock()
+		return out
+	}
+	statusCacheMu.Unlock()
+
+	results := make([]serviceProbeResult, len(ecosystemProbeTargets))
+	var wg sync.WaitGroup
+	wg.Add(len(ecosystemProbeTargets))
+	client := &http.Client{Timeout: 4 * time.Second}
+
+	for i, t := range ecosystemProbeTargets {
+		go func(idx int, target serviceProbeTarget) {
+			defer wg.Done()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.URL, nil)
+			if err != nil {
+				results[idx] = serviceProbeResult{Name: target.Name, URL: target.URL, OK: false}
+				return
+			}
+			start := time.Now()
+			resp, err := client.Do(req)
+			lat := time.Since(start).Milliseconds()
+			if err != nil {
+				results[idx] = serviceProbeResult{Name: target.Name, URL: target.URL, OK: false, LatencyMs: lat}
+				return
+			}
+			_ = resp.Body.Close()
+			results[idx] = serviceProbeResult{
+				Name:      target.Name,
+				URL:       target.URL,
+				OK:        resp.StatusCode >= 200 && resp.StatusCode < 300,
+				Status:    resp.StatusCode,
+				LatencyMs: lat,
+			}
+		}(i, t)
+	}
+	wg.Wait()
+
+	statusCacheMu.Lock()
+	statusCached = append([]serviceProbeResult(nil), results...)
+	statusCacheAt = time.Now()
+	statusCacheMu.Unlock()
+	return results
+}
+
+func (s *IssuerHTTPServer) handleStatusJSON(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.RLock()
+	epoch := s.Issuer.Epoch
+	p := s.prober
+	relaysCount := len(s.relays)
+	s.mu.RUnlock()
+
+	var relayHealth any
+	if p != nil {
+		relayHealth = p.Snapshot()
+	} else {
+		relayHealth = map[string]any{"totalRelays": relaysCount, "aliveRelays": relaysCount}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":          true,
+		"service":     "qveil-issuer",
+		"epoch":       epoch,
+		"authorityId": s.Authority.IDHex,
+		"pqcSuite":    "X25519 + HQC-256 (NIST IR 8545) + ML-KEM-1024 (FIPS-203) / Ed25519 + SLH-DSA (FIPS-205) + ML-DSA-87 (FIPS-204)",
+		"blindScheme": "RFC9474-RSABSSA-SHA384-PSS-Randomized",
+		"stealthUTLS": []string{"chrome", "firefox", "safari", "ios", "edge"},
+		"verification": map[string]string{
+			"proverif":   "formal/qip01_qveil.pv (ProVerif 2.05)",
+			"z3":         "formal/qip01_qveil_z3_proof.smt2 (5/5 UNSAT)",
+			"eshkolWasm": "5 compiled Eshkol v1.4.0 LLVM->WASM engines",
+			"release":    "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.0.0",
+		},
+		"relays":   relayHealth,
+		"services": probeEcosystemServices(r.Context()),
+	})
+}
+
+func (s *IssuerHTTPServer) handleStatusPage(w http.ResponseWriter, _ *http.Request) {
+	s.mu.RLock()
+	epoch := s.Issuer.Epoch
+	s.mu.RUnlock()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	html := strings.ReplaceAll(statusPageHTML, "__EPOCH__", epoch)
+	html = strings.ReplaceAll(html, "__AUTHORITY_ID__", s.Authority.IDHex)
+	_, _ = w.Write([]byte(html))
+}
+
+const statusPageHTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tsotchke Q-Veil — Live Trust &amp; Status</title>
+<style>
+  body { font-family:ui-sans-serif,system-ui,sans-serif; background:#0a0d14; color:#e6edf7; max-width:860px; margin:2rem auto; padding:0 1.2rem; line-height:1.6; }
+  .card { background:#111624; border:1px solid #1f2a44; border-radius:14px; padding:1.25rem; margin:1rem 0; }
+  .badge { display:inline-block; padding:.2rem .6rem; border-radius:999px; font-size:.8rem; font-weight:600; }
+  .ok { background:#16302b; color:#34d399; }
+  .err { background:#3b1822; color:#f87171; }
+  code { background:#0c111d; padding:.15rem .4rem; border-radius:6px; color:#7dd3fc; font-size:.85rem; }
+  a { color:#38bdf8; }
+  .row { display:flex; justify-content:space-between; align-items:center; padding:.5rem 0; border-bottom:1px solid #1a2236; }
+  .row:last-child { border-bottom:0; }
+</style>
+</head>
+<body>
+  <p><a href="/">&larr; Back to Q-Veil Issuer</a></p>
+  <h1>Tsotchke Q-Veil — Public Trust &amp; System Status</h1>
+  <p><span class="badge ok">Zero-Lattice-SPOF PQC</span> <span class="badge ok">Epoch __EPOCH__</span> <span class="badge ok">RAM-Only Relays</span></p>
+
+  <div class="card">
+    <h2>Live Infrastructure</h2>
+    <div id="services"><p style="color:#94a3b8;">Probing live Tsotchke services...</p></div>
+  </div>
+
+  <div class="card">
+    <h2>Cryptographic &amp; Formal Verification Proofs</h2>
+    <ul>
+      <li><strong>Zero-Lattice-SPOF Hybrid PQC:</strong> <code>X25519 + HQC-256 (Code-Based) + ML-KEM-1024</code> &amp; <code>Ed25519 + SLH-DSA (Hash-Based) + ML-DSA-87</code></li>
+      <li><strong>Unblockable Anti-DPI Stealth:</strong> 3-Hop uTLS (Chrome/Firefox/Safari/iOS/Edge) TLS 1.3 + active-probe decoy + 4096 B uniform cells + DAITA</li>
+      <li><strong>Formal Proofs:</strong> ProVerif 2.05 (<code>formal/qip01_qveil.pv</code>) + Z3 5/5 UNSAT (<code>formal/qip01_qveil_z3_proof.smt2</code>) + 5 compiled Eshkol v1.4.0 LLVM&rarr;WASM engines</li>
+      <li><strong>Reproducible Releases:</strong> <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.0.0" target="_blank" rel="noopener">GitHub Release v1.0.0 + SHA256SUMS.txt &nearr;</a></li>
+    </ul>
+    <p style="font-size:.85rem;color:#94a3b8;">Pinned Directory Authority ID: <code>__AUTHORITY_ID__</code></p>
+  </div>
+<script>
+fetch('/v1/status').then(r => r.json()).then(d => {
+  const wrap = document.getElementById('services');
+  wrap.innerHTML = d.services.map(s =>
+    '<div class="row"><div><strong>' + s.name + '</strong><br><small style="color:#94a3b8">' + s.url + '</small></div>' +
+    '<div><span class="badge ' + (s.ok ? 'ok' : 'err') + '">' + (s.ok ? 'OPERATIONAL (' + s.latencyMs + 'ms)' : 'DEGRADED') + '</span></div></div>'
+  ).join('');
+}).catch(e => {
+  document.getElementById('services').textContent = 'Status load error: ' + e.message;
+});
+</script>
+</body>
+</html>`

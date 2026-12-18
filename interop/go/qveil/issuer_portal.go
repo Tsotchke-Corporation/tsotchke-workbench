@@ -308,6 +308,7 @@ const issuerPortalHTML = `<!doctype html>
   </div>
 
   <footer>
+    <a href="/status">System Status &amp; Proofs</a>
     <a href="/terms">Terms of Service</a>
     <a href="/privacy">No-Logs Privacy Policy</a>
     <a href="/refunds">30-Day Refund Policy</a>

@@ -1,0 +1,30 @@
+[
+  {
+    "role": "guard",
+    "addr": "guard-us1.example.com:443",
+    "region": "us-east",
+    "jurisdiction": "US",
+    "asn": 20473
+  },
+  {
+    "role": "guard",
+    "addr": "guard-eu1.example.com:443",
+    "region": "eu-helsinki",
+    "jurisdiction": "FI",
+    "asn": 24940
+  },
+  {
+    "role": "exit",
+    "addr": "exit-ch1.example.com:9102",
+    "region": "eu-zurich",
+    "jurisdiction": "CH",
+    "asn": 29691
+  },
+  {
+    "role": "exit",
+    "addr": "exit-is1.example.com:9102",
+    "region": "is-reykjavik",
+    "jurisdiction": "IS",
+    "asn": 44515
+  }
+]

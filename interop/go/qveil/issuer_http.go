@@ -341,6 +341,8 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handlePortal)
 	mux.HandleFunc("/healthz", s.handleHealth)
+	mux.HandleFunc("/status", s.handleStatusPage)
+	mux.HandleFunc("/v1/status", s.handleStatusJSON)
 	mux.HandleFunc("/v1/health/relays", s.handleRelayHealth)
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)

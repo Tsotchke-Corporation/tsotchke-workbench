@@ -286,7 +286,7 @@ func TestLegalAndPortalEndpoints(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	for _, path := range []string{"/", "/terms", "/privacy", "/refunds", "/v1/health/relays"} {
+	for _, path := range []string{"/", "/status", "/terms", "/privacy", "/refunds", "/v1/health/relays"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s failed: %v", path, err)
