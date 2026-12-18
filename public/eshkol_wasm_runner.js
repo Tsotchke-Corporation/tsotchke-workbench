@@ -34,13 +34,14 @@
 
     rt.prepareWasm(bytes);
     const imps = rt.createImports();
-    // Real-lane numeric modules compiled by Eshkol LLVM->WASM declare complex-branch
-    // symbols in their import table even when never called on real inputs.
+    // Real-lane numeric modules compiled by Eshkol LLVM->WASM declare unused runtime
+    // symbols (e.g. complex/taylor branches) in their import table even when never called.
     if (imps && imps.env) {
-      for (const sym of ['eshkol_complex_cos', 'eshkol_complex_sin', 'eshkol_complex_log']) {
-        if (!imps.env[sym]) {
-          imps.env[sym] = () => {
-            throw new Error(`Unexpected complex-lane call to ${sym} in real-lane Eshkol WASM verifier`);
+      const wasmMod = await WebAssembly.compile(bytes);
+      for (const imp of WebAssembly.Module.imports(wasmMod)) {
+        if (imp.module === 'env' && imp.kind === 'function' && typeof imps.env[imp.name] !== 'function') {
+          imps.env[imp.name] = () => {
+            throw new Error(`Unexpected call to unlinked Eshkol WASM symbol env.${imp.name}`);
           };
         }
       }
@@ -72,6 +73,7 @@
     return {
       elapsedMs: Number((t1 - t0).toFixed(2)),
       lines,
+      stdout: lines.join('\n'),
     };
   }
 
@@ -131,9 +133,75 @@
     };
   }
 
+  async function runQVeilPolicyWasm(opts) {
+    const options = opts || {};
+    const bytes = options.bytes || await fetchWasmBytes(options.url || '/wasm/eshkol_qveil_policy.wasm');
+    const out = await executeEshkolWasmBytes(bytes, options.RuntimeCtor, options.consoleObj);
+    const nums = out.lines.map((x) => Number(x));
+    const parsed = {
+      anti_corr_3hop_pass: nums[0],
+      anti_corr_collocated_rejected: nums[1],
+      surviving_kem_bits_no_lattice: nums[2],
+      surviving_sig_bits_no_lattice: nums[3],
+      zero_lattice_spof_pass: nums[4],
+      sse_wire_len_diff: nums[5],
+      sse_sidechannel_grad: nums[6],
+    };
+    return {
+      engine: 'Eshkol v1.4.0 LLVM->WASM (Q-Veil Anti-Corr + Zero-Lattice-SPOF + Dual-AD Side-Channel)',
+      module: 'eshkol_qveil_policy.wasm',
+      executionLocation: 'browser_client_local_zero_server',
+      elapsedMs: out.elapsedMs,
+      metrics: parsed,
+      passed:
+        parsed.anti_corr_3hop_pass === 1 &&
+        parsed.anti_corr_collocated_rejected === 1 &&
+        parsed.surviving_kem_bits_no_lattice >= 256 &&
+        parsed.surviving_sig_bits_no_lattice >= 128 &&
+        parsed.zero_lattice_spof_pass === 1 &&
+        Math.abs(parsed.sse_wire_len_diff) < 1e-12 &&
+        Math.abs(parsed.sse_sidechannel_grad) < 1e-12,
+      raw: out.lines,
+    };
+  }
+
+  async function runCptpChannelWasm(opts) {
+    const options = opts || {};
+    const bytes = options.bytes || await fetchWasmBytes(options.url || '/wasm/eshkol_cptp_channel.wasm');
+    const out = await executeEshkolWasmBytes(bytes, options.RuntimeCtor, options.consoleObj);
+    const nums = out.lines.map((x) => Number(x));
+    const parsed = {
+      reset_tp_defect: nums[0],
+      reset_cptp: nums[1],
+      amp_damp_tp_defect: nums[2],
+      amp_damp_choi_trace: nums[3],
+      amp_damp_cptp: nums[4],
+      transpose_min_eig: nums[5],
+      transpose_rejected: nums[6],
+    };
+    return {
+      engine: 'Eshkol v1.4.0 LLVM->WASM (Quantum CPTP Choi-Matrix Verifier)',
+      module: 'eshkol_cptp_channel.wasm',
+      executionLocation: 'browser_client_local_zero_server',
+      elapsedMs: out.elapsedMs,
+      metrics: parsed,
+      passed:
+        parsed.reset_tp_defect < 1e-12 &&
+        parsed.reset_cptp === 1 &&
+        parsed.amp_damp_tp_defect < 1e-12 &&
+        Math.abs(parsed.amp_damp_choi_trace - 2.0) < 1e-12 &&
+        parsed.amp_damp_cptp === 1 &&
+        Math.abs(parsed.transpose_min_eig - (-1.0)) < 1e-12 &&
+        parsed.transpose_rejected === 1,
+      raw: out.lines,
+    };
+  }
+
   return {
     executeEshkolWasmBytes,
     runQgtAdWasm,
     runQuantumWitnessWasm,
+    runQVeilPolicyWasm,
+    runCptpChannelWasm,
   };
 });

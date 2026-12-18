@@ -51,9 +51,9 @@ test('Eshkol v1.4.0 WASM end-to-end: HTTP MIME/CSP + live client-side execution 
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. /api/describe advertises all 3 client-side WASM modules (2 Eshkol + Moonlab PQC)
+    // 1. /api/describe advertises all 5 client-side WASM modules (4 Eshkol v1.4.0 + Moonlab PQC)
     const desc = await fetch(`${baseUrl}/api/describe`).then((r) => r.json());
-    assert.equal(desc.clientWasmVerifiers.length, 3);
+    assert.equal(desc.clientWasmVerifiers.length, 5);
 
     // 2. HTML page includes wasm-unsafe-eval CSP and loads vendor runtime + runner
     const htmlRes = await fetch(`${baseUrl}/`);
@@ -94,6 +94,29 @@ test('Eshkol v1.4.0 WASM end-to-end: HTTP MIME/CSP + live client-side execution 
     assert.equal(qwOut.metrics.bellShotsPerBasis, 1559);
     assert.equal(qwOut.metrics.bellTotalShots, 3118);
     assert.ok(Math.abs(qwOut.metrics.ghz144LowerBound95 - 0.9001118325882906) < 1e-10);
+
+    // 6. Execute compiled Eshkol Q-Veil Policy + Zero-Lattice-SPOF + Dual-AD Side-Channel WASM module
+    const qpRes = await fetch(`${baseUrl}/wasm/eshkol_qveil_policy.wasm`);
+    assert.equal(qpRes.status, 200);
+    assert.equal(qpRes.headers.get('content-type'), 'application/wasm');
+    const qpBytes = new Uint8Array(await qpRes.arrayBuffer());
+    const qpOut = await eshkolWasmRunner.runQVeilPolicyWasm({ bytes: qpBytes, RuntimeCtor });
+    assert.equal(qpOut.passed, true, `Q-Veil Policy WASM failed: ${JSON.stringify(qpOut)}`);
+    assert.equal(qpOut.metrics.anti_corr_3hop_pass, 1);
+    assert.equal(qpOut.metrics.anti_corr_collocated_rejected, 1);
+    assert.equal(qpOut.metrics.zero_lattice_spof_pass, 1);
+    assert.equal(qpOut.metrics.sse_sidechannel_grad, 0);
+
+    // 7. Execute compiled Eshkol Quantum CPTP Choi-Matrix Verifier WASM module
+    const cptpRes = await fetch(`${baseUrl}/wasm/eshkol_cptp_channel.wasm`);
+    assert.equal(cptpRes.status, 200);
+    assert.equal(cptpRes.headers.get('content-type'), 'application/wasm');
+    const cptpBytes = new Uint8Array(await cptpRes.arrayBuffer());
+    const cptpOut = await eshkolWasmRunner.runCptpChannelWasm({ bytes: cptpBytes, RuntimeCtor });
+    assert.equal(cptpOut.passed, true, `CPTP Channel WASM failed: ${JSON.stringify(cptpOut)}`);
+    assert.equal(cptpOut.metrics.reset_cptp, 1);
+    assert.equal(cptpOut.metrics.amp_damp_cptp, 1);
+    assert.equal(cptpOut.metrics.transpose_rejected, 1);
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }
