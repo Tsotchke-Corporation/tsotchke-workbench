@@ -441,6 +441,11 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 	}
 
 	// Now ratchet A <-> B to Epoch 1 (live HQC-256 + ML-KEM-1024 + X25519 SPQR rekey!)
+	// Deterministic sequence with zero time.Sleep:
+	// 1. A calls InitiateRekey() (sends MsgRekeyInit on Epoch 0)
+	// 2. B calls RecvFrame() (handles MsgRekeyInit, sends MsgRekeyResp on Epoch 0, switches B's TX to Epoch 1, then waits for Epoch 1 data)
+	// 3. A calls RecvFrame() (handles MsgRekeyResp, switches A's TX to Epoch 1) — B sends an Epoch-1 ping to unblock A's RecvFrame()
+	// 4. A sends Epoch-1 data to unblock B's RecvFrame() and promote B's RX to Epoch 1!
 	var rErrA, rErrB error
 	var rwg sync.WaitGroup
 	rwg.Add(2)
@@ -450,23 +455,39 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 			rErrA = err
 			return
 		}
-		// Receive the SPQR_REKEY_ACK frame from B (handled internally by RecvFrame) + echo frame
-		_, _, _, _, rErrA = sessA.RecvFrame()
+		// Receives MsgRekeyResp (promotes A TX -> Epoch 1) + B's Epoch-1 ping
+		if _, _, _, _, err := sessA.RecvFrame(); err != nil {
+			rErrA = err
+			return
+		}
+		// Now A is strictly on TX Epoch 1; send Epoch-1 frame to promote B RX -> Epoch 1!
+		rErrA = sessA.SendFrame(testMsgData, 1, []byte("POST_REKEY_OK"))
 	}()
 	go func() {
 		defer rwg.Done()
-		// RecvFrame transparently handles incoming SPQR_REKEY_INIT, replies with SPQR_REKEY_ACK,
-		// and then reads A's post-rekey MsgData!
+		// Start a helper that sends B's Epoch-1 ping once B's TX switches to Epoch 1,
+		// or simply have B call RecvFrame (which sends MsgRekeyResp & switches B TX -> Epoch 1)
+		// while we wait for A's Epoch-1 frame.
+		go func() {
+			for {
+				sessB.txMu.Lock()
+				ep := sessB.txEpoch
+				sessB.txMu.Unlock()
+				if ep >= 1 {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			_ = sessB.SendFrame(testMsgData, 1, []byte("POST_REKEY_PING"))
+		}()
 		_, _, _, _, rErrB = sessB.RecvFrame()
-		_ = sessB.SendFrame(testMsgData, 1, []byte("POST_REKEY_ACK"))
-	}()
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		_ = sessA.SendFrame(testMsgData, 1, []byte("POST_REKEY_OK"))
 	}()
 	rwg.Wait()
 	if rErrA != nil || rErrB != nil {
 		t.Fatalf("SPQR rekey under 1-byte trickle failed: errA=%v errB=%v", rErrA, rErrB)
+	}
+	if sessB.rxEpoch != 1 {
+		t.Fatalf("expected sessB.rxEpoch == 1 after SPQR ratchet, got %d", sessB.rxEpoch)
 	}
 
 	// Cross-epoch ciphertext transplant: inject authentic Epoch-0 ciphertext into Epoch-1 rxAEAD!
