@@ -24,6 +24,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 // ============================================================================
@@ -446,10 +448,79 @@ func (s *StealthGuardServer) handleTLSConn(conn net.Conn) {
 	wg.Wait()
 }
 
-// DialStealthGuard connects to a StealthGuardServer over real TLS 1.3 with realistic SNI,
-// sends a fresh single-use HMAC-SHA3-256 stealth knock disguised as a normal HTTPS WebSocket
-// upgrade, and returns an upgraded jittered net.Conn ready for Q-Veil's PQ handshake.
+// StealthFingerprint selects the browser TLS 1.3 JA3/JA4 ClientHello fingerprint emitted by uTLS.
+// Defeats nation-state DPI firewalls (GFW, TSPU) that fingerprint Go's standard crypto/tls ClientHello.
+type StealthFingerprint string
+
+const (
+	FingerprintChrome  StealthFingerprint = "chrome"
+	FingerprintFirefox StealthFingerprint = "firefox"
+	FingerprintSafari  StealthFingerprint = "safari"
+	FingerprintIOS     StealthFingerprint = "ios"
+	FingerprintEdge    StealthFingerprint = "edge"
+)
+
+func resolveUTLSProfile(profile StealthFingerprint) utls.ClientHelloID {
+	switch profile {
+	case FingerprintFirefox:
+		return utls.HelloFirefox_Auto
+	case FingerprintSafari:
+		return utls.HelloSafari_Auto
+	case FingerprintIOS:
+		return utls.HelloIOS_Auto
+	case FingerprintEdge:
+		return utls.HelloEdge_Auto
+	default:
+		return utls.HelloChrome_Auto
+	}
+}
+
+// dialUTLSChrome establishes a TLS 1.3 connection with an authentic browser JA3/JA4 ClientHello
+// (GREASE, browser cipher order, browser extensions) while negotiating ALPN http/1.1 for the upgrade.
+func dialUTLSProfile(guardAddr, serverName string, profile StealthFingerprint, insecureSkipVerify bool) (net.Conn, error) {
+	rawConn, err := net.DialTimeout("tcp", guardAddr, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	uCfg := &utls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: insecureSkipVerify,
+		MinVersion:         tls.VersionTLS13,
+	}
+	helloID := resolveUTLSProfile(profile)
+	uConn := utls.UClient(rawConn, uCfg, utls.HelloCustom)
+	spec, err := utls.UTLSIdToSpec(helloID)
+	if err != nil {
+		// Fallback to preset directly if randomized spec cannot be extracted statically
+		uConn = utls.UClient(rawConn, uCfg, helloID)
+	} else {
+		// Patch ALPN extension to ["http/1.1"] while preserving exact Chrome/Firefox/Safari JA3/JA4 signature
+		for _, ext := range spec.Extensions {
+			if alpn, ok := ext.(*utls.ALPNExtension); ok {
+				alpn.AlpnProtocols = []string{"http/1.1"}
+			}
+		}
+		if err := uConn.ApplyPreset(&spec); err != nil {
+			_ = rawConn.Close()
+			return nil, fmt.Errorf("apply uTLS preset: %w", err)
+		}
+	}
+	if err := uConn.Handshake(); err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("uTLS %s handshake: %w", profile, err)
+	}
+	return uConn, nil
+}
+
+// DialStealthGuard connects to a StealthGuardServer over real TLS 1.3 using Chrome uTLS JA3/JA4
+// ClientHello mimicry, sends a fresh single-use HMAC-SHA3-256 stealth knock disguised as a normal
+// HTTPS WebSocket upgrade, and returns an upgraded jittered net.Conn ready for Q-Veil's PQ handshake.
 func DialStealthGuard(guardAddr, serverName string, bridgeSecret []byte, insecureSkipVerify bool) (net.Conn, error) {
+	return DialStealthGuardWithProfile(guardAddr, serverName, bridgeSecret, FingerprintChrome, insecureSkipVerify)
+}
+
+// DialStealthGuardWithProfile connects to a StealthGuardServer using the selected browser uTLS fingerprint.
+func DialStealthGuardWithProfile(guardAddr, serverName string, bridgeSecret []byte, profile StealthFingerprint, insecureSkipVerify bool) (net.Conn, error) {
 	if serverName == "" {
 		serverName = "cdn.tsotchke.net"
 	}
@@ -457,14 +528,9 @@ func DialStealthGuard(guardAddr, serverName string, bridgeSecret []byte, insecur
 	if err != nil {
 		return nil, err
 	}
-	tlsConn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", guardAddr, &tls.Config{
-		ServerName:         serverName,
-		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{"http/1.1"},
-		InsecureSkipVerify: insecureSkipVerify,
-	})
+	tlsConn, err := dialUTLSProfile(guardAddr, serverName, profile, insecureSkipVerify)
 	if err != nil {
-		return nil, fmt.Errorf("stealth TLS 1.3 dial: %w", err)
+		return nil, fmt.Errorf("stealth uTLS 1.3 dial: %w", err)
 	}
 	var keyRand [16]byte
 	_, _ = io.ReadFull(rand.Reader, keyRand[:])

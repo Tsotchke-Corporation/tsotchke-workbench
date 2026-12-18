@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go/qveil"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 type devReceiptVerifier struct {
@@ -58,6 +60,7 @@ func main() {
 	authorityKeyFile := flag.String("authority-key", defaultAuthKey, "Optional path to persist Ed25519+SLH-DSA+ML-DSA-87 authority key (0600)")
 	issuerKeyFile := flag.String("issuer-key", defaultIssuerKey, "Optional path to persist RFC 9474 RSA blind-signing PEM key (0600)")
 	nullifierDir := flag.String("nullifier-dir", defaultNullDir, "Optional directory for crash-safe SHA3-256 spent-voucher & receipt WALs (zero user identity)")
+	pgDSN := flag.String("pg-dsn", envOr("QVEIL_DATABASE_URL", os.Getenv("DATABASE_URL")), "Optional PostgreSQL DSN for multi-replica atomic SHA3-256 nullifier tables (zero user PII)")
 	probeInterval := flag.Duration("probe-interval", 60*time.Second, "Relay health probe interval (0 disables background probing)")
 	flag.Parse()
 
@@ -122,7 +125,31 @@ func main() {
 		srv.StripeWebhookSecret = []byte(*stripeWebhookSecret)
 		srv.StripeReceiptSecret = []byte(*stripeSecret)
 	}
-	if *nullifierDir != "" {
+	if *pgDSN != "" {
+		db, err := sql.Open("pgx", *pgDSN)
+		if err != nil {
+			log.Fatalf("open postgres nullifier pool: %v", err)
+		}
+		db.SetMaxOpenConns(16)
+		db.SetMaxIdleConns(4)
+		db.SetConnMaxLifetime(30 * time.Minute)
+		vPG, err := qveil.NewSQLNullifierStore(db, "qveil_voucher_nullifiers", qveil.SQLDialectPostgres)
+		if err != nil {
+			log.Fatalf("init postgres voucher nullifier store: %v", err)
+		}
+		rPG, err := qveil.NewSQLNullifierStore(db, "qveil_receipt_nullifiers", qveil.SQLDialectPostgres)
+		if err != nil {
+			log.Fatalf("init postgres receipt nullifier store: %v", err)
+		}
+		if err := vPG.EnsureSchema(context.Background()); err != nil {
+			log.Fatalf("ensure postgres voucher nullifier schema: %v", err)
+		}
+		if err := rPG.EnsureSchema(context.Background()); err != nil {
+			log.Fatalf("ensure postgres receipt nullifier schema: %v", err)
+		}
+		srv.AttachNullifierStores(vPG, rPG)
+		log.Printf("qveil-issuer attached multi-replica PostgreSQL SHA3-256 nullifier stores")
+	} else if *nullifierDir != "" {
 		vWAL, err := qveil.OpenNullifierJournal(*nullifierDir + "/voucher_nullifiers.wal")
 		if err != nil {
 			log.Fatalf("open voucher nullifier WAL: %v", err)

@@ -197,11 +197,45 @@
     };
   }
 
+  async function runRoutingOracleWasm(opts) {
+    const options = opts || {};
+    const bytes = options.bytes || await fetchWasmBytes(options.url || '/wasm/eshkol_routing_oracle.wasm');
+    const out = await executeEshkolWasmBytes(bytes, options.RuntimeCtor, options.consoleObj);
+    const nums = out.lines.map((x) => Number(x));
+    const kv = {
+      d_cell_d_payload: nums[0],
+      d_rate_d_burst: nums[1],
+      path_entropy_bits: nums[2],
+      cell_4096_zero_leak: nums[3],
+      daita_zero_leak: nums[4],
+      routing_3hop_anticorr: nums[5],
+      all_pass: nums[6],
+    };
+    const passed =
+      Math.abs(kv.d_cell_d_payload) < 1e-12 &&
+      Math.abs(kv.d_rate_d_burst) < 1e-12 &&
+      Math.abs(kv.path_entropy_bits - 3.0) < 1e-9 &&
+      kv.cell_4096_zero_leak === 1 &&
+      kv.daita_zero_leak === 1 &&
+      kv.routing_3hop_anticorr === 1 &&
+      kv.all_pass === 1;
+    return {
+      engine: 'Eshkol v1.4.0 LLVM->WASM (Q-Veil 3-Hop Routing & DAITA Information-Theoretic Oracle)',
+      module: 'eshkol_routing_oracle.wasm',
+      executionLocation: 'browser_client_local_zero_server',
+      elapsedMs: out.elapsedMs,
+      metrics: kv,
+      passed,
+      raw: out.lines,
+    };
+  }
+
   return {
     executeEshkolWasmBytes,
     runQgtAdWasm,
     runQuantumWitnessWasm,
     runQVeilPolicyWasm,
     runCptpChannelWasm,
+    runRoutingOracleWasm,
   };
 });

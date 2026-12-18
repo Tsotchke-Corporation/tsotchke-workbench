@@ -51,9 +51,9 @@ test('Eshkol v1.4.0 WASM end-to-end: HTTP MIME/CSP + live client-side execution 
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. /api/describe advertises all 5 client-side WASM modules (4 Eshkol v1.4.0 + Moonlab PQC)
+    // 1. /api/describe advertises all 6 client-side WASM modules (5 Eshkol v1.4.0 + Moonlab PQC)
     const desc = await fetch(`${baseUrl}/api/describe`).then((r) => r.json());
-    assert.equal(desc.clientWasmVerifiers.length, 5);
+    assert.equal(desc.clientWasmVerifiers.length, 6);
 
     // 2. HTML page includes wasm-unsafe-eval CSP and loads vendor runtime + runner
     const htmlRes = await fetch(`${baseUrl}/`);
@@ -117,6 +117,17 @@ test('Eshkol v1.4.0 WASM end-to-end: HTTP MIME/CSP + live client-side execution 
     assert.equal(cptpOut.metrics.reset_cptp, 1);
     assert.equal(cptpOut.metrics.amp_damp_cptp, 1);
     assert.equal(cptpOut.metrics.transpose_rejected, 1);
+
+    // 8. Execute compiled Eshkol Q-Veil 3-Hop Routing & DAITA Information-Theoretic Oracle WASM module
+    const roRes = await fetch(`${baseUrl}/wasm/eshkol_routing_oracle.wasm`);
+    assert.equal(roRes.status, 200);
+    assert.equal(roRes.headers.get('content-type'), 'application/wasm');
+    const roBytes = new Uint8Array(await roRes.arrayBuffer());
+    const roOut = await eshkolWasmRunner.runRoutingOracleWasm({ bytes: roBytes, RuntimeCtor });
+    assert.equal(roOut.passed, true, `Routing Oracle WASM failed: ${JSON.stringify(roOut)}`);
+    assert.equal(roOut.metrics.d_cell_d_payload, 0);
+    assert.equal(roOut.metrics.d_rate_d_burst, 0);
+    assert.ok(Math.abs(roOut.metrics.path_entropy_bits - 3.0) < 1e-9);
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }

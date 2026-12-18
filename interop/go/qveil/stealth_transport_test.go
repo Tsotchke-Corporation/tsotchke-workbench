@@ -208,3 +208,35 @@ func TestQVeilUnblockableStealthTransportAndActiveProbeResistance(t *testing.T) 
 	t.Logf("[UNBLOCKABLE STEALTH Q-VEIL PASS] TLS 1.3 + Active-Probe Decoy (%d decoys served, %d stealth upgrades) + Replay-Oracle Immunity + Jittered Record Framing + RFC 9474 Voucher + 256 KiB 2-Hop SOCKS5 + Live SPQR HQC-256 Rekey PASS!",
 		stealthGuard.DecoyServedCount.Load(), stealthGuard.StealthUpgrades.Load())
 }
+
+func TestUTLSAllBrowserFingerprints(t *testing.T) {
+	bridgeSecret := []byte("tsotchke-utls-fingerprint-suite-secret-32b")
+	guard, err := StartStealthGuard(StealthGuardConfig{
+		ListenAddr:   "127.0.0.1:0",
+		BridgeSecret: bridgeSecret,
+		ServerName:   "cdn.tsotchke.net",
+		PadCells:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+
+	profiles := []StealthFingerprint{
+		FingerprintChrome,
+		FingerprintFirefox,
+		FingerprintSafari,
+		FingerprintIOS,
+		FingerprintEdge,
+	}
+	for _, prof := range profiles {
+		conn, err := DialStealthGuardWithProfile(guard.Listener.Addr().String(), "cdn.tsotchke.net", bridgeSecret, prof, true)
+		if err != nil {
+			t.Fatalf("uTLS profile %q failed stealth handshake: %v", prof, err)
+		}
+		_ = conn.Close()
+	}
+	if got := guard.StealthUpgrades.Load(); got != uint64(len(profiles)) {
+		t.Fatalf("expected %d stealth upgrades across uTLS profiles, got %d", len(profiles), got)
+	}
+}

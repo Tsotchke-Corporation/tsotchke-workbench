@@ -181,6 +181,7 @@ function createWorkbenchServer() {
             { id: 'eshkol_qgt_ad', path: '/wasm/eshkol_qgt_ad.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM (Forward-Mode Dual AD)' },
             { id: 'eshkol_qveil_policy', path: '/wasm/eshkol_qveil_policy.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM (Q-Veil Anti-Corr + Zero-Lattice-SPOF + Dual-AD Side-Channel Proof)' },
             { id: 'eshkol_cptp_channel', path: '/wasm/eshkol_cptp_channel.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM (Quantum CPTP Choi-Matrix Verifier)' },
+            { id: 'eshkol_routing_oracle', path: '/wasm/eshkol_routing_oracle.wasm', engine: 'Eshkol v1.4.0 LLVM->WASM (Q-Veil 3-Hop Routing & DAITA Information-Theoretic Oracle)' },
             { id: 'moonlab_pqc', path: '/wasm/moonlab_pqc.wasm', engine: 'Moonlab C->WASM (Code-Based NIST IR 8545 HQC-256 + Hash-Based FIPS-205 SLH-DSA-SHAKE-128f + FIPS-203 ML-KEM-1024 + FIPS-204 ML-DSA-87 + FIPS-202 SHA3-256)' },
           ],
           peerComputeTransport: {
