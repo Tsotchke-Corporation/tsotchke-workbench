@@ -104,6 +104,6 @@ func TestPQMixnet3HopPoissonReplayAndTamperDefense(t *testing.T) {
 		t.Fatal("SECURITY FAILURE: bit-flipped PQ-Sphinx mix packet was accepted!")
 	}
 
-	t.Logf("[3-HOP PQ-SPHINX MIXNET PASS] 8/8 anonymous messages delivered (constant 8192 B, ML-KEM-1024+X25519, Poisson mixing), replay blocked (%d), bit-flip blocked!",
-		mix1.ReplaysBlocked.Load())
+	t.Logf("[3-HOP ZERO-LATTICE-SPOF PQ-SPHINX MIXNET PASS] 8/8 anonymous messages delivered (constant %d B, HQC-256+ML-KEM-1024+X25519, Poisson mixing), replay blocked (%d), bit-flip blocked!",
+		PQMixWireSize, mix1.ReplaysBlocked.Load())
 }

@@ -61,13 +61,16 @@ func ParseQVeilAddress(addr string) (string, error) {
 // RendezvousServer is a RAM-only zero-knowledge splice point for `.qveil` hidden services.
 // It sees ONLY opaque encrypted Q-Veil frames; it can NEVER read or forge the E2E PQ session!
 type RendezvousServer struct {
-	Identity *ScopedIdentity
-	Listener net.Listener
-	PadCells bool
+	Identity             *ScopedIdentity
+	Listener             net.Listener
+	PadCells             bool
+	MaxConcurrentSplices int
+	MaxPendingCookies    int
 
 	mu       sync.Mutex
 	services map[string]*Session      // serviceIDHex -> control session
 	pending  map[string]chan *Session // cookieHex -> waiting client session
+	spliceSem chan struct{}
 	closed   atomic.Bool
 	Splices  atomic.Uint64
 }
@@ -81,12 +84,16 @@ func StartRendezvousServer(listenAddr string, padCells bool) (*RendezvousServer,
 	if err != nil {
 		return nil, err
 	}
+	const defaultMaxSplices = 1024
 	srv := &RendezvousServer{
-		Identity: id,
-		Listener: ln,
-		PadCells: padCells,
-		services: make(map[string]*Session),
-		pending:  make(map[string]chan *Session),
+		Identity:             id,
+		Listener:             ln,
+		PadCells:             padCells,
+		MaxConcurrentSplices: defaultMaxSplices,
+		MaxPendingCookies:    512,
+		services:             make(map[string]*Session),
+		pending:              make(map[string]chan *Session),
+		spliceSem:            make(chan struct{}, defaultMaxSplices),
 	}
 	go srv.acceptLoop()
 	return srv, nil
@@ -160,6 +167,12 @@ func (r *RendezvousServer) handleConn(conn net.Conn) {
 			_ = sess.Close()
 			return
 		}
+		if len(r.pending) >= r.MaxPendingCookies {
+			r.mu.Unlock()
+			_ = sess.SendFrame(MsgRendezvousErr, 0, []byte("rendezvous server busy (pending cap)"))
+			_ = sess.Close()
+			return
+		}
 		waitCh := make(chan *Session, 1)
 		r.pending[cookie] = waitCh
 		r.mu.Unlock()
@@ -190,6 +203,15 @@ func (r *RendezvousServer) handleConn(conn net.Conn) {
 			return
 		}
 		if err := hostSess.SendFrame(MsgRendezvousReady, 0, nil); err != nil {
+			_ = hostSess.Close()
+			_ = sess.Close()
+			return
+		}
+		// Enforce bounded concurrent splice cap (DoS defense)
+		select {
+		case r.spliceSem <- struct{}{}:
+			defer func() { <-r.spliceSem }()
+		default:
 			_ = hostSess.Close()
 			_ = sess.Close()
 			return

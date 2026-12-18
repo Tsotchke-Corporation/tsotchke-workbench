@@ -57,13 +57,15 @@ To resist active-probing state firewalls (GFW, TSPU):
 
 1. **2-Hop & 3-Hop Circuits:** Relay selection strictly enforces pairwise distinct `NodeID`, `Jurisdiction` (ISO-3166-1), and `ASN` across `(Guard, Middle, Exit)`.
 2. **`.qveil` Hidden Services:** Self-authenticating `<64-hex-id>.qveil` addresses connect outbound-only through a RAM-only `RendezvousServer`; Client and Service Host execute a direct E2E Zero-Lattice-SPOF PQ handshake inside the blind pipe with strict fail-closed pinning of `idHex`.
-3. **PQ-Sphinx Mixnet:** Constant **8192-byte** layered `ML-KEM-1024 + X25519` packets with per-hop SHA3-256 replay barriers and cryptographically random exponential Poisson delays `Exp(lambda)` for Global Passive Adversary defense.
+3. **Zero-Lattice-SPOF PQ-Sphinx Mixnet:** Constant **65536-byte** layered `X25519 + HQC-256 + ML-KEM-1024` packets with 30-minute epoch-bound `O(1)`-RAM SHA3-256 replay barriers and cryptographically random exponential Poisson delays `Exp(lambda)` for Global Passive Adversary defense.
 
 ---
 
-## 5. Unlinkable Access Vouchers ($m$-of-$n$ Federated RFC 9474)
+## 5. Unlinkable Access Vouchers (Zero-RSA PQ Merkle Vouchers & $m$-of-$n$ Federated RFC 9474)
 
-Access vouchers use **RFC 9474 (`RSABSSA-SHA384-PSS-Randomized`)** blinded locally in the client/browser. To eliminate single-issuer trust, verifiers support **$m$-of-$n$ Federated Vouchers** requiring $M \ge 2$ distinct pinned issuers to blind-sign the same 64-byte `PreparedMessage`. Double-spending is blocked atomically across replicas using opaque 64-hex `SHA3-256` nullifier digests (WAL or PostgreSQL `ON CONFLICT DO NOTHING`) with zero user identity stored.
+QIP-01 supports two unlinkable voucher rails:
+1. **Zero-RSA Post-Quantum Anonymous Merkle Vouchers (`pq_voucher.go`):** Clients commit locally to `Leaf = SHA3-256("qveil-pq-voucher-leaf-v1:" || epoch || 0x00 || Salt || Nullifier)`; the issuer signs a batch Merkle root (`B >= MinAnonymitySet`, CVE-2012-2459 `0x02` odd-tail hardened) using **Ed25519 + SLH-DSA + ML-DSA-87**. Zero RSA, 100% quantum-resistant and Zero-Lattice-SPOF.
+2. **$m$-of-$n$ Federated RFC 9474 Blind Vouchers (`federated_issuer.go`):** Requires $M \ge 2$ distinct pinned issuers to blind-sign the same 64-byte `PreparedMessage` (eliminating single-issuer trust). Double-spending is blocked atomically across replicas using opaque 64-hex `SHA3-256` nullifier digests (WAL or PostgreSQL `ON CONFLICT DO NOTHING`).
 
 ---
 
