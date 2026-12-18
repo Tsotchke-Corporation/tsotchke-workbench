@@ -55,7 +55,9 @@ func main() {
 	tokenMint := flag.String("token-mint", envOr("QVEIL_TOKEN_MINT", "4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump"), "Pinned SPL token mint address ($TSOTCHKE Mainnet)")
 	minTokenUnits := flag.Uint64("min-token-units", 10_000_000, "Minimum SPL base units credited to treasury (10,000,000 = 10 $TSOTCHKE at 6 decimals)")
 	stripeSecret := flag.String("stripe-secret", envOr("QVEIL_STRIPE_SECRET", ""), "HMAC-SHA256 signing secret for commercial Stripe checkout receipts")
+	stripeAPIKey := flag.String("stripe-api-key", envOr("STRIPE_SECRET_KEY", os.Getenv("QVEIL_STRIPE_API_KEY")), "Stripe Secret API Key (sk_live_... or sk_test_...) for 1-click Checkout Sessions")
 	stripeWebhookSecret := flag.String("stripe-webhook-secret", envOr("QVEIL_STRIPE_WEBHOOK_SECRET", ""), "Official Stripe webhook signing secret (whsec_...) for POST /v1/billing/stripe-webhook")
+	publicURL := flag.String("public-url", envOr("QVEIL_PUBLIC_URL", ""), "Canonical public origin for Stripe Checkout redirects (e.g. https://issuer.tsotchke.net)")
 	devPrefix := flag.String("dev-receipt-prefix", envOr("QVEIL_DEV_PREFIX", ""), "Optional dev/staging receipt prefix (disabled if empty)")
 	authorityKeyFile := flag.String("authority-key", defaultAuthKey, "Optional path to persist Ed25519+SLH-DSA+ML-DSA-87 authority key (0600)")
 	issuerKeyFile := flag.String("issuer-key", defaultIssuerKey, "Optional path to persist RFC 9474 RSA blind-signing PEM key (0600)")
@@ -121,9 +123,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("issuer server init: %v", err)
 	}
-	if *stripeWebhookSecret != "" && *stripeSecret != "" {
-		srv.StripeWebhookSecret = []byte(*stripeWebhookSecret)
+	if *stripeSecret != "" {
 		srv.StripeReceiptSecret = []byte(*stripeSecret)
+	}
+	if *stripeAPIKey != "" {
+		srv.StripeAPIKey = *stripeAPIKey
+	}
+	if *stripeWebhookSecret != "" {
+		srv.StripeWebhookSecret = []byte(*stripeWebhookSecret)
+	}
+	if *publicURL != "" {
+		srv.PublicURL = *publicURL
 	}
 	if *pgDSN != "" {
 		db, err := sql.Open("pgx", *pgDSN)

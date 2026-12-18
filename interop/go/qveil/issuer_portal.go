@@ -264,8 +264,16 @@ const issuerPortalHTML = `<!doctype html>
   </p>
 
   <div class="card">
-    <h2>1. Pay via Solana <code>$TSOTCHKE</code> (Any Wallet) or Stripe</h2>
-    <p>Send <strong>10 $TSOTCHKE</strong> (6 decimals, Mint <code>4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump</code>) to Squads Treasury <code>3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc</code>, or complete Stripe Checkout.</p>
+    <h2>1. Pay with Card / Apple Pay (Stripe) or Solana <code>$TSOTCHKE</code></h2>
+    <p><strong>Option A — Fiat Card / Apple Pay (Instant Auto-Mint):</strong></p>
+    <div class="row" style="margin-bottom:1rem;">
+      <button class="primary" onclick="startStripeCheckout('vpn_monthly')">Q-Veil VPN — $9/mo (10 Vouchers)</button>
+      <button class="ghost" onclick="startStripeCheckout('vpn_yearly')">Q-Veil VPN — $90/yr (32 Vouchers)</button>
+      <button class="ghost" onclick="startStripeCheckout('zk_pack_10')">ZK LLM Pack — $10 (10 Vouchers)</button>
+      <button class="ghost" onclick="startStripeCheckout('zk_pack_50')">ZK LLM Pro — $50 (32 Vouchers)</button>
+    </div>
+    <div id="stripe-status" style="font-size:.88rem;color:var(--muted);margin-bottom:1rem;"></div>
+    <p><strong>Option B — Solana Mainnet <code>$TSOTCHKE</code>:</strong> Send <strong>10 $TSOTCHKE</strong> (6 decimals, Mint <code>4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump</code>) to Squads Treasury <code>3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc</code>.</p>
     <div class="row">
       <a class="btn primary" id="solana-pay-btn" href="solana:3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc?amount=10&spl-token=4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump&label=Q-Veil%20VPN&message=10%20Blind%20Vouchers">Pay via Mobile Solana Pay ↗</a>
       <a class="btn ghost" href="https://pq.tsotchke.net/console" target="_blank" rel="noopener">Open Multi-Wallet Console ↗</a>
@@ -308,6 +316,24 @@ const issuerPortalHTML = `<!doctype html>
 
 <script>` + BrowserRFC9474JS + `
 let mintedVouchers = [];
+async function startStripeCheckout(planId) {
+  const st = document.getElementById('stripe-status');
+  st.style.color = '#94a3b8';
+  st.textContent = 'Creating Stripe Checkout session...';
+  try {
+    const res = await fetch('/v1/billing/stripe-checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId })
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    window.location.href = data.url;
+  } catch (err) {
+    st.style.color = '#f87171';
+    st.textContent = 'Stripe Checkout unavailable: ' + err.message;
+  }
+}
 async function mintInBrowser() {
   const status = document.getElementById('mint-status');
   const receipt = document.getElementById('receipt').value.trim();

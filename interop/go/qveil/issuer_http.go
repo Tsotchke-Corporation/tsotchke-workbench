@@ -175,6 +175,9 @@ type IssuerHTTPServer struct {
 	Verifier            PaymentVerifier
 	VoucherVerifier     *VoucherVerifier           // Active-epoch verifier
 	MultiEpoch          *MultiEpochVoucherVerifier // Supports live month-end epoch rollover grace windows
+	StripeAPIKey        string                     // Optional sk_live_... / sk_test_... for POST /v1/billing/stripe-checkout
+	StripeAPIBase       string                     // Optional override for tests (defaults to https://api.stripe.com)
+	PublicURL           string                     // Optional canonical public origin (e.g. https://issuer.tsotchke.net)
 	StripeWebhookSecret []byte                     // Optional whsec_... for POST /v1/billing/stripe-webhook
 	StripeReceiptSecret []byte                     // Optional HMAC key for minting signed stripe:<id>:<quota>:<mac> receipts
 	DefaultStripeQuota  int                        // Default blind voucher quota per paid checkout session (default 10)
@@ -342,7 +345,10 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)
 	mux.HandleFunc("/v1/vouchers/verify", s.handleVoucherVerify)
+	mux.HandleFunc("/v1/billing/stripe-checkout", s.handleStripeCheckout)
+	mux.HandleFunc("/v1/billing/stripe-session", s.handleStripeSessionVerify)
 	mux.HandleFunc("/v1/billing/stripe-webhook", s.handleStripeWebhook)
+	mux.HandleFunc("/checkout/success", s.handleCheckoutSuccess)
 	mux.HandleFunc("/terms", s.handleLegalTerms)
 	mux.HandleFunc("/privacy", s.handleLegalPrivacy)
 	mux.HandleFunc("/refunds", s.handleLegalRefunds)

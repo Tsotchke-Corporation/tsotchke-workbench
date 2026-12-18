@@ -301,3 +301,113 @@ func TestLegalAndPortalEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestStripeCheckoutAndAutoMintE2E(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	stripeReceiptSecret := []byte("0123456789abcdef0123456789abcdef")
+
+	// Mock Stripe REST API (POST /v1/checkout/sessions & GET /v1/checkout/sessions/:id)
+	stripeMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk_test_tsotchke_unit" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions" {
+			_ = r.ParseForm()
+			if r.FormValue("metadata[plan_id]") != "vpn_monthly" || r.FormValue("metadata[voucher_quota]") != "10" {
+				http.Error(w, "unexpected plan metadata", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"cs_test_qveil_e2e_001","url":"https://checkout.stripe.com/c/pay/cs_test_qveil_e2e_001"}`))
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/checkout/sessions/cs_test_qveil_e2e_001" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"cs_test_qveil_e2e_001","status":"complete","payment_status":"paid","metadata":{"plan_id":"vpn_monthly","voucher_quota":"10"}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer stripeMock.Close()
+
+	issuer, _ := NewVoucherIssuer("2026-12", 2048)
+	auth, _ := GenerateScopedIdentity("directory_authority")
+	verifier := &StripeReceiptVerifier{SigningSecret: stripeReceiptSecret}
+	srv, err := NewIssuerHTTPServer(issuer, auth, nil, verifier, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.StripeAPIKey = "sk_test_tsotchke_unit"
+	srv.StripeAPIBase = stripeMock.URL
+	srv.StripeReceiptSecret = stripeReceiptSecret
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Create Checkout Session via POST /v1/billing/stripe-checkout
+	cResp, err := http.Post(ts.URL+"/v1/billing/stripe-checkout", "application/json", strings.NewReader(`{"planId":"vpn_monthly"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(cResp.Body)
+		t.Fatalf("stripe-checkout returned %d: %s", cResp.StatusCode, string(b))
+	}
+	var cData struct {
+		SessionID    string `json:"sessionId"`
+		URL          string `json:"url"`
+		VoucherQuota int    `json:"voucherQuota"`
+	}
+	if err := json.NewDecoder(cResp.Body).Decode(&cData); err != nil {
+		t.Fatal(err)
+	}
+	if cData.SessionID != "cs_test_qveil_e2e_001" || cData.VoucherQuota != 10 {
+		t.Fatalf("unexpected checkout response: %+v", cData)
+	}
+
+	// 2. Verify /checkout/success serves the browser auto-mint page
+	sPage, err := http.Get(ts.URL + "/checkout/success?session_id=" + cData.SessionID)
+	if err != nil || sPage.StatusCode != http.StatusOK {
+		t.Fatalf("/checkout/success failed: %v", err)
+	}
+	sPage.Body.Close()
+
+	// 3. Execute exact browser auto-mint flow (verify session -> blind 10 vouchers -> blind-sign -> unblind -> verify & reject replay)
+	jsScript := BrowserRFC9474JS + fmt.Sprintf(`
+(async () => {
+  const base = %q;
+  const vr = await fetch(base + '/v1/billing/stripe-session?session_id=cs_test_qveil_e2e_001').then(r => r.json());
+  if (!vr.ok || vr.voucherQuota !== 10 || !vr.paymentReceipt.startsWith('stripe:')) throw new Error('bad session verify: ' + JSON.stringify(vr));
+  const dir = await fetch(base + '/v1/directory').then(r => r.json());
+  const pending = [];
+  for (let i = 0; i < vr.voucherQuota; i++) pending.push(await QVeilRFC9474.blindVoucher(dir.payload.issuerRsaPubDer));
+  const bs = await fetch(base + '/v1/vouchers/blind-sign', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paymentReceipt: vr.paymentReceipt, blindedMessages: pending.map(p => p.blindedMessageB64) })
+  }).then(r => r.json());
+  const vouchers = bs.blindSignatures.map((sig, i) => QVeilRFC9474.finalizeVoucher(bs.epoch, pending[i], sig));
+  const okRes = await fetch(base + '/v1/vouchers/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(vouchers[0]) });
+  if (okRes.status !== 200) throw new Error('verify failed: ' + okRes.status);
+  const dupReceipt = await fetch(base + '/v1/vouchers/blind-sign', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paymentReceipt: vr.paymentReceipt, blindedMessages: [pending[0].blindedMessageB64] })
+  });
+  if (dupReceipt.status !== 409) throw new Error('expected 409 on duplicate Stripe receipt redeem, got ' + dupReceipt.status);
+  console.log('STRIPE_CHECKOUT_AUTOMINT_E2E_OK:' + vouchers.length);
+})().catch(e => { console.error(e); process.exit(1); });
+`, ts.URL)
+
+	out, err := exec.Command("node", "-e", jsScript).CombinedOutput()
+	if err != nil {
+		t.Fatalf("Stripe E2E auto-mint failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "STRIPE_CHECKOUT_AUTOMINT_E2E_OK:10") {
+		t.Fatalf("unexpected output: %s", string(out))
+	}
+}
