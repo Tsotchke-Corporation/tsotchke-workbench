@@ -43,8 +43,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$ROLE" != "guard" && "$ROLE" != "exit" ]]; then
-  echo "ERROR: --role must be 'guard' or 'exit'" >&2
+if [[ "$ROLE" != "guard" && "$ROLE" != "exit" && "$ROLE" != "rendezvous" && "$ROLE" != "mix" ]]; then
+  echo "ERROR: --role must be 'guard', 'exit', 'rendezvous', or 'mix'" >&2
   exit 1
 fi
 if [[ $EUID -ne 0 ]]; then
@@ -97,16 +97,22 @@ if [[ "$ROLE" == "guard" ]]; then
       apt-get update -qq && apt-get install -y -qq certbot >/dev/null
       certbot certonly --standalone --non-interactive --agree-tos -m "$EMAIL" -d "$DOMAIN"
     fi
-    EXEC_ARGS="-role guard -listen ${LISTEN} -stealth -stealth-sni ${DOMAIN} -stealth-secret ${SECRET}"
+    EXEC_ARGS="-mode guard -listen ${LISTEN} -stealth -stealth-sni ${DOMAIN} -stealth-secret ${SECRET}"
     if [[ -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]]; then
       EXEC_ARGS="${EXEC_ARGS} -tls-cert /etc/letsencrypt/live/${DOMAIN}/fullchain.pem -tls-key /etc/letsencrypt/live/${DOMAIN}/privkey.pem"
     fi
   else
-    EXEC_ARGS="-role guard -listen ${LISTEN}"
+    EXEC_ARGS="-mode guard -listen ${LISTEN}"
   fi
+elif [[ "$ROLE" == "rendezvous" ]]; then
+  LISTEN="${LISTEN:-0.0.0.0:9103}"
+  EXEC_ARGS="-mode rendezvous -listen ${LISTEN}"
+elif [[ "$ROLE" == "mix" ]]; then
+  LISTEN="${LISTEN:-0.0.0.0:9104}"
+  EXEC_ARGS="-mode mix -listen ${LISTEN}"
 else
   LISTEN="${LISTEN:-0.0.0.0:9102}"
-  EXEC_ARGS="-role exit -listen ${LISTEN}"
+  EXEC_ARGS="-mode exit -listen ${LISTEN}"
 fi
 
 echo "==> [4/5] Installing locked-down RAM-only systemd unit (qveild-${ROLE}.service)..."

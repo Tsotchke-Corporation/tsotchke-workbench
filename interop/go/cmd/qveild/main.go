@@ -18,7 +18,10 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "", "Node mode: guard | exit | client | auto")
+	mode := flag.String("mode", "", "Node mode: guard | exit | client | auto | rendezvous | hidden | mix")
+	rendezvousAddr := flag.String("rendezvous", "", "Rendezvous relay host:port (hidden mode)")
+	backendAddr := flag.String("backend", "", "Local TCP service host:port to expose at <id>.qveil (hidden mode)")
+	identityKey := flag.String("identity-key", "", "Optional 0600 file path to persist permanent <id>.qveil identity (hidden mode)")
 	listen := flag.String("listen", "127.0.0.1:9101", "Listen address (guard/exit) or SOCKS5 bind address (client/auto)")
 	guardAddr := flag.String("guard", "", "Guard relay host:port (client mode)")
 	middleAddr := flag.String("middle", "", "Optional Middle relay host:port for 3-hop Q-Veil (client mode)")
@@ -250,8 +253,48 @@ func main() {
 			ac.Epoch)
 		<-sigCh
 
+	case "rendezvous":
+		rdv, err := qveil.StartRendezvousServer(*listen, *padCells)
+		if err != nil {
+			log.Fatalf("rendezvous start failed: %v", err)
+		}
+		defer rdv.Close()
+		fmt.Printf("qveild [rendezvous] listening on %s | id=%s | padCells=%v\n", rdv.Listener.Addr(), rdv.Identity.IDHex[:16], *padCells)
+		<-sigCh
+
+	case "hidden":
+		if *rendezvousAddr == "" || *backendAddr == "" {
+			log.Fatal("hidden mode requires -rendezvous <host:port> and -backend <local-host:port>")
+		}
+		var svcID *qveil.ScopedIdentity
+		if *identityKey != "" {
+			var err error
+			svcID, err = qveil.LoadOrCreateAuthorityKey(*identityKey, "hidden_service")
+			if err != nil {
+				log.Fatalf("load hidden service identity: %v", err)
+			}
+		}
+		host, err := qveil.PublishHiddenService(*rendezvousAddr, *backendAddr, svcID, *padCells)
+		if err != nil {
+			log.Fatalf("publish hidden service failed: %v", err)
+		}
+		defer host.Close()
+		fmt.Printf("qveild [hidden] published %s -> local %s via rendezvous %s (zero inbound ports!)\n",
+			host.Address, *backendAddr, *rendezvousAddr)
+		<-sigCh
+
+	case "mix":
+		mx, err := qveil.StartMixNode(*listen, nil)
+		if err != nil {
+			log.Fatalf("mixnet node start failed: %v", err)
+		}
+		defer mx.Close()
+		fmt.Printf("qveild [mix/pq-sphinx] listening on %s | nodeId=%s | wireSize=%dB\n",
+			mx.Listener.Addr(), mx.Keys.NodeIDHex[:16], qveil.PQMixWireSize)
+		<-sigCh
+
 	default:
-		fmt.Fprintf(os.Stderr, "Usage: qveild -mode <guard|exit|client|auto> [flags]\n")
+		fmt.Fprintf(os.Stderr, "Usage: qveild -mode <guard|exit|client|auto|rendezvous|hidden|mix> [flags]\n")
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
