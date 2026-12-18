@@ -28,7 +28,7 @@ func NewDesktopController() *DesktopController {
 }
 
 type uiConnectReq struct {
-	Mode                    string `json:"mode"` // "auto" or "direct"
+	Mode                    string `json:"mode"` // "auto", "direct", or "stealth"
 	IssuerURL               string `json:"issuerUrl"`
 	PinnedAuthorityIDHex    string `json:"authorityId"`
 	PaymentReceipt          string `json:"receipt"`
@@ -36,6 +36,10 @@ type uiConnectReq struct {
 	PreferExitJurisdiction  string `json:"preferExit"`
 	GuardAddr               string `json:"guardAddr"`
 	ExitAddr                string `json:"exitAddr"`
+	StealthSecret           string `json:"stealthSecret"`
+	StealthSNI              string `json:"stealthSni"`
+	StealthInsecure         bool   `json:"stealthInsecure"`
+	VoucherJSON             string `json:"voucherJson"`
 	SOCKSListen             string `json:"socksListen"`
 	DNSListen               string `json:"dnsListen"`
 	DNSUpstream             string `json:"dnsUpstream"`
@@ -141,7 +145,21 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		return nil
 	}
 
-	vpn, err := StartClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.ExitAddr, req.PadCells)
+	var vpn *ClientVPN
+	var err error
+	if req.Mode == "stealth" {
+		var voucher *AccessVoucher
+		if req.VoucherJSON != "" {
+			var v AccessVoucher
+			if uErr := json.Unmarshal([]byte(req.VoucherJSON), &v); uErr != nil {
+				return errors.New("invalid voucherJson: " + uErr.Error())
+			}
+			voucher = &v
+		}
+		vpn, err = StartStealthClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.StealthSNI, req.ExitAddr, []byte(req.StealthSecret), voucher, req.StealthInsecure)
+	} else {
+		vpn, err = StartClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.ExitAddr, req.PadCells)
+	}
 	if err != nil {
 		return err
 	}

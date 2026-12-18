@@ -1,0 +1,28 @@
+name: QVeilVPN
+options:
+  bundleIdPrefix: net.tsotchke
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  QVeilVPN:
+    type: application
+    platform: iOS
+    sources:
+      - path: QVeilVPNApp.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.tsotchke.qveil
+        INFOPLIST_KEY_CFBundleDisplayName: "Q-Veil VPN"
+    dependencies:
+      - target: QVeilTunnel
+        embed: true
+  QVeilTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: TunnelExtension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.tsotchke.qveil.tunnel
+    dependencies:
+      - framework: Frameworks/QveilMobile.xcframework

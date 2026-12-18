@@ -43,6 +43,29 @@ func StartAutoVPN(issuerURL, pinnedAuthorityIDHex, paymentReceipt, socksListen s
 	return string(b), nil
 }
 
+// StartStealthVPN connects an unblockable Anti-DPI TLS 1.3 + active-probe-resistant 2-hop Q-Veil circuit
+// on iOS/Android (returns bound local SOCKS5 host:port for NEPacketTunnelProvider / Android VpnService).
+func StartStealthVPN(socksListen, guardAddr, serverName, exitAddr, bridgeSecret, voucherJSON string, insecureSkipVerify bool) (string, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	stopLocked()
+
+	var voucher *qveil.AccessVoucher
+	if voucherJSON != "" {
+		var v qveil.AccessVoucher
+		if err := json.Unmarshal([]byte(voucherJSON), &v); err != nil {
+			return "", errors.New("invalid voucher JSON: " + err.Error())
+		}
+		voucher = &v
+	}
+	c, err := qveil.StartStealthClientSOCKS5(socksListen, guardAddr, serverName, exitAddr, []byte(bridgeSecret), voucher, insecureSkipVerify)
+	if err != nil {
+		return "", err
+	}
+	manual = c
+	return c.SOCKSAddr, nil
+}
+
 // StartDirectVPN connects a direct 2-hop Q-Veil circuit on mobile (returns bound SOCKS5 host:port).
 func StartDirectVPN(socksListen, guardAddr, exitAddr string, padCells bool) (string, error) {
 	mu.Lock()
@@ -83,10 +106,11 @@ func StatusJSON() string {
 			"connected":  true,
 			"socks5":     manual.SOCKSAddr,
 			"spqrRekeys": manual.InnerSession().RekeyCount(),
+			"pqcSuite":   "X25519+HQC-256+ML-KEM-1024 / Ed25519+SLH-DSA+ML-DSA-87",
 		})
 		return string(b)
 	}
-	return `{"connected":false,"killSwitch":"ARMED"}`
+	return `{"connected":false,"killSwitch":"ARMED","pqcSuite":"X25519+HQC-256+ML-KEM-1024 / Ed25519+SLH-DSA+ML-DSA-87"}`
 }
 
 // StopVPN cleanly tears down the active mobile circuit (fail-closed).
