@@ -280,16 +280,27 @@ const desktopDashboardHTML = `<!doctype html>
 <div class="wrap">
   <div class="card">
     <h1><span>Q-Veil VPN</span><span id="state-badge" class="badge">DISCONNECTED</span></h1>
-    <div style="font-size:13px;color:var(--muted)">2-Hop Nested ML-KEM-1024 + X25519 + ML-DSA-87 + Ed25519 · Uniform 4096 B Padded Cells · SPQR + DAITA · RFC 9474 Blind Vouchers</div>
+    <div style="font-size:13px;color:var(--muted)">Zero-Lattice-SPOF 2-Hop (HQC-256 + SLH-DSA + ML-KEM-1024 + ML-DSA-87) · TLS 1.3 Anti-DPI Stealth · 4096 B Uniform Cells · SPQR + DAITA · RFC 9474 Blind Vouchers</div>
     <div class="grid">
-      <div><label>Mode</label><select id="mode"><option value="direct">Direct 2-Hop (Guard + Exit)</option><option value="auto">Commercial Auto-Connect (Signed Directory + Blind Voucher)</option></select></div>
+      <div><label>Mode</label><select id="mode"><option value="auto">Commercial Auto-Connect (Signed Directory + Blind Voucher)</option><option value="stealth">Unblockable Anti-DPI Stealth (TLS 1.3 :443)</option><option value="direct">Direct 2-Hop (Guard + Exit)</option></select></div>
       <div><label>Local SOCKS5 Bind</label><input id="socksListen" value="127.0.0.1:1080" /></div>
-      <div><label>Guard Address (Direct)</label><input id="guardAddr" value="127.0.0.1:9101" /></div>
-      <div><label>Exit Address (Direct)</label><input id="exitAddr" value="127.0.0.1:9102" /></div>
-      <div><label>Issuer URL (Auto)</label><input id="issuerUrl" placeholder="https://issuer.tsotchke.net" /></div>
-      <div><label>Pinned Authority IDHex (Auto)</label><input id="authorityId" placeholder="64-hex Ed25519+ML-DSA-87 ID" /></div>
-      <div><label>Payment Receipt / $TSOTCHKE Tx (Auto)</label><input id="receipt" placeholder="Solana tx signature" /></div>
+      <div><label>Guard Address (Direct / Stealth)</label><input id="guardAddr" value="127.0.0.1:9101" /></div>
+      <div><label>Exit Address (Direct / Stealth)</label><input id="exitAddr" value="127.0.0.1:9102" /></div>
+      <div><label>Stealth SNI Host (Stealth)</label><input id="stealthSni" placeholder="cdn-us1.example.com" /></div>
+      <div><label>Stealth Bridge Secret (Stealth)</label><input id="stealthSecret" type="password" placeholder="Bridge HMAC secret" /></div>
+      <div><label>Issuer URL (Auto)</label><input id="issuerUrl" value="https://issuer.tsotchke.net" /></div>
+      <div><label>Pinned Authority IDHex (Auto)</label><input id="authorityId" placeholder="64-hex Ed25519+SLH-DSA+ML-DSA-87 ID" /></div>
+      <div><label>Preferred Guard Jurisdiction</label><select id="preferGuard"><option value="">Auto (Distinct ASN)</option><option value="US">United States (US)</option><option value="DE">Germany / Finland (DE)</option></select></div>
+      <div><label>Preferred Exit Jurisdiction</label><select id="preferExit"><option value="">Auto (Distinct ASN)</option><option value="CH">Switzerland (CH)</option><option value="IS">Iceland (IS)</option><option value="NL">Netherlands (NL)</option></select></div>
+      <div><label>Payment Receipt / $TSOTCHKE Tx (Auto)</label><input id="receipt" placeholder="Solana tx signature or stripe:..." /></div>
       <div><label>DAITA Cover Interval (ms, 0=off)</label><input id="daitaMs" type="number" value="250" /></div>
+    </div>
+    <div style="margin-top:12px;">
+      <label>Import RFC 9474 Blind Voucher (<code>qveil-vouchers.json</code>)</label>
+      <div class="row" style="margin-top:4px;">
+        <input id="voucherFile" type="file" accept=".json,application/json" onchange="loadVoucherFile(event)" style="flex:1;" />
+        <input id="voucherJson" placeholder="Or paste single voucher JSON..." style="flex:2;" />
+      </div>
     </div>
     <div class="row">
       <button class="primary" onclick="doConnect()">Connect Q-Veil</button>
@@ -303,11 +314,24 @@ const desktopDashboardHTML = `<!doctype html>
   </div>
 </div>
 <script>
+function loadVoucherFile(ev) {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => {
+    try {
+      const parsed = JSON.parse(String(rd.result || ''));
+      const first = Array.isArray(parsed) ? parsed[0] : parsed;
+      document.getElementById('voucherJson').value = JSON.stringify(first);
+    } catch (e) { alert('Invalid voucher JSON: ' + e.message); }
+  };
+  rd.readAsText(f);
+}
 async function refresh() {
   const r = await fetch('/api/status');
   const s = await r.json();
   const b = document.getElementById('state-badge');
-  b.textContent = s.connected ? 'PROTECTED (2-HOP PQ)' : 'DISCONNECTED · KILL-SWITCH ARMED';
+  b.textContent = s.connected ? 'PROTECTED (2-HOP ZERO-LATTICE-SPOF PQ)' : 'DISCONNECTED · KILL-SWITCH ARMED';
   b.className = 'badge' + (s.connected ? ' on' : '');
   document.getElementById('telemetry').textContent = JSON.stringify(s, null, 2);
 }
@@ -317,9 +341,14 @@ async function doConnect() {
     socksListen: document.getElementById('socksListen').value,
     guardAddr: document.getElementById('guardAddr').value,
     exitAddr: document.getElementById('exitAddr').value,
+    stealthSni: document.getElementById('stealthSni').value,
+    stealthSecret: document.getElementById('stealthSecret').value,
     issuerUrl: document.getElementById('issuerUrl').value,
     authorityId: document.getElementById('authorityId').value,
+    preferGuard: document.getElementById('preferGuard').value,
+    preferExit: document.getElementById('preferExit').value,
     receipt: document.getElementById('receipt').value,
+    voucherJson: document.getElementById('voucherJson').value,
     padCells: true,
     daitaMs: parseInt(document.getElementById('daitaMs').value || '0', 10)
   };

@@ -58,6 +58,7 @@ func main() {
 	authorityKeyFile := flag.String("authority-key", defaultAuthKey, "Optional path to persist Ed25519+SLH-DSA+ML-DSA-87 authority key (0600)")
 	issuerKeyFile := flag.String("issuer-key", defaultIssuerKey, "Optional path to persist RFC 9474 RSA blind-signing PEM key (0600)")
 	nullifierDir := flag.String("nullifier-dir", defaultNullDir, "Optional directory for crash-safe SHA3-256 spent-voucher & receipt WALs (zero user identity)")
+	probeInterval := flag.Duration("probe-interval", 60*time.Second, "Relay health probe interval (0 disables background probing)")
 	flag.Parse()
 
 	var issuer *qveil.VoucherIssuer
@@ -131,6 +132,11 @@ func main() {
 			log.Fatalf("open receipt nullifier WAL: %v", err)
 		}
 		srv.AttachNullifierJournals(vWAL, rWAL)
+	}
+	if len(relays) > 0 && *probeInterval > 0 {
+		prober := qveil.NewDirectoryHealthProber(srv, relays, *probeInterval, 3*time.Second)
+		srv.AttachHealthProber(prober)
+		prober.Start(context.Background())
 	}
 
 	fmt.Printf("qveil-issuer listening on http://%s | epoch=%s | authorityId=%s | relays=%d\n",
