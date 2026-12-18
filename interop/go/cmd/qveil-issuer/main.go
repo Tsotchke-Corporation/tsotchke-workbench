@@ -25,17 +25,39 @@ func (d *devReceiptVerifier) VerifyPayment(_ context.Context, receipt string) (i
 	return 8, "dev:" + receipt, nil
 }
 
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
 func main() {
-	listen := flag.String("listen", "127.0.0.1:8443", "HTTP listen address for qveil-issuer")
-	epoch := flag.String("epoch", time.Now().UTC().Format("2006-01"), "Billing epoch for RFC 9474 blind vouchers")
-	relaysFile := flag.String("relays", "", "Optional JSON file listing RelayDescriptor entries")
-	solanaRPC := flag.String("solana-rpc", "", "Solana JSON-RPC URL for live $TSOTCHKE Squads treasury verification")
-	treasury := flag.String("treasury", "3vuKcjP2p6fW9jY9qW7k8v9L2m8nN5o6P7q8R9s0T1u2", "Squads treasury address for Solana payment verification")
-	stripeSecret := flag.String("stripe-secret", "", "HMAC-SHA256 signing secret for commercial Stripe checkout receipts")
-	devPrefix := flag.String("dev-receipt-prefix", "", "Optional dev/staging receipt prefix (disabled if empty)")
-	authorityKeyFile := flag.String("authority-key", "", "Optional path to persist Ed25519+SLH-DSA+ML-DSA-87 authority key (0600)")
-	issuerKeyFile := flag.String("issuer-key", "", "Optional path to persist RFC 9474 RSA blind-signing PEM key (0600)")
-	nullifierDir := flag.String("nullifier-dir", "", "Optional directory for crash-safe SHA3-256 spent-voucher & receipt WALs (zero user identity)")
+	defaultListen := "127.0.0.1:8443"
+	if p := os.Getenv("PORT"); p != "" {
+		defaultListen = "0.0.0.0:" + p
+	}
+	stateDir := os.Getenv("QVEIL_STATE_DIR")
+	defaultAuthKey, defaultIssuerKey, defaultNullDir := "", "", ""
+	if stateDir != "" {
+		defaultAuthKey = stateDir + "/authority.key"
+		defaultIssuerKey = stateDir + "/issuer_rsa.pem"
+		defaultNullDir = stateDir + "/wal"
+	}
+
+	listen := flag.String("listen", defaultListen, "HTTP listen address for qveil-issuer")
+	epoch := flag.String("epoch", envOr("QVEIL_EPOCH", time.Now().UTC().Format("2006-01")), "Billing epoch for RFC 9474 blind vouchers")
+	relaysFile := flag.String("relays", envOr("QVEIL_RELAYS_FILE", ""), "Optional JSON file listing RelayDescriptor entries")
+	solanaRPC := flag.String("solana-rpc", envOr("QVEIL_SOLANA_RPC", "https://api.mainnet-beta.solana.com"), "Solana JSON-RPC URL for live $TSOTCHKE Squads treasury verification")
+	treasury := flag.String("treasury", envOr("QVEIL_TREASURY", "3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc"), "Squads treasury address for Solana payment verification")
+	tokenMint := flag.String("token-mint", envOr("QVEIL_TOKEN_MINT", "4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump"), "Pinned SPL token mint address ($TSOTCHKE Mainnet)")
+	minTokenUnits := flag.Uint64("min-token-units", 10_000_000, "Minimum SPL base units credited to treasury (10,000,000 = 10 $TSOTCHKE at 6 decimals)")
+	stripeSecret := flag.String("stripe-secret", envOr("QVEIL_STRIPE_SECRET", ""), "HMAC-SHA256 signing secret for commercial Stripe checkout receipts")
+	stripeWebhookSecret := flag.String("stripe-webhook-secret", envOr("QVEIL_STRIPE_WEBHOOK_SECRET", ""), "Official Stripe webhook signing secret (whsec_...) for POST /v1/billing/stripe-webhook")
+	devPrefix := flag.String("dev-receipt-prefix", envOr("QVEIL_DEV_PREFIX", ""), "Optional dev/staging receipt prefix (disabled if empty)")
+	authorityKeyFile := flag.String("authority-key", defaultAuthKey, "Optional path to persist Ed25519+SLH-DSA+ML-DSA-87 authority key (0600)")
+	issuerKeyFile := flag.String("issuer-key", defaultIssuerKey, "Optional path to persist RFC 9474 RSA blind-signing PEM key (0600)")
+	nullifierDir := flag.String("nullifier-dir", defaultNullDir, "Optional directory for crash-safe SHA3-256 spent-voucher & receipt WALs (zero user identity)")
 	flag.Parse()
 
 	var issuer *qveil.VoucherIssuer
@@ -75,9 +97,12 @@ func main() {
 	}
 	if *solanaRPC != "" {
 		verifiers = append(verifiers, &qveil.SolanaTreasuryVerifier{
-			RPCURL:          *solanaRPC,
-			TreasuryAddress: *treasury,
-			VouchersPerTx:   10,
+			RPCURL:           *solanaRPC,
+			TreasuryAddress:  *treasury,
+			TokenMintAddress: *tokenMint,
+			MinLamports:      10_000_000, // 0.01 SOL fallback
+			MinTokenUnits:    *minTokenUnits,
+			VouchersPerTx:    10,
 		})
 	}
 	if *devPrefix != "" {
@@ -91,6 +116,10 @@ func main() {
 	srv, err := qveil.NewIssuerHTTPServer(issuer, authority, relays, verifier, 24*time.Hour)
 	if err != nil {
 		log.Fatalf("issuer server init: %v", err)
+	}
+	if *stripeWebhookSecret != "" && *stripeSecret != "" {
+		srv.StripeWebhookSecret = []byte(*stripeWebhookSecret)
+		srv.StripeReceiptSecret = []byte(*stripeSecret)
 	}
 	if *nullifierDir != "" {
 		vWAL, err := qveil.OpenNullifierJournal(*nullifierDir + "/voucher_nullifiers.wal")

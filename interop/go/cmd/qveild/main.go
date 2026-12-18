@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
@@ -30,6 +31,12 @@ func main() {
 	preferExit := flag.String("prefer-exit", "", "Preferred Exit jurisdiction ISO code, e.g. IS (auto mode)")
 	statusListen := flag.String("status-listen", "", "Optional local telemetry HTTP bind (e.g. 127.0.0.1:9099)")
 	useQuic := flag.Bool("quic", false, "Use native QUIC/UDP (ALPN=h3-qveil) transport instead of TCP")
+	useStealth := flag.Bool("stealth", false, "Use unblockable Anti-DPI TLS 1.3 + active-probe decoy Stealth transport")
+	stealthSecret := flag.String("stealth-secret", "", "Shared bridge secret (>=16 chars) for Anti-DPI HMAC-SHA3-256 stealth knocks")
+	stealthSNI := flag.String("stealth-sni", "cdn.tsotchke.net", "Realistic SNI hostname for TLS 1.3 Stealth mode")
+	tlsCert := flag.String("tls-cert", "", "Optional PEM TLS certificate file for Stealth Guard (auto-generates P-256 if empty)")
+	tlsKey := flag.String("tls-key", "", "Optional PEM TLS private key file for Stealth Guard")
+	stealthInsecure := flag.Bool("stealth-insecure", false, "Skip TLS cert verification on Stealth client (for self-signed/staging bridges only)")
 	printKillSwitch := flag.String("print-killswitch", "", "Print OS fail-closed kill-switch rules (macos-pf | linux-nft) and exit")
 	padCells := flag.Bool("pad-cells", true, "Enable uniform 4096 B Q-Veil cell padding (DAITA-style size defense)")
 	allowLoopback := flag.Bool("allow-loopback", false, "Allow loopback targets on exit node (for local mesh/testing only)")
@@ -77,6 +84,35 @@ func main() {
 
 	switch *mode {
 	case "guard":
+		if *useStealth {
+			var tlsCfg *tls.Config
+			if *tlsCert != "" && *tlsKey != "" {
+				cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+				if err != nil {
+					log.Fatalf("load stealth TLS keypair: %v", err)
+				}
+				tlsCfg = &tls.Config{
+					Certificates: []tls.Certificate{cert},
+					MinVersion:   tls.VersionTLS13,
+					NextProtos:   []string{"http/1.1"},
+				}
+			}
+			sg, err := qveil.StartStealthGuard(qveil.StealthGuardConfig{
+				ListenAddr:   *listen,
+				BridgeSecret: []byte(*stealthSecret),
+				ServerName:   *stealthSNI,
+				TLSConfig:    tlsCfg,
+				PadCells:     *padCells,
+			})
+			if err != nil {
+				log.Fatalf("stealth guard start failed: %v", err)
+			}
+			defer sg.Close()
+			fmt.Printf("qveild [guard/stealth-tls13] listening on https://%s | sni=%s | id=%s | active-probe-decoy=ON\n",
+				sg.Listener.Addr(), *stealthSNI, sg.Identity.IDHex[:16])
+			<-sigCh
+			return
+		}
 		if *useQuic {
 			g, err := qveil.StartGuardQuic(*listen, *padCells, nil)
 			if err != nil {
@@ -121,7 +157,9 @@ func main() {
 	case "client":
 		var c *qveil.ClientVPN
 		var err error
-		if *middleAddr != "" {
+		if *useStealth {
+			c, err = qveil.StartStealthClientSOCKS5(*listen, *guardAddr, *stealthSNI, *exitAddr, []byte(*stealthSecret), nil, *stealthInsecure)
+		} else if *middleAddr != "" {
 			c, err = qveil.StartClient3HopSOCKS5(*listen, *guardAddr, *middleAddr, *exitAddr, qveil.ThreeHopOptions{PadCells: *padCells})
 		} else if *useQuic {
 			c, err = qveil.StartClientSOCKS5Quic(context.Background(), *listen, *guardAddr, *exitAddr, qveil.ClientCircuitOptions{PadCells: *padCells})
