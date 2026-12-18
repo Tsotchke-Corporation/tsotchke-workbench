@@ -66,6 +66,49 @@ func StartStealthVPN(socksListen, guardAddr, serverName, exitAddr, bridgeSecret,
 	return c.SOCKSAddr, nil
 }
 
+// StartStealth3HopVPN connects an unblockable 3-hop uTLS Anti-DPI Stealth Q-Veil circuit on iOS/Android
+// (Client -> uTLS Stealth Guard :443 -> Middle -> Exit).
+func StartStealth3HopVPN(socksListen, guardAddr, serverName, middleAddr, exitAddr, bridgeSecret, profile, voucherJSON string, insecureSkipVerify bool) (string, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	stopLocked()
+
+	var voucher *qveil.AccessVoucher
+	if voucherJSON != "" {
+		var v qveil.AccessVoucher
+		if err := json.Unmarshal([]byte(voucherJSON), &v); err != nil {
+			return "", errors.New("invalid voucher JSON: " + err.Error())
+		}
+		voucher = &v
+	}
+	c, err := qveil.StartStealth3HopClientSOCKS5(socksListen, guardAddr, serverName, middleAddr, exitAddr, []byte(bridgeSecret), qveil.StealthFingerprint(profile), voucher, insecureSkipVerify)
+	if err != nil {
+		return "", err
+	}
+	manual = c
+	return c.SOCKSAddr, nil
+}
+
+// SendIPPacket injects a raw Layer-3 IPv4/IPv6 packet from iOS NEPacketTunnelProvider or Android VpnService
+// directly into the active encrypted Q-Veil inner session (MsgIPPacket framing).
+func SendIPPacket(pkt []byte) error {
+	mu.Lock()
+	var sess *qveil.Session
+	if active != nil && active.VPN != nil {
+		sess = active.VPN.InnerSession()
+	} else if manual != nil {
+		sess = manual.InnerSession()
+	}
+	mu.Unlock()
+	if sess == nil {
+		return errors.New("Q-Veil mobile VPN is not connected")
+	}
+	if len(pkt) < 20 || len(pkt) > 65535 {
+		return errors.New("invalid L3 IP packet length")
+	}
+	return sess.SendFrame(qveil.MsgIPPacket, 0, pkt)
+}
+
 // StartDirectVPN connects a direct 2-hop Q-Veil circuit on mobile (returns bound SOCKS5 host:port).
 func StartDirectVPN(socksListen, guardAddr, exitAddr string, padCells bool) (string, error) {
 	mu.Lock()

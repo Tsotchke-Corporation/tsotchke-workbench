@@ -35,9 +35,11 @@ type uiConnectReq struct {
 	PreferGuardJurisdiction string `json:"preferGuard"`
 	PreferExitJurisdiction  string `json:"preferExit"`
 	GuardAddr               string `json:"guardAddr"`
+	MiddleAddr              string `json:"middleAddr"`
 	ExitAddr                string `json:"exitAddr"`
 	StealthSecret           string `json:"stealthSecret"`
 	StealthSNI              string `json:"stealthSni"`
+	StealthProfile          string `json:"stealthProfile"`
 	StealthInsecure         bool   `json:"stealthInsecure"`
 	VoucherJSON             string `json:"voucherJson"`
 	SOCKSListen             string `json:"socksListen"`
@@ -147,7 +149,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 
 	var vpn *ClientVPN
 	var err error
-	if req.Mode == "stealth" {
+	if req.Mode == "stealth" || req.Mode == "stealth3hop" {
 		var voucher *AccessVoucher
 		if req.VoucherJSON != "" {
 			var v AccessVoucher
@@ -156,7 +158,11 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			}
 			voucher = &v
 		}
-		vpn, err = StartStealthClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.StealthSNI, req.ExitAddr, []byte(req.StealthSecret), voucher, req.StealthInsecure)
+		if req.Mode == "stealth3hop" {
+			vpn, err = StartStealth3HopClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.StealthSNI, req.MiddleAddr, req.ExitAddr, []byte(req.StealthSecret), StealthFingerprint(req.StealthProfile), voucher, req.StealthInsecure)
+		} else {
+			vpn, err = StartStealthClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.StealthSNI, req.ExitAddr, []byte(req.StealthSecret), voucher, req.StealthInsecure)
+		}
 	} else {
 		vpn, err = StartClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.ExitAddr, req.PadCells)
 	}
@@ -247,6 +253,26 @@ func (d *DesktopController) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(d.Status())
 	})
+	mux.HandleFunc("/api/killswitch-rules", func(w http.ResponseWriter, r *http.Request) {
+		guardIP := r.URL.Query().Get("guardIp")
+		if guardIP == "" {
+			guardIP = "127.0.0.1"
+		}
+		cfg := KillSwitchConfig{GuardIP: guardIP, GuardPort: 443, Transport: "tcp", TunInterface: "utun7", AllowLAN: true}
+		macRules, _ := GenerateMacOSPFRules(cfg)
+		linuxCfg := cfg
+		linuxCfg.TunInterface = "qveil0"
+		linuxRules, _ := GenerateLinuxNftablesRules(linuxCfg)
+		winCfg := cfg
+		winCfg.TunInterface = "Q-Veil Wintun"
+		winRules, _ := GenerateWindowsFirewallRules(winCfg)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"macosPf":         macRules,
+			"linuxNftables":   linuxRules,
+			"windowsFirewall": winRules,
+		})
+	})
 	return mux
 }
 
@@ -282,9 +308,11 @@ const desktopDashboardHTML = `<!doctype html>
     <h1><span>Q-Veil VPN</span><span id="state-badge" class="badge">DISCONNECTED</span></h1>
     <div style="font-size:13px;color:var(--muted)">Zero-Lattice-SPOF 2-Hop (HQC-256 + SLH-DSA + ML-KEM-1024 + ML-DSA-87) · TLS 1.3 Anti-DPI Stealth · 4096 B Uniform Cells · SPQR + DAITA · RFC 9474 Blind Vouchers</div>
     <div class="grid">
-      <div><label>Mode</label><select id="mode"><option value="auto">Commercial Auto-Connect (Signed Directory + Blind Voucher)</option><option value="stealth">Unblockable Anti-DPI Stealth (TLS 1.3 :443)</option><option value="direct">Direct 2-Hop (Guard + Exit)</option></select></div>
+      <div><label>Mode</label><select id="mode"><option value="auto">Commercial Auto-Connect (Signed Directory + Blind Voucher)</option><option value="stealth3hop">Unblockable 3-Hop uTLS Stealth (:443 -> Middle -> Exit)</option><option value="stealth">Unblockable 2-Hop uTLS Stealth (TLS 1.3 :443)</option><option value="direct">Direct 2-Hop (Guard + Exit)</option></select></div>
+      <div><label>uTLS Browser Fingerprint (Stealth)</label><select id="stealthProfile"><option value="chrome">Chrome TLS 1.3 (JA3/JA4)</option><option value="firefox">Firefox TLS 1.3</option><option value="safari">Safari TLS 1.3</option><option value="ios">iOS Safari TLS 1.3</option><option value="edge">Edge TLS 1.3</option></select></div>
       <div><label>Local SOCKS5 Bind</label><input id="socksListen" value="127.0.0.1:1080" /></div>
       <div><label>Guard Address (Direct / Stealth)</label><input id="guardAddr" value="127.0.0.1:9101" /></div>
+      <div><label>Middle Relay Address (Stealth 3-Hop)</label><input id="middleAddr" placeholder="Optional 3-hop middle host:port" /></div>
       <div><label>Exit Address (Direct / Stealth)</label><input id="exitAddr" value="127.0.0.1:9102" /></div>
       <div><label>Stealth SNI Host (Stealth)</label><input id="stealthSni" placeholder="cdn-us1.example.com" /></div>
       <div><label>Stealth Bridge Secret (Stealth)</label><input id="stealthSecret" type="password" placeholder="Bridge HMAC secret" /></div>
@@ -340,9 +368,11 @@ async function doConnect() {
     mode: document.getElementById('mode').value,
     socksListen: document.getElementById('socksListen').value,
     guardAddr: document.getElementById('guardAddr').value,
+    middleAddr: document.getElementById('middleAddr').value,
     exitAddr: document.getElementById('exitAddr').value,
     stealthSni: document.getElementById('stealthSni').value,
     stealthSecret: document.getElementById('stealthSecret').value,
+    stealthProfile: document.getElementById('stealthProfile').value,
     issuerUrl: document.getElementById('issuerUrl').value,
     authorityId: document.getElementById('authorityId').value,
     preferGuard: document.getElementById('preferGuard').value,

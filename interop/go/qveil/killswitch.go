@@ -77,3 +77,21 @@ func GenerateLinuxNftablesRules(cfg KillSwitchConfig) (string, error) {
 	b.WriteString("}\n")
 	return b.String(), nil
 }
+
+// GenerateWindowsFirewallRules produces a strict, fail-closed Windows Defender Firewall (PowerShell/netsh)
+// kill-switch ruleset blocking all outbound traffic except the Q-Veil Guard IP/port and Wintun interface.
+func GenerateWindowsFirewallRules(cfg KillSwitchConfig) (string, error) {
+	if err := cfg.Validate(); err != nil {
+		return "", err
+	}
+	proto := strings.ToUpper(cfg.Transport)
+	var b strings.Builder
+	b.WriteString("# Q-Veil VPN Fail-Closed Windows Firewall Kill-Switch (Run as Administrator)\n")
+	b.WriteString("netsh advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound\n")
+	b.WriteString(fmt.Sprintf("netsh advfirewall firewall add rule name=\"Q-Veil Allow Guard\" dir=out action=allow protocol=%s remoteip=%s remoteport=%d\n", proto, cfg.GuardIP, cfg.GuardPort))
+	b.WriteString(fmt.Sprintf("netsh advfirewall firewall add rule name=\"Q-Veil Allow TUN\" dir=out action=allow interface=\"%s\"\n", cfg.TunInterface))
+	if cfg.AllowLAN {
+		b.WriteString("netsh advfirewall firewall add rule name=\"Q-Veil Allow LAN\" dir=out action=allow remoteip=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16\n")
+	}
+	return b.String(), nil
+}

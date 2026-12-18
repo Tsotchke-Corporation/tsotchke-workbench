@@ -240,3 +240,95 @@ func TestUTLSAllBrowserFingerprints(t *testing.T) {
 		t.Fatalf("expected %d stealth upgrades across uTLS profiles, got %d", len(profiles), got)
 	}
 }
+
+func TestStealth3HopUTLSFullCircuit(t *testing.T) {
+	bridgeSecret := []byte("tsotchke-stealth-3hop-utls-secret-2026!")
+
+	exitSrv, err := StartExit("127.0.0.1:0", ExitPolicy{AllowLoopback: true}, true)
+	if err != nil {
+		t.Fatalf("StartExit: %v", err)
+	}
+	defer exitSrv.Close()
+
+	middleSrv, err := StartGuard("127.0.0.1:0", true)
+	if err != nil {
+		t.Fatalf("StartGuard(middle): %v", err)
+	}
+	defer middleSrv.Close()
+
+	stealthGuard, err := StartStealthGuard(StealthGuardConfig{
+		ListenAddr:   "127.0.0.1:0",
+		BridgeSecret: bridgeSecret,
+		ServerName:   "edge.nordic-cdn.example",
+		PadCells:     true,
+	})
+	if err != nil {
+		t.Fatalf("StartStealthGuard: %v", err)
+	}
+	stealthGuard.SetRateLimiter(nil)
+	defer stealthGuard.Close()
+
+	// Echo backend behind 3-hop Stealth circuit
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	vpn, err := StartStealth3HopClientSOCKS5(
+		"127.0.0.1:0",
+		stealthGuard.Listener.Addr().String(),
+		"edge.nordic-cdn.example",
+		middleSrv.Listener.Addr().String(),
+		exitSrv.Listener.Addr().String(),
+		bridgeSecret,
+		FingerprintFirefox,
+		nil,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("StartStealth3HopClientSOCKS5: %v", err)
+	}
+	defer vpn.Close()
+
+	// Dial echo server through 3-hop Stealth SOCKS5 (Client -> uTLS Firefox Guard -> Middle -> Exit -> Echo)
+	socksConn, err := dialSOCKS5(vpn.SOCKSAddr, echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dialSOCKS5 3-hop stealth: %v", err)
+	}
+	defer socksConn.Close()
+
+	payload := make([]byte, 128*1024)
+	_, _ = rand.Read(payload)
+	errCh := make(chan error, 1)
+	go func() {
+		_, wErr := socksConn.Write(payload)
+		errCh <- wErr
+	}()
+	echoed := make([]byte, len(payload))
+	if _, err := io.ReadFull(socksConn, echoed); err != nil {
+		t.Fatalf("read 3-hop stealth echo: %v", err)
+	}
+	if wErr := <-errCh; wErr != nil {
+		t.Fatalf("write 3-hop stealth echo: %v", wErr)
+	}
+	if !bytes.Equal(payload, echoed) {
+		t.Fatal("3-hop stealth 128 KiB payload mismatch!")
+	}
+	if err := vpn.InnerSession().InitiateRekey(); err != nil {
+		t.Fatalf("3-hop stealth SPQR HQC-256 rekey failed: %v", err)
+	}
+	t.Logf("[3-HOP uTLS STEALTH Q-VEIL PASS] Firefox uTLS :443 -> Stealth Guard -> Middle -> Exit -> 128 KiB verified + live SPQR HQC-256 rekey PASS!")
+}

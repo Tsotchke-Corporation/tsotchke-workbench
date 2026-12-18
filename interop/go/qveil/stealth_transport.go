@@ -622,3 +622,101 @@ func StartStealthClientSOCKS5(socksAddr, guardAddr, serverName, exitAddr string,
 	go c.acceptSOCKS()
 	return c, nil
 }
+
+// StartStealth3HopClientSOCKS5 builds an unblockable 3-hop Zero-Lattice-SPOF Q-Veil circuit
+// (Client -> uTLS Stealth Guard :443 -> Middle Relay -> Exit Relay) where:
+// - Outer transport mimics Chrome/Firefox/Safari/iOS/Edge TLS 1.3 JA3/JA4 + active-probe-resistant knock.
+// - Guard sees client IP & Middle only (never Exit or Destination).
+// - Middle sees Guard & Exit only (never Client IP or Destination).
+// - Exit sees Middle & Destination only (never Client IP).
+func StartStealth3HopClientSOCKS5(socksAddr, guardAddr, serverName, middleAddr, exitAddr string, bridgeSecret []byte, profile StealthFingerprint, voucher *AccessVoucher, insecureSkipVerify bool) (*ClientVPN, error) {
+	if guardAddr == "" || middleAddr == "" || exitAddr == "" ||
+		guardAddr == middleAddr || middleAddr == exitAddr || guardAddr == exitAddr {
+		return nil, errors.New("FAIL-CLOSED: 3-hop Stealth Q-Veil requires 3 distinct relay addresses")
+	}
+	clientID, err := GenerateScopedIdentity("vpn_client_stealth_3hop")
+	if err != nil {
+		return nil, err
+	}
+
+	// Hop 1: Client <-> Stealth Guard (uTLS TLS 1.3 + active-probe-resistant knock)
+	guardConn, err := DialStealthGuardWithProfile(guardAddr, serverName, bridgeSecret, profile, insecureSkipVerify)
+	if err != nil {
+		return nil, err
+	}
+	guardSess, err := HandshakeInitiator(guardConn, clientID, true)
+	if err != nil {
+		_ = guardConn.Close()
+		return nil, fmt.Errorf("stealth 3-hop guard handshake: %w", err)
+	}
+	if voucher != nil {
+		vb, _ := json.Marshal(voucher)
+		if err := guardSess.SendFrame(MsgVoucherPresent, 0, vb); err != nil {
+			_ = guardSess.Close()
+			return nil, err
+		}
+		mt, _, payload, _, err := guardSess.RecvFrame()
+		if err != nil || mt != MsgVoucherAccepted {
+			_ = guardSess.Close()
+			return nil, fmt.Errorf("stealth 3-hop voucher rejected: %s", string(payload))
+		}
+	}
+	if err := guardSess.SendFrame(MsgGuardDialExit, 0, []byte(middleAddr)); err != nil {
+		_ = guardSess.Close()
+		return nil, err
+	}
+	mt, _, payload, _, err := guardSess.RecvFrame()
+	if err != nil || mt != MsgGuardExitReady {
+		_ = guardSess.Close()
+		return nil, fmt.Errorf("stealth 3-hop guard failed to dial middle: %s", string(payload))
+	}
+
+	// Hop 2: Client <-> Middle (nested inside Stealth Guard!)
+	guardPipe := &sessionPipe{sess: guardSess}
+	middleSess, err := HandshakeInitiator(guardPipe, clientID, true)
+	if err != nil {
+		_ = guardSess.Close()
+		return nil, fmt.Errorf("stealth 3-hop middle handshake: %w", err)
+	}
+	if err := middleSess.SendFrame(MsgGuardDialExit, 0, []byte(exitAddr)); err != nil {
+		_ = middleSess.Close()
+		_ = guardSess.Close()
+		return nil, err
+	}
+	mt, _, payload, _, err = middleSess.RecvFrame()
+	if err != nil || mt != MsgGuardExitReady {
+		_ = middleSess.Close()
+		_ = guardSess.Close()
+		return nil, fmt.Errorf("stealth 3-hop middle failed to dial exit: %s", string(payload))
+	}
+
+	// Hop 3: Client <-> Exit (nested inside Middle -> Stealth Guard!)
+	middlePipe := &sessionPipe{sess: middleSess}
+	exitSess, err := HandshakeInitiator(middlePipe, clientID, true)
+	if err != nil {
+		_ = middleSess.Close()
+		_ = guardSess.Close()
+		return nil, fmt.Errorf("stealth 3-hop exit handshake: %w", err)
+	}
+
+	ln, err := net.Listen("tcp", socksAddr)
+	if err != nil {
+		_ = exitSess.Close()
+		_ = middleSess.Close()
+		_ = guardSess.Close()
+		return nil, err
+	}
+	c := &ClientVPN{
+		Identity:  clientID,
+		SOCKSAddr: ln.Addr().String(),
+		Listener:  ln,
+		outerSess: guardSess,
+		innerSess: exitSess,
+		openWait:  make(map[uint32]chan error),
+		streams:   make(map[uint32]net.Conn),
+	}
+	c.alive.Store(true)
+	go c.rxLoop()
+	go c.acceptSOCKS()
+	return c, nil
+}
