@@ -1,6 +1,7 @@
 package qveil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,21 +11,37 @@ import (
 	"time"
 )
 
-// DesktopController manages a live Q-Veil VPN client connection and serves a local loopback
-// desktop GUI + JSON control API (127.0.0.1 only) with 1-click Connect, Disconnect, and SPQR Rekey.
+// DesktopController manages a live Q-Veil VPN client connection + integrated Q-Veil Whisper
+// P2P PQ messenger and serves a local loopback desktop GUI + JSON control API (127.0.0.1 only).
 type DesktopController struct {
-	mu      sync.Mutex
-	auto    *AutoClient
-	manual  *ClientVPN
-	dns     *DNSProxy
-	stopBg  chan struct{}
-	started time.Time
-	guard   string
-	exit    string
+	mu              sync.Mutex
+	auto            *AutoClient
+	manual          *ClientVPN
+	dns             *DNSProxy
+	stopBg          chan struct{}
+	started         time.Time
+	guard           string
+	exit            string
+	whisper         *WhisperProfile
+	whisperSessions map[string]*WhisperRatchetSession
 }
 
 func NewDesktopController() *DesktopController {
-	return &DesktopController{}
+	return &DesktopController{
+		whisperSessions: make(map[string]*WhisperRatchetSession),
+	}
+}
+
+func (d *DesktopController) ensureWhisperLocked() (*WhisperProfile, error) {
+	if d.whisper != nil {
+		return d.whisper, nil
+	}
+	p, err := NewWhisperProfile()
+	if err != nil {
+		return nil, err
+	}
+	d.whisper = p
+	return p, nil
 }
 
 type uiConnectReq struct {
@@ -163,6 +180,10 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		} else {
 			vpn, err = StartStealthClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.StealthSNI, req.ExitAddr, []byte(req.StealthSecret), voucher, req.StealthInsecure)
 		}
+	} else if req.Mode == "quic3hop" {
+		vpn, err = StartClient3HopSOCKS5Quic(ctx, req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
+	} else if req.Mode == "direct3hop" {
+		vpn, err = StartClient3HopSOCKS5(req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
 	} else {
 		vpn, err = StartClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.ExitAddr, req.PadCells)
 	}
@@ -252,6 +273,72 @@ func (d *DesktopController) Handler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(d.Status())
+	})
+	mux.HandleFunc("/api/whisper/bundle", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		p, err := d.ensureWhisperLocked()
+		d.mu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"idHex":      p.Identity.IDHex,
+			"mailboxTag": WhisperMailboxTag(p.Identity.IDHex, time.Now().UTC().Format("2006-01-02")),
+			"bundle":     p.Bundle,
+		})
+	})
+	mux.HandleFunc("/api/whisper/send", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			PeerBundle WhisperPreKeyBundle `json:"peerBundle"`
+			Message    string              `json:"message"`
+			Ratchet    bool                `json:"ratchet"`
+			RelayURL   string              `json:"relayUrl"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		d.mu.Lock()
+		p, err := d.ensureWhisperLocked()
+		if err != nil {
+			d.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		sess, ok := d.whisperSessions[req.PeerBundle.Identity.IDHex]
+		if !ok {
+			sess, err = NewWhisperInitiatorSession(p, req.PeerBundle)
+			if err != nil {
+				d.mu.Unlock()
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			d.whisperSessions[req.PeerBundle.Identity.IDHex] = sess
+		}
+		d.mu.Unlock()
+		env, err := sess.Encrypt([]byte(req.Message), req.Ratchet)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		envBytes, _ := json.Marshal(env)
+		if req.RelayURL != "" {
+			tag := WhisperMailboxTag(req.PeerBundle.Identity.IDHex, time.Now().UTC().Format("2006-01-02"))
+			resp, err := http.Post(req.RelayURL+"/v1/whisper/drop/"+tag, "application/json", bytes.NewReader(envBytes))
+			if err != nil || resp.StatusCode != http.StatusOK {
+				http.Error(w, "relay drop failed", http.StatusBadGateway)
+				return
+			}
+			resp.Body.Close()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(envBytes)
 	})
 	mux.HandleFunc("/api/killswitch-rules", func(w http.ResponseWriter, r *http.Request) {
 		guardIP := r.URL.Query().Get("guardIp")
