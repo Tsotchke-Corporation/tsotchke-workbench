@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -48,7 +49,31 @@ func main() {
 	rekeyInterval := flag.Duration("rekey-interval", 5*time.Minute, "Automatic SPQR post-quantum epoch ratchet interval (0 disables)")
 	daitaInterval := flag.Duration("daita-interval", 0, "DAITA cover traffic decoy cell interval (e.g. 250ms; 0 disables)")
 	tunName := flag.String("tun", "", "Optional OS Layer-3 TUN interface name (e.g. utun on macOS, qveil0 on Linux; requires root)")
+	descriptorOut := flag.String("descriptor-out", "", "Optional path (e.g. /dev/shm/qveil/descriptor.json) to write RelayDescriptor JSON on start")
+	publicAddr := flag.String("public-addr", "", "Public host:port advertised in RelayDescriptor (defaults to -listen)")
+	jurisdiction := flag.String("jurisdiction", "US", "2-letter ISO jurisdiction code advertised in RelayDescriptor")
+	asn := flag.Uint("asn", 15169, "Autonomous System Number advertised in RelayDescriptor")
 	flag.Parse()
+
+	writeDescriptor := func(role, listenAddr string, id qveil.PublicIdentity) {
+		if *descriptorOut == "" {
+			return
+		}
+		addr := *publicAddr
+		if addr == "" {
+			addr = listenAddr
+		}
+		desc := qveil.RelayDescriptor{
+			Role:         role,
+			Addr:         addr,
+			Jurisdiction: *jurisdiction,
+			ASN:          uint32(*asn),
+			Identity:     id,
+		}
+		if raw, err := json.MarshalIndent(desc, "", "  "); err == nil {
+			_ = os.WriteFile(*descriptorOut, raw, 0644)
+		}
+	}
 
 	if *printKillSwitch != "" {
 		host, portStr, err := net.SplitHostPort(*guardAddr)
@@ -131,6 +156,7 @@ func main() {
 			log.Fatalf("guard start failed: %v", err)
 		}
 		defer g.Close()
+		writeDescriptor("guard", g.Listener.Addr().String(), g.Identity.Public())
 		fmt.Printf("qveild [guard] listening on %s | id=%s | padCells=%v\n", g.Listener.Addr(), g.Identity.IDHex[:16], *padCells)
 		<-sigCh
 
@@ -154,6 +180,7 @@ func main() {
 			log.Fatalf("exit start failed: %v", err)
 		}
 		defer e.Close()
+		writeDescriptor("exit", e.Listener.Addr().String(), e.Identity.Public())
 		fmt.Printf("qveild [exit] listening on %s | id=%s | padCells=%v | blockPort25=true\n", e.Listener.Addr(), e.Identity.IDHex[:16], *padCells)
 		<-sigCh
 
