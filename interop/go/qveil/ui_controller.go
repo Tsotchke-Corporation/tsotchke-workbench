@@ -281,67 +281,91 @@ const desktopDashboardHTML = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Q-Veil VPN — Post-Quantum 2-Hop Client</title>
+<title>Q-Veil VPN — Zero-Lattice-SPOF Post-Quantum Privacy</title>
 <style>
-  :root { --bg:#090d16; --card:#111827; --border:#1f2937; --fg:#f3f4f6; --muted:#9ca3af; --accent:#22d3ee; --ok:#10b981; --warn:#f59e0b; --err:#ef4444; }
+  :root { --bg:#080c14; --card:#101726; --border:#1f2a44; --fg:#f3f4f6; --muted:#94a3b8; --accent:#22d3ee; --ok:#10b981; --err:#ef4444; }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); display:flex; justify-content:center; padding:28px 16px; }
-  .wrap { width:100%; max-width:760px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:22px; margin-bottom:16px; }
-  h1 { margin:0 0 6px; font-size:22px; display:flex; align-items:center; justify-content:space-between; }
-  .badge { font-size:12px; padding:4px 10px; border-radius:999px; font-weight:600; background:#1f2937; color:var(--muted); }
-  .badge.on { background:rgba(16,185,129,.15); color:var(--ok); border:1px solid rgba(16,185,129,.4); }
-  .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:14px; }
-  label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
-  input, select { width:100%; background:#0b1120; border:1px solid var(--border); color:var(--fg); padding:9px 11px; border-radius:8px; font-size:13px; }
-  .row { display:flex; gap:10px; margin-top:16px; flex-wrap:wrap; }
-  button { cursor:pointer; border:0; border-radius:8px; padding:10px 16px; font-weight:600; font-size:13px; }
-  .primary { background:var(--accent); color:#042f2e; }
-  .danger { background:var(--err); color:#fff; }
-  .ghost { background:#1f2937; color:var(--fg); }
-  pre { background:#0b1120; border:1px solid var(--border); border-radius:10px; padding:14px; font-size:12px; overflow:auto; color:#a5f3fc; margin:0; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); display:flex; justify-content:center; padding:24px 16px; }
+  .wrap { width:100%; max-width:560px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:22px; margin-bottom:14px; }
+  .hero { text-align:center; padding:28px 22px; }
+  .badge { display:inline-block; font-size:12px; padding:5px 12px; border-radius:999px; font-weight:700; background:#1a2438; color:var(--muted); margin-bottom:14px; }
+  .badge.on { background:rgba(16,185,129,.16); color:var(--ok); border:1px solid rgba(16,185,129,.45); }
+  .power-btn { width:148px; height:148px; border-radius:999px; border:3px solid var(--accent); background:radial-gradient(circle at 35% 30%, #164e63, #082f49); color:#fff; font-size:16px; font-weight:700; cursor:pointer; box-shadow:0 0 36px rgba(34,211,238,.25); transition:transform .15s, box-shadow .15s; display:inline-flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; }
+  .power-btn:hover { transform:scale(1.03); box-shadow:0 0 46px rgba(34,211,238,.4); }
+  .power-btn.on { border-color:var(--ok); background:radial-gradient(circle at 35% 30%, #065f46, #022c22); box-shadow:0 0 38px rgba(16,185,129,.35); }
+  .countries { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:18px; }
+  .pill-btn { background:#0b1120; border:1px solid var(--border); color:var(--muted); padding:7px 13px; border-radius:999px; font-size:12px; font-weight:600; cursor:pointer; }
+  .pill-btn.active { border-color:var(--accent); color:var(--fg); background:#0e2536; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:12px; }
+  label { display:block; font-size:11px; color:var(--muted); margin-bottom:4px; }
+  input, select { width:100%; background:#0a101d; border:1px solid var(--border); color:var(--fg); padding:8px 10px; border-radius:8px; font-size:12px; }
+  .row { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; justify-content:center; }
+  button.sm { cursor:pointer; border:0; border-radius:8px; padding:8px 13px; font-weight:600; font-size:12px; }
+  .ghost { background:#1a2438; color:var(--fg); }
+  details { border:1px solid var(--border); border-radius:12px; padding:12px 14px; background:#0b1120; }
+  summary { cursor:pointer; font-size:13px; font-weight:600; color:var(--muted); }
+  pre { background:#080c14; border:1px solid var(--border); border-radius:10px; padding:12px; font-size:11px; overflow:auto; color:#7dd3fc; margin:10px 0 0; max-height:220px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="card">
-    <h1><span>Q-Veil VPN</span><span id="state-badge" class="badge">DISCONNECTED</span></h1>
-    <div style="font-size:13px;color:var(--muted)">Zero-Lattice-SPOF 2-Hop (HQC-256 + SLH-DSA + ML-KEM-1024 + ML-DSA-87) · TLS 1.3 Anti-DPI Stealth · 4096 B Uniform Cells · SPQR + DAITA · RFC 9474 Blind Vouchers</div>
-    <div class="grid">
-      <div><label>Mode</label><select id="mode"><option value="auto">Commercial Auto-Connect (Signed Directory + Blind Voucher)</option><option value="stealth3hop">Unblockable 3-Hop uTLS Stealth (:443 -> Middle -> Exit)</option><option value="stealth">Unblockable 2-Hop uTLS Stealth (TLS 1.3 :443)</option><option value="direct">Direct 2-Hop (Guard + Exit)</option></select></div>
-      <div><label>uTLS Browser Fingerprint (Stealth)</label><select id="stealthProfile"><option value="chrome">Chrome TLS 1.3 (JA3/JA4)</option><option value="firefox">Firefox TLS 1.3</option><option value="safari">Safari TLS 1.3</option><option value="ios">iOS Safari TLS 1.3</option><option value="edge">Edge TLS 1.3</option></select></div>
-      <div><label>Local SOCKS5 Bind</label><input id="socksListen" value="127.0.0.1:1080" /></div>
-      <div><label>Guard Address (Direct / Stealth)</label><input id="guardAddr" value="127.0.0.1:9101" /></div>
-      <div><label>Middle Relay Address (Stealth 3-Hop)</label><input id="middleAddr" placeholder="Optional 3-hop middle host:port" /></div>
-      <div><label>Exit Address (Direct / Stealth)</label><input id="exitAddr" value="127.0.0.1:9102" /></div>
-      <div><label>Stealth SNI Host (Stealth)</label><input id="stealthSni" placeholder="cdn-us1.example.com" /></div>
-      <div><label>Stealth Bridge Secret (Stealth)</label><input id="stealthSecret" type="password" placeholder="Bridge HMAC secret" /></div>
-      <div><label>Issuer URL (Auto)</label><input id="issuerUrl" value="https://issuer.tsotchke.net" /></div>
-      <div><label>Pinned Authority IDHex (Auto)</label><input id="authorityId" placeholder="64-hex Ed25519+SLH-DSA+ML-DSA-87 ID" /></div>
-      <div><label>Preferred Guard Jurisdiction</label><select id="preferGuard"><option value="">Auto (Distinct ASN)</option><option value="US">United States (US)</option><option value="DE">Germany / Finland (DE)</option></select></div>
-      <div><label>Preferred Exit Jurisdiction</label><select id="preferExit"><option value="">Auto (Distinct ASN)</option><option value="CH">Switzerland (CH)</option><option value="IS">Iceland (IS)</option><option value="NL">Netherlands (NL)</option></select></div>
-      <div><label>Payment Receipt / $TSOTCHKE Tx (Auto)</label><input id="receipt" placeholder="Solana tx signature or stripe:..." /></div>
-      <div><label>DAITA Cover Interval (ms, 0=off)</label><input id="daitaMs" type="number" value="250" /></div>
-    </div>
-    <div style="margin-top:12px;">
-      <label>Import RFC 9474 Blind Voucher (<code>qveil-vouchers.json</code>)</label>
-      <div class="row" style="margin-top:4px;">
-        <input id="voucherFile" type="file" accept=".json,application/json" onchange="loadVoucherFile(event)" style="flex:1;" />
-        <input id="voucherJson" placeholder="Or paste single voucher JSON..." style="flex:2;" />
-      </div>
+  <div class="card hero">
+    <div id="state-badge" class="badge">DISCONNECTED · KILL-SWITCH ARMED</div><br/>
+    <button id="power-btn" class="power-btn" onclick="toggleConnect()">
+      <span id="power-label">CONNECT</span>
+      <small style="font-size:11px;opacity:.8;">Q-Veil PQ</small>
+    </button>
+    <div style="font-size:12px;color:var(--muted);margin-top:14px;">HQC-256 + SLH-DSA + ML-KEM-1024 + uTLS Stealth</div>
+    <div class="countries" id="country-pills">
+      <button class="pill-btn active" onclick="pickExit('', this)">Auto Best</button>
+      <button class="pill-btn" onclick="pickExit('CH', this)">Switzerland (CH)</button>
+      <button class="pill-btn" onclick="pickExit('IS', this)">Iceland (IS)</button>
+      <button class="pill-btn" onclick="pickExit('NL', this)">Netherlands (NL)</button>
     </div>
     <div class="row">
-      <button class="primary" onclick="doConnect()">Connect Q-Veil</button>
-      <button class="ghost" onclick="doRekey()">Rotate SPQR PQ Keys Now</button>
-      <button class="danger" onclick="doDisconnect()">Disconnect</button>
+      <button class="sm ghost" onclick="doRekey()">Rotate Quantum Keys</button>
+      <a class="sm ghost" href="https://qveil-issuer-production.up.railway.app/" target="_blank" rel="noopener" style="text-decoration:none;">Get Blind Vouchers ↗</a>
+      <button class="sm ghost" onclick="showKillSwitch()">OS Kill-Switch</button>
     </div>
   </div>
+
   <div class="card">
-    <h3 style="margin:0 0 10px;font-size:14px;color:var(--muted)">Live Telemetry (Local Loopback Only — Zero Remote Logging)</h3>
-    <pre id="telemetry">Loading...</pre>
+    <label>Blind Voucher Wallet (<code>qveil-vouchers.json</code> — zero account required)</label>
+    <div class="row" style="margin-top:6px;justify-content:stretch;">
+      <input id="voucherFile" type="file" accept=".json,application/json" onchange="loadVoucherFile(event)" style="flex:1;" />
+      <input id="receipt" placeholder="Or paste Solana $TSOTCHKE tx / Stripe receipt" style="flex:1.5;" />
+    </div>
+    <input id="voucherJson" type="hidden" />
   </div>
+
+  <details>
+    <summary>Advanced: 3-Hop uTLS Stealth, Custom Relays &amp; Live Telemetry</summary>
+    <div class="grid">
+      <div><label>Mode</label><select id="mode"><option value="auto">Commercial Auto-Connect</option><option value="stealth3hop">3-Hop uTLS Stealth (:443)</option><option value="stealth">2-Hop uTLS Stealth (:443)</option><option value="direct">Direct 2-Hop</option></select></div>
+      <div><label>uTLS Fingerprint</label><select id="stealthProfile"><option value="chrome">Chrome TLS 1.3</option><option value="firefox">Firefox TLS 1.3</option><option value="safari">Safari TLS 1.3</option><option value="ios">iOS Safari</option><option value="edge">Edge TLS 1.3</option></select></div>
+      <div><label>Local SOCKS5 Bind</label><input id="socksListen" value="127.0.0.1:1080" /></div>
+      <div><label>DAITA Cover (ms)</label><input id="daitaMs" type="number" value="250" /></div>
+      <div><label>Guard Address</label><input id="guardAddr" value="127.0.0.1:9101" /></div>
+      <div><label>Middle Relay (3-Hop)</label><input id="middleAddr" placeholder="Optional 3-hop middle" /></div>
+      <div><label>Exit Address</label><input id="exitAddr" value="127.0.0.1:9102" /></div>
+      <div><label>Stealth SNI</label><input id="stealthSni" placeholder="cdn-us1.example.com" /></div>
+      <div><label>Stealth Secret</label><input id="stealthSecret" type="password" placeholder="Bridge secret" /></div>
+      <div><label>Preferred Guard</label><select id="preferGuard"><option value="">Auto</option><option value="US">US</option><option value="DE">DE / FI</option></select></div>
+      <div><label>Issuer URL</label><input id="issuerUrl" value="https://qveil-issuer-production.up.railway.app" /></div>
+      <div><label>Pinned Authority ID</label><input id="authorityId" value="c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c" /></div>
+    </div>
+    <pre id="telemetry">Loading...</pre>
+  </details>
 </div>
 <script>
+let selectedExit = '';
+let isConnected = false;
+function pickExit(code, btn) {
+  selectedExit = code;
+  document.querySelectorAll('#country-pills .pill-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+}
 function loadVoucherFile(ev) {
   const f = ev.target.files && ev.target.files[0];
   if (!f) return;
@@ -358,10 +382,19 @@ function loadVoucherFile(ev) {
 async function refresh() {
   const r = await fetch('/api/status');
   const s = await r.json();
+  isConnected = !!s.connected;
   const b = document.getElementById('state-badge');
-  b.textContent = s.connected ? 'PROTECTED (2-HOP ZERO-LATTICE-SPOF PQ)' : 'DISCONNECTED · KILL-SWITCH ARMED';
-  b.className = 'badge' + (s.connected ? ' on' : '');
+  const p = document.getElementById('power-btn');
+  const lbl = document.getElementById('power-label');
+  b.textContent = isConnected ? 'PROTECTED · ZERO-LATTICE-SPOF PQ' : 'DISCONNECTED · KILL-SWITCH ARMED';
+  b.className = 'badge' + (isConnected ? ' on' : '');
+  p.className = 'power-btn' + (isConnected ? ' on' : '');
+  lbl.textContent = isConnected ? 'DISCONNECT' : 'CONNECT';
   document.getElementById('telemetry').textContent = JSON.stringify(s, null, 2);
+}
+async function toggleConnect() {
+  if (isConnected) return doDisconnect();
+  return doConnect();
 }
 async function doConnect() {
   const body = {
@@ -376,7 +409,7 @@ async function doConnect() {
     issuerUrl: document.getElementById('issuerUrl').value,
     authorityId: document.getElementById('authorityId').value,
     preferGuard: document.getElementById('preferGuard').value,
-    preferExit: document.getElementById('preferExit').value,
+    preferExit: selectedExit,
     receipt: document.getElementById('receipt').value,
     voucherJson: document.getElementById('voucherJson').value,
     padCells: true,
@@ -391,6 +424,12 @@ async function doRekey() {
   const r = await fetch('/api/rekey', { method:'POST' });
   if (!r.ok) alert('Rekey failed: ' + await r.text());
   await refresh();
+}
+async function showKillSwitch() {
+  const r = await fetch('/api/killswitch-rules');
+  const rules = await r.json();
+  document.getElementById('telemetry').textContent = rules.macosPf + '\n' + rules.linuxNftables + '\n' + rules.windowsFirewall;
+  document.querySelector('details').open = true;
 }
 setInterval(refresh, 2000);
 refresh();

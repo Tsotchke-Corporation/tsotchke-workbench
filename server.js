@@ -314,7 +314,9 @@ function createWorkbenchServer() {
       // Static files
       const safePath = pathname === '/' || pathname === '/gallery' || pathname === '/docs'
         ? '/index.html'
-        : pathname;
+        : pathname === '/drop'
+          ? '/drop.html'
+          : pathname;
       const filePath = path.normalize(path.join(PUBLIC_DIR, safePath));
       if (!filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });

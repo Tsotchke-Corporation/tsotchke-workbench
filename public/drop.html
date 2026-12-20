@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Q-Veil Drop — Zero-Install Post-Quantum Secret Room &amp; File Drop</title>
+  <style>
+    :root { --bg:#080c14; --card:#101726; --border:#1f2a44; --fg:#f1f5f9; --muted:#94a3b8; --accent:#22d3ee; --ok:#34d399; --err:#f87171; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); min-height:100vh; display:flex; justify-content:center; padding:24px 16px; }
+    .wrap { width:100%; max-width:780px; }
+    .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; flex-wrap:wrap; gap:10px; }
+    .brand { font-size:20px; font-weight:700; letter-spacing:.02em; }
+    .brand span { color:var(--accent); }
+    .pill { font-size:12px; padding:5px 11px; border-radius:999px; background:#152035; border:1px solid var(--border); color:var(--muted); font-weight:600; }
+    .pill.ok { background:rgba(52,211,153,.14); border-color:rgba(52,211,153,.4); color:var(--ok); }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:22px; margin-bottom:16px; }
+    h1 { margin:0 0 8px; font-size:26px; }
+    p.sub { margin:0 0 18px; color:var(--muted); font-size:14px; line-height:1.6; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    input[type=text], textarea { width:100%; background:#0a101d; border:1px solid var(--border); color:var(--fg); border-radius:10px; padding:11px 13px; font-size:14px; outline:none; }
+    input[type=text]:focus, textarea:focus { border-color:var(--accent); }
+    button, .btn { cursor:pointer; border:0; border-radius:10px; padding:11px 18px; font-weight:600; font-size:14px; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }
+    .primary { background:var(--accent); color:#042f2e; }
+    .ghost { background:#1a2438; color:var(--fg); }
+    .danger { background:#991b1b; color:#fff; }
+    .hidden { display:none !important; }
+    .invite-box { background:#0a101d; border:1px dashed var(--accent); border-radius:12px; padding:14px; margin-top:14px; }
+    .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#7dd3fc; word-break:break-all; }
+    #chat-log { height:300px; overflow-y:auto; background:#0a101d; border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px; display:flex; flex-direction:column; gap:10px; }
+    .msg { max-width:82%; padding:10px 13px; border-radius:12px; font-size:14px; line-height:1.5; }
+    .msg.me { align-self:flex-end; background:#0e3a46; border:1px solid rgba(34,211,238,.35); }
+    .msg.peer { align-self:flex-start; background:#162033; border:1px solid var(--border); }
+    .msg.sys { align-self:center; background:transparent; color:var(--muted); font-size:12px; padding:2px; }
+    .dropzone { border:2px dashed var(--border); border-radius:12px; padding:16px; text-align:center; color:var(--muted); font-size:13px; cursor:pointer; margin-top:10px; transition:border-color .15s; }
+    .dropzone:hover, .dropzone.drag { border-color:var(--accent); color:var(--fg); }
+    footer { text-align:center; font-size:12px; color:var(--muted); margin-top:18px; }
+    footer a { color:#38bdf8; text-decoration:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div class="brand">Q-Veil <span>Drop</span></div>
+      <div id="crypto-pill" class="pill">Loading Moonlab PQC WASM (100 KB)...</div>
+    </div>
+
+    <!-- Landing / Room Create -->
+    <div id="view-start" class="card">
+      <h1>Post-Quantum Secret Room &amp; File Drop</h1>
+      <p class="sub">Share secrets, <code>.env</code> files, seed phrases, or documents end-to-end encrypted directly in your browser using <strong>X25519 + ML-KEM-1024 + ML-DSA-87 + AES-256-GCM</strong>. Zero accounts. Zero server decryption. RAM-only blind relay.</p>
+      <div class="row">
+        <button id="create-room-btn" class="primary">Create Quantum-Safe Room</button>
+        <input id="join-room-input" type="text" placeholder="Or paste room ID / invite link to join..." style="flex:1;min-width:220px;" />
+        <button id="join-room-btn" class="ghost">Join Room</button>
+      </div>
+      <div id="invite-box" class="invite-box hidden">
+        <div style="font-size:13px;margin-bottom:6px;"><strong>Send this 1-time link to your peer</strong> (the PQ handshake completes automatically when they open it):</div>
+        <div id="invite-link" class="mono"></div>
+        <div class="row" style="margin-top:10px;">
+          <button id="copy-link-btn" class="primary">Copy Invite Link</button>
+          <span id="wait-status" style="font-size:13px;color:var(--muted);">Waiting for peer to join...</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Active E2E Room -->
+    <div id="view-room" class="card hidden">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+        <div>
+          <strong>E2E Post-Quantum Channel Active</strong>
+          <div style="font-size:12px;color:var(--muted);">Verify SAS Code with peer: <code id="sas-code" class="mono">...</code></div>
+        </div>
+        <button id="burn-btn" class="danger">Burn Room &amp; Erase Keys</button>
+      </div>
+      <div id="chat-log"></div>
+      <div class="row">
+        <input id="chat-input" type="text" placeholder="Type an E2E post-quantum encrypted message..." style="flex:1;" />
+        <button id="send-btn" class="primary">Send</button>
+      </div>
+      <div id="file-dropzone" class="dropzone">
+        Drop any file here (or click to choose, up to 1.5 MB) to send E2E Post-Quantum Encrypted
+        <input id="file-input" type="file" class="hidden" />
+      </div>
+    </div>
+
+    <footer>
+      Powered by <a href="/">Tsotchke Q-Veil (QIP-01)</a> &middot;
+      <a href="https://qveil-issuer-production.up.railway.app/" target="_blank" rel="noopener">Get Q-Veil VPN &amp; Blind Vouchers ↗</a> &middot;
+      <a href="https://pq.tsotchke.net" target="_blank" rel="noopener">Solana PQ-AEGIS ↗</a>
+    </footer>
+  </div>
+
+  <script src="/moonlab_pqc_wasm.js"></script>
+  <script src="/qip01_browser.js"></script>
+  <script src="/qveil_room.js"></script>
+  <script src="/drop.js"></script>
+</body>
+</html>

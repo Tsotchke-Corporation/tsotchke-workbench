@@ -1,0 +1,10 @@
+{
+  "name": "@tsotchke/pq-agent-guard",
+  "version": "1.0.0",
+  "description": "Post-Quantum Spending Firewall & WOTS+ Keccak-256 Kill-Switch SDK + MCP Server for Solana AI Agents (Mainnet-Beta 3TKLCyov...)",
+  "main": "index.js",
+  "bin": {
+    "pq-agent-guard-mcp": "./bin/pq-agent-guard-mcp.js"
+  },
+  "license": "Apache-2.0"
+}

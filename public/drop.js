@@ -1,0 +1,184 @@
+/* global MoonlabPqcWasm, QVeilLiveRoom */
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  let pqc = null;
+  let client = null;
+
+  function randomRoomId() {
+    const b = new Uint8Array(12);
+    crypto.getRandomValues(b);
+    return 'qv-' + Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  }
+
+  function appendMsg(kind, htmlText) {
+    const log = $('chat-log');
+    const div = document.createElement('div');
+    div.className = 'msg ' + kind;
+    div.innerHTML = htmlText;
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function esc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  async function sha256Hex(uint8) {
+    const h = await crypto.subtle.digest('SHA-256', uint8);
+    return Array.from(new Uint8Array(h), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function bytesToB64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function ensurePqc() {
+    if (pqc) return pqc;
+    pqc = await MoonlabPqcWasm.loadMoonlabPqcWasm({ url: '/wasm/moonlab_pqc.wasm' });
+    $('crypto-pill').textContent = 'Moonlab PQC WASM Ready (ML-KEM-1024 + ML-DSA-87 + HQC-256)';
+    $('crypto-pill').classList.add('ok');
+    return pqc;
+  }
+
+  async function startRoom(roomId, role) {
+    await ensurePqc();
+    if (client) client.stop();
+    client = new QVeilLiveRoom.QVeilRoomClient({
+      baseUrl: '',
+      roomId,
+      role,
+      pqc,
+      onStatus(st) {
+        if (st.state === 'connected') {
+          $('view-start').classList.add('hidden');
+          $('view-room').classList.remove('hidden');
+          $('sas-code').textContent = st.sas;
+          $('crypto-pill').textContent = 'E2E PQ CONNECTED · SAS ' + st.sas;
+          appendMsg('sys', 'Quantum-safe mutual handshake complete (X25519 + ML-KEM-1024 + ML-DSA-87 + Ed25519). Zero server plaintext visibility.');
+        } else if ($('wait-status')) {
+          $('wait-status').textContent = 'State: ' + st.state + '...';
+        }
+      },
+      async onMessage(msg) {
+        if (msg.type === 'chat') {
+          appendMsg('peer', esc(msg.text));
+        } else if (msg.type === 'file') {
+          const raw = b64ToBytes(msg.dataB64);
+          const gotHash = await sha256Hex(raw);
+          const ok = gotHash === msg.sha256;
+          const blob = new Blob([raw], { type: msg.mime || 'application/octet-stream' });
+          const url = URL.createObjectURL(blob);
+          appendMsg(
+            'peer',
+            `<strong>Encrypted File Received:</strong> ${esc(msg.name)} (${raw.length.toLocaleString()} bytes) ${ok ? '· SHA-256 Verified' : '· HASH MISMATCH'}<br/><a href="${url}" download="${esc(msg.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+          );
+        }
+      },
+    });
+    await client.start({ pollIntervalMs: 700 });
+  }
+
+  async function sendChat() {
+    const input = $('chat-input');
+    const text = input.value.trim();
+    if (!text || !client || client.state !== 'connected') return;
+    input.value = '';
+    await client.sendEncrypted({ type: 'chat', text });
+    appendMsg('me', esc(text));
+  }
+
+  async function sendFile(file) {
+    if (!file || !client || client.state !== 'connected') return;
+    if (file.size > 1500 * 1024) {
+      appendMsg('sys', 'File exceeds 1.5 MB browser relay limit.');
+      return;
+    }
+    const raw = new Uint8Array(await file.arrayBuffer());
+    const hash = await sha256Hex(raw);
+    await client.sendEncrypted({
+      type: 'file',
+      name: file.name,
+      mime: file.type || 'application/octet-stream',
+      size: raw.length,
+      sha256: hash,
+      dataB64: bytesToB64(raw),
+    });
+    appendMsg('me', `<strong>Sent Encrypted File:</strong> ${esc(file.name)} (${raw.length.toLocaleString()} bytes · SHA-256 ${hash.slice(0, 12)}…)`);
+  }
+
+  $('create-room-btn').addEventListener('click', async () => {
+    const id = randomRoomId();
+    const link = `${location.origin}/drop?room=${encodeURIComponent(id)}`;
+    $('invite-link').textContent = link;
+    $('invite-box').classList.remove('hidden');
+    await startRoom(id, 'initiator');
+  });
+
+  $('copy-link-btn').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('invite-link').textContent);
+      $('copy-link-btn').textContent = 'Copied!';
+      setTimeout(() => { $('copy-link-btn').textContent = 'Copy Invite Link'; }, 1500);
+    } catch (_e) {}
+  });
+
+  $('join-room-btn').addEventListener('click', async () => {
+    let val = $('join-room-input').value.trim();
+    if (!val) return;
+    try {
+      if (val.includes('room=')) {
+        val = new URL(val).searchParams.get('room') || val;
+      }
+    } catch (_e) {}
+    await startRoom(val, 'responder');
+  });
+
+  $('send-btn').addEventListener('click', sendChat);
+  $('chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
+
+  const dz = $('file-dropzone');
+  dz.addEventListener('click', () => $('file-input').click());
+  $('file-input').addEventListener('change', (e) => { if (e.target.files[0]) sendFile(e.target.files[0]); });
+  dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+  dz.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dz.classList.remove('drag');
+    if (e.dataTransfer.files[0]) sendFile(e.dataTransfer.files[0]);
+  });
+
+  $('burn-btn').addEventListener('click', () => {
+    if (client) client.stop();
+    client = null;
+    $('chat-log').innerHTML = '';
+    $('view-room').classList.add('hidden');
+    $('view-start').classList.remove('hidden');
+    $('invite-box').classList.add('hidden');
+    history.replaceState({}, '', '/drop');
+  });
+
+  // Boot: load Moonlab PQC WASM immediately & auto-join if ?room=... is in URL
+  (async () => {
+    try {
+      await ensurePqc();
+      const room = new URLSearchParams(location.search).get('room');
+      if (room) {
+        $('join-room-input').value = room;
+        await startRoom(room, 'responder');
+      }
+    } catch (err) {
+      $('crypto-pill').textContent = 'WASM load error: ' + err.message;
+    }
+  })();
+})();
