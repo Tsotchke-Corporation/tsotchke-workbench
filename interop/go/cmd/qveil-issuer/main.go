@@ -113,7 +113,7 @@ func main() {
 			},
 			&qveil.SolanaComputeStakeVerifier{
 				RPCURL:              *solanaRPC,
-				ProgramID:           "3TKLCyovEdQQ8aqgFZUpKaA6dn88dNsiWkWRS7qXGaNu",
+				ProgramID:           envOr("QVEIL_STAKE_PROGRAM_ID", "3xhwppMmYz3D7XpYqUquY7WuRdmgsa38ugxKoJXPasQP"),
 				Epoch:               *epoch,
 				UnitsPerVoucher:     100_000_000, // 100 $TSOTCHKE staked >=7d = 1 blind voucher/epoch
 				MaxVouchersPerClaim: 32,
