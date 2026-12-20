@@ -24,6 +24,7 @@ func TestSolanaComputeStakeVerifierEndToEndAndAdversarial(t *testing.T) {
 
 	buildAcct := func(staker ed25519.PublicKey, amount uint64, unlockTs int64) string {
 		buf := make([]byte, 59)
+		copy(buf[0:8], []byte{65, 128, 49, 36, 94, 194, 225, 151})
 		copy(buf[8:40], staker)
 		binary.LittleEndian.PutUint64(buf[40:48], amount)
 		binary.LittleEndian.PutUint64(buf[48:56], uint64(unlockTs))
@@ -78,5 +79,16 @@ func TestSolanaComputeStakeVerifierEndToEndAndAdversarial(t *testing.T) {
 	curOwner = "FakeProgram11111111111111111111111111111111"
 	if _, _, err := ver.VerifyPayment(context.Background(), receipt); err == nil {
 		t.Fatal("SECURITY FAILURE: spoofed program owner was accepted!")
+	}
+
+	// 4. Forged 8-byte account discriminator MUST fail closed (defeats account-type confusion)
+	curOwner = progID
+	badBuf := make([]byte, 59)
+	copy(badBuf[8:40], pub)
+	binary.LittleEndian.PutUint64(badBuf[40:48], 500_000_000)
+	binary.LittleEndian.PutUint64(badBuf[48:56], uint64(time.Now().UTC().Add(14*24*time.Hour).Unix()))
+	curData = base64.StdEncoding.EncodeToString(badBuf)
+	if _, _, err := ver.VerifyPayment(context.Background(), receipt); err == nil {
+		t.Fatal("SECURITY FAILURE: forged account discriminator was accepted!")
 	}
 }

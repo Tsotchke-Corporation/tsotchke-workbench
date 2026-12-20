@@ -107,8 +107,13 @@ func (v *SolanaComputeStakeVerifier) VerifyPayment(ctx context.Context, receipt 
 	}
 	acctData, err := base64.StdEncoding.DecodeString(parsed.Result.Value.Data[0])
 	// Anchor layout: 8B discriminator + 32B staker + 8B staked_amount + 8B unlock_ts + 1B role + 1B bump + 1B vault_bump = 59 bytes
-	if err != nil || len(acctData) < 59 {
+	if err != nil || len(acctData) != 59 {
 		return 0, "", errors.New("malformed ComputeStakeAccount data")
+	}
+	// sha256("account:ComputeStakeAccount")[0..8]
+	expectedDisc := []byte{65, 128, 49, 36, 94, 194, 225, 151}
+	if !bytes.Equal(acctData[0:8], expectedDisc) {
+		return 0, "", errors.New("FAIL-CLOSED: invalid ComputeStakeAccount discriminator")
 	}
 	if !bytes.Equal(acctData[8:40], stakerPub) {
 		return 0, "", errors.New("FAIL-CLOSED: on-chain staker pubkey does not match signer")
