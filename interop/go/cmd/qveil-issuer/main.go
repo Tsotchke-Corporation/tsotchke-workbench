@@ -102,14 +102,23 @@ func main() {
 		verifiers = append(verifiers, &qveil.StripeReceiptVerifier{SigningSecret: []byte(*stripeSecret)})
 	}
 	if *solanaRPC != "" {
-		verifiers = append(verifiers, &qveil.SolanaTreasuryVerifier{
-			RPCURL:           *solanaRPC,
-			TreasuryAddress:  *treasury,
-			TokenMintAddress: *tokenMint,
-			MinLamports:      10_000_000, // 0.01 SOL fallback
-			MinTokenUnits:    *minTokenUnits,
-			VouchersPerTx:    10,
-		})
+		verifiers = append(verifiers,
+			&qveil.SolanaTreasuryVerifier{
+				RPCURL:           *solanaRPC,
+				TreasuryAddress:  *treasury,
+				TokenMintAddress: *tokenMint,
+				MinLamports:      10_000_000, // 0.01 SOL fallback
+				MinTokenUnits:    *minTokenUnits,
+				VouchersPerTx:    10,
+			},
+			&qveil.SolanaComputeStakeVerifier{
+				RPCURL:              *solanaRPC,
+				ProgramID:           "3TKLCyovEdQQ8aqgFZUpKaA6dn88dNsiWkWRS7qXGaNu",
+				Epoch:               *epoch,
+				UnitsPerVoucher:     100_000_000, // 100 $TSOTCHKE staked >=7d = 1 blind voucher/epoch
+				MaxVouchersPerClaim: 32,
+			},
+		)
 	}
 	if *devPrefix != "" {
 		verifiers = append(verifiers, &devReceiptVerifier{prefix: *devPrefix})
