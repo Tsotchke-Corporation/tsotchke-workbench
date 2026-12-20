@@ -78,12 +78,26 @@ class QVeilAI {
     if (!res.ok) {
       throw new Error(`QVeilAI Stream HTTP ${res.status}: ${await res.text()}`);
     }
-    const text = await res.text();
-    for (const line of text.split(/\r?\n/)) {
-      const parsed = parsePaddedSseLine(line);
-      if (!parsed) continue;
-      if (parsed.done) break;
-      yield parsed;
+    // True incremental chunk-by-chunk SSE streaming (zero full-response buffering)
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const parsed = parsePaddedSseLine(line);
+        if (!parsed) continue;
+        if (parsed.done) return;
+        yield parsed;
+      }
+    }
+    if (buffer.trim()) {
+      const parsed = parsePaddedSseLine(buffer);
+      if (parsed && !parsed.done) yield parsed;
     }
   }
 }

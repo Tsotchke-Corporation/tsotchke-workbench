@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qveil-ai"
+version = "1.0.0"
+description = "1-Line Zero-Knowledge Private AI SDK for api.tsotchke.ai/v1 (RFC 9474 Blind Vouchers + 256B Uniform SSE Depadding)"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dependencies = []
+
+[tool.setuptools]
+py-modules = ["qveil_ai"]

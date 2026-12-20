@@ -3,6 +3,8 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
+  const FILE_CHUNK_BYTES = 48 * 1024; // 48 KB chunks stay well under relay per-POST caps
+  const incomingFiles = new Map();
   let pqc = null;
   let client = null;
 
@@ -73,16 +75,38 @@
       async onMessage(msg) {
         if (msg.type === 'chat') {
           appendMsg('peer', esc(msg.text));
-        } else if (msg.type === 'file') {
-          const raw = b64ToBytes(msg.dataB64);
-          const gotHash = await sha256Hex(raw);
-          const ok = gotHash === msg.sha256;
-          const blob = new Blob([raw], { type: msg.mime || 'application/octet-stream' });
-          const url = URL.createObjectURL(blob);
-          appendMsg(
-            'peer',
-            `<strong>Encrypted File Received:</strong> ${esc(msg.name)} (${raw.length.toLocaleString()} bytes) ${ok ? '· SHA-256 Verified' : '· HASH MISMATCH'}<br/><a href="${url}" download="${esc(msg.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
-          );
+        } else if (msg.type === 'file_start') {
+          incomingFiles.set(msg.transferId, {
+            name: msg.name,
+            mime: msg.mime || 'application/octet-stream',
+            size: msg.size,
+            sha256: msg.sha256,
+            totalChunks: msg.totalChunks,
+            chunks: new Array(msg.totalChunks),
+            received: 0,
+          });
+        } else if (msg.type === 'file_chunk') {
+          const st = incomingFiles.get(msg.transferId);
+          if (!st) return;
+          st.chunks[msg.index] = b64ToBytes(msg.dataB64);
+          st.received += 1;
+          if (st.received === st.totalChunks) {
+            incomingFiles.delete(msg.transferId);
+            const raw = new Uint8Array(st.size);
+            let off = 0;
+            for (const c of st.chunks) {
+              raw.set(c, off);
+              off += c.length;
+            }
+            const gotHash = await sha256Hex(raw);
+            const ok = gotHash === st.sha256;
+            const blob = new Blob([raw], { type: st.mime });
+            const url = URL.createObjectURL(blob);
+            appendMsg(
+              'peer',
+              `<strong>Encrypted File Received:</strong> ${esc(st.name)} (${raw.length.toLocaleString()} bytes · ${st.totalChunks} PQ chunks) ${ok ? '· SHA-256 Verified' : '· HASH MISMATCH'}<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+            );
+          }
         }
       },
     });
@@ -100,21 +124,33 @@
 
   async function sendFile(file) {
     if (!file || !client || client.state !== 'connected') return;
-    if (file.size > 1500 * 1024) {
-      appendMsg('sys', 'File exceeds 1.5 MB browser relay limit.');
+    if (file.size > 5 * 1024 * 1024) {
+      appendMsg('sys', 'File exceeds 5 MB browser relay limit.');
       return;
     }
     const raw = new Uint8Array(await file.arrayBuffer());
     const hash = await sha256Hex(raw);
+    const totalChunks = Math.max(1, Math.ceil(raw.length / FILE_CHUNK_BYTES));
+    const transferId = randomRoomId();
     await client.sendEncrypted({
-      type: 'file',
+      type: 'file_start',
+      transferId,
       name: file.name,
       mime: file.type || 'application/octet-stream',
       size: raw.length,
       sha256: hash,
-      dataB64: bytesToB64(raw),
+      totalChunks,
     });
-    appendMsg('me', `<strong>Sent Encrypted File:</strong> ${esc(file.name)} (${raw.length.toLocaleString()} bytes · SHA-256 ${hash.slice(0, 12)}…)`);
+    for (let i = 0; i < totalChunks; i++) {
+      const slice = raw.subarray(i * FILE_CHUNK_BYTES, Math.min(raw.length, (i + 1) * FILE_CHUNK_BYTES));
+      await client.sendEncrypted({
+        type: 'file_chunk',
+        transferId,
+        index: i,
+        dataB64: bytesToB64(slice),
+      });
+    }
+    appendMsg('me', `<strong>Sent Encrypted File:</strong> ${esc(file.name)} (${raw.length.toLocaleString()} bytes · ${totalChunks} PQ chunks · SHA-256 ${hash.slice(0, 12)}…)`);
   }
 
   $('create-room-btn').addEventListener('click', async () => {

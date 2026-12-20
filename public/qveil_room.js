@@ -145,8 +145,8 @@
       return this.pqc.mldsa87Verify(fromB64(pubId.mldsa87PubB64), digest, fromB64(sigs.mldsa87SigB64));
     }
 
-    async _activateSession(xShared, kemShared, t123Hash) {
-      const ikm = concatBytes(xShared, kemShared);
+    async _activateSession(xShared, kemShared, hqcShared, t123Hash) {
+      const ikm = hqcShared ? concatBytes(xShared, kemShared, hqcShared) : concatBytes(xShared, kemShared);
       const i2rKey = await subtle().importKey('raw', hkdfSha3(this.pqc, ikm, t123Hash, 'qveil-room/i2r/key', 32), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
       const r2iKey = await subtle().importKey('raw', hkdfSha3(this.pqc, ikm, t123Hash, 'qveil-room/r2i/key', 32), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
       const i2rPrefix = hkdfSha3(this.pqc, ikm, t123Hash, 'qveil-room/i2r/iv', 4);
@@ -172,11 +172,13 @@
       if (this.role === 'initiator') {
         this._iEphX = await genX25519();
         this._iEphKem = this.pqc.mlkem1024Keygen();
+        this._iEphHqc = typeof this.pqc.hqc256Keygen === 'function' ? this.pqc.hqc256Keygen() : null;
         this._msg1 = {
           kind: 'qveil_hs1',
           protocol: PROTOCOL,
           ephemeralX25519B64: toB64(this._iEphX.pubRaw),
           ephemeralMlKem1024B64: toB64(this._iEphKem.publicKey),
+          ...(this._iEphHqc ? { ephemeralHqc256B64: toB64(this._iEphHqc.publicKey) } : {}),
           nonceB64: toB64(randBytes(32)),
         };
         this.state = 'awaiting_hs2';
@@ -207,17 +209,25 @@
         const rEphX = await genX25519();
         const xShared = await x25519Shared(rEphX.privateKey, fromB64(env.ephemeralX25519B64));
         const { ciphertext: kemCt, sharedSecret: kemShared } = this.pqc.mlkem1024Encaps(fromB64(env.ephemeralMlKem1024B64));
+        let hqcCt = null;
+        let hqcShared = null;
+        if (env.ephemeralHqc256B64 && typeof this.pqc.hqc256Encaps === 'function') {
+          const hqcRes = this.pqc.hqc256Encaps(fromB64(env.ephemeralHqc256B64));
+          hqcCt = hqcRes.ciphertext;
+          hqcShared = hqcRes.sharedSecret;
+        }
         const msg2Body = {
           kind: 'qveil_hs2',
           protocol: PROTOCOL,
           responderX25519B64: toB64(rEphX.pubRaw),
           mlkemCiphertextB64: toB64(kemCt),
+          ...(hqcCt ? { hqc256CiphertextB64: toB64(hqcCt) } : {}),
           nonceB64: toB64(randBytes(32)),
           responderIdentity: this.identity.publicIdentity,
         };
         const t12Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ msg1: env, msg2Body })));
         const responderSigs = await this._dualSign(t12Hash);
-        this._rPending = { t12Hash, xShared, kemShared };
+        this._rPending = { t12Hash, xShared, kemShared, hqcShared };
         this.state = 'awaiting_hs3';
         await this._post({ ...msg2Body, responderSigs });
         this.onStatus({ state: 'awaiting_hs3', role: 'responder', roomId: this.roomId });
@@ -233,12 +243,17 @@
         const xShared = await x25519Shared(this._iEphX.privateKey, fromB64(msg2Body.responderX25519B64));
         const kemShared = this.pqc.mlkem1024Decaps(fromB64(msg2Body.mlkemCiphertextB64), this._iEphKem.secretKey);
         this._iEphKem.secretKey.fill(0);
+        let hqcShared = null;
+        if (this._iEphHqc && msg2Body.hqc256CiphertextB64) {
+          hqcShared = this.pqc.hqc256Decaps(fromB64(msg2Body.hqc256CiphertextB64), this._iEphHqc.secretKey);
+          this._iEphHqc.secretKey.fill(0);
+        }
 
         const msg3Body = { kind: 'qveil_hs3', protocol: PROTOCOL, initiatorIdentity: this.identity.publicIdentity };
         const t123Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ t12HashHex: toHex(t12Hash), msg3Body })));
         const initiatorSigs = await this._dualSign(t123Hash);
         await this._post({ ...msg3Body, initiatorSigs });
-        await this._activateSession(xShared, kemShared, t123Hash);
+        await this._activateSession(xShared, kemShared, hqcShared, t123Hash);
         return;
       }
 
@@ -247,7 +262,7 @@
         const t123Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ t12HashHex: toHex(this._rPending.t12Hash), msg3Body })));
         const ok = await this._dualVerify(msg3Body.initiatorIdentity, t123Hash, initiatorSigs);
         if (!ok) throw new Error('Q-Veil handshake rejected: invalid Initiator ML-DSA-87/Ed25519 signature');
-        await this._activateSession(this._rPending.xShared, this._rPending.kemShared, t123Hash);
+        await this._activateSession(this._rPending.xShared, this._rPending.kemShared, this._rPending.hqcShared, t123Hash);
         this._rPending = null;
         return;
       }

@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const wots = require('./wots');
 
 const MAINNET_PROGRAM_ID = '3TKLCyovEdQQ8aqgFZUpKaA6dn88dNsiWkWRS7qXGaNu';
 const TSOTCHKE_MINT = '4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump';
@@ -42,30 +43,25 @@ async function checkAgentPolicy(ownerAddress, { apiBase = DEFAULT_PQ_API, networ
 }
 
 /**
- * Generates a host-local 256-bit WOTS+ seed & domain-separated SHA3-256 recovery commitment
- * (seed NEVER leaves the host machine!).
+ * Generates a host-local 256-bit WOTS+ seed & exact on-chain Solana Keccak-256 WOTS+ Merkle root
+ * matching `solana_program::keccak::hashv` (seed NEVER leaves the host machine!).
  */
-function generateLocalWotsRecoveryKit({ treeHeight = 6 } = {}) {
-  if (!Number.isInteger(treeHeight) || treeHeight < 2 || treeHeight > 8) {
-    throw new Error('treeHeight must be an integer between 2 and 8');
+function generateLocalWotsRecoveryKit({ treeHeight = 4 } = {}) {
+  if (!Number.isInteger(treeHeight) || treeHeight < 2 || treeHeight > 6) {
+    throw new Error('treeHeight must be an integer between 2 and 6');
   }
-  const masterSeed = crypto.randomBytes(32);
-  const vaultSalt = crypto.randomBytes(32);
-  const leafCount = 1 << treeHeight;
-  const commitment = crypto
-    .createHash('sha3-256')
-    .update('tsotchke-wots-kit-v1:')
-    .update(masterSeed)
-    .update(vaultSalt)
-    .digest('hex');
+  const masterSeed = new Uint8Array(crypto.randomBytes(32));
+  const vaultSalt = new Uint8Array(crypto.randomBytes(32));
+  const tree = wots.buildWotsMerkleTree(masterSeed, vaultSalt, treeHeight);
   return {
-    protocol: 'TSOTCHKE-PQ-AGENTVAULT-WOTS-V1',
+    protocol: 'TSOTCHKE-PQ-AGENTVAULT-WOTS-KECCAK256-V1',
     programId: MAINNET_PROGRAM_ID,
+    hashAlgorithm: 'keccak-256',
     treeHeight,
-    oneTimeSignatures: leafCount,
-    masterSeedHex: masterSeed.toString('hex'),
-    vaultSaltHex: vaultSalt.toString('hex'),
-    commitmentHex: commitment,
+    oneTimeSignatures: 1 << treeHeight,
+    masterSeedHex: wots.toHex(masterSeed),
+    vaultSaltHex: wots.toHex(vaultSalt),
+    rootHex: tree.rootHex,
     warning: 'KEEP masterSeedHex OFFLINE. Never upload to any server.',
   };
 }

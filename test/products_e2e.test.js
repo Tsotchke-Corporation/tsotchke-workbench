@@ -104,12 +104,14 @@ test('Product #4: @tsotchke/pq-agent-guard SDK & MCP stdio server (tools/list, l
     jsonrpc: '2.0',
     id: 3,
     method: 'tools/call',
-    params: { name: 'pq_generate_wots_killswitch', arguments: { treeHeight: 6 } },
+    params: { name: 'pq_generate_wots_killswitch', arguments: { treeHeight: 3 } },
   });
   const kit = JSON.parse(wotsResp.result.content[0].text);
   assert.equal(kit.programId, pqGuard.MAINNET_PROGRAM_ID);
-  assert.equal(kit.oneTimeSignatures, 64);
+  assert.equal(kit.hashAlgorithm, 'keccak-256');
+  assert.equal(kit.oneTimeSignatures, 8);
   assert.equal(kit.masterSeedHex.length, 64);
+  assert.equal(kit.rootHex.length, 64);
 
   const payResp = await pqMcp.handleRpc({
     jsonrpc: '2.0',

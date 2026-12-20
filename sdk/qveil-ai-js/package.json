@@ -1,0 +1,7 @@
+{
+  "name": "@tsotchke/qveil-ai",
+  "version": "1.0.0",
+  "description": "1-Line Zero-Knowledge Private AI SDK for api.tsotchke.ai/v1 (RFC 9474 Blind Vouchers + 256B Uniform SSE Depadding)",
+  "main": "index.js",
+  "license": "Apache-2.0"
+}
