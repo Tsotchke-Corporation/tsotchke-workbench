@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Q-Veil Shield — Post-Quantum Private AI & VPN Companion",
+  "version": "1.2.0",
+  "description": "Zero-Knowledge Private AI chat (RFC 9474 blind vouchers + 1-sec PoW trial), live 3-hop Q-Veil mesh HUD, and 1-click Whisper launcher.",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://qveil-issuer-production.up.railway.app/*",
+    "https://api.tsotchke.ai/*",
+    "https://pq.tsotchke.net/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Q-Veil Shield"
+  }
+}

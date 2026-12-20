@@ -1,6 +1,9 @@
 package qveil
 
 import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha3"
 	"encoding/binary"
@@ -12,6 +15,54 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
+
+// SerializedHybridKEMKeypair persists a Triple-Family (X25519 + ML-KEM-1024 + HQC-256)
+// decapsulation keypair to a 0600 file for offline qveil-vault seal/open workflows.
+type SerializedHybridKEMKeypair struct {
+	Version    string          `json:"version"`
+	X25519Seed []byte          `json:"x25519Seed"`
+	MLKEMSeed  []byte          `json:"mlkemSeed"`
+	HQCSecret  []byte          `json:"hqcSecret"`
+	Public     HybridKEMPublic `json:"public"`
+}
+
+func MarshalHybridKEMKeypair(kp *HybridKEMKeypair) ([]byte, error) {
+	if kp == nil {
+		return nil, errors.New("nil HybridKEMKeypair")
+	}
+	s := SerializedHybridKEMKeypair{
+		Version:    "QVEIL-KEMKEY-V1",
+		X25519Seed: kp.xPriv.Bytes(),
+		MLKEMSeed:  kp.mlPriv.Bytes(),
+		HQCSecret:  bytes.Clone(kp.hqcPriv),
+		Public:     kp.Public(),
+	}
+	return json.MarshalIndent(s, "", "  ")
+}
+
+func UnmarshalHybridKEMKeypair(raw []byte) (*HybridKEMKeypair, error) {
+	var s SerializedHybridKEMKeypair
+	if err := json.Unmarshal(raw, &s); err != nil || s.Version != "QVEIL-KEMKEY-V1" {
+		return nil, errors.New("invalid QVEIL-KEMKEY-V1 file")
+	}
+	xPriv, err := ecdh.X25519().NewPrivateKey(s.X25519Seed)
+	if err != nil {
+		return nil, fmt.Errorf("restore X25519 key: %w", err)
+	}
+	mlPriv, err := mlkem.NewDecapsulationKey1024(s.MLKEMSeed)
+	if err != nil {
+		return nil, fmt.Errorf("restore ML-KEM-1024 key: %w", err)
+	}
+	if len(s.HQCSecret) == 0 || len(s.Public.HQCPub) == 0 {
+		return nil, errors.New("missing HQC-256 key material")
+	}
+	return &HybridKEMKeypair{
+		xPriv:   xPriv,
+		mlPriv:  mlPriv,
+		hqcPub:  bytes.Clone(s.Public.HQCPub),
+		hqcPriv: bytes.Clone(s.HQCSecret),
+	}, nil
+}
 
 // ============================================================================
 // Q-VEIL VAULT: STREAMING POST-QUANTUM ENCRYPTED FILE & WEIGHT ARCHIVE
