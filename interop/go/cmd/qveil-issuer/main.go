@@ -132,6 +132,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("issuer server init: %v", err)
 	}
+	if *solanaRPC != "" {
+		srv.RelayBondVerifier = &qveil.SolanaRelayBondVerifier{
+			RPCURL:       *solanaRPC,
+			ProgramID:    envOr("QVEIL_STAKE_PROGRAM_ID", "3xhwppMmYz3D7XpYqUquY7WuRdmgsa38ugxKoJXPasQP"),
+			Epoch:        *epoch,
+			MinBondUnits: 10_000_000_000, // 10,000 $TSOTCHKE bonded >=7d with role=1
+		}
+	}
 	if *stripeSecret != "" {
 		srv.StripeReceiptSecret = []byte(*stripeSecret)
 	}
