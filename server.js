@@ -316,7 +316,9 @@ function createWorkbenchServer() {
         ? '/index.html'
         : pathname === '/drop'
           ? '/drop.html'
-          : pathname;
+          : pathname === '/whisper'
+            ? '/whisper.html'
+            : pathname;
       const filePath = path.normalize(path.join(PUBLIC_DIR, safePath));
       if (!filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });

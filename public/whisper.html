@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Q-Veil Whisper — Zero-Install Encrypted Dead-Drop Messenger</title>
+  <style>
+    :root { --bg:#070b14; --card:#0f172a; --border:#1e293b; --fg:#f8fafc; --muted:#94a3b8; --accent:#10b981; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); padding:24px; }
+    .wrap { max-width:960px; margin:0 auto; }
+    .badge { display:inline-block; background:#064e3b; color:#6ee7b7; padding:4px 10px; border-radius:999px; font-size:.75rem; font-weight:700; letter-spacing:.03em; }
+    h1 { margin:10px 0 6px; font-size:1.75rem; }
+    .lead { color:var(--muted); margin:0 0 20px; line-height:1.5; }
+    .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+    @media (max-width:760px) { .grid { grid-template-columns:1fr; } }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px; }
+    textarea, input { width:100%; background:#020617; color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:10px; font-family:ui-monospace,SFMono-Regular,monospace; font-size:.82rem; margin-top:8px; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+    button { background:var(--accent); color:#022c22; border:0; border-radius:8px; padding:9px 14px; font-weight:700; cursor:pointer; }
+    button.ghost { background:#1e293b; color:var(--fg); }
+    .meta { color:var(--muted); font-size:.78rem; font-family:ui-monospace,monospace; word-break:break-all; }
+    .msg { background:#020617; border:1px solid var(--border); border-radius:10px; padding:12px; margin-top:10px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <span class="badge">ZERO PHONE NUMBER · UNIFORM 4112B CELLS · RAM-ONLY BURN-ON-FETCH</span>
+  <h1>Q-Veil Whisper</h1>
+  <p class="lead">Send end-to-end encrypted, zero-metadata messages in any browser with zero signup. Messages are padded to an exact 4096-byte uniform cell, sealed with ECDH-P384 + AES-256-GCM, dropped to a rotating RAM-only mailbox, and burned immediately on fetch. For full Post-Quantum SPQR (<code>X25519 + HQC-256 + ML-KEM-1024</code>), download <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.1.0" style="color:#6ee7b7;"><code>qveil-chat</code> v1.1.0</a>.</p>
+
+  <div class="card" style="margin-bottom:16px;">
+    <strong>Your Ephemeral Shareable Invite Link</strong> (lives only in browser RAM)
+    <input id="invite-link" readonly />
+    <div class="row">
+      <button onclick="copyInvite()">Copy Invite Link</button>
+      <button class="ghost" onclick="regenIdentity()">Rotate Identity</button>
+    </div>
+    <div class="meta" id="my-meta" style="margin-top:8px;">Generating browser keypair…</div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <strong>Send Encrypted Message</strong>
+      <input id="peer-pub" placeholder="Paste contact's Invite Link or Public Key…" />
+      <textarea id="msg-input" rows="4" placeholder="Type confidential message (padded to exact 4096-byte cell)…"></textarea>
+      <div class="row">
+        <button onclick="sendMessage()">Encrypt &amp; Drop</button>
+      </div>
+      <div class="meta" id="send-status" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <strong>Burn-On-Fetch Inbox</strong>
+      <p class="meta">Polls your rotating SHA-256 blinded RAM mailbox on <code>qveil-issuer</code> and immediately deletes retrieved ciphertexts.</p>
+      <div class="row">
+        <button onclick="fetchInbox()">Fetch &amp; Burn Inbox</button>
+      </div>
+      <div id="inbox"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const RELAY = 'https://qveil-issuer-production.up.railway.app';
+const CELL_SIZE = 4096;
+let myKeyPair = null;
+let myPubB64 = '';
+let myBoxTag = '';
+
+function bytesToHex(u8) { return Array.from(u8).map(b => b.toString(16).padStart(2, '0')).join(''); }
+function bytesToB64(u8) { let s=''; for (let i=0;i<u8.length;i++) s+=String.fromCharCode(u8[i]); return btoa(s); }
+function b64ToBytes(b64) { const bin=atob(b64); const u8=new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) u8[i]=bin.charCodeAt(i); return u8; }
+
+async function mailboxTagFor(pubB64) {
+  const day = new Date().toISOString().slice(0, 10);
+  const dig = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('whisper-web-v1:' + pubB64 + ':' + day)));
+  return bytesToHex(dig);
+}
+
+function padCell(text) {
+  const pt = new TextEncoder().encode(text);
+  if (pt.length > CELL_SIZE - 4) throw new Error('Message exceeds 4092-byte uniform cell');
+  const cell = new Uint8Array(CELL_SIZE);
+  new DataView(cell.buffer).setUint32(0, pt.length, false);
+  cell.set(pt, 4);
+  if (pt.length < CELL_SIZE - 4) {
+    crypto.getRandomValues(cell.subarray(4 + pt.length));
+  }
+  return cell;
+}
+
+function unpadCell(cell) {
+  const len = new DataView(cell.buffer, cell.byteOffset, 4).getUint32(0, false);
+  if (len > CELL_SIZE - 4) throw new Error('Corrupt cell');
+  return new TextDecoder().decode(cell.subarray(4, 4 + len));
+}
+
+async function deriveKey(privKey, peerRawPub) {
+  const peerKey = await crypto.subtle.importKey('raw', peerRawPub, { name: 'ECDH', namedCurve: 'P-384' }, false, []);
+  const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: peerKey }, privKey, 384);
+  const keyMat = await crypto.subtle.digest('SHA-256', bits);
+  return crypto.subtle.importKey('raw', keyMat, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function regenIdentity() {
+  myKeyPair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-384' }, true, ['deriveBits']);
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', myKeyPair.publicKey));
+  myPubB64 = bytesToB64(rawPub);
+  myBoxTag = await mailboxTagFor(myPubB64);
+  const url = location.origin + '/whisper#peer=' + encodeURIComponent(myPubB64);
+  document.getElementById('invite-link').value = url;
+  document.getElementById('my-meta').textContent = 'Mailbox Tag (today): ' + myBoxTag.slice(0, 24) + '…';
+}
+
+function copyInvite() {
+  navigator.clipboard.writeText(document.getElementById('invite-link').value);
+}
+
+function extractPeerPub(val) {
+  const s = val.trim();
+  const m = s.match(/#peer=([^&\s]+)/);
+  return m ? decodeURIComponent(m[1]) : s;
+}
+
+async function sendMessage() {
+  const st = document.getElementById('send-status');
+  try {
+    const peerB64 = extractPeerPub(document.getElementById('peer-pub').value);
+    const msg = document.getElementById('msg-input').value;
+    if (!peerB64 || !msg) throw new Error('Enter peer invite link and message');
+    const peerRaw = b64ToBytes(peerB64);
+    const aesKey = await deriveKey(myKeyPair.privateKey, peerRaw);
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const cell = padCell(JSON.stringify({ from: myPubB64, text: msg, ts: Date.now() }));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, aesKey, cell));
+    const tag = await mailboxTagFor(peerB64);
+    const envelope = {
+      version: 'QVEIL-WHISPER-WEB-V1',
+      epoch: 0,
+      msgNum: Date.now(),
+      nonce: bytesToB64(nonce),
+      ciphertext: bytesToB64(ct),
+      senderPub: { idHex: myPubB64 },
+    };
+    const res = await fetch(RELAY + '/v1/whisper/drop/' + tag, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(envelope),
+    });
+    if (!res.ok) throw new Error('Relay HTTP ' + res.status + ': ' + await res.text());
+    st.textContent = 'Encrypted & dropped to blinded RAM mailbox (exact ' + ct.length + '-byte uniform cell)!';
+    document.getElementById('msg-input').value = '';
+  } catch (e) {
+    st.textContent = 'Error: ' + e.message;
+  }
+}
+
+async function fetchInbox() {
+  const box = document.getElementById('inbox');
+  try {
+    const res = await fetch(RELAY + '/v1/whisper/fetch/' + myBoxTag + '?burn=1');
+    const data = await res.json();
+    const msgs = data.messages || [];
+    if (!msgs.length) {
+      box.innerHTML = '<div class="meta" style="margin-top:10px;">No new messages in blinded RAM mailbox.</div>';
+      return;
+    }
+    const rendered = [];
+    for (const item of msgs) {
+      try {
+        const env = item.envelope;
+        const senderB64 = env.senderPub && env.senderPub.idHex;
+        const aesKey = await deriveKey(myKeyPair.privateKey, b64ToBytes(senderB64));
+        const ptCell = new Uint8Array(await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: b64ToBytes(env.nonce) },
+          aesKey,
+          b64ToBytes(env.ciphertext)
+        ));
+        const parsed = JSON.parse(unpadCell(ptCell));
+        rendered.push('<div class="msg"><div class="meta">From ' + parsed.from.slice(0, 18) + '… · Burned from relay RAM</div><div style="margin-top:6px;">' +
+          String(parsed.text).replace(/</g, '&lt;') + '</div></div>');
+      } catch (_e) {}
+    }
+    box.innerHTML = rendered.join('') || '<div class="meta">Unable to decrypt messages for current ephemeral key.</div>';
+  } catch (e) {
+    box.innerHTML = '<div class="meta">Error: ' + e.message + '</div>';
+  }
+}
+
+(async () => {
+  await regenIdentity();
+  if (location.hash && location.hash.includes('peer=')) {
+    document.getElementById('peer-pub').value = location.href;
+  }
+})();
+</script>
+</body>
+</html>

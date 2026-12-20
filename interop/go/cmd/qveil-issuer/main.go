@@ -123,6 +123,12 @@ func main() {
 	if *devPrefix != "" {
 		verifiers = append(verifiers, &devReceiptVerifier{prefix: *devPrefix})
 	}
+	// Always enable zero-PII 20-bit SHA-256 Hashcash PoW trial (3 free blind vouchers, ~1-2s in browser)
+	verifiers = append(verifiers, &qveil.PoWTrialVerifier{
+		Epoch:          *epoch,
+		DifficultyBits: 20,
+		TrialQuota:     3,
+	})
 	if len(verifiers) == 0 {
 		log.Fatal("must specify at least one payment rail: -stripe-secret, -solana-rpc, or -dev-receipt-prefix")
 	}
