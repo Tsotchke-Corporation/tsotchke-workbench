@@ -177,6 +177,7 @@ type IssuerHTTPServer struct {
 	MultiEpoch          *MultiEpochVoucherVerifier // Supports live month-end epoch rollover grace windows
 	PQVerifier          *PQVoucherVerifier         // 100% Post-Quantum (Zero-RSA) Merkle anonymous voucher verifier
 	RelayBondVerifier   *SolanaRelayBondVerifier   // Sybil-resistant DePIN relay operator bond verifier (role == 1)
+	WhisperDeadDrop     *WhisperDeadDropServer     // Zero-metadata RAM-only Q-Veil Whisper async mailbox relay
 	StripeAPIKey        string                     // Optional sk_live_... / sk_test_... for POST /v1/billing/stripe-checkout
 	StripeAPIBase       string                     // Optional override for tests (defaults to https://api.stripe.com)
 	PublicURL           string                     // Optional canonical public origin (e.g. https://issuer.tsotchke.net)
@@ -338,6 +339,7 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 		VoucherVerifier:    vv,
 		MultiEpoch:         mev,
 		PQVerifier:         pqv,
+		WhisperDeadDrop:    NewWhisperDeadDropServer(WhisperDefaultBoxTTL),
 		DefaultStripeQuota: 10,
 		signedDir:          sd,
 		dirTTL:             dirTTL,
@@ -360,6 +362,11 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/vouchers/verify", s.handleVoucherVerify)
 	mux.HandleFunc("/v1/pq-vouchers/mint", s.handlePQVoucherMint)
 	mux.HandleFunc("/v1/pq-vouchers/verify", s.handlePQVoucherVerify)
+	if s.WhisperDeadDrop != nil {
+		ddh := s.WhisperDeadDrop.Handler()
+		mux.Handle("/v1/whisper/drop/", ddh)
+		mux.Handle("/v1/whisper/fetch/", ddh)
+	}
 	mux.HandleFunc("/v1/billing/stripe-checkout", s.handleStripeCheckout)
 	mux.HandleFunc("/v1/billing/stripe-session", s.handleStripeSessionVerify)
 	mux.HandleFunc("/v1/billing/stripe-webhook", s.handleStripeWebhook)
