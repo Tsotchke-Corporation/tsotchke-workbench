@@ -362,6 +362,9 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/vouchers/verify", s.handleVoucherVerify)
 	mux.HandleFunc("/v1/pq-vouchers/mint", s.handlePQVoucherMint)
 	mux.HandleFunc("/v1/pq-vouchers/verify", s.handlePQVoucherVerify)
+	mux.HandleFunc("/v1/federated/verify-quorum", s.handleFederatedVerifyQuorum)
+	mux.HandleFunc("/v1/tee/verify", s.handleTEEVerify)
+	mux.HandleFunc("/v1/tee/attestation-policy", s.handleTEEPolicy)
 	if s.WhisperDeadDrop != nil {
 		ddh := s.WhisperDeadDrop.Handler()
 		mux.Handle("/v1/whisper/drop/", ddh)
