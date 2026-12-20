@@ -189,6 +189,8 @@ func main() {
 		var err error
 		if *useStealth {
 			c, err = qveil.StartStealthClientSOCKS5(*listen, *guardAddr, *stealthSNI, *exitAddr, []byte(*stealthSecret), nil, *stealthInsecure)
+		} else if *middleAddr != "" && *useQuic {
+			c, err = qveil.StartClient3HopSOCKS5Quic(context.Background(), *listen, *guardAddr, *middleAddr, *exitAddr, qveil.ThreeHopOptions{PadCells: *padCells})
 		} else if *middleAddr != "" {
 			c, err = qveil.StartClient3HopSOCKS5(*listen, *guardAddr, *middleAddr, *exitAddr, qveil.ThreeHopOptions{PadCells: *padCells})
 		} else if *useQuic {
