@@ -1,0 +1,13 @@
+profiles:
+  - name: tsotchke-workbench-prod
+    default: true
+    monolith_justifications:
+      - path: public/vendor/eshkol-runtime.js
+        reason: Vendored upstream Eshkol v1.4.0 browser WASM runtime bundle (not authored in this repo).
+        mitigation: Loaded read-only as a static asset; never modified inline.
+        status: accepted
+        tracking_ref: vendor-eshkol-v1.4.0
+    index_quality_exclude_path_prefixes:
+      - public/vendor
+      - public/wasm
+      - dist
