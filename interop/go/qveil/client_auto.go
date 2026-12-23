@@ -154,6 +154,12 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		vpn, err = StartClientSOCKS5Quic(ctx, cfg.SOCKSListen, guard.QuicAddr, exit.QuicAddr, opts)
 	} else {
 		vpn, err = StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, opts)
+		if err != nil && opts.Voucher != nil && errors.Is(err, io.EOF) {
+			// Open-access / pre-voucher guard closed on MsgVoucherPresent; retry with pinned relay keys.
+			openOpts := opts
+			openOpts.Voucher = nil
+			vpn, err = StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, openOpts)
+		}
 	}
 	if err != nil {
 		return nil, err

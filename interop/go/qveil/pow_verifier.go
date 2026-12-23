@@ -2,10 +2,12 @@ package qveil
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -78,4 +80,28 @@ func (p *PoWTrialVerifier) VerifyPayment(_ context.Context, receipt string) (int
 		return 0, "", fmt.Errorf("FAIL-CLOSED: insufficient PoW difficulty (need %d leading zero bits)", diff)
 	}
 	return quota, "pow:" + epoch + ":" + challengeHex + ":" + nonceHex, nil
+}
+
+// SolvePoWTrial mines a valid 20-bit SHA-256 Hashcash receipt ("pow:<epoch>:<challengeHex>:<nonceHex>")
+// locally in ~100ms so desktop users can 1-click connect with zero account or payment friction.
+func SolvePoWTrial(epoch string, difficultyBits int) (string, error) {
+	if epoch == "" {
+		epoch = "2026-12"
+	}
+	if difficultyBits <= 0 {
+		difficultyBits = 20
+	}
+	var chal [16]byte
+	if _, err := rand.Read(chal[:]); err != nil {
+		return "", err
+	}
+	chalHex := hex.EncodeToString(chal[:])
+	prefix := "qveil-pow-v1:" + epoch + ":" + chalHex + ":"
+	for nonce := uint64(0); ; nonce++ {
+		nonceHex := strconv.FormatUint(nonce, 16)
+		sum := sha256.Sum256([]byte(prefix + nonceHex))
+		if hasLeadingZeroBits(sum[:], difficultyBits) {
+			return "pow:" + epoch + ":" + chalHex + ":" + nonceHex, nil
+		}
+	}
 }

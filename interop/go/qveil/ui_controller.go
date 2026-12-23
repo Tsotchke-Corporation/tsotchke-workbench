@@ -144,6 +144,15 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 	daita := time.Duration(req.DAITAMs) * time.Millisecond
 
 	if req.Mode == "auto" {
+		if req.IssuerURL == "" {
+			req.IssuerURL = "https://vpn.tsotchke.net"
+		}
+		if req.PaymentReceipt == "" && req.VoucherJSON == "" {
+			epoch := time.Now().UTC().Format("2006-01")
+			if powReceipt, err := SolvePoWTrial(epoch, 20); err == nil {
+				req.PaymentReceipt = powReceipt
+			}
+		}
 		ac, err := AutoConnect(ctx, AutoConnectConfig{
 			IssuerURL:               req.IssuerURL,
 			PinnedAuthorityIDHex:    req.PinnedAuthorityIDHex,
@@ -412,7 +421,7 @@ const desktopDashboardHTML = `<!doctype html>
     </div>
     <div class="row">
       <button class="sm ghost" onclick="doRekey()">Rotate Quantum Keys</button>
-      <a class="sm ghost" href="https://qveil-issuer-production.up.railway.app/" target="_blank" rel="noopener" style="text-decoration:none;">Get Blind Vouchers ↗</a>
+      <a class="sm ghost" href="https://vpn.tsotchke.net/" target="_blank" rel="noopener" style="text-decoration:none;">Get Blind Vouchers ↗</a>
       <button class="sm ghost" onclick="showKillSwitch()">OS Kill-Switch</button>
     </div>
   </div>
@@ -439,7 +448,7 @@ const desktopDashboardHTML = `<!doctype html>
       <div><label>Stealth SNI</label><input id="stealthSni" placeholder="cdn-us1.example.com" /></div>
       <div><label>Stealth Secret</label><input id="stealthSecret" type="password" placeholder="Bridge secret" /></div>
       <div><label>Preferred Guard</label><select id="preferGuard"><option value="">Auto</option><option value="US">US</option><option value="DE">DE / FI</option></select></div>
-      <div><label>Issuer URL</label><input id="issuerUrl" value="https://qveil-issuer-production.up.railway.app" /></div>
+      <div><label>Issuer URL</label><input id="issuerUrl" value="https://vpn.tsotchke.net" /></div>
       <div><label>Pinned Authority ID</label><input id="authorityId" value="c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c" /></div>
     </div>
     <pre id="telemetry">Loading...</pre>

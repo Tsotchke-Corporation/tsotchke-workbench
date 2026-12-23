@@ -202,9 +202,21 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 		}
 	}
 
-	// Next frame must be MsgGuardDialExit with target Exit host:port
+	// Next frame: either optional MsgVoucherPresent (when guard is open-access) or MsgGuardDialExit
 	mt, _, payload, _, err := sess.RecvFrame()
-	if err != nil || mt != MsgGuardDialExit {
+	if err != nil {
+		return
+	}
+	if mt == MsgVoucherPresent && g.VoucherVerifier == nil {
+		if err := sess.SendFrame(MsgVoucherAccepted, 0, nil); err != nil {
+			return
+		}
+		mt, _, payload, _, err = sess.RecvFrame()
+		if err != nil {
+			return
+		}
+	}
+	if mt != MsgGuardDialExit {
 		return
 	}
 	exitAddr := string(payload)
