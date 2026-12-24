@@ -115,6 +115,7 @@ func (s *IssuerHTTPServer) handleStripeCheckout(w http.ResponseWriter, r *http.R
 	form.Set("line_items[0][price_data][unit_amount]", strconv.FormatInt(plan.AmountCents, 10))
 	form.Set("line_items[0][price_data][product_data][name]", plan.Name)
 	form.Set("line_items[0][price_data][product_data][description]", plan.Description)
+	form.Set("line_items[0][price_data][product_data][tax_code]", "txcd_10103001")
 	form.Set("metadata[plan_id]", plan.ID)
 	form.Set("metadata[voucher_quota]", strconv.Itoa(plan.VoucherQuota))
 
