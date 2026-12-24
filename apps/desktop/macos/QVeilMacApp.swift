@@ -168,6 +168,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         window.titlebarAppearsTransparent = true
         window.backgroundColor = NSColor(red: 0.031, green: 0.047, blue: 0.078, alpha: 1.0)
         window.minSize = NSSize(width: 440, height: 580)
+        window.isReleasedWhenClosed = false
         window.center()
         window.delegate = self
 
@@ -287,6 +288,11 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             runNetworkSetup(["-setsocksfirewallproxystate", svc, "off"])
         }
         proxyCurrentlyApplied = false
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil) // Hide cleanly to tray without releasing NSWindow
+        return false
     }
 
     @objc private func showMainWindow() {
