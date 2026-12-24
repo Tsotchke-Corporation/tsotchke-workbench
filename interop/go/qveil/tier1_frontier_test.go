@@ -53,8 +53,8 @@ func TestQVeilHiddenServiceE2EAndMITMDefense(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// Send real HTTP/1.1 request over the E2E PQ hidden service pipe
-	reqRaw := fmt.Sprintf("GET /v1/secret HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host.Address)
+	// Send real HTTP/1.1 request over the E2E PQ hidden service pipe (keep-alive so session stays open for SPQR rekey)
+	reqRaw := fmt.Sprintf("GET /v1/secret HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", host.Address)
 	if _, err := conn.Write([]byte(reqRaw)); err != nil {
 		t.Fatalf("write to hidden service: %v", err)
 	}

@@ -1,15 +1,17 @@
 package qveil
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"time"
 )
 
-// SelectThreeHopCircuit picks a (Guard, Middle, Exit) triple from a verified SignedDirectory
-// while strictly enforcing 3 mutually distinct Jurisdictions, 3 distinct ASNs, and 3 distinct NodeIDs.
+// SelectThreeHopCircuit picks a cryptographically random (Guard, Middle, Exit) triple from a verified
+// SignedDirectory while strictly enforcing 3 mutually distinct Jurisdictions, 3 distinct ASNs, and 3 distinct NodeIDs.
 func SelectThreeHopCircuit(dir *DirectoryPayload) (guard, middle, exit RelayDescriptor, err error) {
 	if dir == nil {
 		return guard, middle, exit, errors.New("nil directory payload")
@@ -23,6 +25,10 @@ func SelectThreeHopCircuit(dir *DirectoryPayload) (guard, middle, exit RelayDesc
 			exits = append(exits, r)
 		}
 	}
+	type triple struct {
+		g, m, e RelayDescriptor
+	}
+	var candidates []triple
 	for _, g := range guards {
 		for _, m := range guards {
 			if g.Addr == m.Addr || g.Identity.IDHex == m.Identity.IDHex ||
@@ -37,11 +43,19 @@ func SelectThreeHopCircuit(dir *DirectoryPayload) (guard, middle, exit RelayDesc
 					e.ASN == 0 || e.ASN == g.ASN || e.ASN == m.ASN {
 					continue
 				}
-				return g, m, e, nil
+				candidates = append(candidates, triple{g: g, m: m, e: e})
 			}
 		}
 	}
-	return guard, middle, exit, errors.New("FAIL-CLOSED: no 3-hop circuit satisfies 3 distinct Jurisdictions + 3 distinct ASNs + 3 distinct NodeIDs")
+	if len(candidates) == 0 {
+		return guard, middle, exit, errors.New("FAIL-CLOSED: no 3-hop circuit satisfies 3 distinct Jurisdictions + 3 distinct ASNs + 3 distinct NodeIDs")
+	}
+	idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(candidates))))
+	if err != nil {
+		return guard, middle, exit, err
+	}
+	chosen := candidates[idx.Int64()]
+	return chosen.g, chosen.m, chosen.e, nil
 }
 
 // ThreeHopOptions configures cryptographic relay pinning for all 3 hops (Guard -> Middle -> Exit).

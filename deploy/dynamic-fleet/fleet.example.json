@@ -1,19 +1,18 @@
 {
-  "releaseTag": "v1.3.1",
+  "releaseTag": "v1.3.2",
   "issuerUrl": "https://vpn.tsotchke.net",
   "rotationHours": 24,
   "drainSeconds": 600,
-  "requireVoucher": true,
   "nodes": [
-    { "id": "us-east-guard",  "country": "US", "provider": "hetzner",  "region": "ash",     "size": "cpx11", "role": "guard", "asn": 24940 },
-    { "id": "de-falk-guard",  "country": "DE", "provider": "hetzner",  "region": "fsn1",    "size": "cpx11", "role": "guard", "asn": 24940 },
-    { "id": "fi-hel-guard",   "country": "FI", "provider": "hetzner",  "region": "hel1",    "size": "cpx11", "role": "guard", "asn": 24940 },
-    { "id": "sg-sin-exit",    "country": "SG", "provider": "hetzner",  "region": "sin",     "size": "cpx11", "role": "exit",  "asn": 24940 },
-    { "id": "ch-zrh-exit",    "country": "CH", "provider": "exoscale", "region": "ch-dk-2", "size": "standard.tiny", "role": "exit", "asn": 212027 },
-    { "id": "nl-ams-exit",    "country": "NL", "provider": "vultr",    "region": "ams",     "size": "vc2-1c-1gb", "role": "exit", "asn": 20473 },
-    { "id": "se-sto-exit",    "country": "SE", "provider": "vultr",    "region": "sto",     "size": "vc2-1c-1gb", "role": "exit", "asn": 20473 },
-    { "id": "jp-nrt-exit",    "country": "JP", "provider": "vultr",    "region": "nrt",     "size": "vc2-1c-1gb", "role": "exit", "asn": 20473 },
-    { "id": "ca-yto-guard",   "country": "CA", "provider": "vultr",    "region": "yto",     "size": "vc2-1c-1gb", "role": "guard", "asn": 20473 },
-    { "id": "gb-lhr-guard",   "country": "GB", "provider": "vultr",    "region": "lhr",     "size": "vc2-1c-1gb", "role": "guard", "asn": 20473 }
+    { "id": "us-east-guard",  "country": "US", "provider": "hetzner",      "region": "ash",     "size": "cpx11",         "role": "guard",  "asn": 24940 },
+    { "id": "de-falk-guard",  "country": "DE", "provider": "hetzner",      "region": "fsn1",    "size": "cpx11",         "role": "guard",  "asn": 24940 },
+    { "id": "fi-hel-guard",   "country": "FI", "provider": "hetzner",      "region": "hel1",    "size": "cpx11",         "role": "guard",  "asn": 24940 },
+    { "id": "ca-yto-middle",  "country": "CA", "provider": "digitalocean", "region": "tor1",    "size": "s-1vcpu-1gb",   "role": "middle", "asn": 14061 },
+    { "id": "gb-lhr-middle",  "country": "GB", "provider": "digitalocean", "region": "lon1",    "size": "s-1vcpu-1gb",   "role": "middle", "asn": 14061 },
+    { "id": "nl-ams-middle",  "country": "NL", "provider": "digitalocean", "region": "ams3",    "size": "s-1vcpu-1gb",   "role": "middle", "asn": 14061 },
+    { "id": "sg-sgp-exit",    "country": "SG", "provider": "vultr",        "region": "sgp",     "size": "vc2-1c-1gb",    "role": "exit",   "asn": 20473 },
+    { "id": "se-sto-exit",    "country": "SE", "provider": "vultr",        "region": "sto",     "size": "vc2-1c-1gb",    "role": "exit",   "asn": 20473 },
+    { "id": "jp-nrt-exit",    "country": "JP", "provider": "vultr",        "region": "nrt",     "size": "vc2-1c-1gb",    "role": "exit",   "asn": 20473 },
+    { "id": "ch-zrh-exit",    "country": "CH", "provider": "exoscale",     "region": "ch-dk-2", "size": "standard.tiny", "role": "exit",   "asn": 212027 }
   ]
 }

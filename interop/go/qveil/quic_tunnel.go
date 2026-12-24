@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -63,6 +64,10 @@ func (g *QuicGuardServer) serve(ctx context.Context) {
 			}
 			continue
 		}
+		if g.RateLimiter != nil && !g.RateLimiter.Allow(conn.RemoteAddr().String()) {
+			_ = conn.CloseWithError(0x100, "rate-limited")
+			continue
+		}
 		go func(c *quic.Conn) {
 			stream, err := c.AcceptStream(ctx)
 			if err != nil {
@@ -111,12 +116,26 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
 		return
 	}
 	exitAddr := string(payload)
+	eHost, ePortStr, err := net.SplitHostPort(exitAddr)
+	if err != nil {
+		return
+	}
+	ePort, err := strconv.Atoi(ePortStr)
+	if err != nil || ePort < 1 || ePort > 65535 {
+		return
+	}
+	lHost, _, _ := net.SplitHostPort(g.Addr)
+	isLocalGuard := lHost == "127.0.0.1" || lHost == "::1" || lHost == "localhost"
+	resolvedExitIP, err := ValidateExitTarget(eHost, ePort, ExitPolicy{AllowLoopback: isLocalGuard, BlockSMTPPort25: true})
+	if err != nil {
+		return
+	}
 
 	// Dial Hop-2 Exit over QUIC/UDP (raw bidirectional stream carrying Client's inner E2E QIP-01 session)
 	tlsCfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{QuicALPN}, MinVersion: tls.VersionTLS13}
-	qCfg := &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 15 * time.Second}
+	qCfg := &quic.Config{MaxIdleTimeout: 60 * time.Second}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	qConn, err := quic.DialAddr(dialCtx, exitAddr, tlsCfg, qCfg)
+	qConn, err := quic.DialAddr(dialCtx, net.JoinHostPort(resolvedExitIP, ePortStr), tlsCfg, qCfg)
 	cancel()
 	if err != nil {
 		return
@@ -253,26 +272,27 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 		switch mt {
 		case MsgStreamOpen:
 			targetAddr := string(payload)
-			if err := helper.checkTargetAllowed(targetAddr); err != nil {
-				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
-				continue
-			}
-			target, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+			resolvedDest, err := helper.resolveAllowedTarget(targetAddr)
 			if err != nil {
 				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
 				continue
 			}
-			mu.Lock()
-			streams[sid] = target
-			mu.Unlock()
-			if err := sess.SendFrame(MsgStreamOpenOK, sid, nil); err != nil {
-				_ = target.Close()
-				return
-			}
-			go func(streamID uint32, tc net.Conn) {
+			go func(streamID uint32, dest string) {
+				target, err := net.DialTimeout("tcp", dest, 10*time.Second)
+				if err != nil {
+					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
+					return
+				}
+				mu.Lock()
+				streams[streamID] = target
+				mu.Unlock()
+				if err := sess.SendFrame(MsgStreamOpenOK, streamID, nil); err != nil {
+					_ = target.Close()
+					return
+				}
 				buf := make([]byte, 3072)
 				for {
-					n, rErr := tc.Read(buf)
+					n, rErr := target.Read(buf)
 					if n > 0 {
 						if wErr := sess.SendFrame(MsgStreamData, streamID, buf[:n]); wErr != nil {
 							break
@@ -285,9 +305,9 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 				mu.Lock()
 				delete(streams, streamID)
 				mu.Unlock()
-				_ = tc.Close()
+				_ = target.Close()
 				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
-			}(sid, target)
+			}(sid, resolvedDest)
 
 		case MsgStreamData:
 			mu.Lock()

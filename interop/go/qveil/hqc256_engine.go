@@ -3,7 +3,9 @@ package qveil
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +17,9 @@ import (
 
 //go:embed moonlab_pqc.wasm
 var moonlabPqcWasmBytes []byte
+
+// Pinned SHA-256 of the embedded Moonlab HQC-256 WASM artifact (fail-closed supply-chain verification).
+const expectedMoonlabPqcWasmSHA256 = "65f31e2f6ae020c3c0e9e4df93214f38bf12afe556e9e6a148a43eb502f1c2f8"
 
 const (
 	HQC256PKBytes = 7245
@@ -43,6 +48,11 @@ var (
 
 func initHQCEngine() error {
 	hqcInitOnce.Do(func() {
+		sum := sha256.Sum256(moonlabPqcWasmBytes)
+		if hex.EncodeToString(sum[:]) != expectedMoonlabPqcWasmSHA256 {
+			hqcInitErr = fmt.Errorf("FAIL-CLOSED: moonlab_pqc.wasm SHA-256 mismatch (got %x)", sum)
+			return
+		}
 		ctx := context.Background()
 		r := wazero.NewRuntime(ctx)
 		// Provide the single Emscripten memory growth notification stub expected by STANDALONE_WASM
@@ -145,7 +155,9 @@ func HQC256Keygen() (pk []byte, sk []byte, err error) {
 	}
 	defer inst.freeZero(skPtr, inst.skSize)
 
-	inst.mod.Memory().Write(seedPtr, seed[:])
+	if !inst.mod.Memory().Write(seedPtr, seed[:]) {
+		return nil, nil, errors.New("HQC-256 write seed failed")
+	}
 	res, err := inst.keygenFn.Call(context.Background(), uint64(seedPtr), uint64(pkPtr), uint64(skPtr))
 	if err != nil || len(res) == 0 || int32(res[0]) != 0 {
 		return nil, nil, fmt.Errorf("HQC-256 keygen failed: err=%v rc=%v", err, res)
@@ -201,8 +213,9 @@ func HQC256Encaps(pk []byte) (ct []byte, ss []byte, err error) {
 	}
 	defer inst.freeZero(ssPtr, HQC256SSBytes)
 
-	inst.mod.Memory().Write(pkPtr, pk)
-	inst.mod.Memory().Write(coinsPtr, coins[:])
+	if !inst.mod.Memory().Write(pkPtr, pk) || !inst.mod.Memory().Write(coinsPtr, coins[:]) {
+		return nil, nil, errors.New("HQC-256 write encaps inputs failed")
+	}
 	res, err := inst.encapsFn.Call(context.Background(), uint64(pkPtr), uint64(coinsPtr), uint64(ctPtr), uint64(ssPtr))
 	if err != nil || len(res) == 0 || int32(res[0]) != 0 {
 		return nil, nil, fmt.Errorf("HQC-256 encaps failed: err=%v rc=%v", err, res)
@@ -250,8 +263,9 @@ func HQC256Decaps(ct, sk []byte) (ss []byte, err error) {
 	}
 	defer inst.freeZero(ssPtr, HQC256SSBytes)
 
-	inst.mod.Memory().Write(skPtr, sk)
-	inst.mod.Memory().Write(ctPtr, ct)
+	if !inst.mod.Memory().Write(skPtr, sk) || !inst.mod.Memory().Write(ctPtr, ct) {
+		return nil, errors.New("HQC-256 write decaps inputs failed")
+	}
 	res, err := inst.decapsFn.Call(context.Background(), uint64(skPtr), uint64(ctPtr), uint64(ssPtr))
 	if err != nil || len(res) == 0 || int32(res[0]) != 0 {
 		return nil, fmt.Errorf("HQC-256 decaps failed: err=%v rc=%v", err, res)

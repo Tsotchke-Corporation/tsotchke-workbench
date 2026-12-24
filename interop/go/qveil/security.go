@@ -1,6 +1,10 @@
 package qveil
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net"
 	"sync"
@@ -59,9 +63,10 @@ func ValidateExitTarget(host string, port int, policy ExitPolicy) (string, error
 }
 
 // IPRateLimiter is a RAM-only per-IP token bucket for DoS protection on public Guard/Exit relays.
-// Stores ONLY hashed/ephemeral buckets in RAM and evicts idle entries automatically.
+// Stores ONLY HMAC-SHA256 hashed buckets (with an ephemeral boot-time random key) in RAM.
 type IPRateLimiter struct {
 	mu       sync.Mutex
+	key      [32]byte
 	ratePerS float64
 	burst    float64
 	buckets  map[string]*tokenBucket
@@ -73,11 +78,19 @@ type tokenBucket struct {
 }
 
 func NewIPRateLimiter(ratePerSec, burst float64) *IPRateLimiter {
-	return &IPRateLimiter{
+	l := &IPRateLimiter{
 		ratePerS: ratePerSec,
 		burst:    burst,
 		buckets:  make(map[string]*tokenBucket),
 	}
+	_, _ = rand.Read(l.key[:])
+	return l
+}
+
+func (l *IPRateLimiter) hashHost(host string) string {
+	mac := hmac.New(sha256.New, l.key[:])
+	mac.Write([]byte(host))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
 }
 
 func (l *IPRateLimiter) Allow(remoteAddr string) bool {
@@ -88,6 +101,7 @@ func (l *IPRateLimiter) Allow(remoteAddr string) bool {
 	if err != nil {
 		host = remoteAddr
 	}
+	key := l.hashHost(host)
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -99,10 +113,19 @@ func (l *IPRateLimiter) Allow(remoteAddr string) bool {
 				delete(l.buckets, k)
 			}
 		}
+		// Hard cap: if still over 10000 under distributed flood, shed oldest half
+		if len(l.buckets) > 10000 {
+			for k := range l.buckets {
+				delete(l.buckets, k)
+				if len(l.buckets) <= 5000 {
+					break
+				}
+			}
+		}
 	}
-	b, ok := l.buckets[host]
+	b, ok := l.buckets[key]
 	if !ok {
-		l.buckets[host] = &tokenBucket{tokens: l.burst - 1, last: now}
+		l.buckets[key] = &tokenBucket{tokens: l.burst - 1, last: now}
 		return true
 	}
 	elapsed := now.Sub(b.last).Seconds()

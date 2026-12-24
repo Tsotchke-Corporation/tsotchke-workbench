@@ -561,19 +561,24 @@ func (s *Session) RekeyCount() uint64 { return s.rekeyCount.Load() }
 // DAITACounts returns the number of transmitted and received DAITA decoy cover cells.
 func (s *Session) DAITACounts() (tx, rx uint64) { return s.daitaTxCells.Load(), s.daitaRxCells.Load() }
 
-// StartDAITA launches a background goroutine that injects uniform padded decoy cells on jittered intervals.
+// StartDAITA launches a background goroutine that injects uniform padded decoy cells on
+// exponential Poisson inter-arrival intervals (memoryless, defeating fixed-window traffic analysis).
 func (s *Session) StartDAITA(interval time.Duration, stopCh <-chan struct{}) {
 	if interval <= 0 {
 		return
 	}
+	meanMs := float64(interval.Milliseconds())
+	if meanMs < 1 {
+		meanMs = 1
+	}
 	go func() {
 		decoy := make([]byte, 64)
 		for {
-			var jitter [2]byte
-			_, _ = io.ReadFull(rand.Reader, jitter[:])
-			// Jitter in [0.5 * interval, 1.5 * interval]
-			mult := 0.5 + float64(binary.BigEndian.Uint16(jitter[:]))/65535.0
-			wait := time.Duration(float64(interval) * mult)
+			delayMs := SamplePoissonDelayMs(meanMs)
+			if delayMs < 1 {
+				delayMs = 1
+			}
+			wait := time.Duration(delayMs) * time.Millisecond
 			select {
 			case <-stopCh:
 				return
@@ -639,8 +644,16 @@ func (s *Session) InitiateRekey() error {
 	return s.SendFrame(MsgRekeyInit, 0, payload)
 }
 
-func deriveSpqrEpoch(rootKey, xShared, kemShared, hqcShared, nonce1, nonce2 []byte, nextEpoch uint32) (nextRoot []byte, i2rAEAD, r2iAEAD cipher.AEAD, i2rPref, r2iPref [4]byte, err error) {
-	salt := append(append([]byte(nil), nonce1...), nonce2...)
+func deriveSpqrEpoch(rootKey, xShared, kemShared, hqcShared, initXPub, respXPub, mlkemCt, hqcCt, nonce1, nonce2 []byte, nextEpoch uint32) (nextRoot []byte, i2rAEAD, r2iAEAD cipher.AEAD, i2rPref, r2iPref [4]byte, err error) {
+	th := sha3.New256()
+	th.Write([]byte("qveil-spqr-transcript"))
+	th.Write(initXPub)
+	th.Write(respXPub)
+	th.Write(mlkemCt)
+	th.Write(hqcCt)
+	th.Write(nonce1)
+	th.Write(nonce2)
+	salt := th.Sum(nil)
 	triSecret, err := CombineTripleHybridSecrets(xShared, kemShared, hqcShared, salt)
 	if err != nil {
 		return nil, nil, nil, i2rPref, r2iPref, err
@@ -733,7 +746,7 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 
 	s.rkMu.Lock()
 	nextEpoch := s.rxEpoch + 1
-	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(s.rootKey, xShared, kemShared, hqcShared, nonce1, nonce2, nextEpoch)
+	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(s.rootKey, xShared, kemShared, hqcShared, initXPub.Bytes(), ephX.PublicKey().Bytes(), ct, hqcCt, nonce1, nonce2, nextEpoch)
 	if err != nil {
 		s.rkMu.Unlock()
 		return err
@@ -806,7 +819,7 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	nonce2 := pt[offNonce:]
 
 	nextEpoch := s.rxEpoch + 1
-	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(rootCopy, xShared, kemShared, hqcShared, pending.nonce1, nonce2, nextEpoch)
+	nextRoot, i2rAEAD, r2iAEAD, i2rPref, r2iPref, err := deriveSpqrEpoch(rootCopy, xShared, kemShared, hqcShared, pending.ephX.PublicKey().Bytes(), respXPub.Bytes(), pt[offKem:offHqc], pt[offHqc:offNonce], pending.nonce1, nonce2, nextEpoch)
 	zeroBytes(rootCopy)
 	if err != nil {
 		return err
@@ -859,29 +872,36 @@ func (s *Session) RecvFrame() (msgType byte, streamID uint32, payload []byte, wi
 		seq := binary.BigEndian.Uint64(hdr[10:18])
 		cLen := binary.BigEndian.Uint32(hdr[18:22])
 
-		// Seamless SPQR RX epoch promotion when peer begins sending on nextEpoch
-		if epoch != s.rxEpoch {
+		// Validate ciphertext length before allocation (tightly bounded for padded sessions)
+		maxLen := uint32(MaxWireFrame)
+		if s.padCells && flags == 1 {
+			maxLen = uint32(CellSize + 64)
+		}
+		if cLen == 0 || cLen > maxLen {
+			return 0, 0, nil, 0, fmt.Errorf("invalid cipher length: %d", cLen)
+		}
+
+		// Select candidate AEAD WITHOUT mutating session state until AEAD authentication succeeds!
+		var useAEAD cipher.AEAD
+		var usePrefix [4]byte
+		promoting := false
+		if epoch == s.rxEpoch {
+			if int64(seq) <= s.rxHighest {
+				return 0, 0, nil, 0, fmt.Errorf("replay rejected: seq=%d highest=%d", seq, s.rxHighest)
+			}
+			useAEAD = s.rxAEAD
+			usePrefix = s.rxPrefix
+		} else {
 			s.rkMu.Lock()
 			if s.nextRx != nil && epoch == s.nextRx.epoch {
-				s.rxEpoch = s.nextRx.epoch
-				s.rxHighest = -1
-				s.rxAEAD = s.nextRx.aead
-				s.rxPrefix = s.nextRx.prefix
-				zeroBytes(s.rootKey)
-				s.rootKey = s.nextRx.rootKey
-				s.nextRx = nil
-				s.rekeyCount.Add(1)
+				useAEAD = s.nextRx.aead
+				usePrefix = s.nextRx.prefix
+				promoting = true
 				s.rkMu.Unlock()
 			} else {
 				s.rkMu.Unlock()
 				return 0, 0, nil, 0, fmt.Errorf("epoch mismatch: got %d want %d", epoch, s.rxEpoch)
 			}
-		}
-		if int64(seq) <= s.rxHighest {
-			return 0, 0, nil, 0, fmt.Errorf("replay rejected: seq=%d highest=%d", seq, s.rxHighest)
-		}
-		if cLen == 0 || cLen > MaxWireFrame {
-			return 0, 0, nil, 0, fmt.Errorf("invalid cipher length: %d", cLen)
 		}
 
 		ct := make([]byte, cLen)
@@ -890,12 +910,26 @@ func (s *Session) RecvFrame() (msgType byte, streamID uint32, payload []byte, wi
 		}
 
 		var nonce [12]byte
-		copy(nonce[:4], s.rxPrefix[:])
+		copy(nonce[:4], usePrefix[:])
 		binary.BigEndian.PutUint64(nonce[4:], seq)
 
-		pt, err := s.rxAEAD.Open(nil, nonce[:], ct, hdr[:18])
+		pt, err := useAEAD.Open(nil, nonce[:], ct, hdr[:18])
 		if err != nil {
 			return 0, 0, nil, 0, fmt.Errorf("AEAD authentication failed: %w", err)
+		}
+		// Only promote SPQR RX epoch AFTER AEAD authentication passes!
+		if promoting {
+			s.rkMu.Lock()
+			if s.nextRx != nil && epoch == s.nextRx.epoch {
+				s.rxEpoch = s.nextRx.epoch
+				s.rxAEAD = s.nextRx.aead
+				s.rxPrefix = s.nextRx.prefix
+				zeroBytes(s.rootKey)
+				s.rootKey = s.nextRx.rootKey
+				s.nextRx = nil
+				s.rekeyCount.Add(1)
+			}
+			s.rkMu.Unlock()
 		}
 		s.rxHighest = int64(seq)
 

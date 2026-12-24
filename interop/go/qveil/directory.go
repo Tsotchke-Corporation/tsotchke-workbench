@@ -1,12 +1,14 @@
 package qveil
 
 import (
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"time"
 )
 
@@ -129,7 +131,12 @@ func SelectTwoHopCircuit(dir *DirectoryPayload, preferGuardJurisdiction, preferE
 	}
 
 	// Score pairs: prefer requested jurisdictions, strictly reject any pair sharing ID, Addr, Jurisdiction, or ASN.
+	// Among all pairs tied for bestScore, pick uniformly at random via crypto/rand to prevent traffic concentration.
+	type pair struct {
+		g, e RelayDescriptor
+	}
 	bestScore := -1
+	var bestPairs []pair
 	for _, g := range guards {
 		for _, e := range exits {
 			if g.Addr == e.Addr || g.Identity.IDHex == e.Identity.IDHex {
@@ -150,13 +157,19 @@ func SelectTwoHopCircuit(dir *DirectoryPayload, preferGuardJurisdiction, preferE
 			}
 			if score > bestScore {
 				bestScore = score
-				guard = g
-				exit = e
+				bestPairs = []pair{{g: g, e: e}}
+			} else if score == bestScore {
+				bestPairs = append(bestPairs, pair{g: g, e: e})
 			}
 		}
 	}
-	if bestScore < 0 {
+	if bestScore < 0 || len(bestPairs) == 0 {
 		return guard, exit, errors.New("FAIL-CLOSED: no 2-hop circuit satisfies distinct Jurisdiction + distinct ASN + distinct NodeID")
 	}
-	return guard, exit, nil
+	idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(bestPairs))))
+	if err != nil {
+		return guard, exit, err
+	}
+	chosen := bestPairs[idx.Int64()]
+	return chosen.g, chosen.e, nil
 }

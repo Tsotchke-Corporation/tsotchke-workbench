@@ -3,10 +3,16 @@ package qveil
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,6 +21,7 @@ import (
 // P2P PQ messenger and serves a local loopback desktop GUI + JSON control API (127.0.0.1 only).
 type DesktopController struct {
 	mu              sync.Mutex
+	authToken       string
 	auto            *AutoClient
 	manual          *ClientVPN
 	dns             *DNSProxy
@@ -27,9 +34,38 @@ type DesktopController struct {
 }
 
 func NewDesktopController() *DesktopController {
+	var tok [32]byte
+	_, _ = io.ReadFull(rand.Reader, tok[:])
 	return &DesktopController{
+		authToken:       hex.EncodeToString(tok[:]),
 		whisperSessions: make(map[string]*WhisperRatchetSession),
 	}
+}
+
+// AuthToken returns the per-launch 256-bit CSRF token required in X-QVeil-Token for mutating API calls.
+func (d *DesktopController) AuthToken() string {
+	return d.authToken
+}
+
+func (d *DesktopController) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil {
+			http.Error(w, "invalid origin", http.StatusForbidden)
+			return false
+		}
+		h := u.Hostname()
+		if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+			http.Error(w, "cross-origin request blocked", http.StatusForbidden)
+			return false
+		}
+	}
+	tok := r.Header.Get("X-QVeil-Token")
+	if len(tok) != len(d.authToken) || subtle.ConstantTimeCompare([]byte(tok), []byte(d.authToken)) != 1 {
+		http.Error(w, "missing or invalid X-QVeil-Token", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 func (d *DesktopController) ensureWhisperLocked() (*WhisperProfile, error) {
@@ -129,7 +165,7 @@ func (d *DesktopController) Status() map[string]any {
 	return map[string]any{
 		"connected":  false,
 		"protocol":   ProtocolID,
-		"killSwitch": "ARMED (fail-closed)",
+		"killSwitch": "NOT ARMED (apply OS rules manually)",
 	}
 }
 
@@ -239,7 +275,8 @@ func (d *DesktopController) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, desktopDashboardHTML)
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = io.WriteString(w, strings.ReplaceAll(desktopDashboardHTML, "__QVEIL_CSRF_TOKEN__", d.authToken))
 	})
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -248,6 +285,13 @@ func (d *DesktopController) Handler() http.Handler {
 	mux.HandleFunc("/api/connect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
 			return
 		}
 		var req uiConnectReq
@@ -267,6 +311,9 @@ func (d *DesktopController) Handler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
 		_ = d.Close()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(d.Status())
@@ -274,6 +321,9 @@ func (d *DesktopController) Handler() http.Handler {
 	mux.HandleFunc("/api/rekey", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
 			return
 		}
 		if err := d.TriggerRekey(); err != nil {
@@ -303,6 +353,13 @@ func (d *DesktopController) Handler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
 		var req struct {
 			PeerBundle WhisperPreKeyBundle `json:"peerBundle"`
 			Message    string              `json:"message"`
@@ -312,6 +369,26 @@ func (d *DesktopController) Handler() http.Handler {
 		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
+		}
+		if req.RelayURL != "" {
+			u, err := url.Parse(req.RelayURL)
+			if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+				http.Error(w, "invalid relayUrl", http.StatusBadRequest)
+				return
+			}
+			port := 443
+			if u.Scheme == "http" {
+				port = 80
+			}
+			if ps := u.Port(); ps != "" {
+				if pNum, pErr := strconv.Atoi(ps); pErr == nil {
+					port = pNum
+				}
+			}
+			if _, err := ValidateExitTarget(u.Hostname(), port, ExitPolicy{AllowLoopback: false}); err != nil {
+				http.Error(w, "relayUrl blocked by anti-SSRF policy", http.StatusForbidden)
+				return
+			}
 		}
 		d.mu.Lock()
 		p, err := d.ensureWhisperLocked()
@@ -339,7 +416,8 @@ func (d *DesktopController) Handler() http.Handler {
 		envBytes, _ := json.Marshal(env)
 		if req.RelayURL != "" {
 			tag := WhisperMailboxTag(req.PeerBundle.Identity.IDHex, time.Now().UTC().Format("2006-01-02"))
-			resp, err := http.Post(req.RelayURL+"/v1/whisper/drop/"+tag, "application/json", bytes.NewReader(envBytes))
+			httpCli := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			resp, err := httpCli.Post(strings.TrimRight(req.RelayURL, "/")+"/v1/whisper/drop/"+tag, "application/json", bytes.NewReader(envBytes))
 			if err != nil || resp.StatusCode != http.StatusOK {
 				http.Error(w, "relay drop failed", http.StatusBadGateway)
 				return
@@ -354,7 +432,7 @@ func (d *DesktopController) Handler() http.Handler {
 		if guardIP == "" {
 			guardIP = "127.0.0.1"
 		}
-		cfg := KillSwitchConfig{GuardIP: guardIP, GuardPort: 443, Transport: "tcp", TunInterface: "utun7", AllowLAN: true}
+		cfg := KillSwitchConfig{GuardIP: guardIP, GuardPort: 443, Transport: "tcp", TunInterface: "utun7", AllowLAN: false}
 		macRules, _ := GenerateMacOSPFRules(cfg)
 		linuxCfg := cfg
 		linuxCfg.TunInterface = "qveil0"
@@ -407,7 +485,7 @@ const desktopDashboardHTML = `<!doctype html>
 <body>
 <div class="wrap">
   <div class="card hero">
-    <div id="state-badge" class="badge">DISCONNECTED · KILL-SWITCH ARMED</div><br/>
+    <div id="state-badge" class="badge">DISCONNECTED · OS KILL-SWITCH MANUAL</div><br/>
     <button id="power-btn" class="power-btn" onclick="toggleConnect()">
       <span id="power-label">CONNECT</span>
       <small style="font-size:11px;opacity:.8;">Q-Veil PQ</small>
@@ -455,6 +533,7 @@ const desktopDashboardHTML = `<!doctype html>
   </details>
 </div>
 <script>
+const QVEIL_TOKEN = '__QVEIL_CSRF_TOKEN__';
 let selectedExit = '';
 let isConnected = false;
 function pickExit(code, btn) {
@@ -482,7 +561,7 @@ async function refresh() {
   const b = document.getElementById('state-badge');
   const p = document.getElementById('power-btn');
   const lbl = document.getElementById('power-label');
-  b.textContent = isConnected ? 'PROTECTED · ZERO-LATTICE-SPOF PQ' : 'DISCONNECTED · KILL-SWITCH ARMED';
+  b.textContent = isConnected ? 'PROTECTED · ZERO-LATTICE-SPOF PQ' : 'DISCONNECTED · OS KILL-SWITCH MANUAL';
   b.className = 'badge' + (isConnected ? ' on' : '');
   p.className = 'power-btn' + (isConnected ? ' on' : '');
   lbl.textContent = isConnected ? 'DISCONNECT' : 'CONNECT';
@@ -511,13 +590,13 @@ async function doConnect() {
     padCells: true,
     daitaMs: parseInt(document.getElementById('daitaMs').value || '0', 10)
   };
-  const r = await fetch('/api/connect', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+  const r = await fetch('/api/connect', { method:'POST', headers:{'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN}, body:JSON.stringify(body) });
   if (!r.ok) alert('Connect failed: ' + await r.text());
   await refresh();
 }
-async function doDisconnect() { await fetch('/api/disconnect', { method:'POST' }); await refresh(); }
+async function doDisconnect() { await fetch('/api/disconnect', { method:'POST', headers:{'X-QVeil-Token': QVEIL_TOKEN} }); await refresh(); }
 async function doRekey() {
-  const r = await fetch('/api/rekey', { method:'POST' });
+  const r = await fetch('/api/rekey', { method:'POST', headers:{'X-QVeil-Token': QVEIL_TOKEN} });
   if (!r.ok) alert('Rekey failed: ' + await r.text());
   await refresh();
 }

@@ -19,7 +19,7 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "", "Node mode: guard | exit | client | auto | rendezvous | hidden | mix")
+	mode := flag.String("mode", "", "Node mode: guard | middle | exit | client | auto | rendezvous | hidden | mix")
 	rendezvousAddr := flag.String("rendezvous", "", "Rendezvous relay host:port (hidden mode)")
 	backendAddr := flag.String("backend", "", "Local TCP service host:port to expose at <id>.qveil (hidden mode)")
 	identityKey := flag.String("identity-key", "", "Optional 0600 file path to persist permanent <id>.qveil identity (hidden mode)")
@@ -34,9 +34,9 @@ func main() {
 	preferGuard := flag.String("prefer-guard", "", "Preferred Guard jurisdiction ISO code, e.g. CH (auto mode)")
 	preferExit := flag.String("prefer-exit", "", "Preferred Exit jurisdiction ISO code, e.g. IS (auto mode)")
 	statusListen := flag.String("status-listen", "", "Optional local telemetry HTTP bind (e.g. 127.0.0.1:9099)")
-	useQuic := flag.Bool("quic", false, "Use native QUIC/UDP (ALPN=h3-qveil) transport instead of TCP")
+	useQuic := flag.Bool("quic", false, "Use native QUIC/UDP (ALPN=h3) transport instead of TCP")
 	useStealth := flag.Bool("stealth", false, "Use unblockable Anti-DPI TLS 1.3 + active-probe decoy Stealth transport")
-	stealthSecret := flag.String("stealth-secret", "", "Shared bridge secret (>=16 chars) for Anti-DPI HMAC-SHA3-256 stealth knocks")
+	stealthSecret := flag.String("stealth-secret", "", "Shared bridge secret (>=16 chars) for Anti-DPI HMAC-SHA3-256 stealth knocks (or set QVEIL_STEALTH_SECRET env)")
 	stealthSNI := flag.String("stealth-sni", "cdn.tsotchke.net", "Realistic SNI hostname for TLS 1.3 Stealth mode")
 	tlsCert := flag.String("tls-cert", "", "Optional PEM TLS certificate file for Stealth Guard (auto-generates P-256 if empty)")
 	tlsKey := flag.String("tls-key", "", "Optional PEM TLS private key file for Stealth Guard")
@@ -54,6 +54,9 @@ func main() {
 	jurisdiction := flag.String("jurisdiction", "US", "2-letter ISO jurisdiction code advertised in RelayDescriptor")
 	asn := flag.Uint("asn", 15169, "Autonomous System Number advertised in RelayDescriptor")
 	flag.Parse()
+	if *stealthSecret == "" {
+		*stealthSecret = os.Getenv("QVEIL_STEALTH_SECRET")
+	}
 
 	writeDescriptor := func(role, listenAddr string, id qveil.PublicIdentity) {
 		if *descriptorOut == "" {
@@ -111,7 +114,7 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	switch *mode {
-	case "guard":
+	case "guard", "middle":
 		if *useStealth {
 			var tlsCfg *tls.Config
 			if *tlsCert != "" && *tlsKey != "" {

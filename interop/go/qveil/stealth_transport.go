@@ -6,7 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha3"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -202,8 +203,7 @@ func generateStealthSelfSignedCert(serverName string) (tls.Certificate, error) {
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: serverName},
-		DNSNames:     []string{serverName, "localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{serverName},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
@@ -339,8 +339,14 @@ func (s *StealthGuardServer) handleTLSConn(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 8192)
 	req, err := http.ReadRequest(br)
 	if err != nil {
-		// Non-HTTP garbage probe -> return realistic decoy 200/close without leaking VPN identity
-		s.serveDecoyHTTP(conn)
+		// Malformed / non-HTTP garbage probe -> return standard nginx-like 400 Bad Request (not 200 OK!)
+		s.DecoyServedCount.Add(1)
+		body := "<html><head><title>400 Bad Request</title></head><body><center><h1>400 Bad Request</h1></center><hr><center>nginx/1.26.2</center></body></html>\n"
+		resp := fmt.Sprintf(
+			"HTTP/1.1 400 Bad Request\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			time.Now().UTC().Format(http.TimeFormat), len(body), body,
+		)
+		_, _ = conn.Write([]byte(resp))
 		return
 	}
 
@@ -354,9 +360,9 @@ func (s *StealthGuardServer) handleTLSConn(conn net.Conn) {
 		return
 	}
 
-	// Valid single-use stealth knock verified! Complete RFC 6455 HTTP/1.1 101 Switching Protocols
-	acceptHash := sha3.Sum256([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-	acceptB64 := base64.StdEncoding.EncodeToString(acceptHash[:20])
+	// Valid single-use stealth knock verified! Complete RFC 6455 §4.2.2 HTTP/1.1 101 Switching Protocols (SHA-1)
+	acceptHash := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	acceptB64 := base64.StdEncoding.EncodeToString(acceptHash[:])
 	upgradeResp := fmt.Sprintf(
 		"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
 		acceptB64,
@@ -403,7 +409,23 @@ func (s *StealthGuardServer) handleTLSConn(conn net.Conn) {
 		return
 	}
 	exitAddr := string(payload)
-	exitConn, err := net.DialTimeout("tcp", exitAddr, 10*time.Second)
+	eHost, ePortStr, err := net.SplitHostPort(exitAddr)
+	if err != nil {
+		return
+	}
+	ePort, err := strconv.Atoi(ePortStr)
+	if err != nil || ePort < 1 || ePort > 65535 {
+		return
+	}
+	isLocalGuard := false
+	if la, ok := s.Listener.Addr().(*net.TCPAddr); ok && la.IP != nil && la.IP.IsLoopback() {
+		isLocalGuard = true
+	}
+	resolvedExitIP, err := ValidateExitTarget(eHost, ePort, ExitPolicy{AllowLoopback: isLocalGuard, BlockSMTPPort25: true})
+	if err != nil {
+		return
+	}
+	exitConn, err := net.DialTimeout("tcp", net.JoinHostPort(resolvedExitIP, ePortStr), 10*time.Second)
 	if err != nil {
 		return
 	}

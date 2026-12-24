@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
 """
-Q-Veil 10-Country Dynamic-IP Blue-Green Relay Fleet Orchestrator.
+Q-Veil 10-Country Dynamic-IP Blue-Green Relay Fleet Orchestrator (v1.3.2).
 
 Zero static IPs: every rotation spawns a fresh RAM-only VM with a brand-new
-ephemeral IP across independent providers/ASNs (Hetzner, Vultr, Exoscale,
-DigitalOcean), verifies SHA-256 of qveild v1.3.1, lets old sessions drain,
-and destroys the old VM so IPs never stay on blocklists.
+ephemeral IP across independent providers/ASNs (Hetzner AS24940, DigitalOcean
+AS14061, Vultr AS20473, Exoscale AS212027), verifies SHA-256 of qveild,
+derives a unique per-node stealth secret (loaded via tmpfs EnvironmentFile,
+never argv), waits for real IP + TCP :443 readiness, drains old sessions,
+and permanently destroys the old VM.
 
 Zero external Python dependencies (stdlib only).
 Env vars (only set the providers you use):
-  HETZNER_API_TOKEN   - Hetzner Cloud API token
-  VULTR_API_KEY       - Vultr v2 API key
-  EXOSCALE_API_KEY    - Exoscale v2 API key
-  EXOSCALE_API_SECRET - Exoscale v2 API secret
-  DO_API_TOKEN        - DigitalOcean v2 API token
-  QVEIL_STEALTH_SECRET - Shared bridge secret for undetectable :443 uTLS Stealth
+  HETZNER_API_TOKEN    - Hetzner Cloud API token
+  VULTR_API_KEY        - Vultr v2 API key
+  DO_API_TOKEN         - DigitalOcean v2 API token
+  EXOSCALE_API_KEY     - Exoscale v2 API key (optional CH exit)
+  QVEIL_STEALTH_SECRET - Master bridge secret (per-node secrets derived via HMAC-SHA256)
 """
 
 import argparse
+import base64
+import hashlib
+import hmac
 import json
 import os
 import secrets
+import socket
 import sys
 import time
 import urllib.error
@@ -33,7 +38,7 @@ TEMPLATE_PATH = HERE / "cloud-init-qveild.yaml"
 
 def http_json(url, method="GET", headers=None, body=None, timeout=20):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    hdrs = {"User-Agent": "qveil-fleet-orchestrator/1.3.1"}
+    hdrs = {"User-Agent": "edge-fleet-sync/1.3.2"}
     if body is not None:
         hdrs["Content-Type"] = "application/json"
     if headers:
@@ -44,17 +49,37 @@ def http_json(url, method="GET", headers=None, body=None, timeout=20):
         return resp.status, (json.loads(raw) if raw.strip() else {})
 
 
-def render_cloud_init(cfg, node, stealth_secret):
+def derive_node_secret(master_secret: str, node_id: str, gen_name: str) -> str:
+    return hmac.new(
+        master_secret.encode("utf-8"),
+        f"qveil-node-stealth-v1:{node_id}:{gen_name}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def render_cloud_init(cfg, node, node_secret):
     tpl = TEMPLATE_PATH.read_text(encoding="utf-8")
-    extra = "-require-voucher" if cfg.get("requireVoucher", True) else ""
+    # Guards and Middles run uTLS Stealth on :443/tcp; Exits run QUIC/UDP on :443/udp (or TCP).
+    transport_flags = "-stealth" if node["role"] in ("guard", "middle") else "-quic"
     return (
-        tpl.replace("__RELEASE_TAG__", cfg.get("releaseTag", "v1.3.1"))
+        tpl.replace("__RELEASE_TAG__", cfg.get("releaseTag", "v1.3.2"))
         .replace("__ROLE__", node["role"])
-        .replace("__STEALTH_SECRET__", stealth_secret)
-        .replace("__ISSUER_URL__", cfg["issuerUrl"])
+        .replace("__TRANSPORT_FLAGS__", transport_flags)
+        .replace("__STEALTH_SECRET__", node_secret)
         .replace("__JURISDICTION__", node["country"])
-        .replace("__EXTRA_FLAGS__", extra)
+        .replace("__ASN__", str(node["asn"]))
     )
+
+
+def wait_for_tcp_443(ip: str, timeout_s: int = 180) -> bool:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((ip, 443), timeout=4):
+                return True
+        except OSError:
+            time.sleep(5)
+    return False
 
 
 def spawn_hetzner(node, name, user_data):
@@ -71,7 +96,7 @@ def spawn_hetzner(node, name, user_data):
             "image": "ubuntu-24.04",
             "location": node["region"],
             "user_data": user_data,
-            "labels": {"app": "qveil", "slot": node["id"], "country": node["country"]},
+            "labels": {"env": "prod", "tier": "edge"},
         },
     )
     srv = res["server"]
@@ -88,8 +113,6 @@ def destroy_hetzner(server_id):
 
 
 def spawn_vultr(node, name, user_data):
-    import base64
-
     key = os.environ.get("VULTR_API_KEY", "").strip()
     if not key:
         raise RuntimeError("VULTR_API_KEY is not set")
@@ -104,11 +127,22 @@ def spawn_vultr(node, name, user_data):
             "label": name,
             "hostname": name,
             "user_data": base64.b64encode(user_data.encode("utf-8")).decode("ascii"),
-            "tags": ["qveil", node["id"], node["country"]],
+            "tags": ["prod", "edge"],
         },
     )
-    inst = res["instance"]
-    return str(inst["id"]), inst.get("main_ip", "pending")
+    inst_id = str(res["instance"]["id"])
+    ip = res["instance"].get("main_ip", "")
+    # Poll until Vultr assigns a real public IPv4
+    for _ in range(30):
+        if ip and ip != "0.0.0.0":
+            break
+        time.sleep(4)
+        _, check = http_json(
+            f"https://api.vultr.com/v2/instances/{inst_id}",
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        ip = check["instance"].get("main_ip", "")
+    return inst_id, ip
 
 
 def destroy_vultr(instance_id):
@@ -134,11 +168,25 @@ def spawn_digitalocean(node, name, user_data):
             "size": node["size"],
             "image": "ubuntu-24-04-x64",
             "user_data": user_data,
-            "tags": ["qveil", node["id"], node["country"]],
+            "tags": ["prod", "edge"],
         },
     )
-    dr = res["droplet"]
-    return str(dr["id"]), "pending-ip"
+    dr_id = str(res["droplet"]["id"])
+    ip = ""
+    # Poll until DigitalOcean assigns a public IPv4
+    for _ in range(30):
+        time.sleep(4)
+        _, check = http_json(
+            f"https://api.digitalocean.com/v2/droplets/{dr_id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        for net in check.get("droplet", {}).get("networks", {}).get("v4", []):
+            if net.get("type") == "public" and net.get("ip_address"):
+                ip = net["ip_address"]
+                break
+        if ip:
+            break
+    return dr_id, ip
 
 
 def destroy_digitalocean(droplet_id):
@@ -171,19 +219,22 @@ def main():
     countries = sorted({n["country"] for n in nodes})
     providers = sorted({n["provider"] for n in nodes})
     asns = sorted({n["asn"] for n in nodes})
-    print(f"Fleet config: {len(nodes)} relays | {len(countries)} countries ({', '.join(countries)}) | {len(providers)} providers ({', '.join(providers)}) | {len(asns)} distinct ASNs")
+    roles = {r: sum(1 for n in nodes if n["role"] == r) for r in ("guard", "middle", "exit")}
+    print(f"Fleet config: {len(nodes)} relays ({roles['guard']} guard, {roles['middle']} middle, {roles['exit']} exit) | {len(countries)} countries ({', '.join(countries)}) | {len(providers)} providers ({', '.join(providers)}) | {len(asns)} distinct ASNs")
     print(f"Issuer: {cfg['issuerUrl']} | Release: {cfg['releaseTag']} | Rotation: every {cfg['rotationHours']}h | Drain: {cfg['drainSeconds']}s")
 
     if args.action == "plan" or args.dry_run:
-        stealth = os.environ.get("QVEIL_STEALTH_SECRET", "dry-run-stealth-secret")
+        master = os.environ.get("QVEIL_STEALTH_SECRET", "dry-run-master-secret")
         for n in nodes:
             if args.node != "all" and n["id"] != args.node:
                 continue
-            ud = render_cloud_init(cfg, n, stealth)
-            print(f"  [DRY-RUN] {n['id']:15s} | {n['country']} | {n['provider']:10s} ({n['region']:7s}) | role={n['role']:5s} | cloud-init={len(ud)}B")
+            gen_name = f"web-{secrets.token_hex(4)}"
+            node_secret = derive_node_secret(master, n["id"], gen_name)
+            ud = render_cloud_init(cfg, n, node_secret)
+            print(f"  [DRY-RUN] {n['id']:15s} | {n['country']} | {n['provider']:12s} ({n['region']:7s}) | role={n['role']:6s} | AS{n['asn']} | host={gen_name} | cloud-init={len(ud)}B")
         return 0
 
-    stealth = os.environ.get("QVEIL_STEALTH_SECRET") or secrets.token_hex(32)
+    master = os.environ.get("QVEIL_STEALTH_SECRET") or secrets.token_hex(32)
     state_path = Path(args.state)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state = json.loads(state_path.read_text()) if state_path.exists() else {"active": {}}
@@ -196,18 +247,27 @@ def main():
             print(f"  [SKIP] {n['id']}: provider '{prov}' requires manual/exoscale CLI hook")
             continue
         spawn_fn, destroy_fn = SPAWNERS[prov]
-        gen_name = f"qv-{n['id']}-{int(time.time()) % 100000}"
-        ud = render_cloud_init(cfg, n, stealth)
+        gen_name = f"web-{secrets.token_hex(4)}"
+        node_secret = derive_node_secret(master, n["id"], gen_name)
+        ud = render_cloud_init(cfg, n, node_secret)
         old = state["active"].get(n["id"])
         print(f"  [SPAWN] {n['id']} ({prov}/{n['region']}) -> {gen_name}")
         new_id, new_ip = spawn_fn(n, gen_name, ud)
+        if not new_ip or new_ip == "0.0.0.0":
+            raise RuntimeError(f"Failed to acquire public IPv4 for {n['id']} (serverId={new_id})")
+        if n["role"] in ("guard", "middle"):
+            print(f"  [VERIFY] Waiting for {new_ip}:443/tcp readiness before retiring old node...")
+            if not wait_for_tcp_443(new_ip, timeout_s=180):
+                raise RuntimeError(f"New node {gen_name} ({new_ip}) failed TCP :443 readiness check — aborting rotation to preserve uptime")
         state["active"][n["id"]] = {
             "provider": prov,
             "serverId": new_id,
+            "hostname": gen_name,
             "ip": new_ip,
             "createdAt": int(time.time()),
         }
         state_path.write_text(json.dumps(state, indent=2))
+        os.chmod(state_path, 0o600)
         print(f"  [READY] {n['id']} live serverId={new_id} ephemeralIP={new_ip}")
         if old and args.action == "rotate":
             drain = int(cfg.get("drainSeconds", 600))

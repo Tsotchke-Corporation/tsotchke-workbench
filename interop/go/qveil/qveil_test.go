@@ -733,6 +733,20 @@ func TestQVeilDesktopControllerAPI(t *testing.T) {
 	}
 	r0.Body.Close()
 
+	postAuthed := func(path string, body []byte) (*http.Response, error) {
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(http.MethodPost, srv.URL+path, rdr)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-QVeil-Token", ctrl.AuthToken())
+		return http.DefaultClient.Do(req)
+	}
+
 	// 2. Connect via POST /api/connect
 	connBody, _ := json.Marshal(map[string]any{
 		"mode":        "direct",
@@ -742,7 +756,7 @@ func TestQVeilDesktopControllerAPI(t *testing.T) {
 		"padCells":    true,
 		"daitaMs":     25,
 	})
-	r1, err := http.Post(srv.URL+"/api/connect", "application/json", bytes.NewReader(connBody))
+	r1, err := postAuthed("/api/connect", connBody)
 	if err != nil || r1.StatusCode != 200 {
 		t.Fatalf("POST /api/connect failed: %v", err)
 	}
@@ -754,14 +768,14 @@ func TestQVeilDesktopControllerAPI(t *testing.T) {
 	}
 
 	// 3. Trigger live SPQR PQ rekey via POST /api/rekey
-	r2, err := http.Post(srv.URL+"/api/rekey", "application/json", nil)
+	r2, err := postAuthed("/api/rekey", nil)
 	if err != nil || r2.StatusCode != 200 {
 		t.Fatalf("POST /api/rekey failed: %v", err)
 	}
 	r2.Body.Close()
 
 	// 4. Disconnect via POST /api/disconnect
-	r3, err := http.Post(srv.URL+"/api/disconnect", "application/json", nil)
+	r3, err := postAuthed("/api/disconnect", nil)
 	if err != nil || r3.StatusCode != 200 {
 		t.Fatalf("POST /api/disconnect failed: %v", err)
 	}

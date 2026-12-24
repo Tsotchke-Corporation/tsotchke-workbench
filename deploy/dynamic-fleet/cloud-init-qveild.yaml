@@ -1,6 +1,6 @@
 #cloud-config
-# Hardened RAM-Only, Zero-Log Q-Veil Relay Bootstrap (v1.3.1)
-# Rendered by rotate_fleet.py with per-node role, jurisdiction, issuer URL, and stealth secret.
+# Hardened RAM-Only, Zero-Log Q-Veil Relay Bootstrap (v1.3.2)
+# Rendered by rotate_fleet.py with per-node mode, jurisdiction, ASN, and derived stealth secret.
 package_update: true
 packages:
   - curl
@@ -16,7 +16,7 @@ write_files:
       RuntimeMaxUse=16M
       ForwardToSyslog=no
 
-  - path: /etc/sysctl.d/99-qveil.conf
+  - path: /etc/sysctl.d/99-edge.conf
     permissions: "0644"
     content: |
       net.core.default_qdisc=fq
@@ -24,39 +24,46 @@ write_files:
       net.core.rmem_max=16777216
       net.core.wmem_max=16777216
       vm.swappiness=0
+      fs.suid_dumpable=0
 
-  - path: /etc/systemd/system/qveild.service
+  - path: /etc/systemd/system/edge-relay.service
     permissions: "0644"
     content: |
       [Unit]
-      Description=Q-Veil Post-Quantum Undetectable Relay (RAM-only)
+      Description=Edge TLS/QUIC Relay Service (RAM-only)
       After=network-online.target
       Wants=network-online.target
 
       [Service]
       Type=simple
-      User=nobody
-      Group=nogroup
-      RuntimeDirectory=qveil
-      WorkingDirectory=/run/qveil
+      DynamicUser=yes
+      RuntimeDirectory=edge-relay
+      RuntimeDirectoryMode=0700
+      WorkingDirectory=/run/edge-relay
+      EnvironmentFile=-/run/edge-relay.env
       AmbientCapabilities=CAP_NET_BIND_SERVICE
       CapabilityBoundingSet=CAP_NET_BIND_SERVICE
       NoNewPrivileges=true
       PrivateTmp=true
+      PrivateDevices=true
       ProtectSystem=strict
       ProtectHome=true
+      ProtectProc=invisible
+      ProcSubset=pid
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectControlGroups=true
+      LimitCORE=0
       StandardOutput=null
       StandardError=null
       Restart=always
       RestartSec=3
-      ExecStart=/usr/local/bin/qveild \
-        -role __ROLE__ \
-        -listen :8443 \
-        -stealth-listen :443 \
-        -stealth-secret __STEALTH_SECRET__ \
-        -issuer-url __ISSUER_URL__ \
+      ExecStart=/usr/local/bin/edge-relay \
+        -mode __ROLE__ \
+        -listen :443 \
+        __TRANSPORT_FLAGS__ \
         -jurisdiction __JURISDICTION__ \
-        __EXTRA_FLAGS__
+        -asn __ASN__
 
       [Install]
       WantedBy=multi-user.target
@@ -67,19 +74,21 @@ runcmd:
   - systemctl restart systemd-journald
   - |
     set -euo pipefail
+    umask 077
+    printf 'QVEIL_STEALTH_SECRET=%s\n' '__STEALTH_SECRET__' > /run/edge-relay.env
+    chmod 0400 /run/edge-relay.env
     REL="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/__RELEASE_TAG__"
-    curl -fsSL "$REL/qveild-linux-amd64" -o /tmp/qveild
+    curl -fsSL "$REL/qveild-linux-amd64" -o /tmp/edge-relay
     curl -fsSL "$REL/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
     EXPECTED=$(awk '/qveild-linux-amd64$/ {print $1}' /tmp/SHA256SUMS.txt)
-    ACTUAL=$(sha256sum /tmp/qveild | awk '{print $1}')
+    ACTUAL=$(sha256sum /tmp/edge-relay | awk '{print $1}')
     test -n "$EXPECTED" && test "$EXPECTED" = "$ACTUAL"
-    install -m 0755 /tmp/qveild /usr/local/bin/qveild
-    rm -f /tmp/qveild /tmp/SHA256SUMS.txt
+    install -m 0755 /tmp/edge-relay /usr/local/bin/edge-relay
+    rm -f /tmp/edge-relay /tmp/SHA256SUMS.txt
   - ufw default deny incoming
   - ufw default allow outgoing
   - ufw allow 443/tcp
   - ufw allow 443/udp
-  - ufw allow 8443/tcp
   - ufw --force enable
   - systemctl daemon-reload
-  - systemctl enable --now qveild.service
+  - systemctl enable --now edge-relay.service

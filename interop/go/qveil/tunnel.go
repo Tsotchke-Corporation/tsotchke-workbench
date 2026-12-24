@@ -220,7 +220,22 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 		return
 	}
 	exitAddr := string(payload)
-	exitConn, err := net.DialTimeout("tcp", exitAddr, 10*time.Second)
+	eHost, ePortStr, err := net.SplitHostPort(exitAddr)
+	if err != nil {
+		return
+	}
+	ePort, err := strconv.Atoi(ePortStr)
+	if err != nil || ePort < 1 || ePort > 65535 {
+		return
+	}
+	// Anti-SSRF on Guard: block cloud metadata (169.254.169.254) and private LANs on public guards
+	lHost, _, _ := net.SplitHostPort(g.Listener.Addr().String())
+	isLocalGuard := lHost == "127.0.0.1" || lHost == "::1" || lHost == "localhost"
+	resolvedExitIP, err := ValidateExitTarget(eHost, ePort, ExitPolicy{AllowLoopback: isLocalGuard, BlockSMTPPort25: true})
+	if err != nil {
+		return
+	}
+	exitConn, err := net.DialTimeout("tcp", net.JoinHostPort(resolvedExitIP, ePortStr), 10*time.Second)
 	if err != nil {
 		return
 	}
@@ -325,16 +340,24 @@ func (e *ExitServer) serve() {
 	}
 }
 
-func (e *ExitServer) checkTargetAllowed(targetAddr string) error {
+func (e *ExitServer) resolveAllowedTarget(targetAddr string) (string, error) {
 	host, portStr, err := net.SplitHostPort(targetAddr)
 	if err != nil {
-		return errors.New("invalid target host:port")
+		return "", errors.New("invalid target host:port")
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return errors.New("invalid target port")
+		return "", errors.New("invalid target port")
 	}
-	_, err = ValidateExitTarget(host, port, e.Policy)
+	resolvedIP, err := ValidateExitTarget(host, port, e.Policy)
+	if err != nil {
+		return "", err
+	}
+	return net.JoinHostPort(resolvedIP, portStr), nil
+}
+
+func (e *ExitServer) checkTargetAllowed(targetAddr string) error {
+	_, err := e.resolveAllowedTarget(targetAddr)
 	return err
 }
 
@@ -368,7 +391,8 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 		switch mt {
 		case MsgStreamOpen:
 			target := string(payload)
-			if err := e.checkTargetAllowed(target); err != nil {
+			resolvedDest, err := e.resolveAllowedTarget(target)
+			if err != nil {
 				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
 				continue
 			}
@@ -402,7 +426,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				mu.Unlock()
 				_ = targetConn.Close()
 				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
-			}(sid, target)
+			}(sid, resolvedDest)
 
 		case MsgStreamData:
 			mu.Lock()

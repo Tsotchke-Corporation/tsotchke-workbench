@@ -17,7 +17,8 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-const QuicALPN = "h3-qveil"
+// QuicALPN uses standard HTTP/3 ALPN ("h3") so passive observers cannot fingerprint Q-Veil QUIC Initials.
+const QuicALPN = "h3"
 
 // generateEphemeralQuicTLS creates an in-memory self-signed TLS 1.3 cert for QUIC transport obfuscation.
 // Cryptographic peer identity is NEVER trusted from this cert; mutual authentication is strictly
@@ -33,7 +34,7 @@ func generateEphemeralQuicTLS() (*tls.Config, error) {
 	}
 	tmpl := x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "qveil-relay.local"},
+		Subject:      pkix.Name{CommonName: "edge-node.internal"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(30 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -79,8 +80,7 @@ func ListenQuic(listenUDPAddr string, id *ScopedIdentity, padCells bool) (*QuicL
 		return nil, err
 	}
 	qCfg := &quic.Config{
-		MaxIdleTimeout:  60 * time.Second,
-		KeepAlivePeriod: 15 * time.Second,
+		MaxIdleTimeout: 60 * time.Second,
 	}
 	ln, err := quic.ListenAddr(listenUDPAddr, tlsCfg, qCfg)
 	if err != nil {
@@ -126,8 +126,7 @@ func DialQuicSession(ctx context.Context, addr string, localID *ScopedIdentity, 
 		MinVersion:         tls.VersionTLS13,
 	}
 	qCfg := &quic.Config{
-		MaxIdleTimeout:  60 * time.Second,
-		KeepAlivePeriod: 15 * time.Second,
+		MaxIdleTimeout: 60 * time.Second,
 	}
 	conn, err := quic.DialAddr(ctx, addr, tlsCfg, qCfg)
 	if err != nil {

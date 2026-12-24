@@ -378,9 +378,17 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/privacy", s.handleLegalPrivacy)
 	mux.HandleFunc("/refunds", s.handleLegalRefunds)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-QVeil-Voucher")
+		origin := r.Header.Get("Origin")
+		// Do not expose wildcard CORS on relay directory or health endpoints (anti-scraping defense).
+		if r.URL.Path != "/v1/directory" && r.URL.Path != "/v1/health/relays" {
+			if origin == "https://pq.tsotchke.net" || origin == "https://vpn.tsotchke.net" ||
+				origin == s.PublicURL || strings.HasPrefix(origin, "http://127.0.0.1") || strings.HasPrefix(origin, "http://localhost") {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-QVeil-Voucher")
+			}
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -401,7 +409,14 @@ func (s *IssuerHTTPServer) handleRelayHealth(w http.ResponseWriter, r *http.Requ
 
 	w.Header().Set("Content-Type", "application/json")
 	if p != nil {
-		_ = json.NewEncoder(w).Encode(p.Snapshot())
+		snap := p.Snapshot()
+		// Return aggregate fleet health only (do not leak individual dead IPs/latencies to unauthenticated scrapers).
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"totalRelays": snap["totalRelays"],
+			"aliveRelays": snap["aliveRelays"],
+			"resignCount": snap["resignCount"],
+			"prober":      "active",
+		})
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{

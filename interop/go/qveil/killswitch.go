@@ -65,6 +65,12 @@ func GenerateLinuxNftablesRules(cfg KillSwitchConfig) (string, error) {
 	var b strings.Builder
 	b.WriteString("# Q-Veil VPN Fail-Closed Linux nftables Kill-Switch\n")
 	b.WriteString("table inet qveil_killswitch {\n")
+	b.WriteString("  chain input {\n")
+	b.WriteString("    type filter hook input priority 0; policy drop;\n")
+	b.WriteString("    ct state established,related accept\n")
+	b.WriteString("    iifname \"lo\" accept\n")
+	b.WriteString(fmt.Sprintf("    iifname \"%s\" accept\n", cfg.TunInterface))
+	b.WriteString("  }\n")
 	b.WriteString("  chain output {\n")
 	b.WriteString("    type filter hook output priority 0; policy drop;\n")
 	b.WriteString("    oifname \"lo\" accept\n")
@@ -86,10 +92,10 @@ func GenerateWindowsFirewallRules(cfg KillSwitchConfig) (string, error) {
 	}
 	proto := strings.ToUpper(cfg.Transport)
 	var b strings.Builder
-	b.WriteString("# Q-Veil VPN Fail-Closed Windows Firewall Kill-Switch (Run as Administrator)\n")
+	b.WriteString("# Q-Veil VPN Fail-Closed Windows Firewall Kill-Switch (Run as Administrator in PowerShell)\n")
 	b.WriteString("netsh advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound\n")
 	b.WriteString(fmt.Sprintf("netsh advfirewall firewall add rule name=\"Q-Veil Allow Guard\" dir=out action=allow protocol=%s remoteip=%s remoteport=%d\n", proto, cfg.GuardIP, cfg.GuardPort))
-	b.WriteString(fmt.Sprintf("netsh advfirewall firewall add rule name=\"Q-Veil Allow TUN\" dir=out action=allow interface=\"%s\"\n", cfg.TunInterface))
+	b.WriteString(fmt.Sprintf("New-NetFirewallRule -DisplayName \"Q-Veil Allow TUN\" -Direction Outbound -Action Allow -InterfaceAlias \"%s\"\n", cfg.TunInterface))
 	if cfg.AllowLAN {
 		b.WriteString("netsh advfirewall firewall add rule name=\"Q-Veil Allow LAN\" dir=out action=allow remoteip=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16\n")
 	}
