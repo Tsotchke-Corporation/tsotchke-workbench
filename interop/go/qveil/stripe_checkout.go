@@ -237,69 +237,136 @@ const checkoutSuccessHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Payment Confirmed — Minting Your Unlinkable Q-Veil Vouchers</title>
+<title>Payment Confirmed — Save Your Q-Veil Access Passes</title>
 <style>
-  body { font-family:ui-sans-serif,system-ui,sans-serif; background:#0a0d14; color:#e6edf7; max-width:760px; margin:2.5rem auto; padding:0 1.2rem; line-height:1.65; }
-  .card { background:#111624; border:1px solid #1f2a44; border-radius:14px; padding:1.5rem; margin:1rem 0; }
-  button { cursor:pointer; border:0; border-radius:8px; padding:.75rem 1.25rem; font-weight:600; font-size:.95rem; background:#22d3ee; color:#042f2e; }
-  code { background:#0c111d; padding:.15rem .45rem; border-radius:6px; color:#7dd3fc; }
+  :root { --bg:#080c14; --card:#111827; --border:#1f2a44; --fg:#f1f5f9; --muted:#94a3b8; --accent:#22d3ee; --ok:#34d399; --warn:#fbbf24; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:radial-gradient(900px 400px at 50% -100px, rgba(52,211,153,.10), transparent 65%), var(--bg); color:var(--fg); line-height:1.65; }
+  header.nav { background:rgba(8,12,20,.88); border-bottom:1px solid var(--border); }
+  .nav-inner { max-width:860px; margin:0 auto; padding:.85rem 1.25rem; display:flex; align-items:center; justify-content:space-between; }
+  .brand { display:flex; align-items:center; gap:.55rem; font-weight:800; color:var(--fg); text-decoration:none; }
+  .brand-dot { width:11px; height:11px; border-radius:999px; background:linear-gradient(135deg, var(--accent), var(--ok)); }
+  main { max-width:760px; margin:2.5rem auto; padding:0 1.25rem; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:1.6rem; margin:1rem 0; }
+  .row { display:flex; gap:.75rem; flex-wrap:wrap; align-items:center; margin-top:1rem; }
+  button, a.btn { cursor:pointer; border:1px solid transparent; border-radius:10px; padding:.75rem 1.25rem; font-weight:700; font-size:.94rem; text-decoration:none; display:inline-flex; align-items:center; }
+  button.primary, a.primary { background:var(--accent); color:#042f2e; }
+  button.ghost, a.ghost { background:#162033; color:var(--fg); border-color:var(--border); }
+  code { background:#0a101d; border:1px solid #1a253b; padding:.15rem .45rem; border-radius:6px; color:#7dd3fc; }
   a { color:#38bdf8; }
 </style>
 </head>
 <body>
-  <div class="card">
-    <h1>Payment Confirmed</h1>
-    <p id="status" style="color:#94a3b8;">Verifying Stripe Checkout session and blinding your unlinkable RFC 9474 vouchers locally in your browser...</p>
-    <div id="actions" style="display:none;margin-top:1rem;">
-      <button onclick="downloadNow()">Download qveil-vouchers.json</button>
-      <p style="font-size:.85rem;color:#94a3b8;margin-top:.75rem;">Save this file securely. Because RFC 9474 vouchers are cryptographically unlinkable, Tsotchke cannot recover lost vouchers.</p>
-    </div>
-    <p style="margin-top:1.25rem;"><a href="/">&larr; Return to Q-Veil Issuer</a></p>
+<header class="nav">
+  <div class="nav-inner">
+    <a class="brand" href="/"><span class="brand-dot" aria-hidden="true"></span><span>Q-Veil VPN</span></a>
+    <a href="/" style="font-size:.9rem;text-decoration:none;">&larr; Back to Q-Veil VPN</a>
   </div>
+</header>
+<main>
+  <div class="card">
+    <h1 style="margin-top:0;">Payment Confirmed</h1>
+    <p id="status" aria-live="polite" style="color:var(--muted);">Verifying your Stripe Checkout session...</p>
+    <div id="confirm-box" style="display:none;margin-top:1rem;">
+      <p style="font-size:.92rem;color:var(--warn);margin-bottom:.75rem;"><strong>One-time mint:</strong> Your receipt can only be minted once so your passes stay cryptographically unlinkable. Make sure you can save a file before clicking below.</p>
+      <button class="primary" id="mint-btn" onclick="mintPaidVouchers()">Blind &amp; Save My Access Passes</button>
+    </div>
+    <div id="actions" style="display:none;margin-top:1rem;">
+      <div class="row">
+        <button class="primary" onclick="downloadNow()">Download qveil-vouchers.json</button>
+        <button class="ghost" onclick="copyJson(this)">Copy JSON to Clipboard</button>
+        <a class="btn ghost" href="/#quickstart">3-Step Setup Guide &rarr;</a>
+      </div>
+      <p style="font-size:.86rem;color:var(--muted);margin-top:.85rem;">Keep <code>qveil-vouchers.json</code> safe. Open <code>qveil-ui</code>, select this file in the Voucher Wallet picker, and press <strong>CONNECT</strong>. Because passes are unlinkable, Tsotchke cannot recover lost files.</p>
+    </div>
+  </div>
+</main>
 <script>` + BrowserRFC9474JS + `
 let vouchers = [];
+let verifiedSession = null;
+const sid = new URLSearchParams(location.search).get('session_id') || '';
+const cacheKey = sid ? ('qveil_paid_vouchers_' + sid) : '';
+
 function downloadNow() {
   const blob = new Blob([JSON.stringify(vouchers, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
+  a.href = url;
   a.download = 'qveil-vouchers.json';
   a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
-(async () => {
-  const st = document.getElementById('status');
-  const params = new URLSearchParams(location.search);
-  const sid = params.get('session_id');
-  if (!sid) { st.style.color='#f87171'; st.textContent = 'Missing Stripe session_id.'; return; }
+
+async function copyJson(btn) {
   try {
-    st.textContent = '1/4 Verifying paid Stripe Checkout session...';
-    const vr = await fetch('/v1/billing/stripe-session?session_id=' + encodeURIComponent(sid));
-    if (!vr.ok) throw new Error(await vr.text());
-    const verified = await vr.json();
+    await navigator.clipboard.writeText(JSON.stringify(vouchers, null, 2));
+    const prev = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = prev; }, 1400);
+  } catch (_) {}
+}
 
-    st.textContent = '2/4 Fetching signed directory & issuer RSA public key...';
+async function mintPaidVouchers() {
+  const st = document.getElementById('status');
+  const btn = document.getElementById('mint-btn');
+  if (!verifiedSession) return;
+  btn.disabled = true;
+  try {
+    st.style.color = '#94a3b8';
+    st.textContent = 'Blinding ' + verifiedSession.voucherQuota + ' unlinkable passes locally in your browser (RFC 9474)...';
     const dir = await fetch('/v1/directory').then(r => r.json());
-    const pubDer = dir.payload.issuerRsaPubDer;
-
-    st.textContent = '3/4 Blinding ' + verified.voucherQuota + ' vouchers locally in your browser (RFC 9474)...';
     const pending = [];
-    for (let i = 0; i < verified.voucherQuota; i++) pending.push(await QVeilRFC9474.blindVoucher(pubDer));
-
-    st.textContent = '4/4 Blind-signing and locally unblinding...';
+    for (let i = 0; i < verifiedSession.voucherQuota; i++) {
+      pending.push(await QVeilRFC9474.blindVoucher(dir.payload.issuerRsaPubDer));
+    }
     const bs = await fetch('/v1/vouchers/blind-sign', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paymentReceipt: verified.paymentReceipt, blindedMessages: pending.map(p => p.blindedMessageB64) })
+      body: JSON.stringify({ paymentReceipt: verifiedSession.paymentReceipt, blindedMessages: pending.map(p => p.blindedMessageB64) })
     });
     if (!bs.ok) throw new Error(await bs.text());
     const signed = await bs.json();
     vouchers = signed.blindSignatures.map((sig, i) => QVeilRFC9474.finalizeVoucher(signed.epoch, pending[i], sig));
-
+    if (cacheKey) { try { sessionStorage.setItem(cacheKey, JSON.stringify(vouchers)); } catch (_) {} }
+    document.getElementById('confirm-box').style.display = 'none';
     st.style.color = '#34d399';
-    st.textContent = 'SUCCESS! ' + vouchers.length + ' unlinkable RFC 9474 vouchers minted and verified locally (epoch ' + signed.epoch + ').';
+    st.textContent = 'Success! ' + vouchers.length + ' unlinkable RFC 9474 passes minted and verified locally (epoch ' + signed.epoch + ').';
     document.getElementById('actions').style.display = 'block';
+    downloadNow();
+  } catch (err) {
+    btn.disabled = false;
+    st.style.color = '#f87171';
+    st.textContent = 'Could not mint passes: ' + err.message;
+  }
+}
+
+(async () => {
+  const st = document.getElementById('status');
+  if (!sid) { st.style.color = '#f87171'; st.textContent = 'Missing Stripe session_id.'; return; }
+  if (cacheKey) {
+    try {
+      const cached = sessionStorage.getItem(cacheKey);
+      if (cached) {
+        vouchers = JSON.parse(cached);
+        if (Array.isArray(vouchers) && vouchers.length > 0) {
+          st.style.color = '#34d399';
+          st.textContent = 'Restored your ' + vouchers.length + ' access passes from this browser session. Download qveil-vouchers.json below.';
+          document.getElementById('actions').style.display = 'block';
+          return;
+        }
+      }
+    } catch (_) {}
+  }
+  try {
+    const vr = await fetch('/v1/billing/stripe-session?session_id=' + encodeURIComponent(sid));
+    if (!vr.ok) throw new Error(await vr.text());
+    verifiedSession = await vr.json();
+    st.style.color = '#34d399';
+    st.textContent = 'Stripe payment verified! Ready to mint ' + verifiedSession.voucherQuota + ' unlinkable Q-Veil access passes locally in your browser.';
+    document.getElementById('confirm-box').style.display = 'block';
   } catch (err) {
     st.style.color = '#f87171';
-    st.textContent = 'Auto-mint failed: ' + err.message;
+    st.textContent = 'Payment verification failed: ' + err.message;
   }
 })();
 </script>

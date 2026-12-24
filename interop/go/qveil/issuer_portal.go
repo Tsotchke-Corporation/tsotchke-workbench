@@ -24,43 +24,134 @@ func (s *IssuerHTTPServer) handlePortal(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *IssuerHTTPServer) handleLegalTerms(w http.ResponseWriter, _ *http.Request) {
-	writeLegalPage(w, "Terms of Service — Q-Veil & Tsotchke Post-Quantum Services", `
-<p><strong>Effective Date:</strong> December 2026 &middot; <strong>Operator:</strong> Tsotchke Corporation</p>
-<h2>1. Service Scope</h2>
-<p>Q-Veil provides post-quantum encrypted multi-hop VPN routing (<code>HQC-256 + SLH-DSA + ML-KEM-1024 + ML-DSA-87</code>) and zero-knowledge blind-voucher LLM inference (<code>api.tsotchke.ai/v1</code>).</p>
-<h2>2. Acceptable Use</h2>
-<p>You may not use Q-Veil relays for outbound SMTP spam (port 25 is blocked at the exit policy layer), DDoS attacks, unauthorized intrusion, or illegal exploitation. Abuse reports may be sent to <code>abuse@tsotchke.net</code>.</p>
-<h2>3. Cryptographic Unlinkability</h2>
-<p>RFC 9474 blind vouchers are bearer instruments. Because Tsotchke cannot link vouchers to payment accounts, lost voucher files cannot be recovered after minting.</p>
+	writeLegalPage(w, "Terms of Service — Q-Veil VPN", "Terms of Service", "Effective December 24, 2026 · Operated by Tsotchke Corporation", `
+<div class="card">
+  <h2>1. Service Scope (v1.4.0 Public Beta)</h2>
+  <p>Q-Veil VPN provides post-quantum encrypted multi-hop routing (<code>X25519 + HQC-256 + ML-KEM-1024</code> key exchange and <code>Ed25519 + SLH-DSA + ML-DSA-87</code> signatures) alongside zero-knowledge blind-voucher LLM inference (<code>api.tsotchke.ai/v1</code>).</p>
+  <p>During Public Beta, Q-Veil operates 3 live relays across 3 countries (United States &amp; Germany entry guards → Switzerland exit) with local <code>SOCKS5</code> proxy routing. Availability and latency may vary as we expand toward a 50+ country global fleet (multi-provider rotating-IP REALITY relays + Solana-bonded DePIN community relays).</p>
+</div>
+<div class="card">
+  <h2>2. Zero Accounts &amp; Bearer Access Passes</h2>
+  <p>Q-Veil does not create user accounts. Paid and trial access is issued as <strong>RFC 9474 blind access passes</strong> (<code>qveil-vouchers.json</code>). One pass authorizes one anonymous VPN session or ZK inference credit.</p>
+  <p><strong>Important:</strong> Because blind passes are cryptographically unlinkable to your payment, Tsotchke Corporation cannot look up, reset, or recover lost voucher files after minting. Keep a backup of your downloaded file.</p>
+</div>
+<div class="card">
+  <h2>3. Acceptable Use</h2>
+  <p>You may not use Q-Veil relays for outbound SMTP spam (TCP port 25 is blocked at the exit policy layer), DDoS attacks, unauthorized system intrusion, malware distribution, or illegal exploitation. Abuse reports may be sent to <code>abuse@tsotchke.net</code>.</p>
+</div>
+<div class="card">
+  <h2>4. Security &amp; Threat-Model Honesty</h2>
+  <p>No VPN can guarantee absolute anonymity against every conceivable adversary. Browser cookies, logged-in accounts, and applications that bypass your configured <code>SOCKS5</code> proxy can still identify you. Review our <a href="/privacy">No-Logs Privacy Policy</a> and <a href="/status">Formal Verification Status</a> for exact technical boundaries.</p>
+</div>
 `)
 }
 
 func (s *IssuerHTTPServer) handleLegalPrivacy(w http.ResponseWriter, _ *http.Request) {
-	writeLegalPage(w, "No-Logs Privacy Policy — Q-Veil & Tsotchke", `
-<p><strong>Zero Activity Logs. Verified Cryptographically, Not Just by Promise.</strong></p>
-<h2>1. RAM-Only Relays</h2>
-<p>Q-Veil Guard and Exit nodes run with swap disabled and ephemeral RAM-only state. No source IP addresses, destination domains, DNS queries, or traffic payloads are ever written to persistent storage.</p>
-<h2>2. RFC 9474 Cryptographic Unlinkability</h2>
-<p>When you pay via Stripe or Solana <code>$TSOTCHKE</code>, your browser blinds your voucher tokens locally using <code>RSABSSA-SHA384-PSS-Randomized</code> before submitting them to <code>qveil-issuer</code>. The issuer never sees your unblinded voucher or nullifier.</p>
-<h2>3. Nullifier-Only Anti-Double-Spend WAL</h2>
-<p>To prevent voucher replay across restarts, the issuer stores only opaque 32-byte <code>SHA3-256</code> nullifier digests of spent vouchers and receipts — zero user identity, zero IP addresses, zero prompts.</p>
+	writeLegalPage(w, "No-Logs Privacy Policy — Q-Veil VPN", "No-Logs Privacy Policy", "Verified by architecture and cryptography, not just promises.", `
+<div class="card">
+  <h2>1. What We Never Collect</h2>
+  <ul>
+    <li><strong>No user accounts:</strong> No email address, username, password, or account ID is ever created.</li>
+    <li><strong>No browsing logs:</strong> We never log destination websites, DNS queries, traffic payloads, session timestamps, or bandwidth usage.</li>
+    <li><strong>No raw client IPs in relay memory:</strong> Relay rate limiters hash client IPs with an ephemeral boot-time 32-byte <code>HMAC-SHA256</code> key and cap entries in RAM.</li>
+  </ul>
+</div>
+<div class="card">
+  <h2>2. RAM-Only, Multi-Hop Infrastructure</h2>
+  <p>Q-Veil Guard and Exit relays run with swap disabled, volatile journald logging, and ephemeral RAM-only state. Multi-hop routing enforces distinct countries and distinct Autonomous System Numbers (ASNs) so the Entry relay sees your IP without your destination, and the Exit relay sees the destination without your IP.</p>
+</div>
+<div class="card">
+  <h2>3. Cryptographic Unlinkability (RFC 9474)</h2>
+  <p>When you purchase access passes via Stripe or Solana <code>$TSOTCHKE</code>, your browser or CLI blinds each token locally using <code>RSABSSA-SHA384-PSS-Randomized</code> before submitting it to <code>vpn.tsotchke.net</code>. Our server signs the blinded token without ever seeing the final pass or nullifier.</p>
+  <p><strong>Anti-double-spend storage:</strong> To prevent replay attacks across restarts, the issuer stores only opaque 32-byte <code>SHA3-256</code> nullifier digests of spent passes and payment receipts — zero PII, zero IPs, zero prompts.</p>
+</div>
+<div class="card">
+  <h2>4. Payment Processors &amp; Third Parties</h2>
+  <p>If you pay by card or Apple Pay, <strong>Stripe</strong> processes your payment according to Stripe's privacy policy. Because your access passes are blindly signed, Stripe's billing record cannot be linked to your VPN sessions. If you prefer zero fiat payment trail, use the free Proof-of-Work trial or Solana <code>$TSOTCHKE</code>.</p>
+</div>
 `)
 }
 
 func (s *IssuerHTTPServer) handleLegalRefunds(w http.ResponseWriter, _ *http.Request) {
-	writeLegalPage(w, "30-Day Refund Policy — Q-Veil", `
-<h2>Stripe Fiat Purchases</h2>
-<p>All Stripe card and Apple Pay purchases include a <strong>30-day no-questions-asked refund policy</strong>. Email <code>billing@tsotchke.net</code> with your Stripe checkout session ID or receipt email and we will issue a full refund within 2 business days.</p>
-<h2>Solana $TSOTCHKE Purchases</h2>
-<p>On-chain SPL transfers to the Squads Treasury are final on Solana Mainnet-Beta. If you experience any minting issue before redeeming your transaction signature, contact <code>billing@tsotchke.net</code> with your transaction hash.</p>
+	writeLegalPage(w, "30-Day Refund Policy — Q-Veil VPN", "30-Day Refund Policy", "Simple, no-questions-asked refunds on all card and Apple Pay purchases.", `
+<div class="card">
+  <h2>Stripe Card &amp; Apple Pay Purchases</h2>
+  <p>Every Stripe card and Apple Pay purchase is backed by a <strong>30-day no-questions-asked refund policy</strong>.</p>
+  <p>To request a full refund, email <code>billing@tsotchke.net</code> with your Stripe checkout session ID (<code>cs_live_...</code>) or receipt email. Refunds are issued back to your original payment method within <strong>2 business days</strong>.</p>
+</div>
+<div class="card">
+  <h2>Solana <code>$TSOTCHKE</code> On-Chain Purchases</h2>
+  <p>SPL token transfers to the Squads Treasury are final on Solana Mainnet-Beta and cannot be reversed on-chain. If you encounter any minting issue before redeeming your transaction signature, email <code>billing@tsotchke.net</code> with your transaction hash and we will help resolve it.</p>
+</div>
+<div class="card">
+  <h2>Free Proof-of-Work Trial</h2>
+  <p>Try Q-Veil free before paying — zero card required. Click <strong>Mint 3 Free Passes Now</strong> on the <a href="/#pricing">homepage</a> or launch <code>qveil-ui</code> and click <strong>CONNECT</strong>.</p>
+</div>
 `)
 }
 
-func writeLegalPage(w http.ResponseWriter, title, bodyHTML string) {
+func writeLegalPage(w http.ResponseWriter, title, heading, subtitle, bodyHTML string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
-	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title><style>body{font-family:ui-sans-serif,system-ui,sans-serif;background:#0a0d14;color:#e6edf7;max-width:780px;margin:2rem auto;padding:0 1.2rem;line-height:1.65}a{color:#38bdf8}code{background:#121826;padding:.15rem .4rem;border-radius:6px;color:#7dd3fc}h1,h2{color:#f8fafc}</style></head><body><p><a href="/">&larr; Back to Q-Veil Issuer</a></p><h1>%s</h1>%s</body></html>`, title, title, bodyHTML)
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	_, _ = fmt.Fprintf(w, `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%s</title>
+<style>
+  :root { --bg:#080c14; --card:#111827; --border:#1f2a44; --fg:#f1f5f9; --muted:#94a3b8; --accent:#22d3ee; --ok:#34d399; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:radial-gradient(900px 400px at 50%% -100px, rgba(34,211,238,.09), transparent 65%%), var(--bg); color:var(--fg); line-height:1.65; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  header.nav { position:sticky; top:0; z-index:40; background:rgba(8,12,20,.88); backdrop-filter:blur(12px); border-bottom:1px solid var(--border); }
+  .nav-inner { max-width:920px; margin:0 auto; padding:.85rem 1.25rem; display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap; }
+  .brand { display:flex; align-items:center; gap:.55rem; font-weight:800; color:var(--fg); text-decoration:none; }
+  .brand-dot { width:11px; height:11px; border-radius:999px; background:linear-gradient(135deg, var(--accent), var(--ok)); }
+  .nav-links { display:flex; gap:1.1rem; flex-wrap:wrap; font-size:.9rem; }
+  .nav-links a { color:var(--muted); text-decoration:none; font-weight:500; }
+  .nav-links a:hover { color:var(--fg); }
+  main { max-width:860px; margin:2.25rem auto 3.5rem; padding:0 1.25rem; }
+  h1 { font-size:clamp(1.7rem, 3.5vw, 2.3rem); margin:.35rem 0 .4rem; line-height:1.18; }
+  h2 { font-size:1.15rem; margin:0 0 .5rem; color:var(--fg); }
+  .subtitle { color:var(--muted); margin:0 0 1.5rem; font-size:1rem; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:1.35rem 1.5rem; margin:1rem 0; }
+  .card p, .card li { color:#cbd5e1; font-size:.95rem; }
+  .card ul { padding-left:1.25rem; margin:.4rem 0 0; }
+  code { background:#0a101d; border:1px solid #1a253b; padding:.14rem .42rem; border-radius:6px; color:#7dd3fc; font-size:.86rem; }
+  a { color:#38bdf8; }
+  footer { max-width:860px; margin:0 auto; padding:1.5rem 1.25rem 3rem; border-top:1px solid var(--border); font-size:.86rem; color:var(--muted); display:flex; justify-content:space-between; gap:1rem; flex-wrap:wrap; }
+  footer a { color:#38bdf8; text-decoration:none; margin-right:1rem; }
+</style>
+</head>
+<body>
+<header class="nav">
+  <div class="nav-inner">
+    <a class="brand" href="/"><span class="brand-dot" aria-hidden="true"></span><span>Q-Veil VPN</span></a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="/#quickstart">Quickstart</a>
+      <a href="/#pricing">Pricing</a>
+      <a href="/status">Status &amp; Proofs</a>
+      <a href="/terms">Terms</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/refunds">Refunds</a>
+    </nav>
+  </div>
+</header>
+<main>
+  <p style="margin:0 0 .5rem;"><a href="/">&larr; Back to Q-Veil VPN</a></p>
+  <h1>%s</h1>
+  <p class="subtitle">%s</p>
+  %s
+</main>
+<footer>
+  <div><strong>Q-Veil VPN</strong> · Tsotchke Corporation</div>
+  <div><a href="/">Home</a><a href="/status">Status</a><a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/refunds">Refunds</a></div>
+</footer>
+</body>
+</html>`, title, heading, subtitle, bodyHTML)
 }
 
 // BrowserRFC9474JS is exported so unit tests can execute the exact browser-native
@@ -509,7 +600,7 @@ const issuerPortalHTML = `<!doctype html>
         <span class="muted small" id="net-sub"></span>
       </div>
       <div class="small muted">
-        Public Beta: <strong>3 relays live</strong> (US &amp; DE entry → <strong>Switzerland exit</strong>) · Expanding to 10-country rotating-IP fleet next.
+        Public Beta: <strong>3 relays live</strong> (US &amp; DE entry → <strong>Switzerland exit</strong>) · Expanding to <strong>50+ countries</strong> (rotating-IP REALITY + DePIN relays).
       </div>
     </div>
     <div class="relay-chips" id="relay-chips" aria-live="polite"></div>
@@ -812,7 +903,7 @@ const issuerPortalHTML = `<!doctype html>
           <tr><td>Encryption</td><td class="muted">Classical (X25519 / AES) or lattice-only</td><td><strong>3 independent families</strong> (ECDH + Code-Based HQC-256 + Lattice ML-KEM-1024)</td></tr>
           <tr><td>Routing</td><td class="muted">Single server sees both IP &amp; destination</td><td><strong>2-hop / 3-hop</strong> with distinct country &amp; ASN enforcement</td></tr>
           <tr><td>Setup (Beta)</td><td class="muted">One-click system TUN</td><td>Desktop app + local <code>SOCKS5</code> browser/OS proxy (honest Beta trade-off)</td></tr>
-          <tr><td>Locations</td><td class="muted">50+ countries</td><td><strong>3 live countries now</strong> (US/DE → Switzerland exit); 10-country rotating fleet planned</td></tr>
+          <tr><td>Locations</td><td class="muted">50+ countries</td><td><strong>3 live countries in Beta</strong> (US/DE → Switzerland exit); expanding to <strong>50+ countries</strong> (rotating-IP + DePIN)</td></tr>
         </tbody>
       </table>
     </div>
@@ -831,7 +922,7 @@ const issuerPortalHTML = `<!doctype html>
     </details>
     <details>
       <summary>Why does my browsing IP show Switzerland right now?</summary>
-      <p>During Public Beta, we operate 3 live relays: Entry Guards in the United States and Germany, and our Exit node in Switzerland. We will never display fake country buttons for servers we do not operate. Expanding to 10 rotating-IP countries (adding FI, CA, GB, NL, SG, SE, JP) is next.</p>
+      <p>During Public Beta, we operate 3 live relays: Entry Guards in the United States and Germany, and our Exit node in Switzerland. We will never display fake country buttons for servers we do not operate. Next we are rolling out our 10-country rotating-IP core and scaling to 50+ countries across independent cloud providers and Solana-bonded DePIN community relays.</p>
     </details>
     <details>
       <summary>Is the 2-hop connection slower than a normal VPN?</summary>
