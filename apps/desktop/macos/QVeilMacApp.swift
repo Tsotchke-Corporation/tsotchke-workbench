@@ -66,11 +66,68 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         daemonProcess = nil
     }
 
+    private func makeMenuBarTemplateIcon(connected: Bool) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: false) { _ in
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+
+            // Sleek geometric shield silhouette
+            let shield = NSBezierPath()
+            shield.move(to: NSPoint(x: 9.0, y: 15.8))
+            shield.line(to: NSPoint(x: 14.4, y: 13.4))
+            shield.curve(to: NSPoint(x: 9.0, y: 2.6),
+                         controlPoint1: NSPoint(x: 14.4, y: 7.4),
+                         controlPoint2: NSPoint(x: 12.2, y: 4.1))
+            shield.curve(to: NSPoint(x: 3.6, y: 13.4),
+                         controlPoint1: NSPoint(x: 5.8, y: 4.1),
+                         controlPoint2: NSPoint(x: 3.6, y: 7.4))
+            shield.close()
+            shield.lineWidth = 1.55
+            shield.lineJoinStyle = .round
+            if connected {
+                shield.fill()
+            } else {
+                shield.stroke()
+            }
+
+            // Diagonal Q-Veil orbital slash across the shield
+            let slash = NSBezierPath()
+            slash.move(to: NSPoint(x: 2.2, y: 6.4))
+            slash.curve(to: NSPoint(x: 15.8, y: 11.8),
+                        controlPoint1: NSPoint(x: 6.0, y: 4.2),
+                        controlPoint2: NSPoint(x: 12.4, y: 8.6))
+            slash.lineWidth = 1.65
+            slash.lineCapStyle = .round
+            if connected {
+                NSGraphicsContext.current?.compositingOperation = .clear
+                slash.stroke()
+                NSGraphicsContext.current?.compositingOperation = .sourceOver
+            } else {
+                slash.stroke()
+            }
+
+            // Crisp Q tail accent at lower-right
+            let tail = NSBezierPath()
+            tail.move(to: NSPoint(x: 11.8, y: 7.4))
+            tail.line(to: NSPoint(x: 15.0, y: 3.6))
+            tail.lineWidth = 1.75
+            tail.lineCapStyle = .round
+            tail.stroke()
+            return true
+        }
+        img.isTemplate = true // Native Apple monochrome white/black menu bar rendering
+        return img
+    }
+
     private func setupStatusBar() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.isVisible = true
         if let btn = statusItem.button {
-            btn.title = "🛡️ Q-Veil"
-            btn.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            btn.image = makeMenuBarTemplateIcon(connected: false)
+            btn.imagePosition = .imageOnly
+            btn.title = ""
+            btn.toolTip = "Q-Veil Post-Quantum VPN (Disconnected)"
         }
         let menu = NSMenu()
         statusMenuItem = NSMenuItem(title: "Status: Disconnected", action: nil, keyEquivalent: "")
@@ -170,13 +227,15 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             DispatchQueue.main.async {
                 if connected {
                     self.statusMenuItem.title = "Status: Connected (Switzerland · PQ)"
-                    self.statusItem.button?.title = "🟢 Q-Veil"
+                    self.statusItem.button?.image = self.makeMenuBarTemplateIcon(connected: true)
+                    self.statusItem.button?.toolTip = "Q-Veil VPN — Connected (Switzerland)"
                     if self.autoRouteSystemTraffic && !self.proxyCurrentlyApplied {
                         self.enableSystemProxy()
                     }
                 } else {
                     self.statusMenuItem.title = "Status: Disconnected"
-                    self.statusItem.button?.title = "🛡️ Q-Veil"
+                    self.statusItem.button?.image = self.makeMenuBarTemplateIcon(connected: false)
+                    self.statusItem.button?.toolTip = "Q-Veil VPN — Disconnected"
                     if self.proxyCurrentlyApplied {
                         self.disableSystemProxy()
                     }
