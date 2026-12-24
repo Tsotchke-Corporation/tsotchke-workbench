@@ -19,6 +19,7 @@ type AutoConnectConfig struct {
 	PinnedAuthorityIDHex    string
 	PinnedAuthorityIDs      []string // Optional v1.4.0 k-of-n threshold directory authority IDs
 	AuthorityQuorum         int      // Optional v1.4.0 minimum quorum k (>= 2) when PinnedAuthorityIDs is set
+	Voucher                 *AccessVoucher // Optional pre-minted RFC 9474 blind voucher (from qveil-vouchers.json)
 	PaymentReceipt          string
 	PreferGuardJurisdiction string
 	PreferExitJurisdiction  string
@@ -118,9 +119,9 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		return nil, err
 	}
 
-	// 3. Mint & unblind RFC 9474 blind voucher if payment receipt is supplied
-	var voucher *AccessVoucher
-	if cfg.PaymentReceipt != "" {
+	// 3. Use pre-minted RFC 9474 blind voucher if supplied, otherwise mint & unblind from payment receipt
+	voucher := cfg.Voucher
+	if voucher == nil && cfg.PaymentReceipt != "" {
 		if issuerRSAPub == nil {
 			return nil, errors.New("directory missing issuer RSA public key for RFC 9474 blinding")
 		}

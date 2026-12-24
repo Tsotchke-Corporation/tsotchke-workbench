@@ -183,7 +183,15 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		if req.IssuerURL == "" {
 			req.IssuerURL = "https://vpn.tsotchke.net"
 		}
-		if req.PaymentReceipt == "" && req.VoucherJSON == "" {
+		var preMintedVoucher *AccessVoucher
+		if req.VoucherJSON != "" {
+			var v AccessVoucher
+			if uErr := json.Unmarshal([]byte(req.VoucherJSON), &v); uErr != nil {
+				return errors.New("invalid voucherJson: " + uErr.Error())
+			}
+			preMintedVoucher = &v
+		}
+		if req.PaymentReceipt == "" && preMintedVoucher == nil {
 			epoch := time.Now().UTC().Format("2006-01")
 			if powReceipt, err := SolvePoWTrial(epoch, 20); err == nil {
 				req.PaymentReceipt = powReceipt
@@ -192,6 +200,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		ac, err := AutoConnect(ctx, AutoConnectConfig{
 			IssuerURL:               req.IssuerURL,
 			PinnedAuthorityIDHex:    req.PinnedAuthorityIDHex,
+			Voucher:                 preMintedVoucher,
 			PaymentReceipt:          req.PaymentReceipt,
 			PreferGuardJurisdiction: req.PreferGuardJurisdiction,
 			PreferExitJurisdiction:  req.PreferExitJurisdiction,
@@ -493,9 +502,7 @@ const desktopDashboardHTML = `<!doctype html>
     <div style="font-size:12px;color:var(--muted);margin-top:14px;">HQC-256 + SLH-DSA + ML-KEM-1024 + uTLS Stealth</div>
     <div class="countries" id="country-pills">
       <button class="pill-btn active" onclick="pickExit('', this)">Auto Best</button>
-      <button class="pill-btn" onclick="pickExit('CH', this)">Switzerland (CH)</button>
-      <button class="pill-btn" onclick="pickExit('IS', this)">Iceland (IS)</button>
-      <button class="pill-btn" onclick="pickExit('NL', this)">Netherlands (NL)</button>
+      <button class="pill-btn" onclick="pickExit('CH', this)">Switzerland (CH · Live)</button>
     </div>
     <div class="row">
       <button class="sm ghost" onclick="doRekey()">Rotate Quantum Keys</button>
@@ -525,7 +532,7 @@ const desktopDashboardHTML = `<!doctype html>
       <div><label>Exit Address</label><input id="exitAddr" value="127.0.0.1:9102" /></div>
       <div><label>Stealth SNI</label><input id="stealthSni" placeholder="cdn-us1.example.com" /></div>
       <div><label>Stealth Secret</label><input id="stealthSecret" type="password" placeholder="Bridge secret" /></div>
-      <div><label>Preferred Guard</label><select id="preferGuard"><option value="">Auto</option><option value="US">US</option><option value="DE">DE / FI</option></select></div>
+      <div><label>Preferred Guard</label><select id="preferGuard"><option value="">Auto (US / DE)</option><option value="US">United States (US)</option><option value="DE">Germany (DE)</option></select></div>
       <div><label>Issuer URL</label><input id="issuerUrl" value="https://vpn.tsotchke.net" /></div>
       <div><label>Pinned Authority ID</label><input id="authorityId" value="c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c" /></div>
     </div>
