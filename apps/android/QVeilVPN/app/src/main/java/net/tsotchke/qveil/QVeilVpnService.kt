@@ -1,59 +1,91 @@
 package net.tsotchke.qveil
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
-import android.os.ParcelFileDescriptor
-import mobile.Mobile
+import android.os.Build
+import java.io.File
 
 /**
- * QVeilVpnService embeds the zero-CGO Go Q-Veil Post-Quantum VPN engine (qveil.aar)
- * inside Android with Anti-DPI TLS 1.3 Stealth + Zero-Lattice-SPOF PQC (HQC-256 + SLH-DSA).
+ * QVeilVpnService runs the bundled zero-CGO ARM64 Q-Veil Post-Quantum VPN engine
+ * (libqveil_engine.so) natively in the foreground with RAM-only state and zero browser dependency.
  */
 class QVeilVpnService : VpnService() {
-    private var tunInterface: ParcelFileDescriptor? = null
+    private var engineProcess: Process? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopTunnel()
+            stopEngine()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
-        val guardAddr = intent?.getStringExtra("guardAddr") ?: "cdn-us1.tsotchke.net:443"
-        val exitAddr = intent?.getStringExtra("exitAddr") ?: "exit-ch1.tsotchke.net:9102"
-        val stealth = intent?.getBooleanExtra("stealthEnabled", true) ?: true
-        val sni = intent?.getStringExtra("stealthSNI") ?: "cdn-us1.tsotchke.net"
-        val secret = intent?.getStringExtra("bridgeSecret") ?: ""
-        val voucherJson = intent?.getStringExtra("voucherJSON") ?: ""
-
-        Thread {
-            try {
-                if (stealth) {
-                    Mobile.startStealthVPN("127.0.0.1:1080", guardAddr, sni, exitAddr, secret, voucherJson, false)
-                } else {
-                    Mobile.startDirectVPN("127.0.0.1:1080", guardAddr, exitAddr, true)
-                }
-                val builder = Builder()
-                    .setSession("Q-Veil Post-Quantum VPN")
-                    .setMtu(1380)
-                    .addAddress("10.99.0.2", 24)
-                    .addDnsServer("1.1.1.1")
-                    .addRoute("0.0.0.0", 0)
-                tunInterface = builder.establish()
-            } catch (_: Exception) {
-                stopTunnel()
-            }
-        }.start()
+        startForegroundNotification()
+        startEngineIfNeeded()
         return START_STICKY
     }
 
-    private fun stopTunnel() {
-        try { Mobile.stopVPN() } catch (_: Exception) {}
-        try { tunInterface?.close() } catch (_: Exception) {}
-        tunInterface = null
+    private fun startForegroundNotification() {
+        val channelId = "qveil_vpn_channel"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(channelId) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(channelId, "Q-Veil Post-Quantum VPN", NotificationManager.IMPORTANCE_LOW)
+                )
+            }
+        }
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, channelId)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+            .setContentTitle("Q-Veil VPN Active")
+            .setContentText("Zero-Lattice-SPOF Post-Quantum Engine Running")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .build()
+        startForeground(1401, notif)
+    }
+
+    @Synchronized
+    private fun startEngineIfNeeded() {
+        val existing = engineProcess
+        if (existing != null) {
+            try {
+                existing.exitValue()
+            } catch (_: IllegalThreadStateException) {
+                return // Still running
+            }
+        }
+        val bin = File(applicationInfo.nativeLibraryDir, "libqveil_engine.so")
+        if (!bin.exists()) return
+        try {
+            val pb = ProcessBuilder(bin.absolutePath, "-no-open", "-listen", "127.0.0.1:9099")
+            pb.redirectErrorStream(true)
+            engineProcess = pb.start()
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized
+    private fun stopEngine() {
+        try {
+            engineProcess?.destroy()
+        } catch (_: Exception) {}
+        engineProcess = null
     }
 
     override fun onDestroy() {
-        stopTunnel()
+        stopEngine()
         super.onDestroy()
     }
 

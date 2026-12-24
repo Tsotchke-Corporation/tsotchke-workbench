@@ -2,89 +2,89 @@ package net.tsotchke.qveil
 
 import android.app.Activity
 import android.content.Intent
-import android.net.VpnService
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.Switch
-import android.widget.TextView
-import mobile.Mobile
+import android.os.Handler
+import android.os.Looper
+import android.view.WindowManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : Activity() {
-    private var connected = false
-    private lateinit var statusView: TextView
-    private lateinit var guardInput: EditText
-    private lateinit var exitInput: EditText
-    private lateinit var sniInput: EditText
-    private lateinit var secretInput: EditText
-    private lateinit var stealthSwitch: Switch
+    private lateinit var webView: WebView
+    private val handler = Handler(Looper.getMainLooper())
+    private val localUrl = "http://127.0.0.1:9099/"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 72, 48, 48)
-            setBackgroundColor(0xFF0A0D14.toInt())
-        }
-        statusView = TextView(this).apply {
-            text = "Q-Veil VPN · Disconnected (Zero-Lattice-SPOF PQC)"
-            setTextColor(0xFFE6EDF7.toInt())
-            textSize = 18f
-        }
-        guardInput = EditText(this).apply { setText("cdn-us1.tsotchke.net:443"); hint = "Guard host:443"; setTextColor(0xFFFFFFFF.toInt()) }
-        exitInput = EditText(this).apply { setText("exit-ch1.tsotchke.net:9102"); hint = "Exit host:port"; setTextColor(0xFFFFFFFF.toInt()) }
-        sniInput = EditText(this).apply { setText("cdn-us1.tsotchke.net"); hint = "Decoy SNI"; setTextColor(0xFFFFFFFF.toInt()) }
-        secretInput = EditText(this).apply { hint = "Bridge Secret (>=16 chars)"; setTextColor(0xFFFFFFFF.toInt()) }
-        stealthSwitch = Switch(this).apply { text = "Unblockable TLS 1.3 Stealth Mode"; isChecked = true; setTextColor(0xFF7DD3FC.toInt()) }
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.statusBarColor = Color.parseColor("#080c14")
+        window.navigationBarColor = Color.parseColor("#080c14")
 
-        val toggleBtn = Button(this).apply {
-            text = "Connect Q-Veil"
-            setOnClickListener {
-                if (connected) {
-                    startService(Intent(this@MainActivity, QVeilVpnService::class.java).setAction(QVeilVpnService.ACTION_STOP))
-                    connected = false
-                    text = "Connect Q-Veil"
-                    statusView.text = "Disconnected · Kill-Switch Armed"
-                } else {
-                    val prep = VpnService.prepare(this@MainActivity)
-                    if (prep != null) startActivityForResult(prep, 1001) else launchVpn()
-                    text = "Disconnect (Fail-Closed)"
+        val svcIntent = Intent(this, QVeilVpnService::class.java).setAction(QVeilVpnService.ACTION_START)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svcIntent)
+        } else {
+            startService(svcIntent)
+        }
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#080c14"))
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = false
+            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val host = request.url.host ?: ""
+                    if (host != "127.0.0.1" && host != "localhost") {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(request.url.toString())))
+                        return true
+                    }
+                    return false
                 }
             }
         }
-        val rekeyBtn = Button(this).apply {
-            text = "Rotate SPQR HQC-256 Keys"
-            setOnClickListener {
-                Thread {
-                    try {
-                        Mobile.triggerRekey()
-                        runOnUiThread { statusView.text = "SPQR HQC-256 + ML-KEM-1024 Ratcheted!" }
-                    } catch (e: Exception) {
-                        runOnUiThread { statusView.text = "Rekey: ${e.message}" }
-                    }
-                }.start()
+        setContentView(webView)
+        loadWhenReady(25)
+    }
+
+    private fun loadWhenReady(attemptsLeft: Int) {
+        Thread {
+            var ready = false
+            try {
+                val conn = URL(localUrl + "api/status").openConnection() as HttpURLConnection
+                conn.connectTimeout = 500
+                conn.readTimeout = 500
+                ready = conn.responseCode == 200
+                conn.disconnect()
+            } catch (_: Exception) {}
+            handler.post {
+                if (ready) {
+                    webView.loadUrl(localUrl)
+                } else if (attemptsLeft > 0) {
+                    handler.postDelayed({ loadWhenReady(attemptsLeft - 1) }, 250)
+                } else {
+                    webView.loadData(
+                        "<body style='background:#080c14;color:#f1f5f9;font-family:sans-serif;padding:24px'><h2>Starting Q-Veil Engine...</h2><p>Tap back or reopen if the engine is still initializing.</p></body>",
+                        "text/html",
+                        "utf-8"
+                    )
+                }
             }
-        }
-        listOf(statusView, stealthSwitch, guardInput, exitInput, sniInput, secretInput, toggleBtn, rekeyBtn).forEach { root.addView(it) }
-        setContentView(root)
+        }.start()
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == 1001 && resultCode == RESULT_OK) launchVpn()
-    }
-
-    private fun launchVpn() {
-        val intent = Intent(this, QVeilVpnService::class.java).apply {
-            action = QVeilVpnService.ACTION_START
-            putExtra("guardAddr", guardInput.text.toString())
-            putExtra("exitAddr", exitInput.text.toString())
-            putExtra("stealthEnabled", stealthSwitch.isChecked)
-            putExtra("stealthSNI", sniInput.text.toString())
-            putExtra("bridgeSecret", secretInput.text.toString())
+    override fun onBackPressed() {
+        if (webView.canGoBack()) {
+            webView.goBack()
+        } else {
+            moveTaskToBack(true) // Keep Q-Veil engine running in background
         }
-        startService(intent)
-        connected = true
-        statusView.text = "Connected · HQC-256 + SLH-DSA + ML-KEM-1024"
     }
 }
