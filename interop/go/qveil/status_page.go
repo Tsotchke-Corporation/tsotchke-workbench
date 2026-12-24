@@ -121,6 +121,9 @@ func (s *IssuerHTTPServer) handleStatusJSON(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *IssuerHTTPServer) handleStatusPage(w http.ResponseWriter, _ *http.Request) {
+	if s.Analytics != nil {
+		s.Analytics.RecordPageView("status")
+	}
 	s.mu.RLock()
 	epoch := s.Issuer.Epoch
 	s.mu.RUnlock()

@@ -147,6 +147,9 @@ func (s *IssuerHTTPServer) handleStripeCheckout(w http.ResponseWriter, r *http.R
 		http.Error(w, "stripe returned invalid checkout session", http.StatusBadGateway)
 		return
 	}
+	if s.Analytics != nil {
+		s.Analytics.RecordStripeStarted()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":           true,

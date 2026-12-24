@@ -179,6 +179,7 @@ type IssuerHTTPServer struct {
 	RelayBondVerifier   *SolanaRelayBondVerifier   // Sybil-resistant DePIN relay operator bond verifier (role == 1)
 	WhisperDeadDrop     *WhisperDeadDropServer     // Zero-metadata RAM-only Q-Veil Whisper async mailbox relay
 	BridgeDistributor   *BridgeDistributor         // Optional v1.4.0 voucher-gated partitioned Stealth/REALITY bridge distributor
+	Analytics           *PrivacyAnalytics          // Zero-PII, zero-IP, zero-cookie aggregate operational counters
 	StripeAPIKey        string                     // Optional sk_live_... / sk_test_... for POST /v1/billing/stripe-checkout
 	StripeAPIBase       string                     // Optional override for tests (defaults to https://api.stripe.com)
 	PublicURL           string                     // Optional canonical public origin (e.g. https://issuer.tsotchke.net)
@@ -350,6 +351,7 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 		MultiEpoch:         mev,
 		PQVerifier:         pqv,
 		WhisperDeadDrop:    NewWhisperDeadDropServer(WhisperDefaultBoxTTL),
+		Analytics:          NewPrivacyAnalytics(),
 		DefaultStripeQuota: 10,
 		signedDir:          sd,
 		dirTTL:             dirTTL,
@@ -366,6 +368,9 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/status", s.handleStatusPage)
 	mux.HandleFunc("/v1/status", s.handleStatusJSON)
+	mux.HandleFunc("/analytics", s.handleAnalyticsPage)
+	mux.HandleFunc("/v1/analytics", s.handleAnalyticsJSON)
+	mux.HandleFunc("/download/", s.handleDownloadRedirect)
 	mux.HandleFunc("/v1/health/relays", s.handleRelayHealth)
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/directory/threshold", s.handleThresholdDirectory)
@@ -560,6 +565,9 @@ func (s *IssuerHTTPServer) handleDirectory(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.Analytics != nil {
+		s.Analytics.DirectoryFetches.Add(1)
+	}
 	s.mu.RLock()
 	sd := s.signedDir
 	s.mu.RUnlock()
@@ -707,6 +715,9 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 	}
 	s.usedReceipt[receiptKey] = struct{}{}
 	s.mu.Unlock()
+	if s.Analytics != nil {
+		s.Analytics.RecordBlindMint(receiptID, len(sigs))
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(blindSignResp{

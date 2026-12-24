@@ -11,6 +11,9 @@ func (s *IssuerHTTPServer) handlePortal(w http.ResponseWriter, r *http.Request) 
 		http.NotFound(w, r)
 		return
 	}
+	if s.Analytics != nil {
+		s.Analytics.RecordPageView("home")
+	}
 	s.mu.RLock()
 	epoch := s.Issuer.Epoch
 	s.mu.RUnlock()
@@ -24,6 +27,9 @@ func (s *IssuerHTTPServer) handlePortal(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *IssuerHTTPServer) handleLegalTerms(w http.ResponseWriter, _ *http.Request) {
+	if s.Analytics != nil {
+		s.Analytics.RecordPageView("terms")
+	}
 	writeLegalPage(w, "Terms of Service — Q-Veil VPN", "Terms of Service", "Effective December 24, 2026 · Operated by Tsotchke Corporation", `
 <div class="card">
   <h2>1. Service Scope (v1.4.0 Public Beta)</h2>
@@ -47,6 +53,9 @@ func (s *IssuerHTTPServer) handleLegalTerms(w http.ResponseWriter, _ *http.Reque
 }
 
 func (s *IssuerHTTPServer) handleLegalPrivacy(w http.ResponseWriter, _ *http.Request) {
+	if s.Analytics != nil {
+		s.Analytics.RecordPageView("privacy")
+	}
 	writeLegalPage(w, "No-Logs Privacy Policy — Q-Veil VPN", "No-Logs Privacy Policy", "Verified by architecture and cryptography, not just promises.", `
 <div class="card">
   <h2>1. What We Never Collect</h2>
@@ -73,6 +82,9 @@ func (s *IssuerHTTPServer) handleLegalPrivacy(w http.ResponseWriter, _ *http.Req
 }
 
 func (s *IssuerHTTPServer) handleLegalRefunds(w http.ResponseWriter, _ *http.Request) {
+	if s.Analytics != nil {
+		s.Analytics.RecordPageView("refunds")
+	}
 	writeLegalPage(w, "30-Day Refund Policy — Q-Veil VPN", "30-Day Refund Policy", "Simple, no-questions-asked refunds on all card and Apple Pay purchases.", `
 <div class="card">
   <h2>Stripe Card &amp; Apple Pay Purchases</h2>
@@ -636,7 +648,8 @@ const issuerPortalHTML = `<!doctype html>
         <div style="margin-top:.85rem;" class="small">
           <label for="os-picker" class="muted" style="display:block;margin-bottom:.3rem;">Or choose another platform:</label>
           <select id="os-picker" style="width:100%;" onchange="applyOSSelection(this.value)">
-            <option value="darwin-arm64">macOS — Apple Silicon (M1/M2/M3/M4)</option>
+            <option value="darwin-arm64">macOS — Apple Silicon Native App (.app.zip)</option>
+            <option value="android-arm64">Android — Native App (.apk, arm64)</option>
             <option value="darwin-amd64">macOS — Intel (x64)</option>
             <option value="windows-amd64">Windows — 64-bit (.exe)</option>
             <option value="linux-amd64">Linux — 64-bit (x86_64)</option>
@@ -953,18 +966,20 @@ const issuerPortalHTML = `<!doctype html>
 </footer>
 
 <script>` + BrowserRFC9474JS + `
-const RELEASE_BASE = 'https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.4.0/';
+const RELEASE_BASE = '/download/';
 const OS_ASSETS = {
-  'darwin-arm64': { label: 'macOS (Apple Silicon)', file: 'qveil-ui-darwin-arm64', cmd: 'chmod +x qveil-ui-darwin-arm64 && ./qveil-ui-darwin-arm64' },
-  'darwin-amd64': { label: 'macOS (Intel)',         file: 'qveil-ui-darwin-amd64', cmd: 'chmod +x qveil-ui-darwin-amd64 && ./qveil-ui-darwin-amd64' },
-  'windows-amd64': { label: 'Windows (64-bit)',     file: 'qveil-ui-windows-amd64.exe', cmd: '.\\qveil-ui-windows-amd64.exe' },
-  'linux-amd64':  { label: 'Linux (x86_64)',        file: 'qveil-ui-linux-amd64',  cmd: 'chmod +x qveil-ui-linux-amd64 && ./qveil-ui-linux-amd64' },
-  'linux-arm64':  { label: 'Linux (ARM64)',         file: 'qveil-ui-linux-arm64',  cmd: 'chmod +x qveil-ui-linux-arm64 && ./qveil-ui-linux-arm64' }
+  'darwin-arm64':  { label: 'macOS Native App (Apple Silicon)', file: 'macos-arm64',   cmd: 'Unzip Q-Veil-VPN-v1.4.0-macos-arm64.app.zip and open Q-Veil VPN.app' },
+  'android-arm64': { label: 'Android Native App (.apk)',        file: 'android-arm64', cmd: 'Install Q-Veil-VPN-v1.4.0-android-arm64.apk on Android' },
+  'darwin-amd64':  { label: 'macOS (Intel)',                    file: 'darwin-amd64',  cmd: 'chmod +x qveil-ui-darwin-amd64 && ./qveil-ui-darwin-amd64' },
+  'windows-amd64': { label: 'Windows (64-bit)',                 file: 'windows-amd64', cmd: '.\\qveil-ui-windows-amd64.exe' },
+  'linux-amd64':   { label: 'Linux (x86_64)',                   file: 'linux-amd64',   cmd: 'chmod +x qveil-ui-linux-amd64 && ./qveil-ui-linux-amd64' },
+  'linux-arm64':   { label: 'Linux (ARM64)',                    file: 'linux-arm64',   cmd: 'chmod +x qveil-ui-linux-arm64 && ./qveil-ui-linux-arm64' }
 };
 
 function detectOSKey() {
   const ua = (navigator.userAgent || '').toLowerCase();
   const plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '').toLowerCase();
+  if (ua.includes('android')) return 'android-arm64';
   if (plat.includes('win') || ua.includes('windows')) return 'windows-amd64';
   if (plat.includes('mac') || ua.includes('mac os')) return 'darwin-arm64';
   if (plat.includes('linux') || ua.includes('linux')) {
