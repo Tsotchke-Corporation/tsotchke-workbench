@@ -243,6 +243,22 @@ func (vv *VoucherVerifier) AttachNullifierJournal(j *NullifierJournal) {
 	vv.AttachNullifierStore(j)
 }
 
+// VerifySignatureOnly verifies the RFC 9474 blind signature and epoch without spending the nullifier.
+// Used by voucher-gated bridge distribution (POST /v1/bridges/claim) so claiming bridges does not consume a tunnel voucher.
+func (vv *VoucherVerifier) VerifySignatureOnly(v *AccessVoucher) (string, error) {
+	if v == nil {
+		return "", errors.New("missing access voucher")
+	}
+	if v.Epoch != vv.Epoch {
+		return "", fmt.Errorf("voucher epoch mismatch: got %q want %q", v.Epoch, vv.Epoch)
+	}
+	if err := vv.verifier.Verify(v.PreparedMessage, v.Signature); err != nil {
+		return "", fmt.Errorf("invalid RFC 9474 blind voucher signature: %w", err)
+	}
+	h := sha3.Sum256(v.PreparedMessage)
+	return hex.EncodeToString(h[:]), nil
+}
+
 // Redeem verifies the RFC 9474 blind signature and marks the voucher's SHA3-256 nullifier as spent.
 func (vv *VoucherVerifier) Redeem(v *AccessVoucher) error {
 	if v == nil {

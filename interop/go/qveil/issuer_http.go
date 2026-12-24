@@ -178,6 +178,7 @@ type IssuerHTTPServer struct {
 	PQVerifier          *PQVoucherVerifier         // 100% Post-Quantum (Zero-RSA) Merkle anonymous voucher verifier
 	RelayBondVerifier   *SolanaRelayBondVerifier   // Sybil-resistant DePIN relay operator bond verifier (role == 1)
 	WhisperDeadDrop     *WhisperDeadDropServer     // Zero-metadata RAM-only Q-Veil Whisper async mailbox relay
+	BridgeDistributor   *BridgeDistributor         // Optional v1.4.0 voucher-gated partitioned Stealth/REALITY bridge distributor
 	StripeAPIKey        string                     // Optional sk_live_... / sk_test_... for POST /v1/billing/stripe-checkout
 	StripeAPIBase       string                     // Optional override for tests (defaults to https://api.stripe.com)
 	PublicURL           string                     // Optional canonical public origin (e.g. https://issuer.tsotchke.net)
@@ -185,14 +186,23 @@ type IssuerHTTPServer struct {
 	StripeReceiptSecret []byte                     // Optional HMAC key for minting signed stripe:<id>:<quota>:<mac> receipts
 	DefaultStripeQuota  int                        // Default blind voucher quota per paid checkout session (default 10)
 
-	mu             sync.RWMutex
-	signedDir      *SignedDirectory
-	dirTTL         time.Duration
-	relays         []RelayDescriptor
-	prober         *DirectoryHealthProber
-	usedReceipt    map[string]struct{}
-	receiptStore   NullifierStore
-	webhookEvents  map[string]struct{}
+	mu                sync.RWMutex
+	signedDir         *SignedDirectory
+	thresholdDir      *ThresholdSignedDirectory
+	dirTTL            time.Duration
+	relays            []RelayDescriptor
+	prober            *DirectoryHealthProber
+	bridgeRateLimiter *IPRateLimiter
+	usedReceipt       map[string]struct{}
+	receiptStore      NullifierStore
+	webhookEvents     map[string]struct{}
+}
+
+// AttachThresholdDirectory binds a k-of-n ThresholdSignedDirectory served at GET /v1/directory/threshold.
+func (s *IssuerHTTPServer) AttachThresholdDirectory(tsd *ThresholdSignedDirectory) {
+	s.mu.Lock()
+	s.thresholdDir = tsd
+	s.mu.Unlock()
 }
 
 // AttachHealthProber binds a live DirectoryHealthProber so GET /v1/health/relays reports live relay telemetry.
@@ -344,6 +354,7 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 		signedDir:          sd,
 		dirTTL:             dirTTL,
 		relays:             relays,
+		bridgeRateLimiter:  NewIPRateLimiter(10, 20),
 		usedReceipt:        make(map[string]struct{}),
 		webhookEvents:      make(map[string]struct{}),
 	}, nil
@@ -357,6 +368,8 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/status", s.handleStatusJSON)
 	mux.HandleFunc("/v1/health/relays", s.handleRelayHealth)
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
+	mux.HandleFunc("/v1/directory/threshold", s.handleThresholdDirectory)
+	mux.HandleFunc("/v1/bridges/claim", s.handleBridgeClaim)
 	mux.HandleFunc("/v1/relays/register", s.handleRelayRegister)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)
 	mux.HandleFunc("/v1/vouchers/verify", s.handleVoucherVerify)
@@ -379,8 +392,8 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/refunds", s.handleLegalRefunds)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		// Do not expose wildcard CORS on relay directory or health endpoints (anti-scraping defense).
-		if r.URL.Path != "/v1/directory" && r.URL.Path != "/v1/health/relays" {
+		// Do not expose wildcard CORS on relay directory, threshold directory, bridges, or health endpoints (anti-scraping defense).
+		if r.URL.Path != "/v1/directory" && r.URL.Path != "/v1/directory/threshold" && r.URL.Path != "/v1/bridges/claim" && r.URL.Path != "/v1/health/relays" {
 			if origin == "https://pq.tsotchke.net" || origin == "https://vpn.tsotchke.net" ||
 				origin == s.PublicURL || strings.HasPrefix(origin, "http://127.0.0.1") || strings.HasPrefix(origin, "http://localhost") {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -553,6 +566,57 @@ func (s *IssuerHTTPServer) handleDirectory(w http.ResponseWriter, r *http.Reques
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(sd)
+}
+
+func (s *IssuerHTTPServer) handleThresholdDirectory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.RLock()
+	tsd := s.thresholdDir
+	s.mu.RUnlock()
+	if tsd == nil {
+		http.Error(w, "threshold directory not configured", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(tsd)
+}
+
+func (s *IssuerHTTPServer) handleBridgeClaim(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.BridgeDistributor == nil {
+		http.Error(w, "stealth bridge distributor not configured", http.StatusNotFound)
+		return
+	}
+	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(r.RemoteAddr) {
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	var voucher AccessVoucher
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&voucher); err != nil {
+		http.Error(w, "invalid voucher json", http.StatusBadRequest)
+		return
+	}
+	nullifierHex, err := s.VoucherVerifier.VerifySignatureOnly(&voucher)
+	if err != nil {
+		http.Error(w, "unauthorized voucher: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+	bridges, err := s.BridgeDistributor.ClaimForNullifier(nullifierHex)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"epoch":   voucher.Epoch,
+		"bridges": bridges,
+	})
 }
 
 type blindSignReq struct {

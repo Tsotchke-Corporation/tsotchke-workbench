@@ -3,6 +3,7 @@ package qveil
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 type AutoConnectConfig struct {
 	IssuerURL               string
 	PinnedAuthorityIDHex    string
+	PinnedAuthorityIDs      []string // Optional v1.4.0 k-of-n threshold directory authority IDs
+	AuthorityQuorum         int      // Optional v1.4.0 minimum quorum k (>= 2) when PinnedAuthorityIDs is set
 	PaymentReceipt          string
 	PreferGuardJurisdiction string
 	PreferExitJurisdiction  string
@@ -44,8 +47,9 @@ type AutoClient struct {
 // selects a jurisdiction- & ASN-separated 2-hop circuit, mints & unblinds an RFC 9474 blind voucher,
 // and brings up the full 2-hop Q-Veil SOCKS5 + DNS + SPQR + DAITA VPN client.
 func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error) {
-	if cfg.IssuerURL == "" || cfg.PinnedAuthorityIDHex == "" {
-		return nil, errors.New("FAIL-CLOSED: IssuerURL and PinnedAuthorityIDHex are required")
+	useThreshold := cfg.AuthorityQuorum >= 2 && len(cfg.PinnedAuthorityIDs) >= cfg.AuthorityQuorum
+	if cfg.IssuerURL == "" || (!useThreshold && cfg.PinnedAuthorityIDHex == "") {
+		return nil, errors.New("FAIL-CLOSED: IssuerURL and PinnedAuthorityIDHex (or PinnedAuthorityIDs + AuthorityQuorum >= 2) are required")
 	}
 	if cfg.SOCKSListen == "" {
 		cfg.SOCKSListen = "127.0.0.1:1080"
@@ -55,26 +59,52 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
 
-	// 1. Fetch & cryptographically verify the Ed25519 + ML-DSA-87 signed Relay Directory
-	dirReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.IssuerURL+"/v1/directory", nil)
-	if err != nil {
-		return nil, err
-	}
-	dirResp, err := hc.Do(dirReq)
-	if err != nil {
-		return nil, fmt.Errorf("fetch directory: %w", err)
-	}
-	defer dirResp.Body.Close()
-	if dirResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("directory HTTP status %d", dirResp.StatusCode)
-	}
+	// 1. Fetch & cryptographically verify either the k-of-n ThresholdSignedDirectory or single-authority SignedDirectory
 	var signedDir SignedDirectory
-	if err := json.NewDecoder(io.LimitReader(dirResp.Body, 4*1024*1024)).Decode(&signedDir); err != nil {
-		return nil, fmt.Errorf("decode signed directory: %w", err)
-	}
-	issuerRSAPub, err := VerifyDirectory(&signedDir, cfg.PinnedAuthorityIDHex, time.Now())
-	if err != nil {
-		return nil, fmt.Errorf("directory signature verification failed: %w", err)
+	var issuerRSAPub *rsa.PublicKey
+	var err error
+	if useThreshold {
+		tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.IssuerURL+"/v1/directory/threshold", nil)
+		if err != nil {
+			return nil, err
+		}
+		tResp, err := hc.Do(tReq)
+		if err != nil {
+			return nil, fmt.Errorf("fetch threshold directory: %w", err)
+		}
+		defer tResp.Body.Close()
+		if tResp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("threshold directory HTTP status %d", tResp.StatusCode)
+		}
+		var tsd ThresholdSignedDirectory
+		if err := json.NewDecoder(io.LimitReader(tResp.Body, 4*1024*1024)).Decode(&tsd); err != nil {
+			return nil, fmt.Errorf("decode threshold directory: %w", err)
+		}
+		issuerRSAPub, err = VerifyThresholdDirectory(&tsd, cfg.PinnedAuthorityIDs, cfg.AuthorityQuorum, time.Now())
+		if err != nil {
+			return nil, fmt.Errorf("threshold directory verification failed: %w", err)
+		}
+		signedDir.Payload = tsd.Payload
+	} else {
+		dirReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.IssuerURL+"/v1/directory", nil)
+		if err != nil {
+			return nil, err
+		}
+		dirResp, err := hc.Do(dirReq)
+		if err != nil {
+			return nil, fmt.Errorf("fetch directory: %w", err)
+		}
+		defer dirResp.Body.Close()
+		if dirResp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("directory HTTP status %d", dirResp.StatusCode)
+		}
+		if err := json.NewDecoder(io.LimitReader(dirResp.Body, 4*1024*1024)).Decode(&signedDir); err != nil {
+			return nil, fmt.Errorf("decode signed directory: %w", err)
+		}
+		issuerRSAPub, err = VerifyDirectory(&signedDir, cfg.PinnedAuthorityIDHex, time.Now())
+		if err != nil {
+			return nil, fmt.Errorf("directory signature verification failed: %w", err)
+		}
 	}
 
 	// 2. Select jurisdiction- and ASN-separated 2-hop or 3-hop circuit

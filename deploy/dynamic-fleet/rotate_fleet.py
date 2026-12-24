@@ -59,10 +59,10 @@ def derive_node_secret(master_secret: str, node_id: str, gen_name: str) -> str:
 
 def render_cloud_init(cfg, node, node_secret):
     tpl = TEMPLATE_PATH.read_text(encoding="utf-8")
-    # Guards and Middles run uTLS Stealth on :443/tcp; Exits run QUIC/UDP on :443/udp (or TCP).
-    transport_flags = "-stealth" if node["role"] in ("guard", "middle") else "-quic"
+    # Guards and Middles run v1.4.0 REALITY upstream TLS proxy on :443/tcp; Exits run QUIC/UDP on :443/udp.
+    transport_flags = "-stealth -reality-upstream cloudflare.com:443" if node["role"] in ("guard", "middle") else "-quic"
     return (
-        tpl.replace("__RELEASE_TAG__", cfg.get("releaseTag", "v1.3.2"))
+        tpl.replace("__RELEASE_TAG__", cfg.get("releaseTag", "v1.4.0"))
         .replace("__ROLE__", node["role"])
         .replace("__TRANSPORT_FLAGS__", transport_flags)
         .replace("__STEALTH_SECRET__", node_secret)

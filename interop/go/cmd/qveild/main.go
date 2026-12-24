@@ -36,6 +36,7 @@ func main() {
 	statusListen := flag.String("status-listen", "", "Optional local telemetry HTTP bind (e.g. 127.0.0.1:9099)")
 	useQuic := flag.Bool("quic", false, "Use native QUIC/UDP (ALPN=h3) transport instead of TCP")
 	useStealth := flag.Bool("stealth", false, "Use unblockable Anti-DPI TLS 1.3 + active-probe decoy Stealth transport")
+	realityUpstream := flag.String("reality-upstream", "", "Optional v1.4.0 REALITY upstream TLS 1.3 origin (e.g. cloudflare.com:443) for transparent active-probe proxying")
 	stealthSecret := flag.String("stealth-secret", "", "Shared bridge secret (>=16 chars) for Anti-DPI HMAC-SHA3-256 stealth knocks (or set QVEIL_STEALTH_SECRET env)")
 	stealthSNI := flag.String("stealth-sni", "cdn.tsotchke.net", "Realistic SNI hostname for TLS 1.3 Stealth mode")
 	tlsCert := flag.String("tls-cert", "", "Optional PEM TLS certificate file for Stealth Guard (auto-generates P-256 if empty)")
@@ -127,6 +128,24 @@ func main() {
 					MinVersion:   tls.VersionTLS13,
 					NextProtos:   []string{"http/1.1"},
 				}
+			}
+			if *realityUpstream != "" {
+				rg, err := qveil.StartRealityGuard(qveil.RealityGuardConfig{
+					ListenAddr:   *listen,
+					BridgeSecret: []byte(*stealthSecret),
+					ServerName:   *stealthSNI,
+					UpstreamAddr: *realityUpstream,
+					TLSConfig:    tlsCfg,
+					PadCells:     *padCells,
+				})
+				if err != nil {
+					log.Fatalf("REALITY stealth guard start failed: %v", err)
+				}
+				defer rg.Close()
+				fmt.Printf("qveild [%s/reality-tls13] listening on https://%s | upstream=%s | id=%s\n",
+					*mode, rg.Listener.Addr(), *realityUpstream, rg.Identity.IDHex[:16])
+				<-sigCh
+				return
 			}
 			sg, err := qveil.StartStealthGuard(qveil.StealthGuardConfig{
 				ListenAddr:   *listen,
