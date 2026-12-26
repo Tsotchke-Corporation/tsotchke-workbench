@@ -180,6 +180,7 @@ type IssuerHTTPServer struct {
 	WhisperDeadDrop     *WhisperDeadDropServer     // Zero-metadata RAM-only Q-Veil Whisper async mailbox relay
 	BridgeDistributor   *BridgeDistributor         // Optional v1.4.0 voucher-gated partitioned Stealth/REALITY bridge distributor
 	Analytics           *PrivacyAnalytics          // Zero-PII, zero-IP, zero-cookie aggregate operational counters
+	AnalyticsToken      []byte                     // Required bearer/BasicAuth secret for /analytics & /v1/analytics (fail-closed 404 if unset)
 	StripeAPIKey        string                     // Optional sk_live_... / sk_test_... for POST /v1/billing/stripe-checkout
 	StripeAPIBase       string                     // Optional override for tests (defaults to https://api.stripe.com)
 	PublicURL           string                     // Optional canonical public origin (e.g. https://issuer.tsotchke.net)

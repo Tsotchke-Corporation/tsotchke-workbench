@@ -1,6 +1,7 @@
 package qveil
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"sort"
@@ -193,7 +194,31 @@ func (s *IssuerHTTPServer) handleDownloadRedirect(w http.ResponseWriter, r *http
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
+func (s *IssuerHTTPServer) checkAnalyticsAuth(r *http.Request) bool {
+	if len(s.AnalyticsToken) < 16 {
+		return false // Fail-closed: never expose analytics without a configured secret token
+	}
+	// Accept Authorization: Bearer <token> or HTTP Basic Auth password
+	auth := r.Header.Get("Authorization")
+	if strings.HasPrefix(auth, "Bearer ") {
+		tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if len(tok) == len(s.AnalyticsToken) && subtle.ConstantTimeCompare([]byte(tok), s.AnalyticsToken) == 1 {
+			return true
+		}
+	}
+	if _, pass, ok := r.BasicAuth(); ok {
+		if len(pass) == len(s.AnalyticsToken) && subtle.ConstantTimeCompare([]byte(pass), s.AnalyticsToken) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *IssuerHTTPServer) handleAnalyticsJSON(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAnalyticsAuth(r) {
+		http.NotFound(w, r) // Return 404 on clearnet so endpoint isn't even enumerable
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -207,11 +232,16 @@ func (s *IssuerHTTPServer) handleAnalyticsJSON(w http.ResponseWriter, r *http.Re
 	_ = json.NewEncoder(w).Encode(s.Analytics.Snapshot())
 }
 
-func (s *IssuerHTTPServer) handleAnalyticsPage(w http.ResponseWriter, _ *http.Request) {
+func (s *IssuerHTTPServer) handleAnalyticsPage(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAnalyticsAuth(r) {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(analyticsPageHTML))
 }
 

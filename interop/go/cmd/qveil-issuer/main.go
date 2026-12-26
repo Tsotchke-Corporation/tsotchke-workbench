@@ -158,6 +158,9 @@ func main() {
 	if *publicURL != "" {
 		srv.PublicURL = *publicURL
 	}
+	if tok := os.Getenv("QVEIL_ANALYTICS_TOKEN"); tok != "" {
+		srv.AnalyticsToken = []byte(tok)
+	}
 	if *pgDSN != "" {
 		db, err := sql.Open("pgx", *pgDSN)
 		if err != nil {
