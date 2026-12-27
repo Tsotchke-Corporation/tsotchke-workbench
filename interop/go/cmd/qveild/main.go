@@ -234,7 +234,15 @@ func main() {
 			<-sigCh
 			return
 		}
-		e, err := qveil.StartExit(*listen, policy, *padCells)
+		var exitID *qveil.ScopedIdentity
+		if *identityKey != "" {
+			var idErr error
+			exitID, idErr = qveil.LoadOrCreateAuthorityKey(*identityKey, "exit_node")
+			if idErr != nil {
+				log.Fatalf("load/create persistent exit identity %s: %v", *identityKey, idErr)
+			}
+		}
+		e, err := qveil.StartExitWithIdentity(*listen, policy, *padCells, exitID)
 		if err != nil {
 			log.Fatalf("exit start failed: %v", err)
 		}

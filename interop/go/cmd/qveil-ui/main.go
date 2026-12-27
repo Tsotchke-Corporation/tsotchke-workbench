@@ -21,8 +21,9 @@ import (
 
 func init() {
 	// Android has no /etc/resolv.conf, so CGO_ENABLED=0 Go falls back to [::1]:53 (connection refused).
-	// Wire a pure-Go DNS resolver (1.1.1.1:53 with 8.8.8.8:53 fallback) on Android.
-	if runtime.GOOS == "android" {
+	// Wire a pure-Go DNS resolver (1.1.1.1:53 with 8.8.8.8:53 fallback) on Android or any Linux without /etc/resolv.conf.
+	_, resolvErr := os.Stat("/etc/resolv.conf")
+	if runtime.GOOS == "android" || (runtime.GOOS == "linux" && os.IsNotExist(resolvErr)) {
 		net.DefaultResolver = &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {

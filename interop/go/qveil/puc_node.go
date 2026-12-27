@@ -30,13 +30,28 @@ import (
 //   - Crash-safe JSONL block ledger + multi-validator peer gossip propagation.
 // ============================================================================
 
+// PUCEvidenceType classifies what a PUCWorkReceipt actually proves (Astra Phase 0 audit:
+// never conflate proposer authentication with computational correctness!).
+type PUCEvidenceType string
+
+const (
+	EvidenceMetered            PUCEvidenceType = "METERED"             // Identified service signed usage counters
+	EvidenceReplayMatch        PUCEvidenceType = "REPLAY_MATCH"        // Independent execution reproduced the result
+	EvidenceSampled            PUCEvidenceType = "SAMPLED"             // Statistical spot-audit population passed
+	EvidenceProofValid         PUCEvidenceType = "PROOF_VALID"         // Cryptographic verifier accepted computation
+	EvidenceProviderConfirmed  PUCEvidenceType = "PROVIDER_CONFIRMED"  // External QPU provider corroborated physical execution
+	EvidenceSyndromeConsistent PUCEvidenceType = "SYNDROME_CONSISTENT" // QEC decoder output satisfies H*e == s
+)
+
 type PUCWorkReceipt struct {
-	JobID        string `json:"jobId"`
-	CircuitKind  string `json:"circuitKind"`  // e.g. "qre_shor", "vqe_h2", "zk_infer"
-	WorkerID     string `json:"workerId"`
-	ResultDigest string `json:"resultDigest"` // 64 hex chars (32-byte SHA3-256)
-	ComputeUnits uint64 `json:"computeUnits"`
-	SubmittedAt  int64  `json:"submittedAt"`
+	JobID        string            `json:"jobId"`
+	CircuitKind  string            `json:"circuitKind"`  // e.g. "qre_shor", "vqe_h2", "zk_infer", "qgtl_ionq"
+	WorkerID     string            `json:"workerId"`
+	ResultDigest string            `json:"resultDigest"` // 64 hex chars (32-byte SHA3-256)
+	ComputeUnits uint64            `json:"computeUnits"`
+	Evidence     []PUCEvidenceType `json:"evidence,omitempty"`
+	Simulated    bool              `json:"simulated"` // True if executed on simulator/fallback (NEVER billed as physical QPU!)
+	SubmittedAt  int64             `json:"submittedAt"`
 }
 
 type PUCBlock struct {
@@ -215,6 +230,19 @@ func (n *PUCNode) SubmitWork(r PUCWorkReceipt) error {
 	}
 	if r.SubmittedAt == 0 {
 		r.SubmittedAt = time.Now().Unix()
+	}
+	if len(r.Evidence) == 0 {
+		r.Evidence = []PUCEvidenceType{EvidenceMetered}
+	}
+	for _, ev := range r.Evidence {
+		switch ev {
+		case EvidenceMetered, EvidenceReplayMatch, EvidenceSampled, EvidenceProofValid, EvidenceProviderConfirmed, EvidenceSyndromeConsistent:
+		default:
+			return fmt.Errorf("unknown PUC evidence type: %q", ev)
+		}
+		if r.Simulated && ev == EvidenceProviderConfirmed {
+			return errors.New("FAIL-CLOSED: simulated execution cannot claim PROVIDER_CONFIRMED hardware evidence")
+		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
