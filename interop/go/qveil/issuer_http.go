@@ -193,6 +193,7 @@ type IssuerHTTPServer struct {
 	PoWVerifier         *PoWTrialVerifier          // Optional server-signed PoW challenge issuer (GET /v1/pow/challenge)
 	PriceOracle         *TokenPriceOracle          // Live bounded DexScreener $TSOTCHKE USD spot oracle (25% off quotes)
 	ZKProxy             *ZKInferenceProxy          // Optional zero-knowledge padded LLM inference proxy (/v1/zk/*)
+	OverlayPeers        *OverlayPeerTable          // Blind-pass-gated, anti-eclipse P2P overlay gossip table (/v1/overlay/*)
 	Analytics           *PrivacyAnalytics          // Zero-PII, zero-IP, zero-cookie aggregate operational counters
 	AnalyticsToken      []byte                     // Required bearer/cookie secret for admin portal & /v1/analytics (fail-closed 404 if unset)
 	AdminPath           string                     // Secret high-entropy URL prefix for the owner-only admin console (e.g. "/_ops-<rand>")
@@ -369,6 +370,7 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 		MultiEpoch:         mev,
 		PQVerifier:         pqv,
 		WhisperDeadDrop:    NewWhisperDeadDropServer(WhisperDefaultBoxTTL),
+		OverlayPeers:       NewOverlayPeerTable(vv),
 		Analytics:          NewPrivacyAnalytics(),
 		DefaultStripeQuota: 10,
 		signedDir:          sd,
@@ -400,6 +402,9 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/pow/challenge", s.handlePoWChallenge)
 	mux.HandleFunc("/v1/pricing/tsotchke", s.handleTSOTCHKEPricing)
 	mux.HandleFunc("/v1/security/posture", s.handleSecurityPosture)
+	mux.HandleFunc("/v1/overlay/announce", s.handleOverlayAnnounce)
+	mux.HandleFunc("/v1/overlay/peers", s.handleOverlayPeers)
+	mux.HandleFunc("/v1/puc/verify-batch", s.handlePUCVerifyBatch)
 	mux.HandleFunc("/v1/bridges/claim", s.handleBridgeClaim)
 	mux.HandleFunc("/v1/relays/register", s.handleRelayRegister)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)
