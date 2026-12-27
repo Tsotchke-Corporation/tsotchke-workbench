@@ -25,6 +25,7 @@ type DesktopController struct {
 	authToken       string
 	auto            *AutoClient
 	manual          *ClientVPN
+	tunPump         *TUNPump
 	dns             *DNSProxy
 	stopBg          chan struct{}
 	started         time.Time
@@ -111,6 +112,10 @@ func (d *DesktopController) Close() error {
 }
 
 func (d *DesktopController) disconnectLocked() error {
+	if d.tunPump != nil {
+		_ = d.tunPump.Close()
+		d.tunPump = nil
+	}
 	if d.stopBg != nil {
 		close(d.stopBg)
 		d.stopBg = nil
@@ -510,6 +515,47 @@ func (d *DesktopController) Handler() http.Handler {
 			"count":    len(vouchers),
 			"vouchers": vouchers,
 		})
+	})
+	mux.HandleFunc("/api/tun/stream", func(w http.ResponseWriter, r *http.Request) {
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		d.mu.Lock()
+		var sess *Session
+		if d.auto != nil && d.auto.VPN != nil {
+			sess = d.auto.VPN.InnerSession()
+		} else if d.manual != nil {
+			sess = d.manual.InnerSession()
+		}
+		d.mu.Unlock()
+		if sess == nil {
+			http.Error(w, "VPN not connected", http.StatusConflict)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+			return
+		}
+		conn, bufrw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = bufrw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: qveil-l3-tun\r\nConnection: Upgrade\r\n\r\n")
+		_ = bufrw.Flush()
+		pktConn := NewLengthPrefixedPacketConn(conn)
+		pump, err := StartTUNPump(pktConn, sess)
+		if err != nil {
+			_ = conn.Close()
+			return
+		}
+		d.mu.Lock()
+		if d.tunPump != nil {
+			_ = d.tunPump.Close()
+		}
+		d.tunPump = pump
+		d.mu.Unlock()
+		pump.Wait()
 	})
 	mux.HandleFunc("/api/killswitch-rules", func(w http.ResponseWriter, r *http.Request) {
 		guardIP := r.URL.Query().Get("guardIp")

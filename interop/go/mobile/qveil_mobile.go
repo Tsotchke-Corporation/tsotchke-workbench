@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	mu     sync.Mutex
-	active *qveil.AutoClient
-	manual *qveil.ClientVPN
+	mu        sync.Mutex
+	active    *qveil.AutoClient
+	manual    *qveil.ClientVPN
+	activeTUN *qveil.TUNPump
 )
 
 // StartAutoVPN connects a 2-hop or 3-hop commercial Q-Veil circuit using the signed directory + RFC 9474 blind voucher.
@@ -87,6 +88,32 @@ func StartStealth3HopVPN(socksListen, guardAddr, serverName, middleAddr, exitAdd
 	}
 	manual = c
 	return c.SOCKSAddr, nil
+}
+
+// StartTUNFromFD attaches an Android VpnService.Builder.establish().detachFd() or iOS utun fd
+// directly to the active Q-Veil inner Session via zero-CGO L3 TUNPump (with fail-closed IPv6 drop).
+func StartTUNFromFD(fd int) error {
+	mu.Lock()
+	defer mu.Unlock()
+	var sess *qveil.Session
+	if active != nil && active.VPN != nil {
+		sess = active.VPN.InnerSession()
+	} else if manual != nil {
+		sess = manual.InnerSession()
+	}
+	if sess == nil {
+		return errors.New("Q-Veil mobile VPN is not connected")
+	}
+	if activeTUN != nil {
+		_ = activeTUN.Close()
+		activeTUN = nil
+	}
+	pump, err := qveil.StartTUNPumpFromFD(fd, sess)
+	if err != nil {
+		return err
+	}
+	activeTUN = pump
+	return nil
 }
 
 // SendIPPacket injects a raw Layer-3 IPv4/IPv6 packet from iOS NEPacketTunnelProvider or Android VpnService
@@ -164,6 +191,10 @@ func StopVPN() {
 }
 
 func stopLocked() {
+	if activeTUN != nil {
+		_ = activeTUN.Close()
+		activeTUN = nil
+	}
 	if active != nil {
 		_ = active.Close()
 		active = nil

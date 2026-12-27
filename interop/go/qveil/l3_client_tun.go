@@ -1,6 +1,7 @@
 package qveil
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -119,4 +120,55 @@ func (p *TUNPump) Close() error {
 
 func (p *TUNPump) Wait() {
 	<-p.done
+}
+
+// LengthPrefixedPacketConn adapts a byte stream (such as a loopback TCP/Unix socket between
+// Android VpnService and libqveil_engine.so) into packet-framed io.ReadWriteCloser using a
+// 2-byte big-endian length prefix per raw L3 IP packet.
+type LengthPrefixedPacketConn struct {
+	rw  io.ReadWriteCloser
+	rmu sync.Mutex
+	wmu sync.Mutex
+}
+
+func NewLengthPrefixedPacketConn(rw io.ReadWriteCloser) *LengthPrefixedPacketConn {
+	return &LengthPrefixedPacketConn{rw: rw}
+}
+
+func (c *LengthPrefixedPacketConn) Read(p []byte) (int, error) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	var hdr [2]byte
+	if _, err := io.ReadFull(c.rw, hdr[:]); err != nil {
+		return 0, err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[:]))
+	if n == 0 || n > len(p) {
+		return 0, errors.New("invalid length-prefixed IP packet size")
+	}
+	if _, err := io.ReadFull(c.rw, p[:n]); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (c *LengthPrefixedPacketConn) Write(p []byte) (int, error) {
+	if len(p) == 0 || len(p) > 65535 {
+		return 0, errors.New("IP packet length out of uint16 range")
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	var hdr [2]byte
+	binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
+	if _, err := c.rw.Write(hdr[:]); err != nil {
+		return 0, err
+	}
+	if _, err := c.rw.Write(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *LengthPrefixedPacketConn) Close() error {
+	return c.rw.Close()
 }
