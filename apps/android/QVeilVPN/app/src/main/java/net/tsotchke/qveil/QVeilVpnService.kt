@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.IpPrefix
 import android.net.Network
 import android.net.ProxyInfo
 import android.net.VpnService
@@ -17,6 +18,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.Socket
 import java.net.URL
 import java.security.SecureRandom
@@ -152,6 +154,21 @@ class QVeilVpnService : VpnService() {
                 // Exclude Q-Veil itself so libqveil_engine.so reaches relays directly without a routing loop
                 builder.addDisallowedApplication(packageName)
             } catch (_: Exception) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // Preserve local LAN, Bluetooth PAN (192.168.44.0/24), Android Auto, mDNS & IPv6 link-local
+                val localPrefixes = listOf(
+                    "192.168.0.0" to 16,
+                    "172.16.0.0" to 12,
+                    "169.254.0.0" to 16,
+                    "224.0.0.0" to 4,
+                    "fe80::" to 10
+                )
+                for ((addr, prefixLen) in localPrefixes) {
+                    try {
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefixLen))
+                    } catch (_: Exception) {}
+                }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", 1080))
             }
@@ -198,6 +215,7 @@ class QVeilVpnService : VpnService() {
 
                 val tunIn = FileInputStream(pfd.fileDescriptor)
                 val tunOut = FileOutputStream(pfd.fileDescriptor)
+                val tunOutLock = Any()
                 val sockIn = DataInputStream(rawIn)
                 val sockOut = DataOutputStream(rawOut)
 
@@ -209,18 +227,32 @@ class QVeilVpnService : VpnService() {
                             val pktLen = sockIn.readUnsignedShort()
                             if (pktLen == 0 || pktLen > rxBuf.size) break
                             sockIn.readFully(rxBuf, 0, pktLen)
-                            tunOut.write(rxBuf, 0, pktLen)
+                            synchronized(tunOutLock) {
+                                tunOut.write(rxBuf, 0, pktLen)
+                            }
                         }
                     } catch (_: Exception) {}
                 }
                 rxThread.start()
 
-                // Uplink loop: Android TUN -> /api/tun/stream (IPv4 only; IPv6 dropped fail-closed)
+                // Uplink loop: Android TUN -> /api/tun/stream
+                // IPv4 is forwarded over Q-Veil; IPv6 gets an instant RFC 4443 ICMPv6
+                // Administratively Prohibited reply so Play Services / FIDO2 Passkey caBLE
+                // falls back to IPv4 in <1ms with ZERO IPv6 leak and ZERO 60s timeout hang!
                 val txBuf = ByteArray(2048)
                 while (pumping.get()) {
                     val n = tunIn.read(txBuf)
                     if (n <= 0) break
                     val ver = (txBuf[0].toInt() ushr 4) and 0x0F
+                    if (ver == 6 && n >= 40) {
+                        val reject = buildIcmpv6AdminProhibited(txBuf, n)
+                        if (reject != null) {
+                            synchronized(tunOutLock) {
+                                try { tunOut.write(reject) } catch (_: Exception) {}
+                            }
+                        }
+                        continue
+                    }
                     if (ver != 4 || n < 20) continue
                     sockOut.writeShort(n)
                     sockOut.write(txBuf, 0, n)
@@ -304,8 +336,75 @@ class QVeilVpnService : VpnService() {
         engineProcess = null
     }
 
+    /**
+     * Builds an RFC 4443 ICMPv6 Destination Unreachable (Type 1, Code 1: Administratively Prohibited)
+     * packet in response to an outbound IPv6 packet so Android apps (including Google Play Services
+     * FIDO2/Passkey caBLE) immediately fall back to IPv4 over Q-Veil with zero IPv6 leak.
+     */
+    private fun buildIcmpv6AdminProhibited(orig: ByteArray, origLen: Int): ByteArray? {
+        if (origLen < 40) return null
+        // Never reply to multicast destinations (ff00::/8) or ICMPv6 error messages (RFC 4443 §2.4)
+        if ((orig[24].toInt() and 0xFF) == 0xFF) return null
+        val nextHdr = orig[6].toInt() and 0xFF
+        if (nextHdr == 58 && origLen >= 41 && (orig[40].toInt() and 0xFF) < 128) return null
+
+        val quotedLen = minOf(origLen, 1232) // 40 IPv6 + 8 ICMPv6 + 1232 = 1280 RFC 8200 min MTU
+        val icmpLen = 8 + quotedLen
+        val pkt = ByteArray(40 + icmpLen)
+
+        // IPv6 header
+        pkt[0] = 0x60.toByte()
+        pkt[4] = ((icmpLen ushr 8) and 0xFF).toByte()
+        pkt[5] = (icmpLen and 0xFF).toByte()
+        pkt[6] = 58.toByte() // Next Header = ICMPv6
+        pkt[7] = 64.toByte() // Hop Limit
+
+        // Source = fd77::1 (local TUN gateway)
+        pkt[8] = 0xFD.toByte()
+        pkt[9] = 0x77.toByte()
+        pkt[23] = 0x01.toByte()
+
+        // Destination = original packet's source IPv6 address (bytes 8..23)
+        System.arraycopy(orig, 8, pkt, 24, 16)
+
+        // ICMPv6 header: Type 1 (Dest Unreachable), Code 1 (Admin Prohibited), checksum @ 42..43
+        pkt[40] = 1.toByte()
+        pkt[41] = 1.toByte()
+        System.arraycopy(orig, 0, pkt, 48, quotedLen)
+
+        // Compute RFC 4443 ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 message
+        var sum = 0L
+        // Pseudo-header: src (8..23) + dst (24..39)
+        var i = 8
+        while (i < 40) {
+            sum += (((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)).toLong()
+            i += 2
+        }
+        // Pseudo-header: upper-layer packet length + next header (58)
+        sum += icmpLen.toLong()
+        sum += 58L
+        // ICMPv6 payload (40 .. 40+icmpLen-1)
+        i = 40
+        val end = 40 + icmpLen
+        while (i + 1 < end) {
+            sum += (((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)).toLong()
+            i += 2
+        }
+        if (i < end) {
+            sum += ((pkt[i].toInt() and 0xFF) shl 8).toLong()
+        }
+        while ((sum ushr 16) != 0L) {
+            sum = (sum and 0xFFFFL) + (sum ushr 16)
+        }
+        val csum = (sum.inv() and 0xFFFFL).toInt()
+        pkt[42] = ((csum ushr 8) and 0xFF).toByte()
+        pkt[43] = (csum and 0xFF).toByte()
+        return pkt
+    }
+
     override fun onDestroy() {
         monitoring.set(false)
+        unregisterNetworkMigrationCallback()
         stopVpnInterface()
         stopEngine()
         super.onDestroy()
