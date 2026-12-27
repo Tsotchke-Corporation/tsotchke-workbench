@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -152,10 +153,12 @@ func DialQuicSession(ctx context.Context, addr string, localID *ScopedIdentity, 
 // so mobile clients (Android/iOS Wi-Fi <-> 5G handoffs) can probe & switch to a fresh
 // local UDP path via MigrateLocalSocket without dropping in-flight streams!
 type QuicMobileSession struct {
+	mu         sync.Mutex
 	Session    *Session
 	conn       *quic.Conn
 	transports []*quic.Transport
 	udpConns   []net.PacketConn
+	closed     bool
 }
 
 // DialQuicMobileSession opens a migration-capable QUIC/UDP session with KeepAlivePeriod enabled.
@@ -258,22 +261,52 @@ func (m *QuicMobileSession) MigrateLocalSocket(ctx context.Context, localBind st
 		_ = newUDP.Close()
 		return nil, fmt.Errorf("quic path switch: %w", err)
 	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = path.Close()
+		_ = newTr.Close()
+		_ = newUDP.Close()
+		return nil, fmt.Errorf("quic mobile session closed during migration")
+	}
+	// Cap retained previous transports to prevent FD exhaustion across many Wi-Fi <-> 5G handoffs.
+	for len(m.transports) >= 2 {
+		oldTr := m.transports[0]
+		oldUDP := m.udpConns[0]
+		m.transports = m.transports[1:]
+		m.udpConns = m.udpConns[1:]
+		_ = oldTr.Close()
+		_ = oldUDP.Close()
+	}
 	m.transports = append(m.transports, newTr)
 	m.udpConns = append(m.udpConns, newUDP)
+	m.mu.Unlock()
 	return newUDP.LocalAddr(), nil
 }
 
 func (m *QuicMobileSession) Close() error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
+	trs := m.transports
+	udps := m.udpConns
+	m.transports = nil
+	m.udpConns = nil
+	m.mu.Unlock()
+
 	var firstErr error
 	if m.Session != nil {
 		if err := m.Session.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	for _, tr := range m.transports {
+	for _, tr := range trs {
 		_ = tr.Close()
 	}
-	for _, c := range m.udpConns {
+	for _, c := range udps {
 		_ = c.Close()
 	}
 	return firstErr

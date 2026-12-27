@@ -251,20 +251,31 @@ func (s *IssuerHTTPServer) handleCreditsMint(w http.ResponseWriter, r *http.Requ
 
 	rh := sha3.Sum256([]byte(receiptID))
 	receiptKey := hex.EncodeToString(rh[:])
-	s.mu.RLock()
-	_, alreadyUsed := s.usedReceipt[receiptKey]
-	s.mu.RUnlock()
-	if alreadyUsed {
+
+	// Atomically claim the receipt under write lock BEFORE committing so concurrent
+	// requests with the same receipt can NEVER pass a TOCTOU check.
+	s.mu.Lock()
+	if _, alreadyUsed := s.usedReceipt[receiptKey]; alreadyUsed {
+		s.mu.Unlock()
 		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
 		return
 	}
+	s.usedReceipt[receiptKey] = struct{}{}
+	s.mu.Unlock()
+
 	if s.entitlements != nil {
 		if _, _, rErr := s.entitlements.Reserve(receiptKey, quota, quota, ""); rErr != nil {
+			s.mu.Lock()
+			delete(s.usedReceipt, receiptKey)
+			s.mu.Unlock()
 			http.Error(w, "payment receipt already partially or fully redeemed: "+rErr.Error(), http.StatusConflict)
 			return
 		}
 		if _, _, wErr := s.entitlements.CommitCount(receiptKey, "", quota, nil); wErr != nil {
 			s.entitlements.Release(receiptKey, quota)
+			s.mu.Lock()
+			delete(s.usedReceipt, receiptKey)
+			s.mu.Unlock()
 			http.Error(w, "entitlement WAL write failed", http.StatusInternalServerError)
 			return
 		}
@@ -273,7 +284,6 @@ func (s *IssuerHTTPServer) handleCreditsMint(w http.ResponseWriter, r *http.Requ
 	if s.receiptStore != nil {
 		_, _ = s.receiptStore.MarkSpent(receiptKey)
 	}
-	s.usedReceipt[receiptKey] = struct{}{}
 	s.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
