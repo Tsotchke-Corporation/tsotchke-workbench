@@ -5,19 +5,25 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import java.io.File
 
 /**
  * QVeilVpnService runs the bundled zero-CGO ARM64 Q-Veil Post-Quantum VPN engine
- * (libqveil_engine.so) natively in the foreground with RAM-only state and zero browser dependency.
+ * (libqveil_engine.so) natively in the foreground with RAM-only state, establishing
+ * a system-wide Android VpnService interface bridged to Q-Veil's local dual-protocol
+ * SOCKS5 + HTTP CONNECT proxy (127.0.0.1:1080) with routing-loop exclusion.
  */
 class QVeilVpnService : VpnService() {
     private var engineProcess: Process? = null
+    private var vpnInterface: ParcelFileDescriptor? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            stopVpnInterface()
             stopEngine()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -25,7 +31,37 @@ class QVeilVpnService : VpnService() {
         }
         startForegroundNotification()
         startEngineIfNeeded()
+        startVpnInterfaceIfConsented()
         return START_STICKY
+    }
+
+    @Synchronized
+    private fun startVpnInterfaceIfConsented() {
+        if (vpnInterface != null) return
+        if (VpnService.prepare(this) != null) return // User has not granted OS VPN permission yet
+        try {
+            val builder = Builder()
+                .setSession("Q-Veil Post-Quantum VPN")
+                .addAddress("10.77.0.2", 24)
+                .addDnsServer("1.1.1.1")
+                .setMtu(1400)
+            try {
+                // Exclude Q-Veil itself so libqveil_engine.so reaches relays directly without a routing loop
+                builder.addDisallowedApplication(packageName)
+            } catch (_: Exception) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", 1080))
+            }
+            vpnInterface = builder.establish()
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized
+    private fun stopVpnInterface() {
+        try {
+            vpnInterface?.close()
+        } catch (_: Exception) {}
+        vpnInterface = null
     }
 
     private fun startForegroundNotification() {
@@ -85,6 +121,7 @@ class QVeilVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        stopVpnInterface()
         stopEngine()
         super.onDestroy()
     }

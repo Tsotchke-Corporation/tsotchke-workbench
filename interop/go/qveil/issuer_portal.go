@@ -775,20 +775,20 @@ const issuerPortalHTML = `<!doctype html>
 
         <!-- STRIPE STANDARD -->
         <div class="card featured">
-          <span class="pill beta">Most Popular</span>
-          <h3 style="margin-top:.7rem;">Standard Pack</h3>
-          <div class="price">$9 <span>/ 10 passes ($0.90/pass)</span></div>
-          <p class="muted small">Pay with Card or Apple Pay via Stripe. One-time purchase (no auto-renewal). Backed by a 30-day refund policy.</p>
-          <button class="primary" style="width:100%;margin-top:.6rem;" onclick="startStripeCheckout('vpn_monthly')">Buy 10 Passes — $9</button>
-          <button class="ghost btn-sm" style="width:100%;margin-top:.5rem;" onclick="startStripeCheckout('vpn_yearly')">Bulk Pack: 32 Passes — $90</button>
+          <span class="pill beta">Most Popular · No Account</span>
+          <h3 style="margin-top:.7rem;">30-Day Pack</h3>
+          <div class="price">$9 <span>/ 30 passes ($0.30/day)</span></div>
+          <p class="muted small">1 pass = 24h unlimited VPN + 100k ZK AI tokens. One-time Stripe payment (no auto-renewal, no account). Passes blind-signed in your browser immediately.</p>
+          <button class="primary" style="width:100%;margin-top:.6rem;" onclick="startStripeCheckout('vpn_monthly')">Buy 30-Day Pack — $9</button>
+          <button class="ghost btn-sm" style="width:100%;margin-top:.5rem;" onclick="startStripeCheckout('vpn_yearly')">1-Year Pack: 365 Passes — $79 (Save 27%)</button>
         </div>
 
         <!-- SOLANA -->
         <div class="card">
-          <span class="pill">On-Chain · No Fiat Trail</span>
+          <span class="pill">25% Coin Discount · On-Chain</span>
           <h3 style="margin-top:.7rem;">Solana <code>$TSOTCHKE</code></h3>
-          <div class="price">10 <span>$TSOTCHKE / 10 passes</span></div>
-          <p class="muted small">Send <strong>10 $TSOTCHKE</strong> (6 decimals) to the Squads Treasury, then paste your finalized transaction signature below.</p>
+          <div class="price">25% OFF <span>with $TSOTCHKE</span></div>
+          <p class="muted small">Send <strong>10 $TSOTCHKE</strong> (6 decimals) to the Squads Treasury for instant on-chain blind passes, then paste your finalized transaction signature below.</p>
           <a class="btn btn-ghost" style="width:100%;margin-top:.6rem;" href="solana:3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc?amount=10&spl-token=4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump&label=Q-Veil%20VPN&message=10%20Blind%20Vouchers">Open Solana Pay Wallet ↗</a>
           <div class="copy-box" style="margin-top:.55rem;">
             <code title="Squads Treasury">3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc</code>
@@ -804,8 +804,8 @@ const issuerPortalHTML = `<!doctype html>
         <h3>Zero-Knowledge LLM Inference (<code>api.tsotchke.ai/v1</code>)</h3>
         <p class="muted small">The exact same unlinkable RFC 9474 passes also unlock prompt-private AI inference with 256-byte uniform SSE padding.</p>
         <div class="row">
-          <button class="primary" onclick="startStripeCheckout('zk_pack_10')">ZK LLM Pack — $10 (10 Passes)</button>
-          <button class="ghost" onclick="startStripeCheckout('zk_pack_50')">ZK LLM Pro — $50 (32 Passes)</button>
+          <button class="primary" onclick="startStripeCheckout('zk_pack_10')">ZK AI Starter — $10 (20 Passes)</button>
+          <button class="ghost" onclick="startStripeCheckout('zk_pack_50')">ZK AI Pro — $50 (125 Passes · 25% Bonus)</button>
         </div>
       </div>
     </div>

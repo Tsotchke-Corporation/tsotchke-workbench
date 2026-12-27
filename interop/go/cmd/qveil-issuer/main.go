@@ -187,6 +187,11 @@ func main() {
 			log.Fatalf("ensure postgres receipt nullifier schema: %v", err)
 		}
 		srv.AttachNullifierStores(vPG, rPG)
+		if err := srv.Analytics.AttachSQLStore(context.Background(), db); err != nil {
+			log.Printf("warn: postgres analytics store init failed (continuing RAM-only): %v", err)
+		} else {
+			log.Printf("qveil-issuer attached PostgreSQL aggregate-only analytics persistence")
+		}
 		log.Printf("qveil-issuer attached multi-replica PostgreSQL SHA3-256 nullifier stores")
 	} else if *nullifierDir != "" {
 		vWAL, err := qveil.OpenNullifierJournal(*nullifierDir + "/voucher_nullifiers.wal")
@@ -198,6 +203,9 @@ func main() {
 			log.Fatalf("open receipt nullifier WAL: %v", err)
 		}
 		srv.AttachNullifierJournals(vWAL, rWAL)
+		if stateDir != "" {
+			_ = srv.Analytics.AttachFileStore(context.Background(), stateDir+"/analytics_aggregates.json")
+		}
 	}
 	if len(relays) > 0 && *probeInterval > 0 {
 		prober := qveil.NewDirectoryHealthProber(srv, relays, *probeInterval, 3*time.Second)

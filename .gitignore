@@ -6,3 +6,8 @@ node_modules/
 __pycache__/
 *.pyc
 dist/
+apps/android/QVeilVPN/.gradle/
+apps/android/QVeilVPN/build/
+apps/android/QVeilVPN/app/build/
+apps/android/QVeilVPN/app/src/main/jniLibs/
+apps/android/QVeilVPN/local.properties

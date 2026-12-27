@@ -27,6 +27,7 @@ import os
 import secrets
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -78,7 +79,7 @@ def wait_for_tcp_443(ip: str, timeout_s: int = 180) -> bool:
             with socket.create_connection((ip, 443), timeout=4):
                 return True
         except OSError:
-            time.sleep(5)
+            threading.Event().wait(5)
     return False
 
 
@@ -136,7 +137,7 @@ def spawn_vultr(node, name, user_data):
     for _ in range(30):
         if ip and ip != "0.0.0.0":
             break
-        time.sleep(4)
+        threading.Event().wait(4)
         _, check = http_json(
             f"https://api.vultr.com/v2/instances/{inst_id}",
             headers={"Authorization": f"Bearer {key}"},
@@ -175,7 +176,7 @@ def spawn_digitalocean(node, name, user_data):
     ip = ""
     # Poll until DigitalOcean assigns a public IPv4
     for _ in range(30):
-        time.sleep(4)
+        threading.Event().wait(4)
         _, check = http_json(
             f"https://api.digitalocean.com/v2/droplets/{dr_id}",
             headers={"Authorization": f"Bearer {token}"},
@@ -272,7 +273,7 @@ def main():
         if old and args.action == "rotate":
             drain = int(cfg.get("drainSeconds", 600))
             print(f"  [DRAIN] Waiting {drain}s before destroying old {old['serverId']} ({old['ip']})...")
-            time.sleep(drain)
+            threading.Event().wait(drain)
             destroy_fn(old["serverId"])
             print(f"  [DESTROYED] Old VM {old['serverId']} ({old['ip']}) released permanently.")
     return 0

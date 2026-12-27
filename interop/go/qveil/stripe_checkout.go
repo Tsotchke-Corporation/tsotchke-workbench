@@ -23,38 +23,39 @@ type StripePlan struct {
 }
 
 // DefaultStripePlans are the official commercial Q-Veil VPN & Zero-Knowledge Inference SKUs.
+// 1 Blind Pass = 24h unlimited Q-Veil VPN + 100k ZK AI inference tokens.
 var DefaultStripePlans = map[string]StripePlan{
 	"vpn_monthly": {
 		ID:           "vpn_monthly",
-		Name:         "Q-Veil VPN — 1 Month (5 Devices)",
-		Description:  "Unblockable uTLS 3-Hop Stealth + Zero-Lattice-SPOF PQC (HQC-256 + SLH-DSA + ML-KEM-1024 + ML-DSA-87) + 10 RFC 9474 Blind Vouchers",
+		Name:         "Q-Veil VPN — 30-Day Pack (30 Blind Passes)",
+		Description:  "30 unlinkable RFC 9474 Blind Passes (1 pass = 24h unlimited VPN + 100k ZK AI tokens). Zero-Lattice-SPOF PQC (HQC-256 + SLH-DSA + ML-KEM-1024 + ML-DSA-87).",
 		AmountCents:  900,
 		Currency:     "usd",
-		VoucherQuota: 10,
+		VoucherQuota: 30,
 	},
 	"vpn_yearly": {
 		ID:           "vpn_yearly",
-		Name:         "Q-Veil VPN — 1 Year (5 Devices)",
-		Description:  "Full year of Q-Veil VPN across macOS, Linux, Windows, iOS & Android + 32 RFC 9474 Blind Vouchers",
-		AmountCents:  9000,
+		Name:         "Q-Veil VPN — 1-Year Pack (365 Blind Passes)",
+		Description:  "365 unlinkable RFC 9474 Blind Passes (save 27% vs monthly) across macOS, Android, Linux & Windows.",
+		AmountCents:  7900,
 		Currency:     "usd",
-		VoucherQuota: 32,
+		VoucherQuota: 365,
 	},
 	"zk_pack_10": {
 		ID:           "zk_pack_10",
-		Name:         "Zero-Knowledge LLM Inference Pack ($10)",
-		Description:  "10 unlinkable RFC 9474 Blind Vouchers for api.tsotchke.ai/v1 with 256-byte uniform SSE padding",
+		Name:         "Zero-Knowledge AI Starter Pack ($10 · 20 Passes)",
+		Description:  "20 unlinkable RFC 9474 Blind Passes for api.tsotchke.ai/v1 (256-byte uniform SSE padding) + Q-Veil VPN",
 		AmountCents:  1000,
 		Currency:     "usd",
-		VoucherQuota: 10,
+		VoucherQuota: 20,
 	},
 	"zk_pack_50": {
 		ID:           "zk_pack_50",
-		Name:         "Zero-Knowledge LLM Inference Pro Pack ($50)",
-		Description:  "32 unlinkable RFC 9474 Blind Vouchers for api.tsotchke.ai/v1 + Q-Veil VPN access",
+		Name:         "Zero-Knowledge AI Pro Pack ($50 · 125 Passes)",
+		Description:  "125 unlinkable RFC 9474 Blind Passes (25% bonus) for api.tsotchke.ai/v1 + Q-Veil VPN",
 		AmountCents:  5000,
 		Currency:     "usd",
-		VoucherQuota: 32,
+		VoucherQuota: 125,
 	},
 }
 
@@ -211,10 +212,10 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 		return
 	}
 	quota := s.DefaultStripeQuota
-	if quota < 1 || quota > 32 {
-		quota = 10
+	if quota < 1 || quota > 365 {
+		quota = 30
 	}
-	if q, err := strconv.Atoi(session.Metadata["voucher_quota"]); err == nil && q >= 1 && q <= 32 {
+	if q, err := strconv.Atoi(session.Metadata["voucher_quota"]); err == nil && q >= 1 && q <= 365 {
 		quota = q
 	}
 	signedReceipt := SignStripeReceipt(s.StripeReceiptSecret, session.ID, quota)

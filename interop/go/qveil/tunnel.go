@@ -1,6 +1,7 @@
 package qveil
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -641,19 +643,30 @@ func (c *ClientVPN) acceptSOCKS() {
 	}
 }
 
-// RFC 1928 SOCKS5 server (NO AUTH + CONNECT IPv4/Domain/IPv6) with fail-closed kill switch.
+// RFC 1928 SOCKS5 + HTTP CONNECT dual-protocol local proxy with fail-closed kill switch.
+// Auto-detects SOCKS5 (first byte 0x05) or HTTP CONNECT (for Android VpnService.Builder.setHttpProxy & desktop HTTP clients).
 func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	defer conn.Close()
 	if !c.alive.Load() {
 		return // Fail-closed kill switch: never allow traffic when Q-Veil circuit is down
 	}
 
-	// 1. Greeting: [VER=5 | NMETHODS | METHODS...]
-	hdr := make([]byte, 2)
-	if _, err := io.ReadFull(conn, hdr); err != nil || hdr[0] != 5 {
+	first := make([]byte, 1)
+	if _, err := io.ReadFull(conn, first); err != nil {
 		return
 	}
-	methods := make([]byte, hdr[1])
+
+	if first[0] != 5 {
+		c.handleHTTPConnect(conn, first[0])
+		return
+	}
+
+	// 1. SOCKS5 Greeting: [NMETHODS | METHODS...] (VER=5 already read)
+	nm := make([]byte, 1)
+	if _, err := io.ReadFull(conn, nm); err != nil {
+		return
+	}
+	methods := make([]byte, nm[0])
 	if _, err := io.ReadFull(conn, methods); err != nil {
 		return
 	}
@@ -736,6 +749,78 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	buf := make([]byte, 3072)
 	for {
 		n, err := conn.Read(buf)
+		if n > 0 {
+			if wErr := c.innerSess.SendFrame(MsgStreamData, sid, buf[:n]); wErr != nil {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	c.mu.Lock()
+	delete(c.streams, sid)
+	c.mu.Unlock()
+	_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
+}
+
+// handleHTTPConnect handles HTTP/1.1 CONNECT tunneling on the same local proxy port so Android
+// VpnService.Builder.setHttpProxy and desktop HTTP proxy clients route transparently over Q-Veil.
+func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
+	br := bufio.NewReaderSize(io.MultiReader(bytes.NewReader([]byte{firstByte}), conn), 8192)
+	reqLine, err := br.ReadString('\n')
+	if err != nil {
+		return
+	}
+	parts := strings.Fields(strings.TrimSpace(reqLine))
+	if len(parts) < 2 || !strings.EqualFold(parts[0], "CONNECT") {
+		_, _ = conn.Write([]byte("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n"))
+		return
+	}
+	target := parts[1]
+	if _, _, err := net.SplitHostPort(target); err != nil {
+		target = net.JoinHostPort(target, "443")
+	}
+	// Drain request headers up to empty line (max 64 headers)
+	for i := 0; i < 64; i++ {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+
+	sid := c.nextStreamID.Add(1)
+	ch := make(chan error, 1)
+	c.mu.Lock()
+	c.openWait[sid] = ch
+	c.streams[sid] = conn
+	c.mu.Unlock()
+
+	if err := c.innerSess.SendFrame(MsgStreamOpen, sid, []byte(target)); err != nil {
+		c.mu.Lock()
+		delete(c.openWait, sid)
+		delete(c.streams, sid)
+		c.mu.Unlock()
+		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
+		return
+	}
+	if err := <-ch; err != nil {
+		c.mu.Lock()
+		delete(c.streams, sid)
+		c.mu.Unlock()
+		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
+		return
+	}
+	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		return
+	}
+
+	buf := make([]byte, 3072)
+	for {
+		n, err := br.Read(buf)
 		if n > 0 {
 			if wErr := c.innerSess.SendFrame(MsgStreamData, sid, buf[:n]); wErr != nil {
 				break

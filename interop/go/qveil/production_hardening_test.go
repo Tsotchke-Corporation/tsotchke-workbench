@@ -316,7 +316,7 @@ func TestStripeCheckoutAndAutoMintE2E(t *testing.T) {
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions" {
 			_ = r.ParseForm()
-			if r.FormValue("metadata[plan_id]") != "vpn_monthly" || r.FormValue("metadata[voucher_quota]") != "10" {
+			if r.FormValue("metadata[plan_id]") != "vpn_monthly" || r.FormValue("metadata[voucher_quota]") != "30" {
 				http.Error(w, "unexpected plan metadata", http.StatusBadRequest)
 				return
 			}
@@ -326,7 +326,7 @@ func TestStripeCheckoutAndAutoMintE2E(t *testing.T) {
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/checkout/sessions/cs_test_qveil_e2e_001" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"cs_test_qveil_e2e_001","status":"complete","payment_status":"paid","metadata":{"plan_id":"vpn_monthly","voucher_quota":"10"}}`))
+			_, _ = w.Write([]byte(`{"id":"cs_test_qveil_e2e_001","status":"complete","payment_status":"paid","metadata":{"plan_id":"vpn_monthly","voucher_quota":"30"}}`))
 			return
 		}
 		http.NotFound(w, r)
@@ -365,7 +365,7 @@ func TestStripeCheckoutAndAutoMintE2E(t *testing.T) {
 	if err := json.NewDecoder(cResp.Body).Decode(&cData); err != nil {
 		t.Fatal(err)
 	}
-	if cData.SessionID != "cs_test_qveil_e2e_001" || cData.VoucherQuota != 10 {
+	if cData.SessionID != "cs_test_qveil_e2e_001" || cData.VoucherQuota != 30 {
 		t.Fatalf("unexpected checkout response: %+v", cData)
 	}
 
@@ -381,7 +381,7 @@ func TestStripeCheckoutAndAutoMintE2E(t *testing.T) {
 (async () => {
   const base = %q;
   const vr = await fetch(base + '/v1/billing/stripe-session?session_id=cs_test_qveil_e2e_001').then(r => r.json());
-  if (!vr.ok || vr.voucherQuota !== 10 || !vr.paymentReceipt.startsWith('stripe:')) throw new Error('bad session verify: ' + JSON.stringify(vr));
+  if (!vr.ok || vr.voucherQuota !== 30 || !vr.paymentReceipt.startsWith('stripe:')) throw new Error('bad session verify: ' + JSON.stringify(vr));
   const dir = await fetch(base + '/v1/directory').then(r => r.json());
   const pending = [];
   for (let i = 0; i < vr.voucherQuota; i++) pending.push(await QVeilRFC9474.blindVoucher(dir.payload.issuerRsaPubDer));
@@ -407,7 +407,7 @@ func TestStripeCheckoutAndAutoMintE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stripe E2E auto-mint failed: %v\n%s", err, string(out))
 	}
-	if !strings.Contains(string(out), "STRIPE_CHECKOUT_AUTOMINT_E2E_OK:10") {
+	if !strings.Contains(string(out), "STRIPE_CHECKOUT_AUTOMINT_E2E_OK:30") {
 		t.Fatalf("unexpected output: %s", string(out))
 	}
 }

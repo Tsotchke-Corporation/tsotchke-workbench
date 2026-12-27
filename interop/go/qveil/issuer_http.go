@@ -505,10 +505,10 @@ func (s *IssuerHTTPServer) handleStripeWebhook(w http.ResponseWriter, r *http.Re
 	s.mu.Unlock()
 
 	quota := s.DefaultStripeQuota
-	if quota < 1 || quota > 32 {
-		quota = 10
+	if quota < 1 || quota > 365 {
+		quota = 30
 	}
-	if q, err := strconv.Atoi(evt.Data.Object.Metadata.VoucherQuota); err == nil && q >= 1 && q <= 32 {
+	if q, err := strconv.Atoi(evt.Data.Object.Metadata.VoucherQuota); err == nil && q >= 1 && q <= 365 {
 		quota = q
 	}
 	signedReceipt := SignStripeReceipt(s.StripeReceiptSecret, evt.Data.Object.ID, quota)
@@ -654,8 +654,8 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid json request", http.StatusBadRequest)
 		return
 	}
-	if len(req.BlindedMessages) == 0 || len(req.BlindedMessages) > 32 {
-		http.Error(w, "blindedMessages must contain 1..32 items", http.StatusBadRequest)
+	if len(req.BlindedMessages) == 0 || len(req.BlindedMessages) > 365 {
+		http.Error(w, "blindedMessages must contain 1..365 items", http.StatusBadRequest)
 		return
 	}
 

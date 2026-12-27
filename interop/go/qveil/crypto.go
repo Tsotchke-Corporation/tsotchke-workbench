@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	ProtocolID   = "QIP-01/QVEIL-GO-V1"
-	MaxWireFrame = 4 * 1024 * 1024
-	CellSize     = 4096 // Uniform padded cell payload size for Q-Veil traffic analysis defense
+	ProtocolID               = "QIP-01/QVEIL-GO-V1"
+	ProtocolIDPureNonLattice = "QIP-01/PURE-NON-LATTICE-HQC256-SLHDSA-V1"
+	MaxWireFrame             = 4 * 1024 * 1024
+	CellSize                 = 4096 // Uniform padded cell payload size for Q-Veil traffic analysis defense
 
 	// Internal transport-layer control frames (>= 0xF0, transparent to tunnel callers)
 	MsgPadding   byte = 0xF0 // DAITA decoy cell
@@ -120,6 +121,24 @@ func (id *ScopedIdentity) DualSign(digest []byte) DualSig {
 	dsaSig := make([]byte, mldsa87.SignatureSize)
 	mldsa87.SignTo(id.DsaPriv, digest, nil, false, dsaSig)
 	return DualSig{EdSig: edSig, SlhSig: slhSig, DsaSig: dsaSig}
+}
+
+// SLHSign signs digest exclusively with FIPS-205 SLH-DSA-SHA2-128f (zero lattice, zero ECC).
+func (id *ScopedIdentity) SLHSign(digest []byte) DualSig {
+	slhSig, _ := slhdsa.SignRandomized(&id.SlhPriv, rand.Reader, slhdsa.NewMessage(digest), nil)
+	return DualSig{SlhSig: slhSig}
+}
+
+// SLHVerify verifies a pure hash-based FIPS-205 SLH-DSA-SHA2-128f signature (zero lattice, zero ECC).
+func SLHVerify(pub PublicIdentity, digest []byte, sig DualSig) error {
+	slhPk := slhdsa.PublicKey{ID: slhdsa.SHA2_128f}
+	if err := slhPk.UnmarshalBinary(pub.SlhPub); err != nil {
+		return fmt.Errorf("invalid SLH-DSA-SHA2-128f public key: %w", err)
+	}
+	if !slhdsa.Verify(&slhPk, slhdsa.NewMessage(digest), sig.SlhSig, nil) {
+		return errors.New("invalid FIPS-205 SLH-DSA-SHA2-128f hash-based signature")
+	}
+	return nil
 }
 
 func DualVerify(pub PublicIdentity, digest []byte, sig DualSig) error {
@@ -255,11 +274,12 @@ type spqrNextRx struct {
 
 // Session is a persistent, goroutine-safe, AEAD-encrypted QIP-01 transport over an io.ReadWriteCloser.
 type Session struct {
-	conn       io.ReadWriteCloser
-	role       string
-	RemoteID   PublicIdentity
-	Transcript []byte
-	padCells   bool
+	conn           io.ReadWriteCloser
+	role           string
+	RemoteID       PublicIdentity
+	Transcript     []byte
+	padCells       bool
+	PureNonLattice bool
 
 	rkMu         sync.Mutex
 	rootKey      []byte
@@ -283,13 +303,7 @@ type Session struct {
 	rxHighest int64
 }
 
-func newSession(conn io.ReadWriteCloser, role string, remoteID PublicIdentity, xShared, kemShared, hqcShared, salt []byte, padCells bool) (*Session, error) {
-	ikm, err := CombineTripleHybridSecrets(xShared, kemShared, hqcShared, salt)
-	if err != nil {
-		return nil, err
-	}
-	defer zeroBytes(ikm)
-
+func newSessionFromIKM(conn io.ReadWriteCloser, role string, remoteID PublicIdentity, ikm, salt []byte, padCells, pureNonLattice bool) (*Session, error) {
 	rootKey := hkdfSha3(ikm, salt, "qveil-go/epoch0/root", 32)
 	i2rKey := hkdfSha3(ikm, salt, "qveil-go/epoch0/i2r/key", 32)
 	r2iKey := hkdfSha3(ikm, salt, "qveil-go/epoch0/r2i/key", 32)
@@ -323,19 +337,46 @@ func newSession(conn io.ReadWriteCloser, role string, remoteID PublicIdentity, x
 	}
 
 	s := &Session{
-		conn:       conn,
-		role:       role,
-		RemoteID:   remoteID,
-		Transcript: append([]byte(nil), salt...),
-		padCells:   padCells,
-		rootKey:    rootKey,
-		txAEAD:     txAEAD,
-		rxAEAD:     rxAEAD,
-		rxHighest:  -1,
+		conn:           conn,
+		role:           role,
+		RemoteID:       remoteID,
+		Transcript:     append([]byte(nil), salt...),
+		padCells:       padCells,
+		PureNonLattice: pureNonLattice,
+		rootKey:        rootKey,
+		txAEAD:         txAEAD,
+		rxAEAD:         rxAEAD,
+		rxHighest:      -1,
 	}
 	copy(s.txPrefix[:], txPref)
 	copy(s.rxPrefix[:], rxPref)
 	return s, nil
+}
+
+// CipherSuite returns a human- and auditor-readable description of the active session handshake suite.
+func (s *Session) CipherSuite() string {
+	if s.PureNonLattice {
+		return "HQC-256 (NIST IR 8545 Code-Based) + SLH-DSA-SHA2-128f (FIPS-205 Hash-Based) [Pure Non-Lattice]"
+	}
+	return "X25519 + HQC-256 + ML-KEM-1024 / Ed25519 + SLH-DSA-SHA2-128f + ML-DSA-87 [Zero-Lattice-SPOF Triple-Hybrid]"
+}
+
+func newSession(conn io.ReadWriteCloser, role string, remoteID PublicIdentity, xShared, kemShared, hqcShared, salt []byte, padCells bool) (*Session, error) {
+	ikm, err := CombineTripleHybridSecrets(xShared, kemShared, hqcShared, salt)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(ikm)
+	return newSessionFromIKM(conn, role, remoteID, ikm, salt, padCells, false)
+}
+
+func newPureNonLatticeSession(conn io.ReadWriteCloser, role string, remoteID PublicIdentity, hqcShared, salt []byte, padCells bool) (*Session, error) {
+	ikm, err := CombinePureNonLatticeSecret(hqcShared, salt)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(ikm)
+	return newSessionFromIKM(conn, role, remoteID, ikm, salt, padCells, true)
 }
 
 // HandshakeInitiator performs the 3-message mutual ephemeral X25519 + ML-KEM-1024 + Ed25519 + ML-DSA-87 handshake.
@@ -420,11 +461,100 @@ func HandshakeInitiator(conn io.ReadWriteCloser, localID *ScopedIdentity, padCel
 	return newSession(conn, "initiator", m2.Body.RespID, xShared, kemShared, hqcShared, t123, padCells)
 }
 
+// HandshakeInitiatorPureNonLattice performs a 100% lattice-free, ECC-free 3-message mutual ephemeral
+// handshake using exclusively Code-Based HQC-256 KEM and Hash-Based FIPS-205 SLH-DSA-SHA2-128f signatures.
+func HandshakeInitiatorPureNonLattice(conn io.ReadWriteCloser, localID *ScopedIdentity, padCells bool) (*Session, error) {
+	hqcPk, hqcSk, err := HQC256Keygen()
+	if err != nil {
+		return nil, fmt.Errorf("HQC-256 keygen: %w", err)
+	}
+	defer zeroBytes(hqcSk)
+
+	nonce1 := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, nonce1); err != nil {
+		return nil, err
+	}
+
+	m1 := hsMsg1{
+		Protocol:  ProtocolIDPureNonLattice,
+		EphHqc256: hqcPk,
+		Nonce:     nonce1,
+	}
+	if err := writeJSONFrame(conn, m1); err != nil {
+		return nil, err
+	}
+
+	var m2 hsMsg2
+	if err := readJSONFrame(conn, &m2); err != nil {
+		return nil, err
+	}
+	if m2.Body.Protocol != ProtocolIDPureNonLattice {
+		return nil, errors.New("protocol mismatch in pure non-lattice hsMsg2")
+	}
+
+	t12 := hashPair(m1, m2.Body)
+	if err := SLHVerify(m2.Body.RespID, t12, m2.Sigs); err != nil {
+		return nil, fmt.Errorf("responder SLH-DSA auth failed: %w", err)
+	}
+
+	hqcShared, err := HQC256Decaps(m2.Body.Hqc256Ct, hqcSk)
+	if err != nil {
+		return nil, fmt.Errorf("HQC-256 decaps: %w", err)
+	}
+	defer zeroBytes(hqcShared)
+
+	m3Body := hsMsg3Body{Protocol: ProtocolIDPureNonLattice, InitID: localID.Public()}
+	t123 := hashPair(t12, m3Body)
+	m3 := hsMsg3{Body: m3Body, Sigs: localID.SLHSign(t123)}
+	if err := writeJSONFrame(conn, m3); err != nil {
+		return nil, err
+	}
+
+	return newPureNonLatticeSession(conn, "initiator", m2.Body.RespID, hqcShared, t123, padCells)
+}
+
 // HandshakeResponder accepts a 3-message mutual ephemeral QIP-01 handshake over conn.
+// Supports both default Zero-Lattice-SPOF Triple-Hybrid (ProtocolID) and opt-in Pure Non-Lattice (ProtocolIDPureNonLattice).
 func HandshakeResponder(conn io.ReadWriteCloser, localID *ScopedIdentity, padCells bool) (*Session, error) {
 	var m1 hsMsg1
 	if err := readJSONFrame(conn, &m1); err != nil {
 		return nil, err
+	}
+	if m1.Protocol == ProtocolIDPureNonLattice {
+		hqcCt, hqcShared, err := HQC256Encaps(m1.EphHqc256)
+		if err != nil {
+			return nil, fmt.Errorf("HQC-256 encaps: %w", err)
+		}
+		defer zeroBytes(hqcShared)
+
+		nonce2 := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, nonce2); err != nil {
+			return nil, err
+		}
+		m2Body := hsMsg2Body{
+			Protocol: ProtocolIDPureNonLattice,
+			Hqc256Ct: hqcCt,
+			Nonce:    nonce2,
+			RespID:   localID.Public(),
+		}
+		t12 := hashPair(m1, m2Body)
+		m2 := hsMsg2{Body: m2Body, Sigs: localID.SLHSign(t12)}
+		if err := writeJSONFrame(conn, m2); err != nil {
+			return nil, err
+		}
+
+		var m3 hsMsg3
+		if err := readJSONFrame(conn, &m3); err != nil {
+			return nil, err
+		}
+		if m3.Body.Protocol != ProtocolIDPureNonLattice {
+			return nil, errors.New("protocol mismatch in pure non-lattice hsMsg3")
+		}
+		t123 := hashPair(t12, m3.Body)
+		if err := SLHVerify(m3.Body.InitID, t123, m3.Sigs); err != nil {
+			return nil, fmt.Errorf("initiator SLH-DSA auth failed: %w", err)
+		}
+		return newPureNonLatticeSession(conn, "responder", m3.Body.InitID, hqcShared, t123, padCells)
 	}
 	if m1.Protocol != ProtocolID {
 		return nil, errors.New("protocol mismatch in hsMsg1")

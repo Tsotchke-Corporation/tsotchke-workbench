@@ -11,8 +11,9 @@ Every security-critical layer combines independent post-quantum mathematical fam
 
 | Layer | Primitives | NIST / IETF Reference |
 | :--- | :--- | :--- |
-| **Transport & Whisper KEM** | `X25519 + HQC-256 + ML-KEM-1024` | RFC 7748 + NIST IR 8545 (Code-Based) + FIPS-203 (Lattice) |
-| **Directory, Identity & PreKey Signatures** | `Ed25519 + SLH-DSA + ML-DSA-87` | RFC 8032 + FIPS-205 (Hash-Based) + FIPS-204 (Lattice) |
+| **Transport & Whisper KEM (Default)** | `X25519 + HQC-256 + ML-KEM-1024` (`interop/go/qveil/crypto.go`, `hybrid_kem.go`) | RFC 7748 + NIST IR 8545 (Code-Based) + FIPS-203 (Lattice) |
+| **Transport KEM (Pure Non-Lattice Opt-In)** | `HQC-256` only (`HandshakeInitiatorPureNonLattice` in `interop/go/qveil/crypto.go`) | NIST IR 8545 (100% lattice-free, ECC-free) |
+| **Directory, Identity & PreKey Signatures** | `Ed25519 + SLH-DSA + ML-DSA-87` (or `SLH-DSA` only in Pure Non-Lattice mode) | RFC 8032 + FIPS-205 (Hash-Based) + FIPS-204 (Lattice) |
 | **Symmetric Framing & Padding** | `XChaCha20-Poly1305` + uniform `4096 B` cells | Exact `d(wire_len)/d(payload_len) == 0` |
 | **Anonymous Billing (Standard)** | `RSABSSA-SHA384-PSS-Randomized` | RFC 9474 (client-side blinding; issuer never sees nullifier) |
 | **Anonymous Billing (Zero-RSA PQ)** | `SHA3-256` Merkle Commitments + `SLH-DSA + ML-DSA-87` | `/v1/pq-vouchers/mint` & `/v1/pq-vouchers/verify` |

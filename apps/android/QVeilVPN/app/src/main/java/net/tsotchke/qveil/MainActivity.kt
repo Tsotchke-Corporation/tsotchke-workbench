@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,11 +28,11 @@ class MainActivity : Activity() {
         window.statusBarColor = Color.parseColor("#080c14")
         window.navigationBarColor = Color.parseColor("#080c14")
 
-        val svcIntent = Intent(this, QVeilVpnService::class.java).setAction(QVeilVpnService.ACTION_START)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(svcIntent)
+        val vpnPrep = VpnService.prepare(this)
+        if (vpnPrep != null) {
+            startActivityForResult(vpnPrep, REQ_VPN_CONSENT)
         } else {
-            startService(svcIntent)
+            startQVeilService()
         }
 
         webView = WebView(this).apply {
@@ -86,5 +87,27 @@ class MainActivity : Activity() {
         } else {
             moveTaskToBack(true) // Keep Q-Veil engine running in background
         }
+    }
+
+    private fun startQVeilService() {
+        val svcIntent = Intent(this, QVeilVpnService::class.java).setAction(QVeilVpnService.ACTION_START)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svcIntent)
+        } else {
+            startService(svcIntent)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VPN_CONSENT) {
+            // Start foreground engine regardless; VpnService TUN activates when consent was granted
+            startQVeilService()
+        }
+    }
+
+    companion object {
+        private const val REQ_VPN_CONSENT = 1409
     }
 }

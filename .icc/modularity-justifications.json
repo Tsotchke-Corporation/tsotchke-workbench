@@ -1,0 +1,11 @@
+{
+  "justifications": [
+    {
+      "path": "public/vendor/eshkol-runtime.js",
+      "reason": "Vendored upstream Eshkol v1.4.0 browser WASM runtime bundle preserved verbatim for byte-exact compatibility with Eshkol LLVM-to-WASM verification artifacts.",
+      "mitigation": "Isolated behind a static read-only vendor boundary module in public/vendor and excluded from direct application edits.",
+      "status": "accepted",
+      "task_id": "vendor-eshkol-v1.4.0"
+    }
+  ]
+}
