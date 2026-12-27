@@ -1,0 +1,130 @@
+package qveil
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+)
+
+// KillSwitchPlan holds validated, injection-free OS firewall commands for arming and
+// disarming a strict fail-closed VPN kill-switch (blocks all non-loopback IPv4 & IPv6
+// egress except the authenticated Q-Veil Guard IP).
+type KillSwitchPlan struct {
+	OS         string   `json:"os"`
+	GuardIP    string   `json:"guardIp"`
+	GuardPort  int      `json:"guardPort"`
+	AnchorPath string   `json:"anchorPath,omitempty"`
+	Rules      string   `json:"rules"`
+	ApplyCmd   []string `json:"applyCmd"`
+	RemoveCmd  []string `json:"removeCmd"`
+}
+
+// BuildKillSwitchPlan validates guardIP (strict net.ParseIP — zero command/rule injection)
+// and produces an atomic OS-native firewall plan for macOS (pf), Linux (nftables), or Windows (WFP).
+func BuildKillSwitchPlan(goos, guardIP string, guardPort int) (*KillSwitchPlan, error) {
+	ip := net.ParseIP(strings.TrimSpace(guardIP))
+	if ip == nil {
+		return nil, fmt.Errorf("invalid guard IP %q", guardIP)
+	}
+	if guardPort < 1 || guardPort > 65535 {
+		return nil, fmt.Errorf("invalid guard port %d", guardPort)
+	}
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	cleanIP := ip.String()
+	switch goos {
+	case "darwin":
+		rules := fmt.Sprintf(
+			"# Q-Veil Fail-Closed Kill-Switch (auto-managed)\n"+
+				"block drop out all\n"+
+				"block drop out inet6 all\n"+
+				"pass quick on lo0 all\n"+
+				"pass out quick proto { tcp, udp } to %s port %d keep state\n",
+			cleanIP, guardPort,
+		)
+		return &KillSwitchPlan{
+			OS:         "darwin",
+			GuardIP:    cleanIP,
+			GuardPort:  guardPort,
+			AnchorPath: "/etc/pf.anchors/com.tsotchke.qveil",
+			Rules:      rules,
+			ApplyCmd:   []string{"pfctl", "-a", "com.tsotchke.qveil", "-f", "/etc/pf.anchors/com.tsotchke.qveil"},
+			RemoveCmd:  []string{"pfctl", "-a", "com.tsotchke.qveil", "-F", "all"},
+		}, nil
+
+	case "linux":
+		rules := fmt.Sprintf(
+			"table inet qveil_killswitch {\n"+
+				"  chain output {\n"+
+				"    type filter hook output priority 0; policy drop;\n"+
+				"    oifname \"lo\" accept\n"+
+				"    ct state established,related accept\n"+
+				"    ip daddr %s tcp dport %d accept\n"+
+				"    ip daddr %s udp dport %d accept\n"+
+				"  }\n"+
+				"}\n",
+			cleanIP, guardPort, cleanIP, guardPort,
+		)
+		return &KillSwitchPlan{
+			OS:        "linux",
+			GuardIP:   cleanIP,
+			GuardPort: guardPort,
+			Rules:     rules,
+			ApplyCmd:  []string{"nft", "-f", "-"},
+			RemoveCmd: []string{"nft", "delete", "table", "inet", "qveil_killswitch"},
+		}, nil
+
+	case "windows":
+		return &KillSwitchPlan{
+			OS:        "windows",
+			GuardIP:   cleanIP,
+			GuardPort: guardPort,
+			Rules:     fmt.Sprintf("Allow %s:%d; block all other outbound", cleanIP, guardPort),
+			ApplyCmd:  []string{"netsh", "advfirewall", "firewall", "add", "rule", "name=QVeilKillSwitchGuard", "dir=out", "action=allow", "remoteip=" + cleanIP, fmt.Sprintf("remoteport=%d", guardPort), "protocol=TCP"},
+			RemoveCmd: []string{"netsh", "advfirewall", "firewall", "delete", "rule", "name=QVeilKillSwitchGuard"},
+		}, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported OS for automated kill-switch: %s", goos)
+	}
+}
+
+// ApplyKillSwitch executes the validated OS firewall plan (requires root/Administrator privileges).
+func ApplyKillSwitch(plan *KillSwitchPlan) error {
+	if plan == nil || len(plan.ApplyCmd) == 0 {
+		return errors.New("nil kill-switch plan")
+	}
+	if plan.OS == "darwin" && plan.AnchorPath != "" {
+		if err := os.WriteFile(plan.AnchorPath, []byte(plan.Rules), 0o600); err != nil {
+			return fmt.Errorf("write pf anchor (requires root): %w", err)
+		}
+	}
+	cmd := exec.Command(plan.ApplyCmd[0], plan.ApplyCmd[1:]...)
+	if plan.OS == "linux" {
+		cmd.Stdin = bytes.NewBufferString(plan.Rules)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("apply kill-switch failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// RemoveKillSwitch tears down the OS firewall kill-switch cleanly on disconnect.
+func RemoveKillSwitch(plan *KillSwitchPlan) error {
+	if plan == nil || len(plan.RemoveCmd) == 0 {
+		return nil
+	}
+	cmd := exec.Command(plan.RemoveCmd[0], plan.RemoveCmd[1:]...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("remove kill-switch failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}

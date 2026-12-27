@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -441,6 +442,74 @@ func (d *DesktopController) Handler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(envBytes)
+	})
+	mux.HandleFunc("/api/vault/export", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		var req struct {
+			Vouchers   []*AccessVoucher `json:"vouchers"`
+			Passphrase string           `json:"passphrase"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		sealed, err := SealVoucherVault(req.Vouchers, req.Passphrase)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"format": "QVEIL-VOUCHER-VAULT-V1",
+			"count":  len(req.Vouchers),
+			"blob":   base64.StdEncoding.EncodeToString(sealed),
+		})
+	})
+	mux.HandleFunc("/api/vault/import", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		var req struct {
+			Blob       string `json:"blob"`
+			Passphrase string `json:"passphrase"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.Blob))
+		if err != nil {
+			http.Error(w, "invalid base64 vault blob", http.StatusBadRequest)
+			return
+		}
+		vouchers, err := OpenVoucherVault(raw, req.Passphrase)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"count":    len(vouchers),
+			"vouchers": vouchers,
+		})
 	})
 	mux.HandleFunc("/api/killswitch-rules", func(w http.ResponseWriter, r *http.Request) {
 		guardIP := r.URL.Query().Get("guardIp")

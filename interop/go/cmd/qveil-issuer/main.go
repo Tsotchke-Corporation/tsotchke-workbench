@@ -142,6 +142,7 @@ func main() {
 		log.Fatalf("issuer server init: %v", err)
 	}
 	srv.PoWVerifier = powVerifier
+	srv.PriceOracle = qveil.NewTSOTCHKEPriceOracle(*tokenMint)
 	if mev, mErr := qveil.LoadRollingEpochVerifiers(stateDir, *epoch, issuer.PublicKey(), 12); mErr == nil {
 		srv.MultiEpoch = mev
 	}
