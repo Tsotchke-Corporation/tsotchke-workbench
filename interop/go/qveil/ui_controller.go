@@ -1001,6 +1001,22 @@ const desktopDashboardHTML = `<!doctype html>
     <input id="voucherJson" type="hidden" />
   </div>
 
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <label style="margin:0;">Universal Blind-Credit Wallet &amp; Private Selene AI (Zero-Account Metered)</label>
+      <span id="credit-balance" class="badge" style="margin:0;font-size:11px;">Credits: $0.00</span>
+    </div>
+    <div class="grid" style="margin-top:8px;">
+      <div><label>ZK-Proxy Endpoint</label><input id="zkProxyUrl" value="http://127.0.0.1:8090" /></div>
+      <div><label>Model</label><input id="zkModel" value="mothra-selene" /></div>
+    </div>
+    <div class="row" style="margin-top:8px;justify-content:stretch;">
+      <input id="zkPrompt" placeholder="Ask Private Selene anything (paid via unlinkable blind credits + auto change)..." style="flex:1;" />
+      <button class="sm ghost" style="border:1px solid var(--accent);color:var(--accent);" onclick="sendPrivateSelene()">Send ZK-Chat</button>
+    </div>
+    <pre id="zkReply" style="min-height:48px;color:#e2e8f0;white-space:pre-wrap;">Ready — zero login, zero IP/token linkage, automatic RFC 9474 blind-change return.</pre>
+  </div>
+
   <details>
     <summary>Advanced: 3-Hop uTLS Stealth, Custom Relays &amp; Live Telemetry</summary>
     <div class="grid">
@@ -1221,8 +1237,64 @@ async function importEncryptedVault() {
     if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Restored & saved all ' + d.count + ' blind voucher(s) from encrypted vault!'; }
   }
 }
+async function hydrateCredits() {
+  try {
+    const r = await fetch('/api/credits/status');
+    if (!r.ok) return;
+    const d = await r.json();
+    const el = document.getElementById('credit-balance');
+    if (el) {
+      const usd = ((d.balanceMicrocredits || 0) / 1000000).toFixed(4);
+      el.textContent = 'Credits: $' + usd + ' (' + (d.noteCount || 0) + ' notes)';
+      el.className = 'badge' + ((d.balanceMicrocredits || 0) > 0 ? ' on' : '');
+    }
+  } catch (_) {}
+}
+async function sendPrivateSelene() {
+  const promptEl = document.getElementById('zkPrompt');
+  const replyEl = document.getElementById('zkReply');
+  const prompt = (promptEl && promptEl.value || '').trim();
+  if (!prompt) return;
+  replyEl.textContent = 'Reserving blind credit & streaming Private Selene...';
+  try {
+    const r = await fetch('/api/credits/zk-chat', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN},
+      body: JSON.stringify({
+        proxyUrl: document.getElementById('zkProxyUrl').value.trim(),
+        model: document.getElementById('zkModel').value.trim(),
+        minMicrocredits: 100000,
+        body: {
+          model: document.getElementById('zkModel').value.trim() || 'mothra-selene',
+          stream: true,
+          messages: [{ role: 'user', content: prompt }]
+        }
+      })
+    });
+    if (!r.ok) {
+      replyEl.textContent = 'ZK-Chat error (' + r.status + '): ' + await r.text();
+      return;
+    }
+    const d = await r.json();
+    let text = '';
+    for (const raw of (d.chunks || [])) {
+      try {
+        const j = JSON.parse(raw);
+        const delta = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+        if (delta) text += delta;
+      } catch (_) {}
+    }
+    const s = d.settlement || {};
+    const footer = '\n\n[Settled: debited ' + (s.actualDebitMicrocredits || 0) + ' uC, blind change returned ' + (d.creditedChangeMicrocredits || 0) + ' uC, new balance $' + (((d.balanceMicrocredits || 0) / 1000000).toFixed(4)) + ']';
+    replyEl.textContent = (text || '(empty stream)') + footer;
+    hydrateCredits();
+  } catch (e) {
+    replyEl.textContent = 'ZK-Chat exception: ' + e.message;
+  }
+}
 setInterval(refresh, 2000);
 hydrateWallet();
+hydrateCredits();
 refresh();
 </script>
 </body>

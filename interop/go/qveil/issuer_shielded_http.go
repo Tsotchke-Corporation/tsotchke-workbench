@@ -266,3 +266,79 @@ func (s *IssuerHTTPServer) handleShieldedSpend(w http.ResponseWriter, r *http.Re
 		BlindSignatures: sigs,
 	})
 }
+
+// handleShieldedSpendM31 verifies a post-quantum Circle-STARK M31 FRI spend proof
+// WITHOUT ever receiving spendKey, rho, or amountIn in plaintext!
+func (s *IssuerHTTPServer) handleShieldedSpendM31(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.ShieldedPool == nil {
+		http.Error(w, "shielded pool not enabled", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Proof           *M31CircleFRISpendProof `json:"proof"`
+		BlindedMessages []string                `json:"blindedMessages"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json request", http.StatusBadRequest)
+		return
+	}
+	if req.Proof == nil || req.Proof.Spend == nil {
+		http.Error(w, "proof required", http.StatusBadRequest)
+		return
+	}
+	debit := req.Proof.Spend.Debit
+	if debit == 0 || debit > 365 || len(req.BlindedMessages) == 0 || uint32(len(req.BlindedMessages)) > debit {
+		http.Error(w, "invalid debit or blindedMessages count", http.StatusBadRequest)
+		return
+	}
+	if !s.ShieldedPool.HasM31Root(req.Proof.Spend.Root) {
+		http.Error(w, "unknown M31 shielded Merkle root", http.StatusConflict)
+		return
+	}
+	if !VerifyM31CircleFRISpend(req.Proof, req.Proof.Spend.Root) {
+		http.Error(w, "invalid M31 Circle-STARK FRI spend proof", http.StatusForbidden)
+		return
+	}
+
+	decodedMsgs := make([][]byte, 0, len(req.BlindedMessages))
+	for _, b64 := range req.BlindedMessages {
+		b, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			http.Error(w, "invalid base64 blindedMessage", http.StatusBadRequest)
+			return
+		}
+		decodedMsgs = append(decodedMsgs, b)
+	}
+	s.mu.RLock()
+	activeIssuer := s.Issuer
+	s.mu.RUnlock()
+	sigs := make([]string, 0, len(decodedMsgs))
+	for _, blinded := range decodedMsgs {
+		sig, err := activeIssuer.BlindSign(blinded)
+		if err != nil {
+			http.Error(w, "blind signing failed: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
+	}
+
+	nfHex, err := s.ShieldedPool.SpendM31Nullifier(req.Proof.Spend.Nullifier)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if s.Analytics != nil {
+		s.Analytics.RecordBlindMint("puc_shielded_m31_fri", len(sigs))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(shieldedSpendResp{
+		Epoch:           activeIssuer.Epoch,
+		Tier:            "paid_shielded_m31_fri",
+		NullifierHex:    nfHex,
+		BlindSignatures: sigs,
+	})
+}

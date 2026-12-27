@@ -80,7 +80,8 @@ func ListenQuic(listenUDPAddr string, id *ScopedIdentity, padCells bool) (*QuicL
 		return nil, err
 	}
 	qCfg := &quic.Config{
-		MaxIdleTimeout: 60 * time.Second,
+		MaxIdleTimeout:  90 * time.Second,
+		KeepAlivePeriod: 15 * time.Second,
 	}
 	ln, err := quic.ListenAddr(listenUDPAddr, tlsCfg, qCfg)
 	if err != nil {
@@ -126,7 +127,8 @@ func DialQuicSession(ctx context.Context, addr string, localID *ScopedIdentity, 
 		MinVersion:         tls.VersionTLS13,
 	}
 	qCfg := &quic.Config{
-		MaxIdleTimeout: 60 * time.Second,
+		MaxIdleTimeout:  90 * time.Second,
+		KeepAlivePeriod: 15 * time.Second,
 	}
 	conn, err := quic.DialAddr(ctx, addr, tlsCfg, qCfg)
 	if err != nil {
@@ -144,6 +146,137 @@ func DialQuicSession(ctx context.Context, addr string, localID *ScopedIdentity, 
 		return nil, err
 	}
 	return sess, nil
+}
+
+// QuicMobileSession wraps a QIP-01 Session over an explicit quic.Transport + UDP socket
+// so mobile clients (Android/iOS Wi-Fi <-> 5G handoffs) can probe & switch to a fresh
+// local UDP path via MigrateLocalSocket without dropping in-flight streams!
+type QuicMobileSession struct {
+	Session    *Session
+	conn       *quic.Conn
+	transports []*quic.Transport
+	udpConns   []net.PacketConn
+}
+
+// DialQuicMobileSession opens a migration-capable QUIC/UDP session with KeepAlivePeriod enabled.
+func DialQuicMobileSession(ctx context.Context, addr string, localID *ScopedIdentity, padCells bool) (*QuicMobileSession, error) {
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		// Fall back to wildcard UDP bind for non-loopback targets
+		udpConn, err = net.ListenPacket("udp", ":0")
+		if err != nil {
+			return nil, fmt.Errorf("quic mobile udp bind: %w", err)
+		}
+	}
+	// If remote target is non-loopback, rebind on :0 so OS routing reaches the remote IP.
+	if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			_ = udpConn.Close()
+			udpConn, err = net.ListenPacket("udp", ":0")
+			if err != nil {
+				return nil, fmt.Errorf("quic mobile udp bind :0: %w", err)
+			}
+		}
+	}
+	tr := &quic.Transport{Conn: udpConn}
+	tlsCfg := &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{QuicALPN},
+		MinVersion:         tls.VersionTLS13,
+	}
+	qCfg := &quic.Config{
+		MaxIdleTimeout:  90 * time.Second,
+		KeepAlivePeriod: 15 * time.Second,
+	}
+	raddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		_ = tr.Close()
+		_ = udpConn.Close()
+		return nil, fmt.Errorf("resolve quic remote %s: %w", addr, err)
+	}
+	conn, err := tr.Dial(ctx, raddr, tlsCfg, qCfg)
+	if err != nil {
+		_ = tr.Close()
+		_ = udpConn.Close()
+		return nil, fmt.Errorf("quic mobile dial %s: %w", addr, err)
+	}
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		_ = conn.CloseWithError(1, "open-stream-failed")
+		_ = tr.Close()
+		_ = udpConn.Close()
+		return nil, err
+	}
+	rwc := &quicStreamConn{stream: stream, conn: conn}
+	sess, err := HandshakeInitiator(rwc, localID, padCells)
+	if err != nil {
+		_ = rwc.Close()
+		_ = tr.Close()
+		_ = udpConn.Close()
+		return nil, err
+	}
+	return &QuicMobileSession{
+		Session:    sess,
+		conn:       conn,
+		transports: []*quic.Transport{tr},
+		udpConns:   []net.PacketConn{udpConn},
+	}, nil
+}
+
+// LocalAddr returns the active local UDP address of the QUIC connection.
+func (m *QuicMobileSession) LocalAddr() net.Addr {
+	return m.conn.LocalAddr()
+}
+
+// MigrateLocalSocket binds a fresh local UDP socket (`localBind`, e.g. "127.0.0.1:0" or ":0"),
+// probes the new path using RFC 9000 QUIC Connection Migration (`conn.AddPath` -> `Probe` -> `Switch`),
+// and seamlessly migrates all active streams onto the new socket with zero dropped frames.
+func (m *QuicMobileSession) MigrateLocalSocket(ctx context.Context, localBind string) (net.Addr, error) {
+	if localBind == "" {
+		localBind = ":0"
+	}
+	newUDP, err := net.ListenPacket("udp", localBind)
+	if err != nil {
+		return nil, fmt.Errorf("quic migrate bind %s: %w", localBind, err)
+	}
+	newTr := &quic.Transport{Conn: newUDP}
+	path, err := m.conn.AddPath(newTr)
+	if err != nil {
+		_ = newTr.Close()
+		_ = newUDP.Close()
+		return nil, fmt.Errorf("quic add path: %w", err)
+	}
+	if err := path.Probe(ctx); err != nil {
+		_ = path.Close()
+		_ = newTr.Close()
+		_ = newUDP.Close()
+		return nil, fmt.Errorf("quic path probe: %w", err)
+	}
+	if err := path.Switch(); err != nil {
+		_ = path.Close()
+		_ = newTr.Close()
+		_ = newUDP.Close()
+		return nil, fmt.Errorf("quic path switch: %w", err)
+	}
+	m.transports = append(m.transports, newTr)
+	m.udpConns = append(m.udpConns, newUDP)
+	return newUDP.LocalAddr(), nil
+}
+
+func (m *QuicMobileSession) Close() error {
+	var firstErr error
+	if m.Session != nil {
+		if err := m.Session.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, tr := range m.transports {
+		_ = tr.Close()
+	}
+	for _, c := range m.udpConns {
+		_ = c.Close()
+	}
+	return firstErr
 }
 
 var _ io.ReadWriteCloser = (*quicStreamConn)(nil)

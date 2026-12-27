@@ -102,6 +102,7 @@ type PQShieldedPool struct {
 	commitments       [][32]byte
 	depositSlots      []uint64
 	spentNullifiers   map[[32]byte]struct{}
+	m31Roots          map[[4]M31]struct{}
 	totalShielded     uint64
 	journalPath       string
 	SlotFunc          func() uint64 // Optional clock/slot override for tests (defaults to Unix seconds)
@@ -384,4 +385,52 @@ func (p *PQShieldedPool) rootLocked() [32]byte {
 		level = next
 	}
 	return level[0]
+}
+
+// RegisterM31Root registers a valid M31 Circle-STARK Merkle root in the shielded pool.
+func (p *PQShieldedPool) RegisterM31Root(root [4]M31) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.m31Roots == nil {
+		p.m31Roots = make(map[[4]M31]struct{})
+	}
+	p.m31Roots[root] = struct{}{}
+}
+
+// HasM31Root reports whether `root` is a known valid M31 shielded commitment root.
+func (p *PQShieldedPool) HasM31Root(root [4]M31) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	_, ok := p.m31Roots[root]
+	return ok
+}
+
+// SpendM31Nullifier atomically checks, journals, and burns a post-quantum M31 nullifier
+// without the issuer ever observing the underlying spendKey, rho, or note amount.
+func (p *PQShieldedPool) SpendM31Nullifier(nf [4]M31) (string, error) {
+	h := sha3.New256()
+	h.Write([]byte("puc-m31-null-v1:"))
+	var b [4]byte
+	for i := 0; i < 4; i++ {
+		binary.LittleEndian.PutUint32(b[:], uint32(nf[i]))
+		h.Write(b[:])
+	}
+	var nf32 [32]byte
+	copy(nf32[:], h.Sum(nil))
+	nfHex := hex.EncodeToString(nf32[:])
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, spent := p.spentNullifiers[nf32]; spent {
+		return "", errors.New("FAIL-CLOSED: M31 shielded nullifier already spent (double-spend blocked)")
+	}
+	if err := p.appendJournalLocked(shieldedJournalRecord{
+		Kind:         "spend",
+		NullifierHex: nfHex,
+		Slot:         p.CurrentSlot(),
+	}); err != nil {
+		return "", fmt.Errorf("persist M31 shielded nullifier: %w", err)
+	}
+	p.spentNullifiers[nf32] = struct{}{}
+	return nfHex, nil
 }
