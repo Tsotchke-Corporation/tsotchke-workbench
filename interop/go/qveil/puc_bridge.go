@@ -210,6 +210,84 @@ func BuildPUCReceiptBatch(epoch string, receipts []*PUCComputeReceipt, requireDu
 	}, nil
 }
 
+// PUCMerkleProofStep is a single step in an O(log N) domain-separated (0x00/0x01/0x02) inclusion proof.
+type PUCMerkleProofStep struct {
+	Position   string `json:"position"`             // "left", "right", or "odd_tail"
+	SiblingHex string `json:"siblingHex,omitempty"` // 64-char hex sibling hash (empty when position=="odd_tail")
+}
+
+// PUCMerkleInclusionProof proves a single PUCComputeReceipt belongs to an anchored L1 Merkle root.
+type PUCMerkleInclusionProof struct {
+	LeafIndex int                  `json:"leafIndex"`
+	Steps     []PUCMerkleProofStep `json:"steps"`
+}
+
+// GeneratePUCInclusionProof builds an O(log N) Merkle inclusion proof for receipts[index].
+func GeneratePUCInclusionProof(receipts []*PUCComputeReceipt, index int) (*PUCMerkleInclusionProof, error) {
+	if len(receipts) == 0 || index < 0 || index >= len(receipts) {
+		return nil, errors.New("invalid receipt index for Merkle proof")
+	}
+	level := make([][32]byte, len(receipts))
+	for i, r := range receipts {
+		level[i] = pucLeafHash(r.CanonicalDigest())
+	}
+	idx := index
+	var steps []PUCMerkleProofStep
+	for len(level) > 1 {
+		next := make([][32]byte, 0, (len(level)+1)/2)
+		for i := 0; i < len(level); i += 2 {
+			if i+1 < len(level) {
+				if i == idx {
+					steps = append(steps, PUCMerkleProofStep{Position: "right", SiblingHex: hex.EncodeToString(level[i+1][:])})
+				} else if i+1 == idx {
+					steps = append(steps, PUCMerkleProofStep{Position: "left", SiblingHex: hex.EncodeToString(level[i][:])})
+				}
+				next = append(next, pucNodeHash(level[i], level[i+1]))
+			} else {
+				if i == idx {
+					steps = append(steps, PUCMerkleProofStep{Position: "odd_tail"})
+				}
+				next = append(next, pucOddTailHash(level[i]))
+			}
+		}
+		idx /= 2
+		level = next
+	}
+	return &PUCMerkleInclusionProof{LeafIndex: index, Steps: steps}, nil
+}
+
+// VerifyPUCInclusionProof verifies a single PUCComputeReceipt against an L1-anchored Merkle root.
+func VerifyPUCInclusionProof(receipt *PUCComputeReceipt, proof *PUCMerkleInclusionProof, expectedRootHex string) error {
+	if receipt == nil || proof == nil || len(expectedRootHex) != 64 {
+		return errors.New("invalid receipt, proof, or expectedRootHex")
+	}
+	cur := pucLeafHash(receipt.CanonicalDigest())
+	for _, st := range proof.Steps {
+		switch st.Position {
+		case "odd_tail":
+			cur = pucOddTailHash(cur)
+		case "left", "right":
+			sibBytes, err := hex.DecodeString(st.SiblingHex)
+			if err != nil || len(sibBytes) != 32 {
+				return errors.New("invalid 32-byte sibling hash in Merkle proof")
+			}
+			var sib [32]byte
+			copy(sib[:], sibBytes)
+			if st.Position == "left" {
+				cur = pucNodeHash(sib, cur)
+			} else {
+				cur = pucNodeHash(cur, sib)
+			}
+		default:
+			return errors.New("unknown Merkle proof step position")
+		}
+	}
+	if hex.EncodeToString(cur[:]) != expectedRootHex {
+		return errors.New("PUC Merkle inclusion proof root mismatch")
+	}
+	return nil
+}
+
 // handleOverlayAnnounce admits a blind-pass-gated, dual-signed P2P overlay middle relay into the gossip table.
 func (s *IssuerHTTPServer) handleOverlayAnnounce(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
