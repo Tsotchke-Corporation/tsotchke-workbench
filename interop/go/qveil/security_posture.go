@@ -35,7 +35,7 @@ func (s *IssuerHTTPServer) handleSecurityPosture(w http.ResponseWriter, r *http.
 
 	posture := map[string]any{
 		"service":     "vpn.tsotchke.net",
-		"version":     "v1.5.0",
+		"version":     "v1.5.1",
 		"epoch":       epoch,
 		"authorityId": authorityID,
 		"checkedAt":   time.Now().UTC().Format(time.RFC3339),

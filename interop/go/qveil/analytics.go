@@ -172,13 +172,13 @@ func (a *PrivacyAnalytics) Snapshot() map[string]any {
 }
 
 var downloadReleaseTargets = map[string]string{
-	"macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.0/Q-Veil-VPN-v1.5.0-macos-arm64.app.zip",
-	"darwin-arm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.0/Q-Veil-VPN-v1.5.0-macos-arm64.app.zip",
-	"darwin-amd64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.0/qveil-ui-darwin-amd64",
-	"android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.0/Q-Veil-VPN-v1.5.0-Android.apk",
-	"windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.0/qveil-ui-windows-amd64.exe",
-	"linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.0/qveil-ui-linux-amd64",
-	"linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.0/qveil-ui-linux-arm64",
+	"macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.1/Q-Veil-VPN-v1.5.1-macos-arm64.app.zip",
+	"darwin-arm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.1/Q-Veil-VPN-v1.5.1-macos-arm64.app.zip",
+	"darwin-amd64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.1/qveil-ui-darwin-amd64",
+	"android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.1/Q-Veil-VPN-v1.5.1-Android.apk",
+	"windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.1/qveil-ui-windows-amd64.exe",
+	"linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.1/qveil-ui-linux-amd64",
+	"linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.1/qveil-ui-linux-arm64",
 }
 
 func (s *IssuerHTTPServer) handleDownloadRedirect(w http.ResponseWriter, r *http.Request) {
