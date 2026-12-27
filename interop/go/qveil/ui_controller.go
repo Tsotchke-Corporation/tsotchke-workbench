@@ -693,13 +693,16 @@ const desktopDashboardHTML = `<!doctype html>
   </div>
 
   <div class="card">
-    <label>Blind Voucher Wallet (<code>qveil-vouchers.json</code> — zero account required)</label>
-    <div class="row" style="margin-top:6px;justify-content:stretch;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <label style="margin:0;">Blind Voucher Wallet (<code>qveil-vouchers.json</code> — zero account required)</label>
+      <span id="wallet-count" class="badge" style="margin:0;font-size:11px;">Wallet: 0 passes</span>
+    </div>
+    <div class="row" style="margin-top:8px;justify-content:stretch;">
       <input id="voucherFile" type="file" accept=".json,application/json" onchange="loadVoucherFile(event)" style="flex:1;" />
-      <input id="receipt" placeholder="Or paste Solana $TSOTCHKE tx / Stripe receipt" style="flex:1.5;" />
+      <input id="receipt" placeholder="Or paste solclaim:<tx>:<sig> / Stripe receipt" style="flex:1.5;" />
     </div>
     <div class="row" style="margin-top:8px;">
-      <button class="sm ghost" onclick="exportEncryptedVault()">Export Encrypted Vault</button>
+      <button class="sm ghost" onclick="exportEncryptedVault()">Export All Passes (Encrypted)</button>
       <button class="sm ghost" onclick="importEncryptedVault()">Restore Encrypted Vault</button>
     </div>
     <input id="voucherJson" type="hidden" />
@@ -731,6 +734,15 @@ let selectedExit = '';
 let isConnected = false;
 let ksArmed = false;
 let lastGuardAddr = '';
+let voucherWallet = [];
+function updateWalletBadge() {
+  const el = document.getElementById('wallet-count');
+  if (el) {
+    el.textContent = 'Wallet: ' + voucherWallet.length + (voucherWallet.length === 1 ? ' pass' : ' passes');
+    el.className = 'badge' + (voucherWallet.length > 0 ? ' on' : '');
+  }
+  document.getElementById('voucherJson').value = voucherWallet.length > 0 ? JSON.stringify(voucherWallet[0]) : '';
+}
 function pickExit(code, btn) {
   selectedExit = code;
   document.querySelectorAll('#country-pills .pill-btn').forEach(b => b.classList.remove('active'));
@@ -743,8 +755,11 @@ function loadVoucherFile(ev) {
   rd.onload = () => {
     try {
       const parsed = JSON.parse(String(rd.result || ''));
-      const first = Array.isArray(parsed) ? parsed[0] : parsed;
-      document.getElementById('voucherJson').value = JSON.stringify(first);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      voucherWallet = list.filter(v => v && typeof v === 'object');
+      updateWalletBadge();
+      const msg = document.getElementById('connect-msg');
+      if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Loaded ' + voucherWallet.length + ' blind voucher(s) into wallet.'; }
     } catch (e) { alert('Invalid voucher JSON: ' + e.message); }
   };
   rd.readAsText(f);
@@ -797,7 +812,11 @@ async function doConnect() {
       const errText = await r.text();
       if (msg) { msg.style.color = '#f87171'; msg.textContent = 'Connect failed: ' + errText; }
     } else {
-      if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Connected — Post-Quantum 2-Hop Circuit Active!'; }
+      if (body.voucherJson && voucherWallet.length > 0) {
+        voucherWallet.shift();
+        updateWalletBadge();
+      }
+      if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Connected — Post-Quantum 2-Hop Circuit Active! (' + voucherWallet.length + ' passes remaining)'; }
     }
   } catch (e) {
     if (msg) { msg.style.color = '#f87171'; msg.textContent = 'Connect error: ' + e.message; }
@@ -846,27 +865,26 @@ async function toggleKillSwitch() {
   }
 }
 async function exportEncryptedVault() {
-  const raw = document.getElementById('voucherJson').value.trim();
-  if (!raw) { alert('Load a qveil-vouchers.json file first.'); return; }
-  const pass = prompt('Choose a backup passphrase (min 8 chars, AES-256-GCM local encryption):');
+  if (!voucherWallet.length) { alert('Load a qveil-vouchers.json file first.'); return; }
+  const pass = prompt('Choose a backup passphrase (min 8 chars, AES-256-GCM local encryption for all ' + voucherWallet.length + ' passes):');
   if (!pass) return;
-  const parsed = JSON.parse(raw);
-  const vouchers = Array.isArray(parsed) ? parsed : [parsed];
   const r = await fetch('/api/vault/export', {
     method: 'POST',
     headers: {'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN},
-    body: JSON.stringify({ vouchers, passphrase: pass })
+    body: JSON.stringify({ vouchers: voucherWallet, passphrase: pass })
   });
   if (!r.ok) { alert('Export failed: ' + await r.text()); return; }
   const d = await r.json();
   const blob = new Blob([d.blob], { type: 'text/plain' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'qveil-vault.enc.txt';
+  a.download = 'qveil-vault-' + d.count + 'passes.enc.txt';
   a.click();
+  const msg = document.getElementById('connect-msg');
+  if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Exported all ' + d.count + ' blind voucher(s) into AES-256-GCM vault!'; }
 }
 async function importEncryptedVault() {
-  const blob = prompt('Paste your encrypted Q-Veil vault string (from qveil-vault.enc.txt):');
+  const blob = prompt('Paste your encrypted Q-Veil vault string (from qveil-vault-*.enc.txt):');
   if (!blob) return;
   const pass = prompt('Enter vault passphrase:');
   if (!pass) return;
@@ -878,9 +896,10 @@ async function importEncryptedVault() {
   if (!r.ok) { alert('Restore failed: ' + await r.text()); return; }
   const d = await r.json();
   if (d.vouchers && d.vouchers.length) {
-    document.getElementById('voucherJson').value = JSON.stringify(d.vouchers[0]);
+    voucherWallet = d.vouchers;
+    updateWalletBadge();
     const msg = document.getElementById('connect-msg');
-    if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Restored ' + d.count + ' blind voucher(s) from encrypted vault!'; }
+    if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Restored all ' + d.count + ' blind voucher(s) from encrypted vault!'; }
   }
 }
 setInterval(refresh, 2000);

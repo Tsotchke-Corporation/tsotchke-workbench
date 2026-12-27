@@ -61,7 +61,9 @@ func (p *sessionPipe) Write(b []byte) (int, error) {
 	if p.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	const maxChunk = 3072 // Fits cleanly inside 4096 B uniform padded Q-Veil cells!
+	// Exact maximum payload that fits inside ONE 4096 B outer padded cell (CellSize - 4 length prefix).
+	// Combined with coalesced inner frames (4088 B), eliminates 4x upload cell amplification -> ~1.04x!
+	const maxChunk = CellSize - 4
 	written := 0
 	for written < len(b) {
 		end := written + maxChunk
@@ -74,6 +76,71 @@ func (p *sessionPipe) Write(b []byte) (int, error) {
 		written = end
 	}
 	return written, nil
+}
+
+// asyncStreamWriter decouples multiplexed RecvFrame() dispatch from per-stream TCP socket writes
+// so a single slow download/upload stream NEVER head-of-line blocks concurrent small requests.
+type asyncStreamWriter struct {
+	conn   net.Conn
+	ch     chan []byte
+	done   chan struct{}
+	closed atomic.Bool
+}
+
+func newAsyncStreamWriter(conn net.Conn) *asyncStreamWriter {
+	w := &asyncStreamWriter{
+		conn: conn,
+		ch:   make(chan []byte, 256), // ~1 MiB per-stream decouple buffer
+		done: make(chan struct{}),
+	}
+	go w.loop()
+	return w
+}
+
+func (w *asyncStreamWriter) loop() {
+	defer close(w.done)
+	defer w.conn.Close()
+	for data := range w.ch {
+		if _, err := w.conn.Write(data); err != nil {
+			return
+		}
+	}
+}
+
+func (w *asyncStreamWriter) Enqueue(payload []byte) bool {
+	if w.closed.Load() {
+		return false
+	}
+	cp := append([]byte(nil), payload...)
+	select {
+	case w.ch <- cp:
+		return true
+	default:
+		// Slow stream buffer saturated: wait briefly (20ms) without stalling other streams for seconds
+		timer := time.NewTimer(20 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case w.ch <- cp:
+			return true
+		case <-timer.C:
+			return false
+		}
+	}
+}
+
+// CloseGraceful stops accepting new frames and lets loop() drain all queued frames before closing conn.
+func (w *asyncStreamWriter) CloseGraceful() {
+	if w.closed.CompareAndSwap(false, true) {
+		close(w.ch)
+	}
+}
+
+// Close immediately tears down conn and stops loop().
+func (w *asyncStreamWriter) Close() {
+	if w.closed.CompareAndSwap(false, true) {
+		_ = w.conn.Close()
+		close(w.ch)
+	}
 }
 
 func (p *sessionPipe) Close() error {
@@ -270,7 +337,7 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	go func() {
 		defer wg.Done()
 		defer sess.Close()
-		buf := make([]byte, 3072)
+		buf := make([]byte, CellSize-4) // 4092 B fits 1 full 4088 B inner cell into 1 outer 4096 B cell
 		for {
 			n, err := exitConn.Read(buf)
 			if n > 0 {
@@ -370,15 +437,18 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 	if err != nil {
 		return
 	}
+	if e.PadCells {
+		sess.cellSize = 4050 // 22B hdr + 4050B pt + 16B tag = 4088B <= 4092B (1 outer cell!)
+	}
 	_ = conn.SetDeadline(time.Time{})
 	defer sess.Close()
 
 	var mu sync.Mutex
-	streams := make(map[uint32]net.Conn)
+	streams := make(map[uint32]*asyncStreamWriter)
 	closeAll := func() {
 		mu.Lock()
-		for id, c := range streams {
-			_ = c.Close()
+		for id, sw := range streams {
+			sw.Close()
 			delete(streams, id)
 		}
 		mu.Unlock()
@@ -404,14 +474,15 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
 					return
 				}
+				sw := newAsyncStreamWriter(targetConn)
 				mu.Lock()
-				streams[streamID] = targetConn
+				streams[streamID] = sw
 				mu.Unlock()
 				if err := sess.SendFrame(MsgStreamOpenOK, streamID, nil); err != nil {
-					_ = targetConn.Close()
+					sw.Close()
 					return
 				}
-				buf := make([]byte, 3072)
+				buf := make([]byte, 3968) // 3968 + 4 = 3972 <= 4050 inner cell -> 1 outer 4096B cell
 				for {
 					n, rErr := targetConn.Read(buf)
 					if n > 0 {
@@ -426,25 +497,25 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				mu.Lock()
 				delete(streams, streamID)
 				mu.Unlock()
-				_ = targetConn.Close()
+				sw.Close()
 				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
 			}(sid, resolvedDest)
 
 		case MsgStreamData:
 			mu.Lock()
-			tc := streams[sid]
+			sw := streams[sid]
 			mu.Unlock()
-			if tc != nil {
-				_, _ = tc.Write(payload)
+			if sw != nil {
+				sw.Enqueue(payload)
 			}
 
 		case MsgStreamClose:
 			mu.Lock()
-			tc := streams[sid]
+			sw := streams[sid]
 			delete(streams, sid)
 			mu.Unlock()
-			if tc != nil {
-				_ = tc.Close()
+			if sw != nil {
+				sw.CloseGraceful()
 			}
 		}
 	}
@@ -463,7 +534,7 @@ type ClientVPN struct {
 
 	mu       sync.Mutex
 	openWait map[uint32]chan error
-	streams  map[uint32]net.Conn
+	streams  map[uint32]*asyncStreamWriter
 }
 
 // ClientCircuitOptions configures cryptographic relay pinning and commercial voucher admission.
@@ -556,6 +627,9 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 		_ = outerSess.Close()
 		return nil, fmt.Errorf("exit E2E handshake: %w", err)
 	}
+	if opts.PadCells {
+		innerSess.cellSize = 4050 // 22B hdr + 4050B pt + 16B tag = 4088B <= 4092B (1 outer cell!)
+	}
 	if opts.PinnedExitIDHex != "" && innerSess.RemoteID.IDHex != opts.PinnedExitIDHex {
 		_ = innerSess.Close()
 		_ = outerSess.Close()
@@ -575,7 +649,7 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 		innerSess: innerSess,
 		outerSess: outerSess,
 		openWait:  make(map[uint32]chan error),
-		streams:   make(map[uint32]net.Conn),
+		streams:   make(map[uint32]*asyncStreamWriter),
 	}
 	c.alive.Store(true)
 	go c.rxLoop()
@@ -598,8 +672,8 @@ func (c *ClientVPN) rxLoop() {
 			ch <- errors.New("Q-Veil circuit dropped (fail-closed kill switch)")
 			delete(c.openWait, sid)
 		}
-		for sid, conn := range c.streams {
-			_ = conn.Close()
+		for sid, sw := range c.streams {
+			sw.Close()
 			delete(c.streams, sid)
 		}
 		c.mu.Unlock()
@@ -627,18 +701,18 @@ func (c *ClientVPN) rxLoop() {
 			c.mu.Unlock()
 		case MsgStreamData:
 			c.mu.Lock()
-			conn := c.streams[sid]
+			sw := c.streams[sid]
 			c.mu.Unlock()
-			if conn != nil {
-				_, _ = conn.Write(payload)
+			if sw != nil {
+				sw.Enqueue(payload)
 			}
 		case MsgStreamClose:
 			c.mu.Lock()
-			conn := c.streams[sid]
+			sw := c.streams[sid]
 			delete(c.streams, sid)
 			c.mu.Unlock()
-			if conn != nil {
-				_ = conn.Close()
+			if sw != nil {
+				sw.CloseGraceful()
 			}
 		}
 	}
@@ -729,9 +803,10 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	// 3. Open multiplexed stream inside the live 2-hop Q-Veil circuit
 	sid := c.nextStreamID.Add(1)
 	ch := make(chan error, 1)
+	sw := newAsyncStreamWriter(conn)
 	c.mu.Lock()
 	c.openWait[sid] = ch
-	c.streams[sid] = conn
+	c.streams[sid] = sw
 	c.mu.Unlock()
 
 	if err := c.innerSess.SendFrame(MsgStreamOpen, sid, []byte(target)); err != nil {
@@ -739,6 +814,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 		delete(c.openWait, sid)
 		delete(c.streams, sid)
 		c.mu.Unlock()
+		sw.Close()
 		_, _ = conn.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
@@ -747,17 +823,19 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 		c.mu.Lock()
 		delete(c.streams, sid)
 		c.mu.Unlock()
+		sw.Close()
 		_, _ = conn.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0}) // Connection not allowed / failed
 		return
 	}
 
 	// SOCKS5 success reply
 	if _, err := conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		sw.Close()
 		return
 	}
 
-	// Pump local app bytes -> encrypted Q-Veil stream
-	buf := make([]byte, 3072)
+	// Pump local app bytes -> encrypted Q-Veil stream (3968 B fits in 1 inner + 1 outer cell!)
+	buf := make([]byte, 3968)
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
@@ -772,6 +850,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	c.mu.Lock()
 	delete(c.streams, sid)
 	c.mu.Unlock()
+	sw.Close()
 	_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
 }
 
@@ -805,9 +884,10 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 
 	sid := c.nextStreamID.Add(1)
 	ch := make(chan error, 1)
+	sw := newAsyncStreamWriter(conn)
 	c.mu.Lock()
 	c.openWait[sid] = ch
-	c.streams[sid] = conn
+	c.streams[sid] = sw
 	c.mu.Unlock()
 
 	if err := c.innerSess.SendFrame(MsgStreamOpen, sid, []byte(target)); err != nil {
@@ -815,6 +895,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 		delete(c.openWait, sid)
 		delete(c.streams, sid)
 		c.mu.Unlock()
+		sw.Close()
 		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		return
 	}
@@ -822,14 +903,16 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 		c.mu.Lock()
 		delete(c.streams, sid)
 		c.mu.Unlock()
+		sw.Close()
 		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		return
 	}
 	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		sw.Close()
 		return
 	}
 
-	buf := make([]byte, 3072)
+	buf := make([]byte, 3968)
 	for {
 		n, err := br.Read(buf)
 		if n > 0 {
@@ -844,6 +927,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	c.mu.Lock()
 	delete(c.streams, sid)
 	c.mu.Unlock()
+	sw.Close()
 	_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
 }
 
@@ -869,10 +953,11 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 	clientSide, tunnelSide := net.Pipe()
 	sid := c.nextStreamID.Add(1)
 	ch := make(chan error, 1)
+	sw := newAsyncStreamWriter(tunnelSide)
 
 	c.mu.Lock()
 	c.openWait[sid] = ch
-	c.streams[sid] = tunnelSide
+	c.streams[sid] = sw
 	c.mu.Unlock()
 
 	if err := c.innerSess.SendFrame(MsgStreamOpen, sid, []byte(target)); err != nil {
@@ -880,16 +965,16 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 		delete(c.openWait, sid)
 		delete(c.streams, sid)
 		c.mu.Unlock()
+		sw.Close()
 		_ = clientSide.Close()
-		_ = tunnelSide.Close()
 		return nil, err
 	}
 	if err := <-ch; err != nil {
 		c.mu.Lock()
 		delete(c.streams, sid)
 		c.mu.Unlock()
+		sw.Close()
 		_ = clientSide.Close()
-		_ = tunnelSide.Close()
 		return nil, err
 	}
 
@@ -898,10 +983,10 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 			c.mu.Lock()
 			delete(c.streams, sid)
 			c.mu.Unlock()
-			_ = tunnelSide.Close()
+			sw.Close()
 			_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
 		}()
-		buf := make([]byte, 3072)
+		buf := make([]byte, 3968)
 		for {
 			n, err := tunnelSide.Read(buf)
 			if n > 0 {

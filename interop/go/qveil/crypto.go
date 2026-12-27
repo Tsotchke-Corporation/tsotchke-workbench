@@ -286,6 +286,7 @@ type Session struct {
 	RemoteID       PublicIdentity
 	Transcript     []byte
 	padCells       bool
+	cellSize       int // Optional padded cell size override (defaults to CellSize=4096; inner sessions use 4050 so 1 inner cell fits in 1 outer 4096B cell)
 	PureNonLattice bool
 
 	rkMu         sync.Mutex
@@ -670,12 +671,16 @@ func (s *Session) sendFrameLocked(msgType byte, streamID uint32, payload []byte)
 
 	var flags byte
 	pt := payload
-	if s.padCells && len(payload)+4 <= CellSize {
+	targetCell := s.cellSize
+	if targetCell <= 0 {
+		targetCell = CellSize
+	}
+	if s.padCells && len(payload)+4 <= targetCell {
 		flags = 1
-		pt = make([]byte, CellSize)
+		pt = make([]byte, targetCell)
 		binary.BigEndian.PutUint32(pt[:4], uint32(len(payload)))
 		copy(pt[4:], payload)
-		if len(payload)+4 < CellSize {
+		if len(payload)+4 < targetCell {
 			_, _ = io.ReadFull(rand.Reader, pt[4+len(payload):])
 		}
 	}
@@ -684,20 +689,20 @@ func (s *Session) sendFrameLocked(msgType byte, streamID uint32, payload []byte)
 	copy(nonce[:4], s.txPrefix[:])
 	binary.BigEndian.PutUint64(nonce[4:], seq)
 
-	var hdr [binHeaderLen]byte
-	hdr[0] = flags
-	hdr[1] = msgType
-	binary.BigEndian.PutUint32(hdr[2:6], streamID)
-	binary.BigEndian.PutUint32(hdr[6:10], s.txEpoch)
-	binary.BigEndian.PutUint64(hdr[10:18], seq)
+	// Coalesce header + ciphertext into ONE buffer & ONE s.conn.Write call!
+	// Prevents header and ciphertext from being framed into separate outer cells (eliminates 4x upload overhead).
+	frame := make([]byte, binHeaderLen, binHeaderLen+len(pt)+s.txAEAD.Overhead())
+	frame[0] = flags
+	frame[1] = msgType
+	binary.BigEndian.PutUint32(frame[2:6], streamID)
+	binary.BigEndian.PutUint32(frame[6:10], s.txEpoch)
+	binary.BigEndian.PutUint64(frame[10:18], seq)
 
-	ct := s.txAEAD.Seal(nil, nonce[:], pt, hdr[:18])
-	binary.BigEndian.PutUint32(hdr[18:22], uint32(len(ct)))
+	frame = s.txAEAD.Seal(frame, nonce[:], pt, frame[:18])
+	ctLen := len(frame) - binHeaderLen
+	binary.BigEndian.PutUint32(frame[18:22], uint32(ctLen))
 
-	if _, err := s.conn.Write(hdr[:]); err != nil {
-		return err
-	}
-	_, err := s.conn.Write(ct)
+	_, err := s.conn.Write(frame)
 	return err
 }
 

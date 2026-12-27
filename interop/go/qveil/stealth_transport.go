@@ -637,7 +637,7 @@ func StartStealthClientSOCKS5(socksAddr, guardAddr, serverName, exitAddr string,
 		outerSess: outerSess,
 		innerSess: innerSess,
 		openWait:  make(map[uint32]chan error),
-		streams:   make(map[uint32]net.Conn),
+		streams:   make(map[uint32]*asyncStreamWriter),
 	}
 	c.alive.Store(true)
 	go c.rxLoop()
@@ -735,7 +735,7 @@ func StartStealth3HopClientSOCKS5(socksAddr, guardAddr, serverName, middleAddr, 
 		outerSess: guardSess,
 		innerSess: exitSess,
 		openWait:  make(map[uint32]chan error),
-		streams:   make(map[uint32]net.Conn),
+		streams:   make(map[uint32]*asyncStreamWriter),
 	}
 	c.alive.Store(true)
 	go c.rxLoop()

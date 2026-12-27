@@ -819,12 +819,14 @@ const issuerPortalHTML = `<!doctype html>
         Already have a Stripe receipt (<code>stripe:cs_...</code>), Solana transaction signature, or free PoW proof? Paste it below. Your browser mathematically blinds every pass locally before our server signs it — we can never link your payment to your VPN sessions.
       </p>
       <div class="row">
-        <input id="receipt" aria-label="Payment receipt or Solana transaction signature" placeholder="Paste Solana tx signature, Stripe receipt, or click Mint 3 Free Passes above" />
-        <select id="count" aria-label="Number of passes to mint" style="max-width:170px;">
+        <input id="receipt" aria-label="Payment receipt or Solana transaction signature" placeholder="Paste solclaim:<tx>:<sig>, Stripe receipt, or Solana tx signature" />
+        <select id="count" aria-label="Number of passes to mint" style="max-width:190px;">
           <option value="3">3 Passes (Free Trial)</option>
-          <option value="10" selected>10 Passes (Standard)</option>
-          <option value="32">32 Passes (Bulk)</option>
+          <option value="10" selected>10 Passes (Starter)</option>
+          <option value="30">30 Passes (30-Day)</option>
+          <option value="365">365 Passes (1-Year)</option>
         </select>
+        <button class="ghost" onclick="signSolanaClaim()" title="Prove wallet ownership to prevent on-chain front-running">Sign Solana Claim</button>
         <button class="primary" onclick="mintInBrowser()">Get My Access Passes</button>
       </div>
       <div id="mint-status" class="status-msg muted" aria-live="polite"></div>
@@ -1177,6 +1179,37 @@ async function startStripeCheckout(planId) {
   } catch (err) {
     st.style.color = '#f87171';
     st.textContent = friendlyError(err.message);
+  }
+}
+
+async function signSolanaClaim() {
+  const status = document.getElementById('mint-status');
+  const inp = document.getElementById('receipt');
+  const raw = (inp.value || '').trim();
+  if (!raw || raw.startsWith('stripe:') || raw.startsWith('pow:') || raw.startsWith('solclaim:')) {
+    status.style.color = '#fbbf24';
+    status.textContent = 'Paste your finalized Solana transaction signature first, then click Sign Solana Claim.';
+    return;
+  }
+  const provider = (window.solana && window.solana.signMessage) ? window.solana : (window.solflare && window.solflare.signMessage ? window.solflare : null);
+  if (!provider) {
+    status.style.color = '#f87171';
+    status.textContent = 'No Solana browser wallet (Phantom / Solflare / Backpack) detected. Sign "qveil-claim-v1:' + raw + '" with your sending wallet and paste solclaim:<tx>:<base64Sig>.';
+    return;
+  }
+  try {
+    if (provider.connect) await provider.connect();
+    const msgBytes = new TextEncoder().encode('qveil-claim-v1:' + raw);
+    const signed = await provider.signMessage(msgBytes, 'utf8');
+    const sigArr = signed.signature ? signed.signature : signed;
+    let bin = '';
+    for (let i = 0; i < sigArr.length; i++) bin += String.fromCharCode(sigArr[i]);
+    inp.value = 'solclaim:' + raw + ':' + btoa(bin);
+    status.style.color = '#34d399';
+    status.textContent = 'Wallet ownership signed (anti-front-run protected)! Click "Get My Access Passes" now.';
+  } catch (err) {
+    status.style.color = '#f87171';
+    status.textContent = 'Wallet signing cancelled or failed: ' + err.message;
   }
 }
 

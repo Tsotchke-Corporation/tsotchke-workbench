@@ -38,12 +38,13 @@ func TestSolanaTreasuryVerifierDynamicOracleTiers(t *testing.T) {
 			defer mockRPC.Close()
 
 			v := &SolanaTreasuryVerifier{
-				RPCURL:           mockRPC.URL,
-				TreasuryAddress:  "3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc",
-				TokenMintAddress: "4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump",
-				MinTokenUnits:    10_000_000,
-				VouchersPerTx:    10,
-				PriceOracle:      oracle,
+				RPCURL:                       mockRPC.URL,
+				TreasuryAddress:              "3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc",
+				TokenMintAddress:             "4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump",
+				MinTokenUnits:                10_000_000,
+				VouchersPerTx:                10,
+				PriceOracle:                  oracle,
+				AllowLegacyUnauthenticatedTx: true,
 			}
 			quota, _, err := v.VerifyPayment(context.Background(), "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d1234567890")
 			if err != nil {

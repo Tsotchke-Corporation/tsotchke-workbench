@@ -109,7 +109,7 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 		innerSess: exitSess,
 		outerSess: guardSess,
 		openWait:  make(map[uint32]chan error),
-		streams:   make(map[uint32]net.Conn),
+		streams:   make(map[uint32]*asyncStreamWriter),
 	}
 	c.alive.Store(true)
 	go c.rxLoop()

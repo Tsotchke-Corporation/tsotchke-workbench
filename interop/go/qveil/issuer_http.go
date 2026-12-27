@@ -3,6 +3,7 @@ package qveil
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha3"
 	"encoding/base64"
 	"encoding/hex"
@@ -27,19 +28,87 @@ type PaymentVerifier interface {
 // Strictly verifies actual positive SOL lamport delta OR pinned SPL token mint balance delta credited to
 // TreasuryAddress (defeats both 0-lamport Memo-spoofing AND worthless fake-SPL scam-token spoofing!).
 type SolanaTreasuryVerifier struct {
-	RPCURL           string
-	TreasuryAddress  string
-	TokenMintAddress string            // Required exact SPL mint address (e.g. $TSOTCHKE mint) to accept SPL token transfers
-	MinLamports      uint64            // Minimum SOL lamport increase credited to TreasuryAddress (default 1)
-	MinTokenUnits    uint64            // Minimum SPL base-unit increase for TokenMintAddress (defaults to MinLamports if 0)
-	VouchersPerTx    int               // Base starter tier quota (default 10)
-	PriceOracle      *TokenPriceOracle // Optional live 25%-off oracle for automatic 30-Day (30) & 1-Year (365) tier upgrades
-	HTTPClient       *http.Client
+	RPCURL                       string
+	TreasuryAddress              string
+	TokenMintAddress             string            // Required exact SPL mint address (e.g. $TSOTCHKE mint) to accept SPL token transfers
+	MinLamports                  uint64            // Minimum SOL lamport increase credited to TreasuryAddress (default 1)
+	MinTokenUnits                uint64            // Minimum SPL base-unit increase for TokenMintAddress (defaults to MinLamports if 0)
+	VouchersPerTx                int               // Base starter tier quota (default 10)
+	PriceOracle                  *TokenPriceOracle // Optional live 25%-off oracle for automatic 30-Day (30) & 1-Year (365) tier upgrades
+	AllowLegacyUnauthenticatedTx bool              // Default false (FAIL-CLOSED): requires solclaim:<txSig>:<ed25519SigB64> payer proof against front-running
+	HTTPClient                   *http.Client
 }
 
-func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string) (int, string, error) {
-	if len(txSig) < 32 || txSig != strings.TrimSpace(txSig) {
-		return 0, "", errors.New("invalid Solana transaction signature")
+// decodeBase58 decodes a Bitcoin/Solana base58 string without external dependencies.
+func decodeBase58(s string) ([]byte, error) {
+	const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+	if s == "" {
+		return nil, errors.New("empty base58 string")
+	}
+	res := []byte{0}
+	for i := 0; i < len(s); i++ {
+		idx := strings.IndexByte(alphabet, s[i])
+		if idx < 0 {
+			return nil, errors.New("invalid base58 character")
+		}
+		carry := idx
+		for j := len(res) - 1; j >= 0; j-- {
+			carry += int(res[j]) * 58
+			res[j] = byte(carry & 0xff)
+			carry >>= 8
+		}
+		for carry > 0 {
+			res = append([]byte{byte(carry & 0xff)}, res...)
+			carry >>= 8
+		}
+	}
+	// Strip leading zero placeholder if any, then prepend leading '1' zero bytes
+	start := 0
+	for start < len(res) && res[start] == 0 {
+		start++
+	}
+	zeros := 0
+	for zeros < len(s) && s[zeros] == '1' {
+		zeros++
+	}
+	out := make([]byte, zeros+len(res)-start)
+	copy(out[zeros:], res[start:])
+	return out, nil
+}
+
+// verifySolanaClaimProof verifies that the caller controls the transaction's fee-payer Ed25519 key
+// by checking ed25519.Verify(feePayerPub, "qveil-claim-v1:"+txSig, claimSig). Defeats on-chain front-running!
+func verifySolanaClaimProof(feePayerBase58, txSig, sigB64 string) error {
+	pubBytes, err := decodeBase58(feePayerBase58)
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		return errors.New("invalid Solana fee-payer public key")
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sigB64))
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return errors.New("invalid base64 Ed25519 claim signature")
+	}
+	msg := []byte("qveil-claim-v1:" + txSig)
+	if !ed25519.Verify(ed25519.PublicKey(pubBytes), msg, sigBytes) {
+		return errors.New("FAIL-CLOSED: wallet claim signature does not match transaction fee-payer (front-run blocked)")
+	}
+	return nil
+}
+
+func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, rawReceipt string) (int, string, error) {
+	if rawReceipt != strings.TrimSpace(rawReceipt) || len(rawReceipt) < 32 {
+		return 0, "", errors.New("invalid Solana payment receipt")
+	}
+	txSig := rawReceipt
+	claimSigB64 := ""
+	if strings.HasPrefix(rawReceipt, "solclaim:") {
+		parts := strings.SplitN(rawReceipt, ":", 3)
+		if len(parts) != 3 || len(parts[1]) < 32 || parts[2] == "" {
+			return 0, "", errors.New("malformed solclaim:<txSig>:<ed25519SigB64> receipt")
+		}
+		txSig = parts[1]
+		claimSigB64 = parts[2]
+	} else if !s.AllowLegacyUnauthenticatedTx {
+		return 0, "", errors.New("anti-front-run protection: Solana claims require wallet signature format solclaim:<txSig>:<ed25519SigB64> signing 'qveil-claim-v1:<txSig>'")
 	}
 	client := s.HTTPClient
 	if client == nil {
@@ -102,6 +171,26 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 	}
 	if parsed.Result.Meta.Err != nil {
 		return 0, "", errors.New("Solana transaction failed on-chain")
+	}
+
+	// Anti-front-run payer ownership check: AccountKeys[0] is always the Solana transaction fee-payer/signer.
+	if claimSigB64 != "" {
+		if parsed.Result.Transaction == nil || parsed.Result.Transaction.Message == nil || len(parsed.Result.Transaction.Message.AccountKeys) == 0 {
+			return 0, "", errors.New("transaction missing fee-payer account key")
+		}
+		rawFirst := parsed.Result.Transaction.Message.AccountKeys[0]
+		var feePayer string
+		if err := json.Unmarshal(rawFirst, &feePayer); err != nil {
+			var obj struct {
+				Pubkey string `json:"pubkey"`
+			}
+			if err2 := json.Unmarshal(rawFirst, &obj); err2 == nil {
+				feePayer = obj.Pubkey
+			}
+		}
+		if err := verifySolanaClaimProof(feePayer, txSig, claimSigB64); err != nil {
+			return 0, "", err
+		}
 	}
 
 	// Verify positive SOL lamport credit to TreasuryAddress

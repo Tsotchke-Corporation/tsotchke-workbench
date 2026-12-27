@@ -235,9 +235,10 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 		RPCURL:           solRPC.URL,
 		TreasuryAddress:  treasuryAddr,
 		TokenMintAddress: tsotchkeMint,
-		MinLamports:      1000000,
-		MinTokenUnits:    1000000,
-		VouchersPerTx:    8,
+		MinLamports:                  1000000,
+		MinTokenUnits:                1000000,
+		VouchersPerTx:                8,
+		AllowLegacyUnauthenticatedTx: true,
 	}
 	if _, _, err := solV.VerifyPayment(context.Background(), "memo_spoof_0_lamport_tx_signature_000000000000000000000000000"); err == nil {
 		t.Fatal("CRITICAL: 0-lamport Solana memo-spoofing attack MUST be rejected!")
