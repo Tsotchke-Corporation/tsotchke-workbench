@@ -261,8 +261,13 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 	var inFlightStreams atomic.Int32
 	streams := make(map[uint32]*asyncStreamWriter)
 	windows := make(map[uint32]*StreamCreditWindow)
+	aborts := make(map[uint32]func())
 	defer func() {
 		mu.Lock()
+		for id, ab := range aborts {
+			ab()
+			delete(aborts, id)
+		}
 		for id, sw := range streams {
 			sw.Close()
 			delete(streams, id)
@@ -313,33 +318,43 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 				sw := newAsyncStreamWriter(target)
 				sw.onConsumed = NewWindowReplenisher(sess, streamID, DefaultWindowReplenishThreshold)
 				win := NewStreamCreditWindow(DefaultStreamInitialWindow)
+				streamAbortCh := make(chan struct{})
+				var abortOnce sync.Once
+				abortStream := func() {
+					abortOnce.Do(func() {
+						close(streamAbortCh)
+						win.Close()
+						sw.Close()
+						_ = target.Close()
+					})
+				}
 				mu.Lock()
 				if len(streams) >= maxStreamsPerSession {
 					mu.Unlock()
-					sw.Close()
-					win.Close()
+					abortStream()
 					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte("per-session stream limit exceeded"))
 					return
 				}
 				streams[streamID] = sw
 				windows[streamID] = win
+				aborts[streamID] = abortStream
 				mu.Unlock()
 				if err := sess.SendFrame(MsgStreamOpenOK, streamID, nil); err != nil {
 					mu.Lock()
 					if streams[streamID] == sw {
 						delete(streams, streamID)
 						delete(windows, streamID)
+						delete(aborts, streamID)
 					}
 					mu.Unlock()
-					sw.Close()
-					win.Close()
+					abortStream()
 					return
 				}
 				buf := make([]byte, 3968)
 				for {
 					n, rErr := target.Read(buf)
 					if n > 0 {
-						if !win.WaitConsume(uint32(n), sw.done) {
+						if !win.WaitConsume(uint32(n), streamAbortCh) {
 							break
 						}
 						if wErr := sess.SendFrame(MsgStreamData, streamID, buf[:n]); wErr != nil {
@@ -353,30 +368,35 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 				mu.Lock()
 				if streams[streamID] == sw {
 					delete(streams, streamID)
+				}
+				if windows[streamID] == win {
 					delete(windows, streamID)
 				}
+				delete(aborts, streamID)
 				mu.Unlock()
-				sw.Close()
-				win.Close()
+				abortStream()
 				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
 			}(sid, resolvedDest)
 
 		case MsgStreamData:
 			mu.Lock()
 			sw := streams[sid]
+			ab := aborts[sid]
 			mu.Unlock()
 			if sw != nil && !sw.TryPush(payload) {
 				mu.Lock()
 				if streams[sid] == sw {
 					delete(streams, sid)
-					if win := windows[sid]; win != nil {
-						win.Close()
-						delete(windows, sid)
-					}
+					delete(windows, sid)
+					delete(aborts, sid)
 				}
 				mu.Unlock()
-				sw.Close()
-				_ = sess.SendFrame(MsgStreamClose, sid, nil)
+				if ab != nil {
+					ab()
+				} else {
+					sw.Close()
+				}
+				_ = sess.SendFrame(MsgStreamReset, sid, nil)
 			}
 
 		case MsgStreamClose:
@@ -386,6 +406,20 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 			mu.Unlock()
 			if sw != nil {
 				sw.CloseWriteGraceful()
+			}
+
+		case MsgStreamReset:
+			mu.Lock()
+			sw := streams[sid]
+			ab := aborts[sid]
+			delete(streams, sid)
+			delete(windows, sid)
+			delete(aborts, sid)
+			mu.Unlock()
+			if ab != nil {
+				ab()
+			} else if sw != nil {
+				sw.Close()
 			}
 		}
 	}

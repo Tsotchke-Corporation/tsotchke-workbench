@@ -30,8 +30,9 @@ const (
 	MsgStreamOpenOK byte = 0x11 // Exit -> Client: stream established
 	MsgStreamOpenEr byte = 0x12 // Exit -> Client: payload = error string
 	MsgStreamData   byte = 0x13 // Bidirectional stream data
-	MsgStreamClose  byte = 0x14 // Stream closed
+	MsgStreamClose  byte = 0x14 // Graceful half-close (FIN / CloseWrite)
 	MsgStreamWindow byte = 0x15 // Per-stream byte credit window update (uint32 BE)
+	MsgStreamReset  byte = 0x16 // Hard stream abort (RST / full bidirectional teardown)
 
 	maxStreamsPerSession = 256 // Hard cap per circuit to prevent exit-relay FD/goroutine exhaustion
 )
@@ -105,6 +106,7 @@ type asyncStreamWriter struct {
 	started        bool
 	halfCloseWrite bool
 	onConsumed     func(n uint32)
+	onAbort        func()
 }
 
 func newAsyncStreamWriter(conn net.Conn) *asyncStreamWriter {
@@ -145,6 +147,9 @@ func (w *asyncStreamWriter) loop() {
 		// w.Close() unblocks Write with TCP RST.
 		if _, err := w.conn.Write(data); err != nil {
 			w.abortReset()
+			if w.onAbort != nil {
+				w.onAbort()
+			}
 			// Drain remaining queued frames without writing
 			for range w.ch {
 			}
@@ -600,6 +605,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 	var inFlightStreams atomic.Int32
 	streams := make(map[uint32]*asyncStreamWriter)
 	windows := make(map[uint32]*StreamCreditWindow)
+	aborts := make(map[uint32]func())
 	drr := NewDRRScheduler(DefaultDRRQuantum, DefaultDRRCircuitBudget)
 	sessStop := make(chan struct{})
 	go func() {
@@ -618,6 +624,10 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 		close(sessStop)
 		drr.Close()
 		mu.Lock()
+		for id, ab := range aborts {
+			ab()
+			delete(aborts, id)
+		}
 		for id, sw := range streams {
 			sw.Close()
 			delete(streams, id)
@@ -674,39 +684,49 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				sw := newAsyncStreamWriter(targetConn)
 				sw.onConsumed = NewWindowReplenisher(sess, streamID, DefaultWindowReplenishThreshold)
 				win := NewStreamCreditWindow(DefaultStreamInitialWindow)
+				streamAbortCh := make(chan struct{})
+				var abortOnce sync.Once
+				abortStream := func() {
+					abortOnce.Do(func() {
+						close(streamAbortCh)
+						win.Close()
+						sw.Close()
+						_ = targetConn.Close()
+					})
+				}
 				mu.Lock()
 				if len(streams) >= maxStreamsPerSession {
 					mu.Unlock()
-					sw.Close()
-					win.Close()
+					abortStream()
 					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte("per-session stream limit exceeded"))
 					return
 				}
 				streams[streamID] = sw
 				windows[streamID] = win
+				aborts[streamID] = abortStream
 				mu.Unlock()
 				if err := sess.SendFrame(MsgStreamOpenOK, streamID, nil); err != nil {
 					mu.Lock()
 					if streams[streamID] == sw {
 						delete(streams, streamID)
 						delete(windows, streamID)
+						delete(aborts, streamID)
 					}
 					mu.Unlock()
-					sw.Close()
-					win.Close()
+					abortStream()
 					return
 				}
 				buf := make([]byte, 3968) // 3968 + 4 = 3972 <= 4050 inner cell -> 1 outer 4096B cell
 				for {
 					n, rErr := targetConn.Read(buf)
 					if n > 0 {
-						// Protocol v2 per-stream byte-credit backpressure: pause ONLY this stream
-						// when the receiver's 512 KiB window is exhausted so slow TCP readers NEVER
-						// overflow asyncStreamWriter or abort early!
-						if !win.WaitConsume(uint32(n), sw.done) {
+						// Protocol v2 per-stream byte-credit backpressure: use streamAbortCh (NOT sw.done!)
+						// so a client TCP half-close (CloseWrite) NEVER cuts off large (>512 KiB) server replies,
+						// while MsgStreamReset (client quit) aborts immediately!
+						if !win.WaitConsume(uint32(n), streamAbortCh) {
 							break
 						}
-						if !drr.EnqueueFrameWait(streamID, MsgStreamData, buf[:n], sessStop) {
+						if !drr.EnqueueFrameWait(streamID, MsgStreamData, buf[:n], streamAbortCh) {
 							break
 						}
 					}
@@ -717,36 +737,62 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				mu.Lock()
 				if streams[streamID] == sw {
 					delete(streams, streamID)
+				}
+				if windows[streamID] == win {
 					delete(windows, streamID)
 				}
+				delete(aborts, streamID)
 				mu.Unlock()
-				sw.Close()
-				win.Close()
+				abortStream()
 				drr.EnqueueFrameWait(streamID, MsgStreamClose, nil, sessStop)
 			}(sid, resolvedDest)
 
 		case MsgStreamData:
 			mu.Lock()
 			sw := streams[sid]
+			ab := aborts[sid]
 			mu.Unlock()
 			if sw != nil && !sw.TryPush(payload) {
 				// NEVER silently drop reliable TCP stream bytes: explicitly abort saturated stream!
 				mu.Lock()
 				if streams[sid] == sw {
 					delete(streams, sid)
+					delete(windows, sid)
+					delete(aborts, sid)
 				}
 				mu.Unlock()
-				sw.Close()
-				_ = sess.SendFrame(MsgStreamClose, sid, nil)
+				if ab != nil {
+					ab()
+				} else {
+					sw.Close()
+				}
+				_ = sess.SendFrame(MsgStreamReset, sid, nil)
 			}
 
 		case MsgStreamClose:
+			// Client TCP half-close (FIN): close target write side gracefully while keeping
+			// windows[sid] and aborts[sid] alive so the server can finish sending large replies!
 			mu.Lock()
 			sw := streams[sid]
 			delete(streams, sid)
 			mu.Unlock()
 			if sw != nil {
 				sw.CloseWriteGraceful()
+			}
+
+		case MsgStreamReset:
+			// Client hard abort / app quit (RST): tear down target socket & download loop immediately!
+			mu.Lock()
+			sw := streams[sid]
+			ab := aborts[sid]
+			delete(streams, sid)
+			delete(windows, sid)
+			delete(aborts, sid)
+			mu.Unlock()
+			if ab != nil {
+				ab()
+			} else if sw != nil {
+				sw.Close()
 			}
 		}
 	}
@@ -1062,7 +1108,10 @@ func (c *ClientVPN) rxLoop() {
 			c.mu.Lock()
 			sw := c.streams[sid]
 			c.mu.Unlock()
-			if sw != nil && !sw.TryPush(payload) {
+			if sw == nil {
+				// Local app already closed/quit: notify Exit immediately so server connection closes!
+				_ = c.innerSess.SendFrame(MsgStreamReset, sid, nil)
+			} else if !sw.TryPush(payload) {
 				// NEVER silently drop reliable TCP stream bytes: explicitly abort saturated stream!
 				c.mu.Lock()
 				if c.streams[sid] == sw {
@@ -1071,7 +1120,7 @@ func (c *ClientVPN) rxLoop() {
 				c.closeSendWindowLocked(sid)
 				c.mu.Unlock()
 				sw.Close()
-				_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
+				_ = c.innerSess.SendFrame(MsgStreamReset, sid, nil)
 			}
 		case MsgStreamClose:
 			c.mu.Lock()
@@ -1081,6 +1130,15 @@ func (c *ClientVPN) rxLoop() {
 			c.mu.Unlock()
 			if sw != nil {
 				sw.CloseGraceful()
+			}
+		case MsgStreamReset:
+			c.mu.Lock()
+			sw := c.streams[sid]
+			delete(c.streams, sid)
+			c.closeSendWindowLocked(sid)
+			c.mu.Unlock()
+			if sw != nil {
+				sw.Close()
 			}
 		}
 	}
@@ -1173,6 +1231,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	ch := make(chan error, 1)
 	sw := newAsyncStreamWriterPaused(conn)
 	sw.onConsumed = NewWindowReplenisher(c.innerSess, sid, DefaultWindowReplenishThreshold)
+	sw.onAbort = func() { _ = c.innerSess.SendFrame(MsgStreamReset, sid, nil) }
 	c.mu.Lock()
 	c.openWait[sid] = ch
 	c.streams[sid] = sw
@@ -1281,6 +1340,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	ch := make(chan error, 1)
 	sw := newAsyncStreamWriterPaused(conn)
 	sw.onConsumed = NewWindowReplenisher(c.innerSess, sid, DefaultWindowReplenishThreshold)
+	sw.onAbort = func() { _ = c.innerSess.SendFrame(MsgStreamReset, sid, nil) }
 	c.mu.Lock()
 	c.openWait[sid] = ch
 	c.streams[sid] = sw
@@ -1375,6 +1435,7 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 	ch := make(chan error, 1)
 	sw := newAsyncStreamWriter(tunnelSide)
 	sw.onConsumed = NewWindowReplenisher(c.innerSess, sid, DefaultWindowReplenishThreshold)
+	sw.onAbort = func() { _ = c.innerSess.SendFrame(MsgStreamReset, sid, nil) }
 
 	c.mu.Lock()
 	c.openWait[sid] = ch
