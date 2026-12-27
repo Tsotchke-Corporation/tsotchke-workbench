@@ -28,11 +28,11 @@ class MainActivity : Activity() {
         window.statusBarColor = Color.parseColor("#080c14")
         window.navigationBarColor = Color.parseColor("#080c14")
 
+        // Start engine service immediately so the native UI loads in <250ms even while the OS VPN consent dialog is shown
+        startQVeilService()
         val vpnPrep = VpnService.prepare(this)
         if (vpnPrep != null) {
             startActivityForResult(vpnPrep, REQ_VPN_CONSENT)
-        } else {
-            startQVeilService()
         }
 
         webView = WebView(this).apply {

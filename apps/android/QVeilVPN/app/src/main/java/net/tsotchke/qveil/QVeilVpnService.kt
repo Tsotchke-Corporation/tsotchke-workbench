@@ -10,29 +10,69 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * QVeilVpnService runs the bundled zero-CGO ARM64 Q-Veil Post-Quantum VPN engine
- * (libqveil_engine.so) natively in the foreground with RAM-only state, establishing
- * a system-wide Android VpnService interface bridged to Q-Veil's local dual-protocol
- * SOCKS5 + HTTP CONNECT proxy (127.0.0.1:1080) with routing-loop exclusion.
+ * (libqveil_engine.so) natively in the foreground with RAM-only state. It monitors
+ * http://127.0.0.1:9099/api/status and ONLY establishes the Android VpnService
+ * interface (and OS VPN key icon) once an authenticated post-quantum circuit is live.
  */
 class QVeilVpnService : VpnService() {
     private var engineProcess: Process? = null
     private var vpnInterface: ParcelFileDescriptor? = null
+    private val monitoring = AtomicBoolean(false)
+    private var lastConnected = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            monitoring.set(false)
             stopVpnInterface()
             stopEngine()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundNotification()
+        startForegroundNotification(false)
         startEngineIfNeeded()
-        startVpnInterfaceIfConsented()
+        startCircuitMonitor()
         return START_STICKY
+    }
+
+    private fun startCircuitMonitor() {
+        if (!monitoring.compareAndSet(false, true)) return
+        Thread {
+            while (monitoring.get()) {
+                var connected = false
+                try {
+                    val conn = URL("http://127.0.0.1:9099/api/status").openConnection() as HttpURLConnection
+                    conn.connectTimeout = 800
+                    conn.readTimeout = 800
+                    if (conn.responseCode == 200) {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        connected = body.contains("\"connected\":true") || body.contains("\"connected\": true")
+                    }
+                    conn.disconnect()
+                } catch (_: Exception) {}
+
+                if (connected) {
+                    startVpnInterfaceIfConsented()
+                } else {
+                    stopVpnInterface()
+                }
+                if (connected != lastConnected) {
+                    lastConnected = connected
+                    startForegroundNotification(connected)
+                }
+                try {
+                    Thread.sleep(1500)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }.start()
     }
 
     @Synchronized
@@ -64,7 +104,7 @@ class QVeilVpnService : VpnService() {
         vpnInterface = null
     }
 
-    private fun startForegroundNotification() {
+    private fun startForegroundNotification(connected: Boolean) {
         val channelId = "qveil_vpn_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
@@ -78,14 +118,16 @@ class QVeilVpnService : VpnService() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val title = if (connected) "Q-Veil VPN Protected" else "Q-Veil Engine Ready"
+        val text = if (connected) "Post-Quantum tunnel active (127.0.0.1:1080)" else "Disconnected — tap to connect Post-Quantum tunnel"
         val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-            .setContentTitle("Q-Veil Engine Running")
-            .setContentText("Tap to connect Post-Quantum tunnel (HTTP/SOCKS5 proxy active)")
+            .setContentTitle(title)
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -121,6 +163,7 @@ class QVeilVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        monitoring.set(false)
         stopVpnInterface()
         stopEngine()
         super.onDestroy()
