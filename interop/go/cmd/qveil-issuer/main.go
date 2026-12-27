@@ -174,6 +174,11 @@ func main() {
 		}
 	}
 	srv.ShieldedPool = shieldedPool
+	if ck, cErr := qveil.NewDenominatedKeyDirectory(*epoch, 2048); cErr == nil {
+		srv.CreditKeys = ck
+		srv.CreditLedger = qveil.NewBlindCreditLedger(ck)
+		log.Printf("qveil-issuer enabled /v1/credits/* Denominated Blind-Credit Ledger ($10/$1/$0.10/$0.01)")
+	}
 	if zkUpstream := os.Getenv("QVEIL_ZK_UPSTREAM_URL"); zkUpstream != "" {
 		if zkp, zErr := qveil.NewZKInferenceProxy(zkUpstream, srv.VoucherVerifier); zErr == nil {
 			srv.ZKProxy = zkp

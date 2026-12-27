@@ -281,6 +281,8 @@ type IssuerHTTPServer struct {
 	MultiEpoch          *MultiEpochVoucherVerifier // Supports live month-end epoch rollover grace windows
 	PQVerifier          *PQVoucherVerifier         // 100% Post-Quantum (Zero-RSA) Merkle anonymous voucher verifier
 	ShieldedPool        *PQShieldedPool            // Layer 4 PUC Post-Quantum Shielded Note Pool (/v1/puc/shielded/*)
+	CreditKeys          *DenominatedKeyDirectory   // Fixed-denomination RFC 9474 keys ($10/$1/$0.10/$0.01)
+	CreditLedger        *BlindCreditLedger         // Universal metered reservation + blind-change settlement ledger
 	RelayBondVerifier   *SolanaRelayBondVerifier   // Sybil-resistant DePIN relay operator bond verifier (role == 1)
 	WhisperDeadDrop     *WhisperDeadDropServer     // Zero-metadata RAM-only Q-Veil Whisper async mailbox relay
 	BridgeDistributor   *BridgeDistributor         // Optional v1.4.0 voucher-gated partitioned Stealth/REALITY bridge distributor
@@ -506,6 +508,9 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/puc/shielded/deposit", s.handleShieldedDeposit)
 	mux.HandleFunc("/v1/puc/shielded/proof/", s.handleShieldedProof)
 	mux.HandleFunc("/v1/puc/shielded/spend", s.handleShieldedSpend)
+	mux.HandleFunc("/v1/credits/directory", s.handleCreditsDirectory)
+	mux.HandleFunc("/v1/credits/reserve", s.handleCreditsReserve)
+	mux.HandleFunc("/v1/credits/settle", s.handleCreditsSettle)
 	mux.HandleFunc("/v1/bridges/claim", s.handleBridgeClaim)
 	mux.HandleFunc("/v1/relays/register", s.handleRelayRegister)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)
