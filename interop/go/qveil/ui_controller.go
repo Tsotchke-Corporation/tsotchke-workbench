@@ -506,6 +506,7 @@ const desktopDashboardHTML = `<!doctype html>
       <small style="font-size:11px;opacity:.8;">Q-Veil PQ</small>
     </button>
     <div style="font-size:12px;color:var(--muted);margin-top:14px;">HQC-256 + SLH-DSA + ML-KEM-1024 + uTLS Stealth</div>
+    <div id="connect-msg" style="font-size:12px;margin-top:8px;min-height:18px;color:#38bdf8;"></div>
     <div class="countries" id="country-pills">
       <button class="pill-btn active" onclick="pickExit('', this)">Auto Best</button>
       <button class="pill-btn" onclick="pickExit('CH', this)">Switzerland (CH · Live)</button>
@@ -586,6 +587,10 @@ async function toggleConnect() {
   return doConnect();
 }
 async function doConnect() {
+  const msg = document.getElementById('connect-msg');
+  const lbl = document.getElementById('power-label');
+  if (msg) { msg.style.color = '#38bdf8'; msg.textContent = 'Connecting (PoW + Post-Quantum 2-Hop Handshake)...'; }
+  if (lbl) lbl.textContent = 'CONNECTING...';
   const body = {
     mode: document.getElementById('mode').value,
     socksListen: document.getElementById('socksListen').value,
@@ -605,8 +610,17 @@ async function doConnect() {
     pureNonLattice: document.getElementById('pureNonLattice').value === 'true',
     daitaMs: parseInt(document.getElementById('daitaMs').value || '0', 10)
   };
-  const r = await fetch('/api/connect', { method:'POST', headers:{'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN}, body:JSON.stringify(body) });
-  if (!r.ok) alert('Connect failed: ' + await r.text());
+  try {
+    const r = await fetch('/api/connect', { method:'POST', headers:{'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN}, body:JSON.stringify(body) });
+    if (!r.ok) {
+      const errText = await r.text();
+      if (msg) { msg.style.color = '#f87171'; msg.textContent = 'Connect failed: ' + errText; }
+    } else {
+      if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Connected — Post-Quantum 2-Hop Circuit Active!'; }
+    }
+  } catch (e) {
+    if (msg) { msg.style.color = '#f87171'; msg.textContent = 'Connect error: ' + e.message; }
+  }
   await refresh();
 }
 async function doDisconnect() { await fetch('/api/disconnect', { method:'POST', headers:{'X-QVeil-Token': QVEIL_TOKEN} }); await refresh(); }

@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -166,13 +168,30 @@ func SolvePoWTrialWithChallenge(epoch, chalHex string, difficultyBits int) (stri
 		chalHex = hex.EncodeToString(chal[:])
 	}
 	prefix := "qveil-pow-v1:" + epoch + ":" + chalHex + ":"
-	for nonce := uint64(0); ; nonce++ {
-		nonceHex := strconv.FormatUint(nonce, 16)
-		sum := sha256.Sum256([]byte(prefix + nonceHex))
-		if hasLeadingZeroBits(sum[:], difficultyBits) {
-			return "pow:" + epoch + ":" + chalHex + ":" + nonceHex, nil
-		}
+	workers := runtime.NumCPU()
+	if workers < 1 {
+		workers = 1
 	}
+	if workers > 8 {
+		workers = 8
+	}
+	var found atomic.Bool
+	resCh := make(chan string, 1)
+	for w := 0; w < workers; w++ {
+		go func(start uint64) {
+			for nonce := start; !found.Load(); nonce += uint64(workers) {
+				nonceHex := strconv.FormatUint(nonce, 16)
+				sum := sha256.Sum256([]byte(prefix + nonceHex))
+				if hasLeadingZeroBits(sum[:], difficultyBits) {
+					if found.CompareAndSwap(false, true) {
+						resCh <- "pow:" + epoch + ":" + chalHex + ":" + nonceHex
+					}
+					return
+				}
+			}
+		}(uint64(w))
+	}
+	return <-resCh, nil
 }
 
 // SolvePoWTrial mines a valid 20-bit SHA-256 Hashcash receipt ("pow:<epoch>:<challengeHex>:<nonceHex>")
