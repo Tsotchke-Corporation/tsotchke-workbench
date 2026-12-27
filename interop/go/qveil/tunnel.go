@@ -691,6 +691,12 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 					})
 				}
 				mu.Lock()
+				if _, dup := aborts[streamID]; dup {
+					mu.Unlock()
+					abortStream()
+					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte("duplicate stream id"))
+					return
+				}
 				if len(streams) >= maxStreamsPerSession {
 					mu.Unlock()
 					abortStream()

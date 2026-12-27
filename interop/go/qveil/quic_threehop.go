@@ -25,11 +25,12 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	// Hop 1: Client <-> Guard over native QUIC/UDP (ALPN=h3-qveil)
-	guardSess, err := DialQuicSession(dialCtx, guardAddr, id, opts.PadCells)
+	// Hop 1: Client <-> Guard over migration-capable native QUIC/UDP (ALPN=h3)
+	mob, err := DialQuicMobileSession(dialCtx, guardAddr, id, opts.PadCells)
 	if err != nil {
 		return nil, fmt.Errorf("3-hop QUIC dial guard: %w", err)
 	}
+	guardSess := mob.Session
 	if opts.PinnedGuardIDHex != "" && guardSess.RemoteID.IDHex != opts.PinnedGuardIDHex {
 		_ = guardSess.Close()
 		return nil, errors.New("FAIL-CLOSED MITM DETECTED on 3-hop QUIC Guard")
@@ -103,13 +104,14 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 		return nil, err
 	}
 	c := &ClientVPN{
-		Identity:  id,
-		SOCKSAddr: ln.Addr().String(),
-		Listener:  ln,
-		innerSess: exitSess,
-		outerSess: guardSess,
-		openWait:  make(map[uint32]chan error),
-		streams:   make(map[uint32]*asyncStreamWriter),
+		Identity:   id,
+		SOCKSAddr:  ln.Addr().String(),
+		Listener:   ln,
+		innerSess:  exitSess,
+		outerSess:  guardSess,
+		mobileQuic: mob,
+		openWait:   make(map[uint32]chan error),
+		streams:    make(map[uint32]*asyncStreamWriter),
 	}
 	c.alive.Store(true)
 	go c.rxLoop()
