@@ -562,14 +562,24 @@ func TestQVeilEndToEndCommercialFlow(t *testing.T) {
 	}
 	signResp.Body.Close()
 
-	// Replay of the same payment receipt MUST be rejected (409 Conflict)
-	replayResp, err := http.Post(httpSrv.URL+"/v1/vouchers/blind-sign", "application/json", bytes.NewReader(reqBody))
+	// Exact lost-reply retry of the same blinded message returns the identical cached signature (200),
+	// while attempting to over-mint past the 2-pass receipt quota (1 claimed + 2 more > 2) MUST return 409!
+	overMsgs := make([]string, 2)
+	for i := range overMsgs {
+		fb, _, _ := NewBlindedVoucherRequest(signedDir.Payload.Epoch, issuerRSAPub)
+		overMsgs[i] = base64.StdEncoding.EncodeToString(fb)
+	}
+	overBody, _ := json.Marshal(map[string]any{
+		"paymentReceipt":  "paid-tx-tsotchke-001",
+		"blindedMessages": overMsgs,
+	})
+	replayResp, err := http.Post(httpSrv.URL+"/v1/vouchers/blind-sign", "application/json", bytes.NewReader(overBody))
 	if err != nil {
 		t.Fatal(err)
 	}
 	replayResp.Body.Close()
 	if replayResp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict on payment receipt replay, got %d", replayResp.StatusCode)
+		t.Fatalf("expected 409 Conflict on payment receipt over-mint replay, got %d", replayResp.StatusCode)
 	}
 
 	blindSig, _ := base64.StdEncoding.DecodeString(signOut.BlindSignatures[0])

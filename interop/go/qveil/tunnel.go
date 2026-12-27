@@ -136,22 +136,36 @@ func (w *asyncStreamWriter) loop() {
 	defer close(w.done)
 	defer w.conn.Close()
 	for data := range w.ch {
-		// Progress-based idle write timeout (30s per chunk): allows arbitrarily slow
-		// but actively reading clients to drain 100% of queued bytes without truncating
-		// the tail of a download on EOF, while still aborting truly dead/hung peers!
-		_ = w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		// Do NOT impose an artificial short write deadline on local SOCKS5/HTTP
+		// clients: an application pausing reads for 45s+ (user pause, disk stall,
+		// background tab) is backpressured cleanly via byte-credit flow control
+		// and must resume without truncation. If the local app closes/crashes,
+		// the kernel returns EPIPE/ECONNRESET immediately; if vpn.Close() runs,
+		// w.Close() unblocks Write with TCP RST.
 		if _, err := w.conn.Write(data); err != nil {
-			w.Close()
+			w.abortReset()
 			// Drain remaining queued frames without writing
 			for range w.ch {
 			}
 			return
 		}
-		_ = w.conn.SetWriteDeadline(time.Time{})
 		if w.onConsumed != nil {
 			w.onConsumed(uint32(len(data)))
 		}
 	}
+}
+
+func (w *asyncStreamWriter) abortReset() {
+	w.mu.Lock()
+	if w.state == swAccepting {
+		close(w.ch)
+	}
+	w.state = swAborted
+	w.mu.Unlock()
+	if tc, ok := w.conn.(*net.TCPConn); ok {
+		_ = tc.SetLinger(0) // Send TCP RST so local client NEVER sees clean EOF on truncation
+	}
+	_ = w.conn.Close()
 }
 
 // TryPush atomically enqueues payload if accepting and queue has capacity.

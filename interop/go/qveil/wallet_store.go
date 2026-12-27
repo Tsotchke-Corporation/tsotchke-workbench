@@ -3,9 +3,11 @@ package qveil
 import (
 	"crypto/sha3"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 )
 
@@ -71,6 +73,19 @@ func OpenDurableVoucherWallet(path, passphrase string) (*DurableVoucherWallet, e
 		}
 	} else if err != nil && !os.IsNotExist(err) {
 		return nil, err
+	}
+	// Reload durable spent-pass tombstones so re-importing an original pass file
+	// after a restart NEVER resurrects passes that were already used!
+	if spentRaw, sErr := os.ReadFile(path + ".spent.json"); sErr == nil && len(spentRaw) > 0 {
+		var spentIDs []string
+		if json.Unmarshal(spentRaw, &spentIDs) == nil {
+			for _, id := range spentIDs {
+				if id != "" {
+					w.states[id] = VoucherSpent
+					delete(w.vouchers, id)
+				}
+			}
+		}
 	}
 	return w, nil
 }
@@ -190,6 +205,20 @@ func (w *DurableVoucherWallet) persistLocked() error {
 	sealed, err := SealVoucherVault(avail, w.passphrase)
 	if err != nil {
 		return err
+	}
+	// Persist spent-pass tombstones (opaque SHA3-256 hashes only) atomically alongside vault.
+	spent := make([]string, 0)
+	for id, st := range w.states {
+		if st == VoucherSpent {
+			spent = append(spent, id)
+		}
+	}
+	sort.Strings(spent)
+	if spentBytes, jErr := json.Marshal(spent); jErr == nil {
+		sTmp := w.path + ".spent.json.tmp"
+		if os.WriteFile(sTmp, spentBytes, 0o600) == nil {
+			_ = os.Rename(sTmp, w.path+".spent.json")
+		}
 	}
 	tmp := w.path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

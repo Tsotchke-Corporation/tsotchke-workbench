@@ -117,10 +117,19 @@ func TestStealthInvoiceOnChainPrivacyAndAntiFrontRun(t *testing.T) {
 		t.Fatalf("stealth blind-sign failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Replaying the same tx MUST return 409 Conflict
+	// 5. Attempting to over-mint past the stealth invoice quota (1 already claimed + 30 more > 30) MUST return 409 Conflict
+	overMsgs := make([]string, 30)
+	for i := range overMsgs {
+		fb, _, _ := NewBlindedVoucherRequest("2026-12", issuer.PublicKey())
+		overMsgs[i] = base64.StdEncoding.EncodeToString(fb)
+	}
+	overBody, _ := json.Marshal(map[string]any{
+		"paymentReceipt":  goodReceipt,
+		"blindedMessages": overMsgs,
+	})
 	recDup := httptest.NewRecorder()
-	h.ServeHTTP(recDup, httptest.NewRequest(http.MethodPost, "/v1/vouchers/blind-sign", bytes.NewReader(body)))
+	h.ServeHTTP(recDup, httptest.NewRequest(http.MethodPost, "/v1/vouchers/blind-sign", bytes.NewReader(overBody)))
 	if recDup.Code != http.StatusConflict {
-		t.Fatalf("expected 409 on replay of stealth tx, got %d", recDup.Code)
+		t.Fatalf("expected 409 on over-mint replay of stealth tx, got %d", recDup.Code)
 	}
 }

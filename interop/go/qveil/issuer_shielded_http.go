@@ -110,38 +110,47 @@ func (s *IssuerHTTPServer) handleShieldedDeposit(w http.ResponseWriter, r *http.
 		return
 	}
 
-	// Atomically burn the canonical SHA3-256 receipt key across BOTH direct blind-sign and shielded deposit
+	// Atomically reserve the full receipt quota in the shared EntitlementLedger
+	// BEFORE touching ShieldedPool so partially-claimed receipts (e.g., 29/30 via
+	// /v1/vouchers/blind-sign) CANNOT be double-spent into the shielded pool!
 	rh := sha3.Sum256([]byte(receiptID))
 	receiptKey := hex.EncodeToString(rh[:])
-	s.mu.Lock()
-	if _, used := s.usedReceipt[receiptKey]; used {
-		s.mu.Unlock()
+	s.mu.RLock()
+	_, alreadyUsed := s.usedReceipt[receiptKey]
+	s.mu.RUnlock()
+	if alreadyUsed {
 		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
 		return
 	}
-	if s.receiptStore != nil {
-		ok, err := s.receiptStore.MarkSpent(receiptKey)
-		if err != nil {
-			s.mu.Unlock()
-			http.Error(w, "receipt store write failed", http.StatusInternalServerError)
-			return
-		}
-		if !ok {
-			s.usedReceipt[receiptKey] = struct{}{}
-			s.mu.Unlock()
-			http.Error(w, "payment receipt already redeemed", http.StatusConflict)
+	if s.entitlements != nil {
+		if _, _, rErr := s.entitlements.Reserve(receiptKey, quota, quota, ""); rErr != nil {
+			http.Error(w, "payment receipt already partially or fully redeemed: "+rErr.Error(), http.StatusConflict)
 			return
 		}
 	}
-	s.usedReceipt[receiptKey] = struct{}{}
-	s.mu.Unlock()
 
 	slot := s.ShieldedPool.CurrentSlot()
 	leafIdx, rootHex, err := s.ShieldedPool.Deposit(commit32, uint64(quota), slot)
 	if err != nil {
+		if s.entitlements != nil {
+			s.entitlements.Release(receiptKey, quota)
+		}
 		http.Error(w, "shielded deposit failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	if s.entitlements != nil {
+		if _, _, wErr := s.entitlements.CommitCount(receiptKey, "", quota, nil); wErr != nil {
+			http.Error(w, "entitlement WAL write failed", http.StatusInternalServerError)
+			return
+		}
+	}
+	s.mu.Lock()
+	if s.receiptStore != nil {
+		_, _ = s.receiptStore.MarkSpent(receiptKey)
+	}
+	s.usedReceipt[receiptKey] = struct{}{}
+	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(shieldedDepositResp{
 		LeafIndex:     leafIdx,

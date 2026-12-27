@@ -377,7 +377,11 @@ func (s *IssuerHTTPServer) AttachNullifierStores(voucherStore, receiptStore Null
 		for k := range j.seen {
 			s.usedReceipt[k] = struct{}{}
 		}
+		walPath := j.path
 		j.mu.Unlock()
+		if walPath != "" && s.entitlements != nil {
+			_ = s.entitlements.AttachWAL(walPath + ".entitlements.jsonl")
+		}
 	}
 }
 
@@ -880,6 +884,14 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 	isSingleShotPoW := strings.HasPrefix(receiptID, "pow:")
 	if isSingleShotPoW {
 		allowPartial = false
+	} else {
+		// Paid receipts ALWAYS allow partial claims AND deterministic batch-digest
+		// idempotent retries even when the client omits Idempotency-Key (e.g. website,
+		// desktop app, or AutoConnect), preventing both lost replies and stranded passes!
+		allowPartial = true
+		if idemComposite == "" {
+			idemComposite = "auto:" + ComputeBlindBatchDigest(decodedMsgs)
+		}
 	}
 
 	// Check spent receipt BEFORE reserving or signing (anti-CPU-DoS).
@@ -955,7 +967,7 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		sig, err := activeIssuer.BlindSign(blinded)
 		if err != nil {
 			if s.entitlements != nil {
-				s.entitlements.Release(receiptKey, reserveCount)
+				s.entitlements.ReleaseWithKey(receiptKey, idemComposite, reserveCount)
 			}
 			http.Error(w, "blind signing failed: "+err.Error(), http.StatusBadRequest)
 			return
@@ -969,7 +981,12 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 			// Single-shot mode reserved the entire quota: release unused delta only after committing full spend
 			s.entitlements.Release(receiptKey, reserveCount-len(sigs))
 		}
-		fullyConsumed, _ = s.entitlements.Commit(receiptKey, idemComposite, sigs)
+		var walErr error
+		fullyConsumed, _, walErr = s.entitlements.CommitCount(receiptKey, idemComposite, len(sigs), sigs)
+		if walErr != nil {
+			http.Error(w, "entitlement WAL write failed", http.StatusInternalServerError)
+			return
+		}
 	}
 	if !allowPartial {
 		fullyConsumed = true

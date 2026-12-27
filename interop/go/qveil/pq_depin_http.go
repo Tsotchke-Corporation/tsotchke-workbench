@@ -170,38 +170,52 @@ func (s *IssuerHTTPServer) handlePQVoucherMint(w http.ResponseWriter, r *http.Re
 	}
 
 	// Canonical unified receipt key shared with RFC 9474 /v1/vouchers/blind-sign
-	// so ONE payment receipt can NEVER be redeemed once for RSA and a second time for PQ!
+	// and /v1/puc/shielded/deposit via the shared EntitlementLedger!
 	recHash := sha3.Sum256([]byte(receiptID))
 	recKey := hex.EncodeToString(recHash[:])
 
-	s.mu.Lock()
-	if _, used := s.usedReceipt[recKey]; used {
-		s.mu.Unlock()
+	s.mu.RLock()
+	_, alreadyUsed := s.usedReceipt[recKey]
+	epoch := s.Issuer.Epoch
+	s.mu.RUnlock()
+	if alreadyUsed {
 		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
 		return
 	}
-	if s.receiptStore != nil {
-		fresh, err := s.receiptStore.MarkSpent(recKey)
-		if err != nil {
-			s.mu.Unlock()
-			http.Error(w, "receipt store error", http.StatusInternalServerError)
-			return
-		}
-		if !fresh {
-			s.usedReceipt[recKey] = struct{}{}
-			s.mu.Unlock()
-			http.Error(w, "payment receipt already redeemed", http.StatusConflict)
+	if s.entitlements != nil {
+		// Reserve full receipt quota so a receipt partially claimed via RSA blind-sign
+		// can NEVER also be redeemed via PQ mint (blocks cross-scheme mixing & over-mint).
+		if _, _, rErr := s.entitlements.Reserve(recKey, quota, quota, ""); rErr != nil {
+			http.Error(w, "payment receipt already partially or fully redeemed: "+rErr.Error(), http.StatusConflict)
 			return
 		}
 	}
-	s.usedReceipt[recKey] = struct{}{}
-	epoch := s.Issuer.Epoch
-	s.mu.Unlock()
 
 	batch, proofs, err := IssuePQVoucherBatch(epoch, s.Authority, leaves)
 	if err != nil {
+		if s.entitlements != nil {
+			s.entitlements.Release(recKey, quota)
+		}
 		http.Error(w, "PQ voucher batch signing failed: "+err.Error(), http.StatusInternalServerError)
 		return
+	}
+
+	fullyConsumed := true
+	if s.entitlements != nil {
+		var wErr error
+		fullyConsumed, _, wErr = s.entitlements.CommitCount(recKey, "", quota, nil)
+		if wErr != nil {
+			http.Error(w, "entitlement WAL write failed", http.StatusInternalServerError)
+			return
+		}
+	}
+	if fullyConsumed {
+		s.mu.Lock()
+		if s.receiptStore != nil {
+			_, _ = s.receiptStore.MarkSpent(recKey)
+		}
+		s.usedReceipt[recKey] = struct{}{}
+		s.mu.Unlock()
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{

@@ -1,44 +1,137 @@
 package qveil
 
 import (
+	"bufio"
 	"crypto/sha3"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 )
 
 // ============================================================================
-// ATOMIC TRANSACTIONAL ENTITLEMENT LEDGER (ZERO LOST PASSES, ZERO OVER-MINT)
+// ATOMIC, CRASH-SAFE ENTITLEMENT LEDGER (ZERO LOST PASSES, ZERO OVER-MINT)
 //
-// Enforces a single atomic invariant across ALL /v1/vouchers/blind-sign claims
-// (partial, full, concurrent, or retried):
+// Enforces a single unified atomic invariant across ALL mint endpoints
+// (/v1/vouchers/blind-sign, /v1/puc/shielded/deposit, /v1/pq-vouchers/mint)
+// AND across issuer restarts via an append-only fsynced JSONL WAL:
 //   Minted + InFlight <= TotalQuota
-//
-//   - Reserve() atomically checks idempotency cache AND reserves `requested`
-//     slots in `InFlight` BEFORE any RSA blind signing runs.
-//   - Commit() converts `InFlight` -> `Minted`, caches `sigs` under `idemKey`,
-//     and reports whether `Minted >= TotalQuota`.
-//   - Release() returns `InFlight` slots on signing failure so malformed inputs
-//     never destroy a customer's paid passes.
 // ============================================================================
 
 type entitlementEntry struct {
-	TotalQuota int
-	Minted     int
-	InFlight   int
-	Idempotent map[string][]string // idemKey -> blindSignatures
+	TotalQuota   int
+	Minted       int
+	InFlight     int
+	InFlightIdem map[string]struct{} // prevents duplicate concurrent reservations for same idemKey
+	Idempotent   map[string][]string // idemKey -> blindSignatures
+}
+
+type entitlementWALRecord struct {
+	ReceiptKey string   `json:"r"`
+	TotalQuota int      `json:"q"`
+	Count      int      `json:"c"`
+	IdemKey    string   `json:"k,omitempty"`
+	Sigs       []string `json:"s,omitempty"`
 }
 
 type EntitlementLedger struct {
 	mu      sync.Mutex
 	entries map[string]*entitlementEntry
+	walPath string
 }
 
 func NewEntitlementLedger() *EntitlementLedger {
 	return &EntitlementLedger{
 		entries: make(map[string]*entitlementEntry),
 	}
+}
+
+// AttachWAL binds a crash-safe append-only JSONL WAL and replays all committed
+// partial/full claims and idempotency records into memory.
+func (l *EntitlementLedger) AttachWAL(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.walPath = path
+
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var rec entitlementWALRecord
+		if err := json.Unmarshal(line, &rec); err != nil {
+			// Ignore truncated partial trailing line from crash/SIGKILL.
+			continue
+		}
+		if rec.ReceiptKey == "" || rec.TotalQuota <= 0 || rec.Count <= 0 {
+			continue
+		}
+		e, ok := l.entries[rec.ReceiptKey]
+		if !ok {
+			e = &entitlementEntry{
+				TotalQuota: rec.TotalQuota,
+				Idempotent: make(map[string][]string),
+			}
+			l.entries[rec.ReceiptKey] = e
+		}
+		if rec.IdemKey != "" {
+			if _, dup := e.Idempotent[rec.IdemKey]; dup {
+				continue
+			}
+			if len(rec.Sigs) > 0 {
+				e.Idempotent[rec.IdemKey] = append([]string(nil), rec.Sigs...)
+			}
+		}
+		e.Minted += rec.Count
+		if e.Minted > e.TotalQuota {
+			e.Minted = e.TotalQuota
+		}
+	}
+	return sc.Err()
+}
+
+func (l *EntitlementLedger) appendWALLocked(rec entitlementWALRecord) error {
+	if l.walPath == "" {
+		return nil
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	f, err := os.OpenFile(l.walPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // ComputeBlindBatchDigest deterministically hashes an ordered list of blinded messages.
@@ -87,7 +180,7 @@ func (l *EntitlementLedger) RemainingQuota(receiptKey string, totalQuota int) in
 
 // Reserve atomically checks idempotent replay OR reserves `requested` quota slots in `InFlight`.
 // If an exact idempotent replay exists, returns (cachedSigs, true, nil) without touching InFlight.
-// Otherwise reserves `requested` slots so concurrent requests can NEVER over-mint > totalQuota.
+// Otherwise reserves `requested` slots so concurrent requests across ALL endpoints can NEVER over-mint.
 func (l *EntitlementLedger) Reserve(receiptKey string, totalQuota, requested int, idemKey string) (cached []string, replayed bool, err error) {
 	if requested <= 0 || totalQuota <= 0 {
 		return nil, false, errors.New("invalid quota or requested voucher count")
@@ -97,8 +190,9 @@ func (l *EntitlementLedger) Reserve(receiptKey string, totalQuota, requested int
 	e, ok := l.entries[receiptKey]
 	if !ok {
 		e = &entitlementEntry{
-			TotalQuota: totalQuota,
-			Idempotent: make(map[string][]string),
+			TotalQuota:   totalQuota,
+			InFlightIdem: make(map[string]struct{}),
+			Idempotent:   make(map[string][]string),
 		}
 		l.entries[receiptKey] = e
 	}
@@ -106,18 +200,32 @@ func (l *EntitlementLedger) Reserve(receiptKey string, totalQuota, requested int
 		if prev, exists := e.Idempotent[idemKey]; exists {
 			return append([]string(nil), prev...), true, nil
 		}
+		if e.InFlightIdem == nil {
+			e.InFlightIdem = make(map[string]struct{})
+		}
+		if _, busy := e.InFlightIdem[idemKey]; busy {
+			return nil, false, errors.New("identical claim request already in flight")
+		}
 	}
 	rem := e.TotalQuota - e.Minted - e.InFlight
 	if requested > rem {
 		return nil, false, fmt.Errorf("requested %d vouchers exceeds remaining receipt quota %d", requested, rem)
 	}
 	e.InFlight += requested
+	if idemKey != "" {
+		e.InFlightIdem[idemKey] = struct{}{}
+	}
 	return nil, false, nil
 }
 
-// Release returns previously reserved `InFlight` slots when signing fails before commit.
+// Release returns previously reserved `InFlight` slots when signing or deposit fails before commit.
 func (l *EntitlementLedger) Release(receiptKey string, reserved int) {
-	if reserved <= 0 {
+	l.ReleaseWithKey(receiptKey, "", reserved)
+}
+
+// ReleaseWithKey returns reserved `InFlight` slots and clears any in-flight idemKey lock.
+func (l *EntitlementLedger) ReleaseWithKey(receiptKey, idemKey string, reserved int) {
+	if reserved <= 0 && idemKey == "" {
 		return
 	}
 	l.mu.Lock()
@@ -127,31 +235,59 @@ func (l *EntitlementLedger) Release(receiptKey string, reserved int) {
 		if e.InFlight < 0 {
 			e.InFlight = 0
 		}
+		if idemKey != "" && e.InFlightIdem != nil {
+			delete(e.InFlightIdem, idemKey)
+		}
 	}
 }
 
-// Commit converts `len(sigs)` reserved `InFlight` slots into `Minted` and caches under `idemKey`.
-// Returns (fullyConsumed, remainingQuota).
-func (l *EntitlementLedger) Commit(receiptKey, idemKey string, sigs []string) (fullyConsumed bool, remaining int) {
+// CommitCount converts `count` reserved `InFlight` slots into `Minted`, persists to WAL if attached,
+// and caches optional `sigs` under `idemKey`. Returns (fullyConsumed, remainingQuota, walErr).
+func (l *EntitlementLedger) CommitCount(receiptKey, idemKey string, count int, sigs []string) (fullyConsumed bool, remaining int, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	e, ok := l.entries[receiptKey]
 	if !ok {
-		return true, 0
+		return true, 0, nil
 	}
-	e.InFlight -= len(sigs)
+	if err := l.appendWALLocked(entitlementWALRecord{
+		ReceiptKey: receiptKey,
+		TotalQuota: e.TotalQuota,
+		Count:      count,
+		IdemKey:    idemKey,
+		Sigs:       sigs,
+	}); err != nil {
+		e.InFlight -= count
+		if e.InFlight < 0 {
+			e.InFlight = 0
+		}
+		if idemKey != "" && e.InFlightIdem != nil {
+			delete(e.InFlightIdem, idemKey)
+		}
+		return false, e.TotalQuota - e.Minted, err
+	}
+	e.InFlight -= count
 	if e.InFlight < 0 {
 		e.InFlight = 0
 	}
-	e.Minted += len(sigs)
-	if idemKey != "" {
+	if idemKey != "" && e.InFlightIdem != nil {
+		delete(e.InFlightIdem, idemKey)
+	}
+	e.Minted += count
+	if idemKey != "" && len(sigs) > 0 {
 		e.Idempotent[idemKey] = append([]string(nil), sigs...)
 	}
 	rem := e.TotalQuota - e.Minted
 	if rem < 0 {
 		rem = 0
 	}
-	return e.Minted >= e.TotalQuota, rem
+	return e.Minted >= e.TotalQuota, rem, nil
+}
+
+// Commit converts `len(sigs)` reserved `InFlight` slots into `Minted` and caches under `idemKey`.
+func (l *EntitlementLedger) Commit(receiptKey, idemKey string, sigs []string) (fullyConsumed bool, remaining int) {
+	full, rem, _ := l.CommitCount(receiptKey, idemKey, len(sigs), sigs)
+	return full, rem
 }
 
 // CommitMint is a convenience wrapper retained for unit-test compatibility.
@@ -163,6 +299,6 @@ func (l *EntitlementLedger) CommitMint(receiptKey string, totalQuota int, batchD
 	if replayed {
 		return l.RemainingQuota(receiptKey, totalQuota) == 0, nil
 	}
-	full, _ := l.Commit(receiptKey, batchDigest, sigs)
-	return full, nil
+	full, _, err := l.CommitCount(receiptKey, batchDigest, len(sigs), sigs)
+	return full, err
 }
