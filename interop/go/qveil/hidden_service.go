@@ -67,12 +67,13 @@ type RendezvousServer struct {
 	MaxConcurrentSplices int
 	MaxPendingCookies    int
 
-	mu       sync.Mutex
-	services map[string]*Session      // serviceIDHex -> control session
-	pending  map[string]chan *Session // cookieHex -> waiting client session
-	spliceSem chan struct{}
-	closed   atomic.Bool
-	Splices  atomic.Uint64
+	mu          sync.Mutex
+	services    map[string]*Session      // serviceIDHex -> control session
+	pending     map[string]chan *Session // cookieHex -> waiting client session
+	spliceSem   chan struct{}
+	rateLimiter *IPRateLimiter
+	closed      atomic.Bool
+	Splices     atomic.Uint64
 }
 
 func StartRendezvousServer(listenAddr string, padCells bool) (*RendezvousServer, error) {
@@ -94,6 +95,7 @@ func StartRendezvousServer(listenAddr string, padCells bool) (*RendezvousServer,
 		services:             make(map[string]*Session),
 		pending:              make(map[string]chan *Session),
 		spliceSem:            make(chan struct{}, defaultMaxSplices),
+		rateLimiter:          NewIPRateLimiter(25, 50),
 	}
 	go srv.acceptLoop()
 	return srv, nil
@@ -109,6 +111,10 @@ func (r *RendezvousServer) acceptLoop() {
 		conn, err := r.Listener.Accept()
 		if err != nil {
 			return
+		}
+		if r.rateLimiter != nil && conn.RemoteAddr() != nil && !r.rateLimiter.Allow(conn.RemoteAddr().String()) {
+			_ = conn.Close()
+			continue
 		}
 		go r.handleConn(conn)
 	}

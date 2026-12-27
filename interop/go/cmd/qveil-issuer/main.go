@@ -142,6 +142,9 @@ func main() {
 		log.Fatalf("issuer server init: %v", err)
 	}
 	srv.PoWVerifier = powVerifier
+	if mev, mErr := qveil.LoadRollingEpochVerifiers(stateDir, *epoch, issuer.PublicKey(), 12); mErr == nil {
+		srv.MultiEpoch = mev
+	}
 	if *solanaRPC != "" {
 		srv.RelayBondVerifier = &qveil.SolanaRelayBondVerifier{
 			RPCURL:       *solanaRPC,

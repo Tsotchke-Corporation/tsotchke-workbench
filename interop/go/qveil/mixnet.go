@@ -208,18 +208,20 @@ func wrapMixLayer(epoch uint64, hop MixHopSpec, flag byte, nextAddr string, inne
 	binary.BigEndian.PutUint16(pt[off:off+2], uint16(len(innerBody)))
 	copy(pt[off+2:], innerBody)
 
-	// Header bytes [0..mixHeaderBytes-2) are authenticated as AEAD AAD (binds epoch + all 3 KEM ciphertexts!)
+	// Full header [0..mixHeaderBytes) including ctLen is authenticated as AEAD AAD
+	// (binds epoch + all 3 KEM ciphertexts + exact ciphertext length to defeat truncation DoS!).
+	ctLen := len(pt) + chacha20poly1305.Overhead
+	if mixHeaderBytes+ctLen > PQMixWireSize {
+		return nil, fmt.Errorf("PQ mix packet overflow (%d > %d): reduce payload or hop count", mixHeaderBytes+ctLen, PQMixWireSize)
+	}
 	hdr := make([]byte, mixHeaderBytes)
 	binary.BigEndian.PutUint64(hdr[0:8], epoch)
 	copy(hdr[8:40], xEphPub)
 	copy(hdr[40:40+mlkem1024.CiphertextSize], mlCT)
 	copy(hdr[40+mlkem1024.CiphertextSize:40+mlkem1024.CiphertextSize+HQC256CTBytes], hqcCT)
+	binary.BigEndian.PutUint16(hdr[mixHeaderBytes-2:mixHeaderBytes], uint16(ctLen))
 
-	ct := aead.Seal(nil, nonce[:], pt, hdr[:mixHeaderBytes-2])
-	if mixHeaderBytes+len(ct) > PQMixWireSize {
-		return nil, fmt.Errorf("PQ mix packet overflow (%d > %d): reduce payload or hop count", mixHeaderBytes+len(ct), PQMixWireSize)
-	}
-	binary.BigEndian.PutUint16(hdr[mixHeaderBytes-2:mixHeaderBytes], uint16(len(ct)))
+	ct := aead.Seal(nil, nonce[:], pt, hdr[:mixHeaderBytes])
 
 	pkt := make([]byte, PQMixWireSize)
 	copy(pkt[0:mixHeaderBytes], hdr)
@@ -443,7 +445,7 @@ func (m *MixNodeServer) ProcessPacket(pkt []byte) error {
 	if err != nil {
 		return err
 	}
-	pt, err := aead.Open(nil, nonce[:], ct, pkt[:mixHeaderBytes-2])
+	pt, err := aead.Open(nil, nonce[:], ct, pkt[:mixHeaderBytes])
 	if err != nil {
 		return errors.New("mix layer AEAD authentication failed (tampered or wrong hop)")
 	}

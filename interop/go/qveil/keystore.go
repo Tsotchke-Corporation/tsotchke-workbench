@@ -1,7 +1,10 @@
 package qveil
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha3"
 	"crypto/x509"
@@ -9,13 +12,93 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/cloudflare/circl/blindsign/blindrsa"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
 	"github.com/cloudflare/circl/sign/slhdsa"
 )
+
+const encKeyEnvelopePrefix = "QVEIL-ENC-KEY-V1:"
+
+func deriveKeystoreAEADKey(passphrase string, salt []byte) []byte {
+	// Iterative SHA3-256 KDF (65,536 rounds, zero extra external dependencies)
+	h := sha3.New256()
+	h.Write([]byte("qveil-keystore-kdf-v1:"))
+	h.Write(salt)
+	h.Write([]byte(passphrase))
+	key := h.Sum(nil)
+	for i := 0; i < 65536; i++ {
+		h.Reset()
+		h.Write(key)
+		h.Write(salt)
+		key = h.Sum(key[:0])
+	}
+	return key
+}
+
+func encryptKeystoreBlob(plain []byte, passphrase string) ([]byte, error) {
+	if passphrase == "" {
+		return plain, nil
+	}
+	salt := make([]byte, 16)
+	nonce := make([]byte, 12)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return nil, err
+	}
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	key := deriveKeystoreAEADKey(passphrase, salt)
+	defer zeroBytes(key)
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, err
+	}
+	ct := aead.Seal(nil, nonce, plain, []byte(encKeyEnvelopePrefix))
+	out := make([]byte, 0, len(encKeyEnvelopePrefix)+len(salt)+len(nonce)+len(ct))
+	out = append(out, encKeyEnvelopePrefix...)
+	out = append(out, salt...)
+	out = append(out, nonce...)
+	out = append(out, ct...)
+	return out, nil
+}
+
+func decryptKeystoreBlob(raw []byte, passphrase string) ([]byte, error) {
+	if len(raw) < len(encKeyEnvelopePrefix) || string(raw[:len(encKeyEnvelopePrefix)]) != encKeyEnvelopePrefix {
+		return raw, nil // Legacy cleartext JSON
+	}
+	if passphrase == "" {
+		return nil, errors.New("encrypted keystore requires QVEIL_KEYSTORE_PASSPHRASE")
+	}
+	body := raw[len(encKeyEnvelopePrefix):]
+	if len(body) < 16+12+16 {
+		return nil, errors.New("corrupt encrypted keystore envelope")
+	}
+	salt := body[:16]
+	nonce := body[16:28]
+	ct := body[28:]
+	key := deriveKeystoreAEADKey(passphrase, salt)
+	defer zeroBytes(key)
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, err
+	}
+	return aead.Open(nil, nonce, ct, []byte(encKeyEnvelopePrefix))
+}
 
 // persistedAuthority stores the Directory Authority's triple-family keys (Ed25519 + SLH-DSA + ML-DSA-87)
 // on disk (0600 permissions) so pinned AuthorityIDHex survives qveil-issuer restarts without breaking clients.
@@ -45,7 +128,12 @@ func SaveAuthorityKey(path string, id *ScopedIdentity) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0600)
+	defer zeroBytes(raw)
+	out, err := encryptKeystoreBlob(raw, os.Getenv("QVEIL_KEYSTORE_PASSPHRASE"))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, out, 0600)
 }
 
 // LoadOrCreateAuthorityKey loads a persisted Directory Authority identity or creates & saves a new one.
@@ -64,8 +152,13 @@ func LoadOrCreateAuthorityKey(path, role string) (*ScopedIdentity, error) {
 	if err != nil {
 		return nil, err
 	}
+	plain, err := decryptKeystoreBlob(raw, os.Getenv("QVEIL_KEYSTORE_PASSPHRASE"))
+	if err != nil {
+		return nil, fmt.Errorf("decrypt authority key %s: %w", path, err)
+	}
+	defer zeroBytes(plain)
 	var p persistedAuthority
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := json.Unmarshal(plain, &p); err != nil {
 		return nil, fmt.Errorf("parse authority key %s: %w", path, err)
 	}
 	if len(p.EdPriv) != ed25519.PrivateKeySize {
@@ -199,4 +292,64 @@ func (m *MultiEpochVoucherVerifier) Redeem(v *AccessVoucher) error {
 		return fmt.Errorf("unsupported or expired voucher epoch %q", v.Epoch)
 	}
 	return vv.Redeem(v)
+}
+
+// LoadRollingEpochVerifiers persists the active epoch's RSA public key into <stateDir>/epochs/<epoch>.pub.pem
+// and loads up to the newest `maxEpochs` (e.g. 12 months) into a MultiEpochVoucherVerifier so
+// 30-day and 1-year packs remain valid across month-end/year-end epoch rollovers (e.g. 2026-12 -> 2027-01).
+func LoadRollingEpochVerifiers(stateDir, activeEpoch string, activePK *rsa.PublicKey, maxEpochs int) (*MultiEpochVoucherVerifier, error) {
+	if maxEpochs <= 0 {
+		maxEpochs = 12
+	}
+	mev := NewMultiEpochVoucherVerifier()
+	if activeEpoch != "" && activePK != nil {
+		if err := mev.AddEpoch(activeEpoch, activePK); err != nil {
+			return nil, err
+		}
+	}
+	if stateDir == "" {
+		return mev, nil
+	}
+	epDir := filepath.Join(stateDir, "epochs")
+	if err := os.MkdirAll(epDir, 0o700); err != nil {
+		return mev, nil
+	}
+	if activeEpoch != "" && activePK != nil {
+		pubDER := x509.MarshalPKCS1PublicKey(activePK)
+		pubPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: pubDER})
+		_ = os.WriteFile(filepath.Join(epDir, activeEpoch+".pub.pem"), pubPEM, 0o600)
+	}
+	entries, err := os.ReadDir(epDir)
+	if err != nil {
+		return mev, nil
+	}
+	var epochs []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".pub.pem") {
+			epochs = append(epochs, strings.TrimSuffix(e.Name(), ".pub.pem"))
+		}
+	}
+	sort.Strings(epochs)
+	if len(epochs) > maxEpochs {
+		epochs = epochs[len(epochs)-maxEpochs:]
+	}
+	for _, ep := range epochs {
+		if ep == activeEpoch {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(epDir, ep+".pub.pem"))
+		if err != nil {
+			continue
+		}
+		blk, _ := pem.Decode(raw)
+		if blk == nil {
+			continue
+		}
+		pk, err := x509.ParsePKCS1PublicKey(blk.Bytes)
+		if err != nil {
+			continue
+		}
+		_ = mev.AddEpoch(ep, pk)
+	}
+	return mev, nil
 }
