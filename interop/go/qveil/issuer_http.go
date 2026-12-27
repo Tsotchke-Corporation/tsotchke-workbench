@@ -180,7 +180,8 @@ type IssuerHTTPServer struct {
 	WhisperDeadDrop     *WhisperDeadDropServer     // Zero-metadata RAM-only Q-Veil Whisper async mailbox relay
 	BridgeDistributor   *BridgeDistributor         // Optional v1.4.0 voucher-gated partitioned Stealth/REALITY bridge distributor
 	Analytics           *PrivacyAnalytics          // Zero-PII, zero-IP, zero-cookie aggregate operational counters
-	AnalyticsToken      []byte                     // Required bearer/BasicAuth secret for /analytics & /v1/analytics (fail-closed 404 if unset)
+	AnalyticsToken      []byte                     // Required bearer/cookie secret for admin portal & /v1/analytics (fail-closed 404 if unset)
+	AdminPath           string                     // Secret high-entropy URL prefix for the owner-only admin console (e.g. "/_ops-<rand>")
 	StripeAPIKey        string                     // Optional sk_live_... / sk_test_... for POST /v1/billing/stripe-checkout
 	StripeAPIBase       string                     // Optional override for tests (defaults to https://api.stripe.com)
 	PublicURL           string                     // Optional canonical public origin (e.g. https://issuer.tsotchke.net)
@@ -372,6 +373,11 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/analytics", s.handleAnalyticsPage)
 	mux.HandleFunc("/v1/analytics", s.handleAnalyticsJSON)
 	mux.HandleFunc("/download/", s.handleDownloadRedirect)
+	if s.AdminPath != "" {
+		base := "/" + strings.Trim(s.AdminPath, "/")
+		mux.HandleFunc(base, s.handleSecretAdmin)
+		mux.HandleFunc(base+"/", s.handleSecretAdmin)
+	}
 	mux.HandleFunc("/v1/health/relays", s.handleRelayHealth)
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/directory/threshold", s.handleThresholdDirectory)

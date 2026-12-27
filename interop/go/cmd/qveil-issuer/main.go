@@ -161,6 +161,9 @@ func main() {
 	if tok := os.Getenv("QVEIL_ANALYTICS_TOKEN"); tok != "" {
 		srv.AnalyticsToken = []byte(tok)
 	}
+	if adminPath := os.Getenv("QVEIL_ADMIN_PATH"); adminPath != "" {
+		srv.AdminPath = adminPath
+	}
 	if *pgDSN != "" {
 		db, err := sql.Open("pgx", *pgDSN)
 		if err != nil {
