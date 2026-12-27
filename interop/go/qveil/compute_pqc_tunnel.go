@@ -61,10 +61,12 @@ func StartPQCComputeTunnel(ctx context.Context, listenAddr, remoteAddr string, v
 				go func() {
 					defer copyWG.Done()
 					_, _ = io.Copy(remoteConn, c)
+					_ = remoteConn.Close()
 				}()
 				go func() {
 					defer copyWG.Done()
 					_, _ = io.Copy(c, remoteConn)
+					_ = c.Close()
 				}()
 				copyWG.Wait()
 			}(localConn)
