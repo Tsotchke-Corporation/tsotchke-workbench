@@ -20,6 +20,7 @@ func main() {
 	issuerPubDERB64 := flag.String("issuer-rsa-pub-b64", "", "Base64 PKIX DER RSA public key from qveil-issuer /v1/directory")
 	enableCredits := flag.Bool("enable-blind-credits", true, "Enable token-metered Denominated Blind Credit Notes with blind change settlement")
 	microcreditsPerToken := flag.Uint64("microcredits-per-token", 100, "Microcredits charged per output token ($0.0001/tok = 100 uC)")
+	creditWAL := flag.String("credit-wal", "", "Optional crash-safe fsynced WAL path for spent blind-credit serials & reservations")
 	flag.Parse()
 
 	if *issuerPubDERB64 == "" {
@@ -52,6 +53,11 @@ func main() {
 			log.Fatalf("denominated credit directory init: %v", err)
 		}
 		proxy.CreditLedger = qveil.NewBlindCreditLedger(dir)
+		if *creditWAL != "" {
+			if err := proxy.CreditLedger.AttachWAL(*creditWAL); err != nil {
+				log.Fatalf("attach blind-credit WAL %s: %v", *creditWAL, err)
+			}
+		}
 		proxy.MicrocreditsPerToken = *microcreditsPerToken
 	}
 

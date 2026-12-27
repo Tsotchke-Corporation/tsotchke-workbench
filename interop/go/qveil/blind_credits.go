@@ -1,12 +1,17 @@
 package qveil
 
 import (
+	"bufio"
 	"crypto/rsa"
 	"crypto/sha3"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -128,6 +133,13 @@ type BlindCreditLedger struct {
 	spentSerials map[string]struct{}
 	reservations map[string]*CreditReservation
 	seq          uint64
+	walPath      string
+}
+
+type blindCreditWALRecord struct {
+	Kind        string             `json:"kind"` // "reserve" | "settle" | "abort"
+	Serials     []string           `json:"serials,omitempty"`
+	Reservation *CreditReservation `json:"reservation"`
 }
 
 func NewBlindCreditLedger(dir *DenominatedKeyDirectory) *BlindCreditLedger {
@@ -136,6 +148,70 @@ func NewBlindCreditLedger(dir *DenominatedKeyDirectory) *BlindCreditLedger {
 		spentSerials: make(map[string]struct{}),
 		reservations: make(map[string]*CreditReservation),
 	}
+}
+
+// AttachWAL enables crash-safe append-only fsynced persistence for spent blind-credit serials
+// and reservations so restarting qveil-zk-proxy or qveil-compute can NEVER replay spent notes.
+func (l *BlindCreditLedger) AttachWAL(path string) error {
+	if path == "" {
+		return errors.New("wal path required")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec blindCreditWALRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("corrupt blind-credit WAL entry: %w", err)
+		}
+		for _, gs := range rec.Serials {
+			l.spentSerials[gs] = struct{}{}
+		}
+		if rec.Reservation != nil && rec.Reservation.ID != "" {
+			cp := *rec.Reservation
+			l.reservations[cp.ID] = &cp
+			l.seq++
+		}
+	}
+	if err := sc.Err(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	_ = f.Close()
+	l.walPath = path
+	return nil
+}
+
+func (l *BlindCreditLedger) appendWALLocked(rec blindCreditWALRecord) error {
+	if l.walPath == "" {
+		return nil
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(l.walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // Reserve atomically verifies all tendered blind notes against their denomination-specific keys,
@@ -189,9 +265,6 @@ func (l *BlindCreditLedger) Reserve(service string, notes []*DenominatedNote, mi
 			return nil, errors.New("FAIL-CLOSED: blind credit note already spent (double-spend blocked)")
 		}
 	}
-	for _, gs := range serials {
-		l.spentSerials[gs] = struct{}{}
-	}
 	l.seq++
 	resID := fmt.Sprintf("res-%d-%d", time.Now().UnixNano(), l.seq)
 	res := &CreditReservation{
@@ -201,6 +274,16 @@ func (l *BlindCreditLedger) Reserve(service string, notes []*DenominatedNote, mi
 		Tendered:            tendered,
 		OutstandingResidual: tendered,
 		CreatedAtUnix:       time.Now().Unix(),
+	}
+	if err := l.appendWALLocked(blindCreditWALRecord{
+		Kind:        "reserve",
+		Serials:     serials,
+		Reservation: res,
+	}); err != nil {
+		return nil, fmt.Errorf("FAIL-CLOSED: blind-credit WAL write failed: %w", err)
+	}
+	for _, gs := range serials {
+		l.spentSerials[gs] = struct{}{}
 	}
 	l.reservations[resID] = res
 	cp := *res
@@ -271,6 +354,10 @@ func (l *BlindCreditLedger) Settle(reservationID string, actualDebit uint64, bli
 	res.OutstandingResidual = residual
 	res.ChangeSignatures = changeSigs
 	res.SettledAtUnix = time.Now().Unix()
+	_ = l.appendWALLocked(blindCreditWALRecord{
+		Kind:        "settle",
+		Reservation: res,
+	})
 	cp := *res
 	return &cp, nil
 }
@@ -285,6 +372,10 @@ func (l *BlindCreditLedger) AbortAndRefund(reservationID string, blindedChange m
 	if r, ok := l.reservations[reservationID]; ok && r.ActualDebit == 0 {
 		r.State = ReservationAborted
 		res.State = ReservationAborted
+		_ = l.appendWALLocked(blindCreditWALRecord{
+			Kind:        "abort",
+			Reservation: r,
+		})
 	}
 	l.mu.Unlock()
 	return res, nil
