@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go/qveil"
@@ -110,6 +111,9 @@ func main() {
 			stealthSeed = append([]byte("qveil-stealth-master-v1:"), authority.EdPriv...)
 		}
 		stealthStore = qveil.NewStealthInvoiceStore(stealthSeed, *solanaRPC, *tokenMint, priceOracle)
+		if jErr := stealthStore.AttachInvoiceJournal(filepath.Join(stateDir, "stealth-invoices.jsonl")); jErr != nil {
+			log.Printf("warn: stealth invoice journal init failed: %v", jErr)
+		}
 		verifiers = append(verifiers,
 			stealthStore,
 			&qveil.SolanaTreasuryVerifier{

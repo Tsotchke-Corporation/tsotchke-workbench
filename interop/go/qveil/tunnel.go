@@ -511,11 +511,16 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 
 	var mu sync.Mutex
 	streams := make(map[uint32]*asyncStreamWriter)
+	windows := make(map[uint32]*StreamCreditWindow)
 	closeAll := func() {
 		mu.Lock()
 		for id, sw := range streams {
 			sw.Close()
 			delete(streams, id)
+		}
+		for id, win := range windows {
+			win.Close()
+			delete(windows, id)
 		}
 		mu.Unlock()
 	}
@@ -527,6 +532,16 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 			return
 		}
 		switch mt {
+		case MsgStreamWindow:
+			if delta, ok := DecodeStreamWindow(payload); ok {
+				mu.Lock()
+				win := windows[sid]
+				mu.Unlock()
+				if win != nil {
+					win.AddCredit(delta)
+				}
+			}
+
 		case MsgIPPacket:
 			if h := e.packetHandler.Load(); h != nil && *h != nil {
 				(*h)(sess, append([]byte(nil), payload...))
@@ -553,22 +568,28 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 					return
 				}
 				sw := newAsyncStreamWriter(targetConn)
+				sw.onConsumed = NewWindowReplenisher(sess, streamID, DefaultWindowReplenishThreshold)
+				win := NewStreamCreditWindow(DefaultStreamInitialWindow)
 				mu.Lock()
 				if len(streams) >= maxStreamsPerSession {
 					mu.Unlock()
 					sw.Close()
+					win.Close()
 					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte("per-session stream limit exceeded"))
 					return
 				}
 				streams[streamID] = sw
+				windows[streamID] = win
 				mu.Unlock()
 				if err := sess.SendFrame(MsgStreamOpenOK, streamID, nil); err != nil {
 					mu.Lock()
 					if streams[streamID] == sw {
 						delete(streams, streamID)
+						delete(windows, streamID)
 					}
 					mu.Unlock()
 					sw.Close()
+					win.Close()
 					return
 				}
 				buf := make([]byte, 3968) // 3968 + 4 = 3972 <= 4050 inner cell -> 1 outer 4096B cell
@@ -586,9 +607,11 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				mu.Lock()
 				if streams[streamID] == sw {
 					delete(streams, streamID)
+					delete(windows, streamID)
 				}
 				mu.Unlock()
 				sw.Close()
+				win.Close()
 				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
 			}(sid, resolvedDest)
 

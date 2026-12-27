@@ -36,6 +36,14 @@ type DesktopController struct {
 	exit            string
 	whisper         *WhisperProfile
 	whisperSessions map[string]*WhisperRatchetSession
+	wallet          *DurableVoucherWallet
+}
+
+// AttachWallet binds an encrypted on-disk DurableVoucherWallet to DesktopController.
+func (d *DesktopController) AttachWallet(w *DurableVoucherWallet) {
+	d.mu.Lock()
+	d.wallet = w
+	d.mu.Unlock()
 }
 
 func NewDesktopController() *DesktopController {
@@ -301,6 +309,53 @@ func (d *DesktopController) Handler() http.Handler {
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(d.Status())
+	})
+	mux.HandleFunc("/api/wallet/status", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		wal := d.wallet
+		d.mu.Unlock()
+		avail := 0
+		if wal != nil {
+			avail = wal.AvailableCount()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"enabled":   wal != nil,
+			"available": avail,
+		})
+	})
+	mux.HandleFunc("/api/wallet/import", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		d.mu.Lock()
+		wal := d.wallet
+		d.mu.Unlock()
+		if wal == nil {
+			http.Error(w, "durable wallet not attached", http.StatusServiceUnavailable)
+			return
+		}
+		var req struct {
+			Vouchers []*AccessVoucher `json:"vouchers"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		added, err := wal.Import(req.Vouchers)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"added":     added,
+			"available": wal.AvailableCount(),
+		})
 	})
 	mux.HandleFunc("/api/captive-check", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

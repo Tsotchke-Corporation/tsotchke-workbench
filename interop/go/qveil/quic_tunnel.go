@@ -244,6 +244,9 @@ func (e *QuicExitServer) serve(ctx context.Context) {
 				_ = rwc.Close()
 				return
 			}
+			if e.PadCells {
+				sess.cellSize = 4050 // 1 outer 4096B cell parity with TCP exit
+			}
 			e.handleSession(sess)
 		}(conn)
 	}
@@ -254,12 +257,17 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 	helper := &ExitServer{Policy: e.Policy}
 
 	var mu sync.Mutex
-	streams := make(map[uint32]net.Conn)
+	streams := make(map[uint32]*asyncStreamWriter)
+	windows := make(map[uint32]*StreamCreditWindow)
 	defer func() {
 		mu.Lock()
-		for id, c := range streams {
-			_ = c.Close()
+		for id, sw := range streams {
+			sw.Close()
 			delete(streams, id)
+		}
+		for id, win := range windows {
+			win.Close()
+			delete(windows, id)
 		}
 		mu.Unlock()
 	}()
@@ -270,7 +278,24 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 			return
 		}
 		switch mt {
+		case MsgStreamWindow:
+			if delta, ok := DecodeStreamWindow(payload); ok {
+				mu.Lock()
+				win := windows[sid]
+				mu.Unlock()
+				if win != nil {
+					win.AddCredit(delta)
+				}
+			}
+
 		case MsgStreamOpen:
+			mu.Lock()
+			count := len(streams)
+			mu.Unlock()
+			if count >= maxStreamsPerSession {
+				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte("per-session stream limit exceeded"))
+				continue
+			}
 			targetAddr := string(payload)
 			resolvedDest, err := helper.resolveAllowedTarget(targetAddr)
 			if err != nil {
@@ -283,17 +308,38 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
 					return
 				}
+				sw := newAsyncStreamWriter(target)
+				sw.onConsumed = NewWindowReplenisher(sess, streamID, DefaultWindowReplenishThreshold)
+				win := NewStreamCreditWindow(DefaultStreamInitialWindow)
 				mu.Lock()
-				streams[streamID] = target
-				mu.Unlock()
-				if err := sess.SendFrame(MsgStreamOpenOK, streamID, nil); err != nil {
-					_ = target.Close()
+				if len(streams) >= maxStreamsPerSession {
+					mu.Unlock()
+					sw.Close()
+					win.Close()
+					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte("per-session stream limit exceeded"))
 					return
 				}
-				buf := make([]byte, 3072)
+				streams[streamID] = sw
+				windows[streamID] = win
+				mu.Unlock()
+				if err := sess.SendFrame(MsgStreamOpenOK, streamID, nil); err != nil {
+					mu.Lock()
+					if streams[streamID] == sw {
+						delete(streams, streamID)
+						delete(windows, streamID)
+					}
+					mu.Unlock()
+					sw.Close()
+					win.Close()
+					return
+				}
+				buf := make([]byte, 3968)
 				for {
 					n, rErr := target.Read(buf)
 					if n > 0 {
+						if !win.WaitConsume(uint32(n), sw.done) {
+							break
+						}
 						if wErr := sess.SendFrame(MsgStreamData, streamID, buf[:n]); wErr != nil {
 							break
 						}
@@ -303,27 +349,46 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 					}
 				}
 				mu.Lock()
-				delete(streams, streamID)
+				if streams[streamID] == sw {
+					delete(streams, streamID)
+					delete(windows, streamID)
+				}
 				mu.Unlock()
-				_ = target.Close()
+				sw.Close()
+				win.Close()
 				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
 			}(sid, resolvedDest)
 
 		case MsgStreamData:
 			mu.Lock()
-			tc := streams[sid]
+			sw := streams[sid]
 			mu.Unlock()
-			if tc != nil {
-				_, _ = tc.Write(payload)
+			if sw != nil && !sw.TryPush(payload) {
+				mu.Lock()
+				if streams[sid] == sw {
+					delete(streams, sid)
+					if win := windows[sid]; win != nil {
+						win.Close()
+						delete(windows, sid)
+					}
+				}
+				mu.Unlock()
+				sw.Close()
+				_ = sess.SendFrame(MsgStreamClose, sid, nil)
 			}
 
 		case MsgStreamClose:
 			mu.Lock()
-			tc := streams[sid]
+			sw := streams[sid]
+			win := windows[sid]
 			delete(streams, sid)
+			delete(windows, sid)
 			mu.Unlock()
-			if tc != nil {
-				_ = tc.Close()
+			if win != nil {
+				win.Close()
+			}
+			if sw != nil {
+				sw.CloseGraceful()
 			}
 		}
 	}

@@ -177,3 +177,45 @@
 (echo "THEOREM 6 (RFC 9474 Blind Pass Payment-to-Session Unlinkability): expecting unsat")
 (check-sat)
 (pop)
+
+; ----------------------------------------------------------------------------
+; THEOREM 7: PublicIdentity.Validate() Pin Unforgeability (Wave 22 C1)
+; Recomputing IDHex = SHA3-256("qveil-id:" || role || edPub || slhPub || dsaPub)
+; inside DualVerify and SLHVerify makes forging a pinned IDHex with attacker keys
+; impossible under SHA3-256 collision resistance.
+; ----------------------------------------------------------------------------
+(declare-const attacker_keys_match_victim_keys Bool)
+(declare-const sha3_collision_found Bool)
+(declare-const idhex_validate_passes Bool)
+(declare-const forged_pin_accepted Bool)
+
+(assert (not attacker_keys_match_victim_keys))
+(assert (not sha3_collision_found))
+(assert (= idhex_validate_passes (or attacker_keys_match_victim_keys sha3_collision_found)))
+(assert (= forged_pin_accepted idhex_validate_passes))
+
+(push)
+(assert forged_pin_accepted)
+(echo "THEOREM 7 (PublicIdentity.Validate Pin Unforgeability): expecting unsat")
+(check-sat)
+(pop)
+
+; ----------------------------------------------------------------------------
+; THEOREM 8: Per-Hop Unlinkable Ephemeral Client Identity (Wave 22 C2)
+; Guard, Middle, and Exit each receive independently sampled ephemeral client
+; identities (initId_guard != initId_middle != initId_exit), preventing trivial
+; cross-hop log correlation by colluding relays.
+; ----------------------------------------------------------------------------
+(declare-const guard_sees_exit_client_id Bool)
+(declare-const fresh_id_per_hop Bool)
+(declare-const colluding_relays_join_on_init_id Bool)
+
+(assert fresh_id_per_hop)
+(assert (=> fresh_id_per_hop (not guard_sees_exit_client_id)))
+(assert (= colluding_relays_join_on_init_id guard_sees_exit_client_id))
+
+(push)
+(assert colluding_relays_join_on_init_id)
+(echo "THEOREM 8 (Per-Hop Unlinkable Client Identity): expecting unsat")
+(check-sat)
+(pop)

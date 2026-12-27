@@ -2,6 +2,7 @@ package qveil
 
 import (
 	"bytes"
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
@@ -15,6 +16,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,8 +75,60 @@ type StealthInvoiceStore struct {
 	PriceOracle      *TokenPriceOracle
 	HTTPClient       *http.Client
 
-	mu       sync.RWMutex
-	invoices map[string]*StealthInvoice
+	mu          sync.RWMutex
+	invoices    map[string]*StealthInvoice
+	journalPath string
+}
+
+// AttachInvoiceJournal binds a crash-safe append-only JSONL journal so active & funded
+// stealth invoices survive issuer restarts/redeploys cleanly.
+func (s *StealthInvoiceStore) AttachInvoiceJournal(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.journalPath = path
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var inv StealthInvoice
+		if json.Unmarshal([]byte(line), &inv) == nil && inv.InvoiceID != "" {
+			cp := inv
+			s.invoices[inv.InvoiceID] = &cp
+		}
+	}
+	return sc.Err()
+}
+
+func (s *StealthInvoiceStore) appendJournalLocked(inv *StealthInvoice) {
+	if s.journalPath == "" || inv == nil {
+		return
+	}
+	b, err := json.Marshal(inv)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(s.journalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_SYNC, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(append(b, '\n'))
+	_ = f.Close()
 }
 
 // NewStealthInvoiceStore constructs a stealth invoice manager backed by a 32-byte master seed.
@@ -242,6 +297,7 @@ func (s *StealthInvoiceStore) CreateInvoice(ctx context.Context, packID, claimCo
 		}
 	}
 	s.invoices[invoiceID] = inv
+	s.appendJournalLocked(inv)
 	s.mu.Unlock()
 
 	cp := *inv
@@ -364,6 +420,7 @@ func (s *StealthInvoiceStore) VerifyPayment(ctx context.Context, rawReceipt stri
 	s.mu.Lock()
 	if cur, exists := s.invoices[invoiceID]; exists {
 		cur.FundedTxSig = txSig
+		s.appendJournalLocked(cur)
 	}
 	s.mu.Unlock()
 
