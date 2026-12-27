@@ -136,6 +136,10 @@ func (w *asyncStreamWriter) loop() {
 	defer close(w.done)
 	defer w.conn.Close()
 	for data := range w.ch {
+		// Progress-based idle write timeout (30s per chunk): allows arbitrarily slow
+		// but actively reading clients to drain 100% of queued bytes without truncating
+		// the tail of a download on EOF, while still aborting truly dead/hung peers!
+		_ = w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		if _, err := w.conn.Write(data); err != nil {
 			w.Close()
 			// Drain remaining queued frames without writing
@@ -143,6 +147,7 @@ func (w *asyncStreamWriter) loop() {
 			}
 			return
 		}
+		_ = w.conn.SetWriteDeadline(time.Time{})
 		if w.onConsumed != nil {
 			w.onConsumed(uint32(len(data)))
 		}
@@ -172,7 +177,8 @@ func (w *asyncStreamWriter) Enqueue(payload []byte) bool {
 	return w.TryPush(payload)
 }
 
-// CloseGraceful stops accepting new frames and lets loop() drain all queued frames (bounded by 5s) before closing conn.
+// CloseGraceful stops accepting new frames and lets loop() drain ALL queued frames
+// cleanly (with progress-based per-chunk idle timeout) before closing conn.
 func (w *asyncStreamWriter) CloseGraceful() {
 	w.mu.Lock()
 	if w.state == swAccepting {
@@ -181,7 +187,6 @@ func (w *asyncStreamWriter) CloseGraceful() {
 	}
 	started := w.started
 	w.mu.Unlock()
-	_ = w.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if !started {
 		_ = w.conn.Close()
 	}
@@ -649,6 +654,12 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				for {
 					n, rErr := targetConn.Read(buf)
 					if n > 0 {
+						// Protocol v2 per-stream byte-credit backpressure: pause ONLY this stream
+						// when the receiver's 512 KiB window is exhausted so slow TCP readers NEVER
+						// overflow asyncStreamWriter or abort early!
+						if !win.WaitConsume(uint32(n), sw.done) {
+							break
+						}
 						if !drr.EnqueueFrameWait(streamID, MsgStreamData, buf[:n], sessStop) {
 							break
 						}
@@ -1227,6 +1238,7 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 	sid := c.nextStreamID.Add(1)
 	ch := make(chan error, 1)
 	sw := newAsyncStreamWriter(tunnelSide)
+	sw.onConsumed = NewWindowReplenisher(c.innerSess, sid, DefaultWindowReplenishThreshold)
 
 	c.mu.Lock()
 	c.openWait[sid] = ch

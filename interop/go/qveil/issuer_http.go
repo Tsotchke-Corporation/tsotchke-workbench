@@ -866,15 +866,27 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 	rh := sha3.Sum256([]byte(receiptID))
 	receiptKey := hex.EncodeToString(rh[:])
 	batchDigest := ComputeBlindBatchDigest(decodedMsgs)
-	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	allowPartial := idemKey != "" || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-QVeil-Partial-Claim")), "true")
+	idemHeader := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	idemComposite := ""
+	if idemHeader != "" {
+		idemComposite = idemHeader + ":" + batchDigest
+	}
+	allowPartial := idemHeader != "" || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-QVeil-Partial-Claim")), "true")
+	isSingleShotPoW := strings.HasPrefix(receiptID, "pow:")
+	if isSingleShotPoW {
+		allowPartial = false
+	}
 
-	// Idempotent retry recovery (C7/H3): when the client supplies an Idempotency-Key header,
-	// an exact network retry after a dropped HTTP response returns the cached blind signatures!
-	if idemKey != "" && s.entitlements != nil {
-		if cachedSigs, ok := s.entitlements.LookupIdempotent(receiptKey, idemKey+":"+batchDigest); ok {
+	// Check spent receipt BEFORE reserving or signing (anti-CPU-DoS).
+	// If the caller supplied an Idempotency-Key, allow exact replay lookup even after full spend
+	// so a lost HTTP response on the final claim NEVER strands the customer's passes!
+	if idemComposite != "" && s.entitlements != nil {
+		if cachedSigs, ok := s.entitlements.LookupIdempotent(receiptKey, idemComposite); ok {
 			s.mu.RLock()
 			ep := s.Issuer.Epoch
+			if isSingleShotPoW && s.TrialIssuer != nil {
+				ep = s.TrialIssuer.Epoch
+			}
 			s.mu.RUnlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(blindSignResp{
@@ -885,7 +897,6 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// Pre-check spent receipt BEFORE running up to 365 expensive RSA-2048 blind signs (anti-CPU-DoS)
 	s.mu.RLock()
 	_, alreadyUsed := s.usedReceipt[receiptKey]
 	s.mu.RUnlock()
@@ -893,20 +904,43 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
 		return
 	}
-	if allowPartial && s.entitlements != nil {
-		if rem := s.entitlements.RemainingQuota(receiptKey, quota); len(decodedMsgs) > rem {
-			http.Error(w, fmt.Sprintf("requested %d vouchers exceeds remaining quota %d", len(decodedMsgs), rem), http.StatusConflict)
+
+	// Atomically reserve quota in EntitlementLedger BEFORE any RSA signing.
+	// Enforces Minted + InFlight <= quota across ALL concurrent, partial, and full claims:
+	//   - In partial/idempotent mode: reserve len(decodedMsgs) so remaining passes stay claimable.
+	//   - In single-shot mode: reserve the full remaining quota atomically so concurrent requests
+	//     can NEVER mix partial+full to over-mint > quota, and mark receipt spent immediately.
+	reserveCount := len(decodedMsgs)
+	if !allowPartial {
+		reserveCount = quota
+	}
+	if s.entitlements != nil {
+		cachedSigs, replayed, rErr := s.entitlements.Reserve(receiptKey, quota, reserveCount, idemComposite)
+		if rErr != nil {
+			http.Error(w, rErr.Error(), http.StatusConflict)
+			return
+		}
+		if replayed {
+			s.mu.RLock()
+			ep := s.Issuer.Epoch
+			if isSingleShotPoW && s.TrialIssuer != nil {
+				ep = s.TrialIssuer.Epoch
+			}
+			s.mu.RUnlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(blindSignResp{
+				Epoch:           ep,
+				BlindSignatures: cachedSigs,
+			})
 			return
 		}
 	}
 
-	// Sign all blinded messages first before committing receipt spend (validates degenerate RSA inputs too).
-	// Key isolation: when TrialIssuer is configured, free PoW trial receipts ("pow:*") are signed
-	// exclusively with the isolated TrialIssuer key so paid-only services (e.g., GPU ZK-inference)
-	// can cryptographically distinguish free trial passes from paid passes.
+	// Sign all blinded messages while holding the InFlight reservation.
+	// On any signing error, release the reservation so malformed inputs never burn paid passes.
 	s.mu.RLock()
 	activeIssuer := s.Issuer
-	if strings.HasPrefix(receiptID, "pow:") && s.TrialIssuer != nil {
+	if isSingleShotPoW && s.TrialIssuer != nil {
 		activeIssuer = s.TrialIssuer
 	}
 	s.mu.RUnlock()
@@ -915,22 +949,25 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 	for _, blinded := range decodedMsgs {
 		sig, err := activeIssuer.BlindSign(blinded)
 		if err != nil {
+			if s.entitlements != nil {
+				s.entitlements.Release(receiptKey, reserveCount)
+			}
 			http.Error(w, "blind signing failed: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
 	}
 
-	// Atomically debit remaining quota in EntitlementLedger when partial/idempotent mode is requested;
-	// otherwise mark the receipt single-shot spent immediately (zero cross-scheme or replay window).
 	fullyConsumed := true
-	if allowPartial && s.entitlements != nil {
-		var cErr error
-		fullyConsumed, cErr = s.entitlements.CommitMint(receiptKey, quota, idemKey+":"+batchDigest, sigs)
-		if cErr != nil {
-			http.Error(w, cErr.Error(), http.StatusConflict)
-			return
+	if s.entitlements != nil {
+		if !allowPartial {
+			// Single-shot mode reserved the entire quota: release unused delta only after committing full spend
+			s.entitlements.Release(receiptKey, reserveCount-len(sigs))
 		}
+		fullyConsumed, _ = s.entitlements.Commit(receiptKey, idemComposite, sigs)
+	}
+	if !allowPartial {
+		fullyConsumed = true
 	}
 	s.mu.Lock()
 	if _, used := s.usedReceipt[receiptKey]; used {

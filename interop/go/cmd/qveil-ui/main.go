@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go/qveil"
@@ -49,6 +54,29 @@ func main() {
 
 	ctrl := qveil.NewDesktopController()
 	defer ctrl.Close()
+
+	// Automatically attach an encrypted per-user DurableVoucherWallet so passes persist across restarts!
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		walDir := filepath.Join(cfgDir, "qveil")
+		if err := os.MkdirAll(walDir, 0o700); err == nil {
+			keyPath := filepath.Join(walDir, "wallet.key")
+			var pass string
+			if rawKey, kErr := os.ReadFile(keyPath); kErr == nil && len(strings.TrimSpace(string(rawKey))) >= 16 {
+				pass = strings.TrimSpace(string(rawKey))
+			} else {
+				var kb [32]byte
+				if _, rErr := rand.Read(kb[:]); rErr == nil {
+					pass = hex.EncodeToString(kb[:])
+					_ = os.WriteFile(keyPath, []byte(pass+"\n"), 0o600)
+				}
+			}
+			if pass != "" {
+				if wal, wErr := qveil.OpenDurableVoucherWallet(filepath.Join(walDir, "wallet.enc.json"), pass); wErr == nil {
+					ctrl.AttachWallet(wal)
+				}
+			}
+		}
+	}
 
 	// Pre-compile moonlab_pqc.wasm in background at launch so first Connect is instant on mobile & desktop
 	go func() {

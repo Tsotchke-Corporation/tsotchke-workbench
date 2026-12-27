@@ -100,6 +100,36 @@ func (w *DurableVoucherWallet) Import(incoming []*AccessVoucher) (added int, err
 	return added, nil
 }
 
+// AvailableVouchers returns a FIFO snapshot of all currently available (unspent) vouchers.
+func (w *DurableVoucherWallet) AvailableVouchers() []*AccessVoucher {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]*AccessVoucher, 0, len(w.order))
+	for _, id := range w.order {
+		if w.states[id] == VoucherAvailable {
+			if v, ok := w.vouchers[id]; ok {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+// MarkConsumed marks a specific voucher as spent and persists the updated encrypted wallet.
+func (w *DurableVoucherWallet) MarkConsumed(v *AccessVoucher) error {
+	if v == nil || len(v.PreparedMessage) == 0 {
+		return nil
+	}
+	id := voucherNullifierHex(v)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, exists := w.states[id]; !exists {
+		return nil
+	}
+	w.states[id] = VoucherSpent
+	return w.persistLocked()
+}
+
 // ReserveNext atomically reserves the next available voucher before network I/O so concurrent
 // Connect clicks can NEVER double-spend the same pass.
 func (w *DurableVoucherWallet) ReserveNext() (nullifierID string, v *AccessVoucher, ok bool) {

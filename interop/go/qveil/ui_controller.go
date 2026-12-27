@@ -324,6 +324,53 @@ func (d *DesktopController) Handler() http.Handler {
 			"available": avail,
 		})
 	})
+	mux.HandleFunc("/api/wallet/vouchers", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		wal := d.wallet
+		d.mu.Unlock()
+		var list []*AccessVoucher
+		if wal != nil {
+			list = wal.AvailableVouchers()
+		}
+		if list == nil {
+			list = []*AccessVoucher{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"enabled":  wal != nil,
+			"vouchers": list,
+		})
+	})
+	mux.HandleFunc("/api/wallet/consume", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		d.mu.Lock()
+		wal := d.wallet
+		d.mu.Unlock()
+		if wal == nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "available": 0})
+			return
+		}
+		var req struct {
+			Voucher *AccessVoucher `json:"voucher"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if err := wal.MarkConsumed(req.Voucher); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "available": wal.AvailableCount()})
+	})
 	mux.HandleFunc("/api/wallet/import", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -828,17 +875,33 @@ function loadVoucherFile(ev) {
   const f = ev.target.files && ev.target.files[0];
   if (!f) return;
   const rd = new FileReader();
-  rd.onload = () => {
+  rd.onload = async () => {
     try {
       const parsed = JSON.parse(String(rd.result || ''));
       const list = Array.isArray(parsed) ? parsed : [parsed];
       voucherWallet = list.filter(v => v && typeof v === 'object');
       updateWalletBadge();
+      await fetch('/api/wallet/import', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN},
+        body: JSON.stringify({ vouchers: voucherWallet })
+      }).catch(() => {});
       const msg = document.getElementById('connect-msg');
-      if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Loaded ' + voucherWallet.length + ' blind voucher(s) into wallet.'; }
+      if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Loaded & saved ' + voucherWallet.length + ' blind voucher(s) into encrypted wallet.'; }
     } catch (e) { alert('Invalid voucher JSON: ' + e.message); }
   };
   rd.readAsText(f);
+}
+async function hydrateWallet() {
+  try {
+    const r = await fetch('/api/wallet/vouchers');
+    if (!r.ok) return;
+    const d = await r.json();
+    if (Array.isArray(d.vouchers) && d.vouchers.length > 0) {
+      voucherWallet = d.vouchers;
+      updateWalletBadge();
+    }
+  } catch (_) {}
 }
 async function refresh() {
   const r = await fetch('/api/status');
@@ -889,8 +952,13 @@ async function doConnect() {
       if (msg) { msg.style.color = '#f87171'; msg.textContent = 'Connect failed: ' + errText; }
     } else {
       if (body.voucherJson && voucherWallet.length > 0) {
-        voucherWallet.shift();
+        const used = voucherWallet.shift();
         updateWalletBadge();
+        fetch('/api/wallet/consume', {
+          method: 'POST',
+          headers: {'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN},
+          body: JSON.stringify({ voucher: used })
+        }).catch(() => {});
       }
       if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Connected — Post-Quantum 2-Hop Circuit Active! (' + voucherWallet.length + ' passes remaining)'; }
     }
@@ -974,11 +1042,17 @@ async function importEncryptedVault() {
   if (d.vouchers && d.vouchers.length) {
     voucherWallet = d.vouchers;
     updateWalletBadge();
+    await fetch('/api/wallet/import', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN},
+      body: JSON.stringify({ vouchers: voucherWallet })
+    }).catch(() => {});
     const msg = document.getElementById('connect-msg');
-    if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Restored all ' + d.count + ' blind voucher(s) from encrypted vault!'; }
+    if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Restored & saved all ' + d.count + ' blind voucher(s) from encrypted vault!'; }
   }
 }
 setInterval(refresh, 2000);
+hydrateWallet();
 refresh();
 </script>
 </body>
