@@ -11,10 +11,32 @@ android {
         applicationId = "net.tsotchke.qveil"
         minSdk = 26
         targetSdk = 35
-        versionCode = 140
-        versionName = "1.4.0"
+        versionCode = 150
+        versionName = "1.5.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        val ksPath = System.getenv("QVEIL_ANDROID_KEYSTORE")
+        if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("QVEIL_ANDROID_STORE_PASS") ?: ""
+                keyAlias = System.getenv("QVEIL_ANDROID_KEY_ALIAS") ?: "qveil-release"
+                keyPassword = System.getenv("QVEIL_ANDROID_KEY_PASS") ?: ""
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            val relCfg = signingConfigs.findByName("release")
+            if (relCfg != null) {
+                signingConfig = relCfg
+            }
         }
     }
 

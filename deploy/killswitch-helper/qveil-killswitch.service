@@ -1,0 +1,18 @@
+[Unit]
+Description=Q-Veil VPN Privileged OS Kill-Switch Helper (nftables)
+After=network-pre.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/qveil-killswitch -socket /run/qveil-killswitch.sock
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

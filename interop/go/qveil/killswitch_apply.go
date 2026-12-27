@@ -27,9 +27,12 @@ type KillSwitchPlan struct {
 // BuildKillSwitchPlan validates guardIP (strict net.ParseIP — zero command/rule injection)
 // and produces an atomic OS-native firewall plan for macOS (pf), Linux (nftables), or Windows (WFP).
 func BuildKillSwitchPlan(goos, guardIP string, guardPort int) (*KillSwitchPlan, error) {
-	ip := net.ParseIP(strings.TrimSpace(guardIP))
-	if ip == nil {
-		return nil, fmt.Errorf("invalid guard IP %q", guardIP)
+	if guardIP == "" || guardIP != strings.TrimSpace(guardIP) {
+		return nil, fmt.Errorf("invalid guard IP %q (whitespace forbidden)", guardIP)
+	}
+	ip := net.ParseIP(guardIP)
+	if ip == nil || ip.To4() == nil || ip.IsUnspecified() {
+		return nil, fmt.Errorf("invalid non-unspecified IPv4 guard IP %q", guardIP)
 	}
 	if guardPort < 1 || guardPort > 65535 {
 		return nil, fmt.Errorf("invalid guard port %d", guardPort)
@@ -37,7 +40,7 @@ func BuildKillSwitchPlan(goos, guardIP string, guardPort int) (*KillSwitchPlan, 
 	if goos == "" {
 		goos = runtime.GOOS
 	}
-	cleanIP := ip.String()
+	cleanIP := ip.To4().String()
 	switch goos {
 	case "darwin":
 		rules := fmt.Sprintf(
