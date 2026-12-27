@@ -135,3 +135,164 @@ func NewWindowReplenisher(sess *Session, streamID uint32, threshold uint32) func
 		}
 	}
 }
+
+// ============================================================================
+// DEFICIT ROUND-ROBIN (DRR) FAIR STREAM SCHEDULER + CIRCUIT BYTE BUDGET
+//
+// Shreedhar-Varghese Deficit Round-Robin scheduler with a strict circuit-wide
+// byte budget. Guarantees interactive streams (DNS, SSH, small HTTPS requests)
+// are NEVER head-of-line starved behind concurrent bulk downloads/uploads,
+// while bounding total queued memory per circuit.
+// ============================================================================
+
+const (
+	DefaultDRRQuantum       uint32 = 8 * 1024        // 8 KiB quantum (~2 Q-Veil cells) per round
+	DefaultDRRCircuitBudget int64  = 2 * 1024 * 1024 // 2 MiB max queued bytes across all streams
+)
+
+type drrStreamQueue struct {
+	streamID uint32
+	deficit  int64
+	frames   [][]byte
+	inActive bool
+}
+
+// DRRScheduler fairly multiplexes outbound frames across concurrent streams.
+type DRRScheduler struct {
+	mu            sync.Mutex
+	quantum       int64
+	circuitBudget int64
+	queuedBytes   int64
+	streams       map[uint32]*drrStreamQueue
+	activeOrder   []uint32
+	notify        chan struct{}
+	closed        bool
+}
+
+func NewDRRScheduler(quantum uint32, circuitBudget int64) *DRRScheduler {
+	if quantum == 0 {
+		quantum = DefaultDRRQuantum
+	}
+	if circuitBudget <= 0 {
+		circuitBudget = DefaultDRRCircuitBudget
+	}
+	return &DRRScheduler{
+		quantum:       int64(quantum),
+		circuitBudget: circuitBudget,
+		streams:       make(map[uint32]*drrStreamQueue),
+		notify:        make(chan struct{}, 1),
+	}
+}
+
+// Enqueue adds a frame copy for `streamID`. Returns false if closed or circuit byte budget is full.
+func (d *DRRScheduler) Enqueue(streamID uint32, payload []byte) bool {
+	frameLen := int64(len(payload))
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.queuedBytes+frameLen > d.circuitBudget {
+		return false
+	}
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	q, ok := d.streams[streamID]
+	if !ok {
+		q = &drrStreamQueue{streamID: streamID}
+		d.streams[streamID] = q
+	}
+	q.frames = append(q.frames, cp)
+	d.queuedBytes += frameLen
+	if !q.inActive {
+		q.inActive = true
+		d.activeOrder = append(d.activeOrder, streamID)
+	}
+	select {
+	case d.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// RemoveStream drops all queued frames for `streamID` and refunds its circuit byte budget.
+func (d *DRRScheduler) RemoveStream(streamID uint32) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if q, ok := d.streams[streamID]; ok {
+		for _, f := range q.frames {
+			d.queuedBytes -= int64(len(f))
+		}
+		if d.queuedBytes < 0 {
+			d.queuedBytes = 0
+		}
+		delete(d.streams, streamID)
+	}
+}
+
+// QueuedBytes returns the current total bytes buffered across all streams.
+func (d *DRRScheduler) QueuedBytes() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.queuedBytes
+}
+
+// Close shuts down the scheduler and wakes any waiting Dequeue caller.
+func (d *DRRScheduler) Close() {
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.notify)
+	}
+	d.mu.Unlock()
+}
+
+// Dequeue pops the next fair-scheduled frame using Deficit Round-Robin.
+func (d *DRRScheduler) Dequeue(stop <-chan struct{}) (uint32, []byte, bool) {
+	for {
+		d.mu.Lock()
+		for len(d.activeOrder) > 0 {
+			sid := d.activeOrder[0]
+			d.activeOrder = d.activeOrder[1:]
+			q, ok := d.streams[sid]
+			if !ok || len(q.frames) == 0 {
+				if ok {
+					q.inActive = false
+					q.deficit = 0
+				}
+				continue
+			}
+			q.deficit += d.quantum
+			head := q.frames[0]
+			headLen := int64(len(head))
+			if headLen <= q.deficit {
+				q.deficit -= headLen
+				q.frames = q.frames[1:]
+				d.queuedBytes -= headLen
+				if len(q.frames) > 0 {
+					d.activeOrder = append(d.activeOrder, sid)
+				} else {
+					q.inActive = false
+					q.deficit = 0
+					delete(d.streams, sid)
+				}
+				d.mu.Unlock()
+				return sid, head, true
+			}
+			// Frame larger than remaining deficit: rotate to back and try next active stream
+			d.activeOrder = append(d.activeOrder, sid)
+		}
+		if d.closed {
+			d.mu.Unlock()
+			return 0, nil, false
+		}
+		ch := d.notify
+		d.mu.Unlock()
+
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return 0, nil, false
+			}
+		case <-stop:
+			return 0, nil, false
+		}
+	}
+}

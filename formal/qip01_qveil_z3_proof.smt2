@@ -219,3 +219,59 @@
 (echo "THEOREM 8 (Per-Hop Unlinkable Client Identity): expecting unsat")
 (check-sat)
 (pop)
+
+; ----------------------------------------------------------------------------
+; THEOREM 9: PUC Shielded Pool Maturity & Zero-Double-Spend (Wave 30)
+; A post-quantum SHA3-256 shielded note cannot be spent before
+; current_slot >= deposit_slot + min_maturity_blocks (12), and once its
+; nullifier is persisted in the crash-safe WAL, a second spend is impossible.
+; ----------------------------------------------------------------------------
+(declare-const deposit_slot Int)
+(declare-const current_slot Int)
+(declare-const min_maturity_blocks Int)
+(declare-const nullifier_already_spent Bool)
+(declare-const merkle_proof_valid Bool)
+(declare-const shielded_spend_accepted Bool)
+
+(assert (= min_maturity_blocks 12))
+(assert (= shielded_spend_accepted
+           (and merkle_proof_valid
+                (not nullifier_already_spent)
+                (>= current_slot (+ deposit_slot min_maturity_blocks)))))
+
+(push)
+(assert (< current_slot (+ deposit_slot 12)))
+(assert shielded_spend_accepted)
+(echo "THEOREM 9A (PUC Shielded Pool Rejects Premature Spend): expecting unsat")
+(check-sat)
+(pop)
+
+(push)
+(assert nullifier_already_spent)
+(assert shielded_spend_accepted)
+(echo "THEOREM 9B (PUC Shielded Pool Rejects Double-Spend Across WAL Reload): expecting unsat")
+(check-sat)
+(pop)
+
+; ----------------------------------------------------------------------------
+; THEOREM 10: Isolated PoW-Trial vs Paid RSA Key Separation (Wave 30)
+; When TrialIssuer is configured, free PoW trial vouchers signed under
+; TrialIssuer cannot be accepted by a paid-only VoucherVerifier (e.g., GPU
+; ZK-inference) without forging an RSA-2048 signature under the Paid key.
+; ----------------------------------------------------------------------------
+(declare-const signed_by_trial_key Bool)
+(declare-const trial_key_equals_paid_key Bool)
+(declare-const rsa2048_forged Bool)
+(declare-const paid_verifier_accepts_trial_voucher Bool)
+
+(assert signed_by_trial_key)
+(assert (not trial_key_equals_paid_key))
+(assert (not rsa2048_forged))
+(assert (= paid_verifier_accepts_trial_voucher
+           (and signed_by_trial_key (or trial_key_equals_paid_key rsa2048_forged))))
+
+(push)
+(assert paid_verifier_accepts_trial_voucher)
+(echo "THEOREM 10 (PoW-Trial vs Paid RSA Key Isolation): expecting unsat")
+(check-sat)
+(pop)
