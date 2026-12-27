@@ -226,6 +226,19 @@ func StartGuardWithVoucherVerifier(listenAddr string, padCells bool, vv *Voucher
 	if err != nil {
 		return nil, err
 	}
+	return StartGuardWithIdentity(listenAddr, padCells, vv, id)
+}
+
+// StartGuardWithIdentity boots a GuardServer using a pre-loaded (persistent) ScopedIdentity
+// so restarting a relay preserves its pinned IDHex in the signed directory!
+func StartGuardWithIdentity(listenAddr string, padCells bool, vv *VoucherVerifier, id *ScopedIdentity) (*GuardServer, error) {
+	if id == nil {
+		var err error
+		id, err = GenerateScopedIdentity("guard_relay")
+		if err != nil {
+			return nil, err
+		}
+	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, err
@@ -422,10 +435,16 @@ type ExitServer struct {
 	Listener           net.Listener
 	Policy             ExitPolicy
 	PadCells           bool
+	rateLimiter        atomic.Pointer[IPRateLimiter]
 	handshakeTimeoutNs atomic.Int64
 	maxConcurrentConns atomic.Int64
 	activeConns        atomic.Int64
 	packetHandler      atomic.Pointer[func(sess *Session, ipPkt []byte)]
+}
+
+// SetRateLimiter safely hot-swaps the per-IP DoS rate limiter on ExitServer.
+func (e *ExitServer) SetRateLimiter(rl *IPRateLimiter) {
+	e.rateLimiter.Store(rl)
 }
 
 // SetPacketHandler registers a unified L3 IPv4/IPv6 packet handler dispatched directly
@@ -443,11 +462,25 @@ func StartExit(listenAddr string, policy ExitPolicy, padCells bool) (*ExitServer
 	if err != nil {
 		return nil, err
 	}
+	return StartExitWithIdentity(listenAddr, policy, padCells, id)
+}
+
+// StartExitWithIdentity boots an ExitServer using a pre-loaded (persistent) ScopedIdentity
+// so restarting an exit relay preserves its pinned IDHex in the signed directory!
+func StartExitWithIdentity(listenAddr string, policy ExitPolicy, padCells bool, id *ScopedIdentity) (*ExitServer, error) {
+	if id == nil {
+		var err error
+		id, err = GenerateScopedIdentity("exit_node")
+		if err != nil {
+			return nil, err
+		}
+	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, err
 	}
 	e := &ExitServer{Identity: id, Listener: ln, Policy: policy, PadCells: padCells}
+	e.rateLimiter.Store(NewIPRateLimiter(40, 80))
 	e.handshakeTimeoutNs.Store(int64(10 * time.Second))
 	e.maxConcurrentConns.Store(4096)
 	go e.serve()
@@ -461,6 +494,10 @@ func (e *ExitServer) serve() {
 		conn, err := e.Listener.Accept()
 		if err != nil {
 			return
+		}
+		if rl := e.rateLimiter.Load(); rl != nil && !rl.Allow(conn.RemoteAddr().String()) {
+			_ = conn.Close()
+			continue
 		}
 		maxC := e.maxConcurrentConns.Load()
 		if maxC > 0 && e.activeConns.Add(1) > maxC {
@@ -953,6 +990,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	sid := c.nextStreamID.Add(1)
 	ch := make(chan error, 1)
 	sw := newAsyncStreamWriterPaused(conn)
+	sw.onConsumed = NewWindowReplenisher(c.innerSess, sid, DefaultWindowReplenishThreshold)
 	c.mu.Lock()
 	c.openWait[sid] = ch
 	c.streams[sid] = sw
@@ -1041,6 +1079,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	sid := c.nextStreamID.Add(1)
 	ch := make(chan error, 1)
 	sw := newAsyncStreamWriterPaused(conn)
+	sw.onConsumed = NewWindowReplenisher(c.innerSess, sid, DefaultWindowReplenishThreshold)
 	c.mu.Lock()
 	c.openWait[sid] = ch
 	c.streams[sid] = sw

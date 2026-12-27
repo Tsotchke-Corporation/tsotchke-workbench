@@ -586,8 +586,20 @@ func (d *WhisperDeadDropServer) handleDrop(w http.ResponseWriter, r *http.Reques
 	_, _ = io.ReadFull(rand.Reader, idBytes[:])
 	now := time.Now().UTC()
 
+	const whisperMaxTotalBoxes = 4096
 	d.mu.Lock()
 	d.purgeLocked(tag, now)
+	if _, exists := d.boxes[tag]; !exists && len(d.boxes) >= whisperMaxTotalBoxes {
+		// Evict expired boxes globally before rejecting new tags (anti-OOM DoS barrier)
+		for k := range d.boxes {
+			d.purgeLocked(k, now)
+		}
+		if len(d.boxes) >= whisperMaxTotalBoxes {
+			d.mu.Unlock()
+			http.Error(w, "dead-drop relay at capacity", http.StatusTooManyRequests)
+			return
+		}
+	}
 	if len(d.boxes[tag]) >= WhisperMaxBoxMsgs {
 		d.boxes[tag] = d.boxes[tag][1:]
 	}

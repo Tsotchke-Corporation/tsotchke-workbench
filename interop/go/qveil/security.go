@@ -102,6 +102,12 @@ func (l *IPRateLimiter) Allow(remoteAddr string) bool {
 	if err != nil {
 		host = remoteAddr
 	}
+	// Bucket IPv6 clients by /64 subnet so rotating lower 64 interface bits cannot bypass rate limits!
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		if ip16 := ip.To16(); ip16 != nil {
+			host = hex.EncodeToString(ip16[:8]) + "::/64"
+		}
+	}
 	key := l.hashHost(host)
 	now := time.Now()
 	l.mu.Lock()

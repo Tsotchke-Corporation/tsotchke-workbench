@@ -202,7 +202,15 @@ func main() {
 			<-sigCh
 			return
 		}
-		g, err := qveil.StartGuardWithVoucherVerifier(*listen, *padCells, guardVerifier)
+		var guardID *qveil.ScopedIdentity
+		if *identityKey != "" {
+			var idErr error
+			guardID, idErr = qveil.LoadOrCreateAuthorityKey(*identityKey, "guard_relay")
+			if idErr != nil {
+				log.Fatalf("load/create persistent guard identity %s: %v", *identityKey, idErr)
+			}
+		}
+		g, err := qveil.StartGuardWithIdentity(*listen, *padCells, guardVerifier, guardID)
 		if err != nil {
 			log.Fatalf("guard start failed: %v", err)
 		}

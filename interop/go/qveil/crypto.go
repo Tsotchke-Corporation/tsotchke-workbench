@@ -27,7 +27,8 @@ const (
 	ProtocolID               = "QIP-01/QVEIL-GO-V1"
 	ProtocolIDPureNonLattice = "QIP-01/PURE-NON-LATTICE-HQC256-SLHDSA-V1"
 	MaxWireFrame             = 4 * 1024 * 1024
-	CellSize                 = 4096 // Uniform padded cell payload size for Q-Veil traffic analysis defense
+	MaxHandshakeFrame        = 128 * 1024 // Hard 128 KiB cap on pre-auth handshake JSON frames (anti-OOM DoS)
+	CellSize                 = 4096       // Uniform padded cell payload size for Q-Veil traffic analysis defense
 
 	// Internal transport-layer control frames (>= 0xF0, transparent to tunnel callers)
 	MsgPadding   byte = 0xF0 // DAITA decoy cell
@@ -261,7 +262,7 @@ func writeJSONFrame(w io.Writer, v any) error {
 	if err != nil {
 		return err
 	}
-	if len(b) > MaxWireFrame {
+	if len(b) > MaxHandshakeFrame {
 		return errors.New("handshake frame too large")
 	}
 	var hdr [4]byte
@@ -279,8 +280,8 @@ func readJSONFrame(r io.Reader, dst any) error {
 		return err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || n > MaxWireFrame {
-		return fmt.Errorf("invalid frame length: %d", n)
+	if n == 0 || n > MaxHandshakeFrame {
+		return fmt.Errorf("invalid handshake frame length: %d (max %d)", n, MaxHandshakeFrame)
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r, buf); err != nil {
