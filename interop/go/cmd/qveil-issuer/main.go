@@ -97,6 +97,7 @@ func main() {
 		}
 	}
 
+	priceOracle := qveil.NewTSOTCHKEPriceOracle(*tokenMint)
 	var verifiers []qveil.PaymentVerifier
 	if *stripeSecret != "" {
 		verifiers = append(verifiers, &qveil.StripeReceiptVerifier{SigningSecret: []byte(*stripeSecret)})
@@ -110,6 +111,7 @@ func main() {
 				MinLamports:      10_000_000, // 0.01 SOL fallback
 				MinTokenUnits:    *minTokenUnits,
 				VouchersPerTx:    10,
+				PriceOracle:      priceOracle,
 			},
 			&qveil.SolanaComputeStakeVerifier{
 				RPCURL:              *solanaRPC,
@@ -142,7 +144,7 @@ func main() {
 		log.Fatalf("issuer server init: %v", err)
 	}
 	srv.PoWVerifier = powVerifier
-	srv.PriceOracle = qveil.NewTSOTCHKEPriceOracle(*tokenMint)
+	srv.PriceOracle = priceOracle
 	if mev, mErr := qveil.LoadRollingEpochVerifiers(stateDir, *epoch, issuer.PublicKey(), 12); mErr == nil {
 		srv.MultiEpoch = mev
 	}

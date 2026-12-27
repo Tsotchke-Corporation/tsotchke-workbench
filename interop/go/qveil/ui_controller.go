@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -517,7 +519,11 @@ func (d *DesktopController) Handler() http.Handler {
 		})
 	})
 	mux.HandleFunc("/api/tun/stream", func(w http.ResponseWriter, r *http.Request) {
-		if !d.checkCSRF(w, r) {
+		tunSecret := os.Getenv("QVEIL_TUN_SECRET")
+		suppliedSecret := r.Header.Get("X-QVeil-Tun-Secret")
+		if tunSecret != "" && len(suppliedSecret) == len(tunSecret) && subtle.ConstantTimeCompare([]byte(suppliedSecret), []byte(tunSecret)) == 1 {
+			// Authenticated via per-launch Android VpnService shared secret
+		} else if !d.checkCSRF(w, r) {
 			return
 		}
 		d.mu.Lock()
@@ -556,6 +562,58 @@ func (d *DesktopController) Handler() http.Handler {
 		d.tunPump = pump
 		d.mu.Unlock()
 		pump.Wait()
+	})
+	mux.HandleFunc("/api/killswitch/apply", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		var req struct {
+			GuardIP   string `json:"guardIp"`
+			GuardPort int    `json:"guardPort"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+		if req.GuardIP == "" {
+			http.Error(w, "guardIp is required", http.StatusBadRequest)
+			return
+		}
+		if req.GuardPort <= 0 {
+			req.GuardPort = 8443
+		}
+		plan, err := BuildKillSwitchPlan(runtime.GOOS, req.GuardIP, req.GuardPort)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		applyErr := ApplyKillSwitch(plan)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"applied":      applyErr == nil,
+			"requiresRoot": applyErr != nil,
+			"error":        func() string { if applyErr != nil { return applyErr.Error() }; return "" }(),
+			"plan":         plan,
+		})
+	})
+	mux.HandleFunc("/api/killswitch/remove", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		plan, err := BuildKillSwitchPlan(runtime.GOOS, "127.0.0.1", 8443)
+		if err == nil {
+			err = RemoveKillSwitch(plan)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"removed": err == nil,
+			"error":   func() string { if err != nil { return err.Error() }; return "" }(),
+		})
 	})
 	mux.HandleFunc("/api/killswitch-rules", func(w http.ResponseWriter, r *http.Request) {
 		guardIP := r.URL.Query().Get("guardIp")

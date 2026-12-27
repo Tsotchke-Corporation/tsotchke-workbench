@@ -9,22 +9,36 @@ import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * QVeilVpnService runs the bundled zero-CGO ARM64 Q-Veil Post-Quantum VPN engine
  * (libqveil_engine.so) natively in the foreground with RAM-only state. It monitors
  * http://127.0.0.1:9099/api/status and ONLY establishes the Android VpnService
- * interface (and OS VPN key icon) once an authenticated post-quantum circuit is live.
+ * interface (and OS VPN key icon) once an authenticated post-quantum circuit is live,
+ * then pumps all-app IPv4 Layer-3 packets bidirectionally over /api/tun/stream.
  */
 class QVeilVpnService : VpnService() {
     private var engineProcess: Process? = null
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var tunSocket: Socket? = null
     private val monitoring = AtomicBoolean(false)
+    private val pumping = AtomicBoolean(false)
     private var lastConnected = false
+    private val tunSecret: String by lazy {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        bytes.joinToString("") { "%02x".format(it) }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -83,6 +97,7 @@ class QVeilVpnService : VpnService() {
             val builder = Builder()
                 .setSession("Q-Veil Post-Quantum VPN")
                 .addAddress("10.77.0.2", 24)
+                .addRoute("0.0.0.0", 0)
                 .addDnsServer("1.1.1.1")
                 .setMtu(1400)
             try {
@@ -92,15 +107,93 @@ class QVeilVpnService : VpnService() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", 1080))
             }
-            vpnInterface = builder.establish()
+            val pfd = builder.establish() ?: return
+            vpnInterface = pfd
+            startL3TunPump(pfd)
         } catch (_: Exception) {}
+    }
+
+    private fun startL3TunPump(pfd: ParcelFileDescriptor) {
+        if (!pumping.compareAndSet(false, true)) return
+        Thread {
+            var sock: Socket? = null
+            try {
+                sock = Socket("127.0.0.1", 9099)
+                sock.tcpNoDelay = true
+                tunSocket = sock
+                val rawOut = sock.getOutputStream()
+                val req = "GET /api/tun/stream HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:9099\r\n" +
+                    "X-QVeil-Tun-Secret: $tunSecret\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "Upgrade: qveil-l3-tun\r\n\r\n"
+                rawOut.write(req.toByteArray(Charsets.US_ASCII))
+                rawOut.flush()
+
+                val rawIn = sock.getInputStream()
+                // Read HTTP/1.1 101 response header up to \r\n\r\n
+                val hdrBuf = ByteArray(512)
+                var hdrLen = 0
+                while (hdrLen < hdrBuf.size) {
+                    val b = rawIn.read()
+                    if (b < 0) return@Thread
+                    hdrBuf[hdrLen++] = b.toByte()
+                    if (hdrLen >= 4 &&
+                        hdrBuf[hdrLen - 4] == '\r'.code.toByte() &&
+                        hdrBuf[hdrLen - 3] == '\n'.code.toByte() &&
+                        hdrBuf[hdrLen - 2] == '\r'.code.toByte() &&
+                        hdrBuf[hdrLen - 1] == '\n'.code.toByte()
+                    ) break
+                }
+                val hdrStr = String(hdrBuf, 0, hdrLen, Charsets.US_ASCII)
+                if (!hdrStr.startsWith("HTTP/1.1 101")) return@Thread
+
+                val tunIn = FileInputStream(pfd.fileDescriptor)
+                val tunOut = FileOutputStream(pfd.fileDescriptor)
+                val sockIn = DataInputStream(rawIn)
+                val sockOut = DataOutputStream(rawOut)
+
+                // Downlink thread: /api/tun/stream -> Android TUN
+                val rxThread = Thread {
+                    val rxBuf = ByteArray(2048)
+                    try {
+                        while (pumping.get()) {
+                            val pktLen = sockIn.readUnsignedShort()
+                            if (pktLen == 0 || pktLen > rxBuf.size) break
+                            sockIn.readFully(rxBuf, 0, pktLen)
+                            tunOut.write(rxBuf, 0, pktLen)
+                        }
+                    } catch (_: Exception) {}
+                }
+                rxThread.start()
+
+                // Uplink loop: Android TUN -> /api/tun/stream (IPv4 only; IPv6 dropped fail-closed)
+                val txBuf = ByteArray(2048)
+                while (pumping.get()) {
+                    val n = tunIn.read(txBuf)
+                    if (n <= 0) break
+                    val ver = (txBuf[0].toInt() ushr 4) and 0x0F
+                    if (ver != 4 || n < 20) continue
+                    sockOut.writeShort(n)
+                    sockOut.write(txBuf, 0, n)
+                    sockOut.flush()
+                }
+                rxThread.interrupt()
+            } catch (_: Exception) {
+            } finally {
+                pumping.set(false)
+                try { sock?.close() } catch (_: Exception) {}
+                if (tunSocket === sock) tunSocket = null
+            }
+        }.start()
     }
 
     @Synchronized
     private fun stopVpnInterface() {
-        try {
-            vpnInterface?.close()
-        } catch (_: Exception) {}
+        pumping.set(false)
+        try { tunSocket?.close() } catch (_: Exception) {}
+        tunSocket = null
+        try { vpnInterface?.close() } catch (_: Exception) {}
         vpnInterface = null
     }
 
@@ -118,8 +211,8 @@ class QVeilVpnService : VpnService() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val title = if (connected) "Q-Veil VPN Protected" else "Q-Veil Engine Ready"
-        val text = if (connected) "Post-Quantum tunnel active (127.0.0.1:1080)" else "Disconnected — tap to connect Post-Quantum tunnel"
+        val title = if (connected) "Q-Veil VPN Protected (All-App L3)" else "Q-Veil Engine Ready"
+        val text = if (connected) "Post-Quantum tunnel active (0.0.0.0/0 L3 + SOCKS5)" else "Disconnected — tap to connect Post-Quantum tunnel"
         val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
         } else {
@@ -149,6 +242,7 @@ class QVeilVpnService : VpnService() {
         if (!bin.exists()) return
         try {
             val pb = ProcessBuilder(bin.absolutePath, "-no-open", "-listen", "127.0.0.1:9099")
+            pb.environment()["QVEIL_TUN_SECRET"] = tunSecret
             pb.redirectErrorStream(true)
             engineProcess = pb.start()
         } catch (_: Exception) {}

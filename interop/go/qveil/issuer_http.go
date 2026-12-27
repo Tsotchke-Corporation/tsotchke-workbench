@@ -29,10 +29,11 @@ type PaymentVerifier interface {
 type SolanaTreasuryVerifier struct {
 	RPCURL           string
 	TreasuryAddress  string
-	TokenMintAddress string // Required exact SPL mint address (e.g. $TSOTCHKE mint) to accept SPL token transfers
-	MinLamports      uint64 // Minimum SOL lamport increase credited to TreasuryAddress (default 1)
-	MinTokenUnits    uint64 // Minimum SPL base-unit increase for TokenMintAddress (defaults to MinLamports if 0)
-	VouchersPerTx    int
+	TokenMintAddress string            // Required exact SPL mint address (e.g. $TSOTCHKE mint) to accept SPL token transfers
+	MinLamports      uint64            // Minimum SOL lamport increase credited to TreasuryAddress (default 1)
+	MinTokenUnits    uint64            // Minimum SPL base-unit increase for TokenMintAddress (defaults to MinLamports if 0)
+	VouchersPerTx    int               // Base starter tier quota (default 10)
+	PriceOracle      *TokenPriceOracle // Optional live 25%-off oracle for automatic 30-Day (30) & 1-Year (365) tier upgrades
 	HTTPClient       *http.Client
 }
 
@@ -133,6 +134,7 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 	}
 	// Also check SPL token balance credit to TreasuryAddress ONLY for the pinned TokenMintAddress
 	// (prevents attackers from minting worthless fake SPL scam tokens and sending them to TreasuryAddress!)
+	var creditedTokenDelta uint64
 	if !credited && s.TokenMintAddress != "" && len(parsed.Result.Meta.PostTokenBalances) > 0 {
 		minTokens := s.MinTokenUnits
 		if minTokens == 0 {
@@ -155,6 +157,7 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 		}
 		if postTotal > preTotal && (postTotal-preTotal) >= minTokens {
 			credited = true
+			creditedTokenDelta = postTotal - preTotal
 		}
 	}
 	if !credited {
@@ -163,6 +166,14 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, txSig string
 	quota := s.VouchersPerTx
 	if quota <= 0 {
 		quota = 10
+	}
+	// Automatic 25%-off oracle tier upgrade (with 5% confirmation slippage grace)
+	if creditedTokenDelta > 0 && s.PriceOracle != nil {
+		if u1y, _, _, err := s.PriceOracle.QuoteDiscountedUnits(ctx, 7900, 25); err == nil && u1y > 0 && creditedTokenDelta >= (u1y*95)/100 {
+			quota = 365
+		} else if u30, _, _, err := s.PriceOracle.QuoteDiscountedUnits(ctx, 900, 25); err == nil && u30 > 0 && creditedTokenDelta >= (u30*95)/100 {
+			quota = 30
+		}
 	}
 	return quota, "solana:" + txSig, nil
 }
