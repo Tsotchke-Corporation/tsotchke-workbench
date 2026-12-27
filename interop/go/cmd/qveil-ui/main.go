@@ -76,6 +76,9 @@ func main() {
 					ctrl.AttachWallet(wal)
 				}
 			}
+			if cw, cErr := qveil.OpenDurableBlindCreditWallet(filepath.Join(walDir, "blind_credits.json")); cErr == nil {
+				ctrl.AttachCreditWallet(cw, nil)
+			}
 		}
 	}
 

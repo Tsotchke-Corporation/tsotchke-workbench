@@ -1,9 +1,11 @@
 package qveil
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -37,12 +39,22 @@ type DesktopController struct {
 	whisper         *WhisperProfile
 	whisperSessions map[string]*WhisperRatchetSession
 	wallet          *DurableVoucherWallet
+	creditWallet    *DurableBlindCreditWallet
+	creditPubKeys   map[uint64]*rsa.PublicKey
 }
 
 // AttachWallet binds an encrypted on-disk DurableVoucherWallet to DesktopController.
 func (d *DesktopController) AttachWallet(w *DurableVoucherWallet) {
 	d.mu.Lock()
 	d.wallet = w
+	d.mu.Unlock()
+}
+
+// AttachCreditWallet binds a DurableBlindCreditWallet and optional issuer denomination public keys.
+func (d *DesktopController) AttachCreditWallet(w *DurableBlindCreditWallet, pubKeys map[uint64]*rsa.PublicKey) {
+	d.mu.Lock()
+	d.creditWallet = w
+	d.creditPubKeys = pubKeys
 	d.mu.Unlock()
 }
 
@@ -322,6 +334,164 @@ func (d *DesktopController) Handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"enabled":   wal != nil,
 			"available": avail,
+		})
+	})
+	mux.HandleFunc("/api/credits/status", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		cw := d.creditWallet
+		d.mu.Unlock()
+		var bal uint64
+		if cw != nil {
+			bal = cw.BalanceMicrocredits()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"enabled":             cw != nil,
+			"balanceMicrocredits": bal,
+			"balanceDollars":      float64(bal) / float64(MicrocreditsPerDollar),
+		})
+	})
+	mux.HandleFunc("/api/credits/import", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		d.mu.Lock()
+		cw := d.creditWallet
+		d.mu.Unlock()
+		if cw == nil {
+			http.Error(w, "blind-credit wallet not attached", http.StatusServiceUnavailable)
+			return
+		}
+		var notes []*DenominatedNote
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&notes); err != nil {
+			http.Error(w, "invalid credit notes JSON: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		added, err := cw.ImportNotes(notes)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"imported":            added,
+			"balanceMicrocredits": cw.BalanceMicrocredits(),
+		})
+	})
+	mux.HandleFunc("/api/credits/zk-chat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		d.mu.Lock()
+		cw := d.creditWallet
+		pubKeys := d.creditPubKeys
+		d.mu.Unlock()
+		if cw == nil {
+			http.Error(w, "blind-credit wallet not attached", http.StatusServiceUnavailable)
+			return
+		}
+		var req struct {
+			ProxyURL        string          `json:"proxyUrl"`
+			Epoch           string          `json:"epoch"`
+			MinMicrocredits uint64          `json:"minMicrocredits"`
+			Body            json.RawMessage `json:"body"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid zk-chat JSON: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.ProxyURL == "" || len(req.Body) == 0 {
+			http.Error(w, "proxyUrl and body required", http.StatusBadRequest)
+			return
+		}
+		if req.Epoch == "" {
+			req.Epoch = time.Now().UTC().Format("2006-01")
+		}
+		if req.MinMicrocredits == 0 {
+			req.MinMicrocredits = Denom10Cents
+		}
+		spend, err := cw.PrepareSpend(req.MinMicrocredits, req.Epoch, pubKeys)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusPaymentRequired)
+			return
+		}
+		notesJSON, _ := json.Marshal(spend.Notes)
+		chMap := make(map[string][]string, len(spend.BlindedChange))
+		for denom, list := range spend.BlindedChange {
+			key := strconv.FormatUint(denom, 10)
+			for _, b := range list {
+				chMap[key] = append(chMap[key], base64.StdEncoding.EncodeToString(b))
+			}
+		}
+		chJSON, _ := json.Marshal(chMap)
+
+		endpoint := strings.TrimRight(req.ProxyURL, "/") + "/v1/chat/completions"
+		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(req.Body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		upReq.Header.Set("Content-Type", "application/json")
+		upReq.Header.Set("Accept", "text/event-stream")
+		upReq.Header.Set("X-QVeil-Credit-Notes", base64.StdEncoding.EncodeToString(notesJSON))
+		if len(chMap) > 0 {
+			upReq.Header.Set("X-QVeil-Blinded-Change", base64.StdEncoding.EncodeToString(chJSON))
+		}
+		upResp, err := (&http.Client{Timeout: 120 * time.Second}).Do(upReq)
+		if err != nil {
+			http.Error(w, "zk-proxy call failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer upResp.Body.Close()
+		if upResp.StatusCode != http.StatusOK {
+			errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 4096))
+			http.Error(w, string(errBody), upResp.StatusCode)
+			return
+		}
+
+		var chunks []string
+		var settlement *CreditReservation
+		sc := bufio.NewScanner(upResp.Body)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload == "" || payload == "[DONE]" {
+				continue
+			}
+			var settleWrap struct {
+				QVeilSettlement *CreditReservation `json:"qveil_settlement"`
+			}
+			if json.Unmarshal([]byte(payload), &settleWrap) == nil && settleWrap.QVeilSettlement != nil {
+				settlement = settleWrap.QVeilSettlement
+				continue
+			}
+			chunks = append(chunks, payload)
+		}
+
+		var credited uint64
+		if settlement != nil && len(settlement.ChangeSignatures) > 0 {
+			if c, fErr := cw.FinalizeChange(settlement.ChangeSignatures, spend.PendingChange); fErr == nil {
+				credited = c
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"chunks":                     chunks,
+			"settlement":                 settlement,
+			"creditedChangeMicrocredits": credited,
+			"balanceMicrocredits":        cw.BalanceMicrocredits(),
 		})
 	})
 	mux.HandleFunc("/api/wallet/vouchers", func(w http.ResponseWriter, r *http.Request) {
