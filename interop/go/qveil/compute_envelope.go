@@ -280,6 +280,42 @@ func (c *ComputeCoordinator) CommitGeneration(jobID, leaseID string, gen uint64,
 		}
 		commit.ReducedDelta = acc
 
+	case ReducerDiLoCoByzantineTrimmed:
+		var deltas [][]float64
+		var weights []float64
+		for _, r := range sorted {
+			if r.Weight <= 0 {
+				commit.RejectedWorkers = append(commit.RejectedWorkers, r.WorkerID+":warming")
+				continue
+			}
+			if !isFiniteWithinNorm(r.DeltaValues, c.maxDeltaL2Norm) {
+				commit.RejectedWorkers = append(commit.RejectedWorkers, r.WorkerID+":norm_or_nonfinite")
+				continue
+			}
+			if len(deltas) > 0 && len(r.DeltaValues) != len(deltas[0]) {
+				commit.RejectedWorkers = append(commit.RejectedWorkers, r.WorkerID+":shape_mismatch")
+				continue
+			}
+			deltas = append(deltas, r.DeltaValues)
+			weights = append(weights, r.Weight)
+			commit.AcceptedWorkers = append(commit.AcceptedWorkers, r.WorkerID)
+		}
+		if len(deltas) == 0 {
+			return nil, nil, errors.New("qveil/compute: zero valid workers for Byzantine trimmed commit")
+		}
+		trimCount := 0
+		if len(deltas) >= 3 {
+			trimCount = 1
+			if len(deltas) >= 7 {
+				trimCount = len(deltas) / 4
+			}
+		}
+		reduced, err := ComputeByzantineTrimmedMean(deltas, weights, trimCount)
+		if err != nil {
+			return nil, nil, err
+		}
+		commit.ReducedDelta = reduced
+
 	case ReducerQuantumShots:
 		merged := make(map[string]uint64)
 		for _, r := range sorted {

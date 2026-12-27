@@ -1,7 +1,6 @@
 package qveil
 
 import (
-	"bufio"
 	"crypto/rsa"
 	"crypto/sha3"
 	"encoding/base64"
@@ -161,36 +160,51 @@ func (l *BlindCreditLedger) AttachWAL(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY, 0o600)
-	if err != nil {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	var validEnd int64
+	pos := 0
+	for pos < len(raw) {
+		nl := strings.IndexByte(string(raw[pos:]), '\n')
+		var lineBytes []byte
+		isLastLine := false
+		if nl < 0 {
+			lineBytes = raw[pos:]
+			isLastLine = true
+		} else {
+			lineBytes = raw[pos : pos+nl]
 		}
-		var rec blindCreditWALRecord
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			_ = f.Close()
-			return fmt.Errorf("corrupt blind-credit WAL entry: %w", err)
+		trimmed := strings.TrimSpace(string(lineBytes))
+		if trimmed != "" {
+			var rec blindCreditWALRecord
+			if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
+				if isLastLine {
+					// Power-loss / SIGKILL torn trailing write: truncate cleanly to last valid fsynced record!
+					if trErr := os.Truncate(path, validEnd); trErr != nil {
+						return fmt.Errorf("failed truncating torn WAL tail: %w", trErr)
+					}
+					break
+				}
+				return fmt.Errorf("corrupt interior blind-credit WAL entry: %w", err)
+			}
+			for _, gs := range rec.Serials {
+				l.spentSerials[gs] = struct{}{}
+			}
+			if rec.Reservation != nil && rec.Reservation.ID != "" {
+				cp := *rec.Reservation
+				l.reservations[cp.ID] = &cp
+				l.seq++
+			}
 		}
-		for _, gs := range rec.Serials {
-			l.spentSerials[gs] = struct{}{}
+		if isLastLine {
+			validEnd = int64(len(raw))
+			break
 		}
-		if rec.Reservation != nil && rec.Reservation.ID != "" {
-			cp := *rec.Reservation
-			l.reservations[cp.ID] = &cp
-			l.seq++
-		}
+		pos += nl + 1
+		validEnd = int64(pos)
 	}
-	if err := sc.Err(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	_ = f.Close()
 	l.walPath = path
 	return nil
 }
