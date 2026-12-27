@@ -747,6 +747,13 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 					// so the local app receives an explicit TCP RST error instead of a false clean EOF!
 					drr.EnqueueFrameWait(streamID, MsgStreamReset, nil, sessStop)
 				}
+				closeOrderly := func() {
+					abortOnce.Do(func() {
+						close(streamAbortCh)
+						win.Close()
+						sw.Close()
+					})
+				}
 				mu.Lock()
 				if streams[streamID] == sw {
 					delete(streams, streamID)
@@ -756,7 +763,11 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				}
 				delete(aborts, streamID)
 				mu.Unlock()
-				abortStream()
+				if rErr == io.EOF {
+					closeOrderly()
+				} else {
+					abortStream()
+				}
 			}(sid, resolvedDest)
 
 		case MsgStreamData:

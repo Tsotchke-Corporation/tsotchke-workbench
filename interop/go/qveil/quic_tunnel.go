@@ -375,6 +375,13 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 				} else {
 					_ = sess.SendFrame(MsgStreamReset, streamID, nil)
 				}
+				closeOrderly := func() {
+					abortOnce.Do(func() {
+						close(streamAbortCh)
+						win.Close()
+						sw.Close()
+					})
+				}
 				mu.Lock()
 				if streams[streamID] == sw {
 					delete(streams, streamID)
@@ -384,7 +391,11 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 				}
 				delete(aborts, streamID)
 				mu.Unlock()
-				abortStream()
+				if rErr == io.EOF {
+					closeOrderly()
+				} else {
+					abortStream()
+				}
 			}(sid, resolvedDest)
 
 		case MsgStreamData:
