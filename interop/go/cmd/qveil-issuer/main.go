@@ -62,6 +62,7 @@ func main() {
 	devPrefix := flag.String("dev-receipt-prefix", envOr("QVEIL_DEV_PREFIX", ""), "Optional dev/staging receipt prefix (disabled if empty)")
 	authorityKeyFile := flag.String("authority-key", defaultAuthKey, "Optional path to persist Ed25519+SLH-DSA+ML-DSA-87 authority key (0600)")
 	issuerKeyFile := flag.String("issuer-key", defaultIssuerKey, "Optional path to persist RFC 9474 RSA blind-signing PEM key (0600)")
+	trialIssuerKeyFile := flag.String("trial-issuer-key", envOr("QVEIL_TRIAL_ISSUER_KEY", ""), "Optional path to persist isolated PoW-trial RFC 9474 RSA PEM key (0600)")
 	nullifierDir := flag.String("nullifier-dir", defaultNullDir, "Optional directory for crash-safe SHA3-256 spent-voucher & receipt WALs (zero user identity)")
 	pgDSN := flag.String("pg-dsn", envOr("QVEIL_DATABASE_URL", os.Getenv("DATABASE_URL")), "Optional PostgreSQL DSN for multi-replica atomic SHA3-256 nullifier tables (zero user PII)")
 	probeInterval := flag.Duration("probe-interval", 60*time.Second, "Relay health probe interval (0 disables background probing)")
@@ -158,6 +159,21 @@ func main() {
 	srv.PoWVerifier = powVerifier
 	srv.PriceOracle = priceOracle
 	srv.StealthInvoices = stealthStore
+	if *trialIssuerKeyFile != "" {
+		if ti, tErr := qveil.LoadOrCreateIssuerRSAKey(*trialIssuerKeyFile, *epoch, 2048); tErr == nil {
+			srv.TrialIssuer = ti
+			log.Printf("qveil-issuer isolated PoW-trial RSA key active (%s)", *trialIssuerKeyFile)
+		} else {
+			log.Printf("warn: trial-issuer-key init failed: %v", tErr)
+		}
+	}
+	shieldedPool := qveil.NewPQShieldedPool(qveil.ShieldedMinMaturityBlocks)
+	if stateDir != "" {
+		if jErr := shieldedPool.AttachJournal(filepath.Join(stateDir, "puc-shielded-pool.jsonl")); jErr != nil {
+			log.Printf("warn: puc shielded pool journal init failed: %v", jErr)
+		}
+	}
+	srv.ShieldedPool = shieldedPool
 	if zkUpstream := os.Getenv("QVEIL_ZK_UPSTREAM_URL"); zkUpstream != "" {
 		if zkp, zErr := qveil.NewZKInferenceProxy(zkUpstream, srv.VoucherVerifier); zErr == nil {
 			srv.ZKProxy = zkp

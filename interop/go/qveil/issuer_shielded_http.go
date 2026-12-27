@@ -1,0 +1,259 @@
+package qveil
+
+import (
+	"crypto/sha3"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+// ============================================================================
+// WAVE 30: LIVE PUC L1 POST-QUANTUM SHIELDED NOTE POOL HTTP API
+//
+// Closes the full Layer 4 on-chain privacy loop:
+//   1. POST /v1/puc/shielded/deposit  — redeem a verified payment receipt into a
+//      SHA3-256 note commitment inside the append-only shielded Merkle tree.
+//   2. GET  /v1/puc/shielded/status   — inspect live Merkle root, anonymity set,
+//      maturity delay, and current slot.
+//   3. GET  /v1/puc/shielded/proof/{i} — fetch an O(log N) domain-separated
+//      Merkle inclusion proof for any leaf index.
+//   4. POST /v1/puc/shielded/spend    — prove maturity + Merkle inclusion +
+//      fresh SHA3-256 nullifier and atomically receive RFC 9474 blind-signed
+//      paid Q-Veil / ZK-Inference passes with ZERO deposit-to-spend correlation.
+// ============================================================================
+
+type shieldedDepositReq struct {
+	PaymentReceipt string `json:"paymentReceipt"`
+	CommitmentHex  string `json:"commitmentHex"`
+}
+
+type shieldedDepositResp struct {
+	LeafIndex     int    `json:"leafIndex"`
+	MerkleRootHex string `json:"merkleRootHex"`
+	DepositSlot   uint64 `json:"depositSlot"`
+	MatureAtSlot  uint64 `json:"matureAtSlot"`
+	Quota         int    `json:"quota"`
+}
+
+type shieldedProofResp struct {
+	LeafIndex     int                      `json:"leafIndex"`
+	MerkleRootHex string                   `json:"merkleRootHex"`
+	Proof         *PUCMerkleInclusionProof `json:"proof"`
+}
+
+type shieldedSpendReq struct {
+	Amount          uint64                   `json:"amount"`
+	RhoHex          string                   `json:"rhoHex"`
+	SpendKeyHex     string                   `json:"spendKeyHex"`
+	Proof           *PUCMerkleInclusionProof `json:"proof"`
+	BlindedMessages []string                 `json:"blindedMessages"`
+}
+
+type shieldedSpendResp struct {
+	Epoch           string   `json:"epoch"`
+	Tier            string   `json:"tier"`
+	NullifierHex    string   `json:"nullifierHex"`
+	BlindSignatures []string `json:"blindSignatures"`
+}
+
+func (s *IssuerHTTPServer) handleShieldedStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.ShieldedPool == nil {
+		http.Error(w, "shielded pool not enabled", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.ShieldedPool.Status())
+}
+
+func (s *IssuerHTTPServer) handleShieldedDeposit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.ShieldedPool == nil {
+		http.Error(w, "shielded pool not enabled", http.StatusServiceUnavailable)
+		return
+	}
+	var req shieldedDepositReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json request", http.StatusBadRequest)
+		return
+	}
+	rawCommit, err := hex.DecodeString(strings.TrimSpace(req.CommitmentHex))
+	if err != nil || len(rawCommit) != 32 {
+		http.Error(w, "commitmentHex must be 64 hex chars (32 bytes)", http.StatusBadRequest)
+		return
+	}
+	var commit32 [32]byte
+	copy(commit32[:], rawCommit)
+
+	quota, receiptID, err := s.Verifier.VerifyPayment(r.Context(), req.PaymentReceipt)
+	if err != nil {
+		http.Error(w, "payment verification failed: "+err.Error(), http.StatusPaymentRequired)
+		return
+	}
+	if strings.HasPrefix(receiptID, "pow:") {
+		http.Error(w, "free PoW trial receipts cannot deposit into the paid shielded pool", http.StatusForbidden)
+		return
+	}
+	if quota <= 0 || quota > 365 {
+		http.Error(w, "invalid receipt quota", http.StatusBadRequest)
+		return
+	}
+
+	// Atomically burn the canonical SHA3-256 receipt key across BOTH direct blind-sign and shielded deposit
+	rh := sha3.Sum256([]byte(receiptID))
+	receiptKey := hex.EncodeToString(rh[:])
+	s.mu.Lock()
+	if _, used := s.usedReceipt[receiptKey]; used {
+		s.mu.Unlock()
+		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
+		return
+	}
+	if s.receiptStore != nil {
+		ok, err := s.receiptStore.MarkSpent(receiptKey)
+		if err != nil {
+			s.mu.Unlock()
+			http.Error(w, "receipt store write failed", http.StatusInternalServerError)
+			return
+		}
+		if !ok {
+			s.usedReceipt[receiptKey] = struct{}{}
+			s.mu.Unlock()
+			http.Error(w, "payment receipt already redeemed", http.StatusConflict)
+			return
+		}
+	}
+	s.usedReceipt[receiptKey] = struct{}{}
+	s.mu.Unlock()
+
+	slot := s.ShieldedPool.CurrentSlot()
+	leafIdx, rootHex, err := s.ShieldedPool.Deposit(commit32, uint64(quota), slot)
+	if err != nil {
+		http.Error(w, "shielded deposit failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(shieldedDepositResp{
+		LeafIndex:     leafIdx,
+		MerkleRootHex: rootHex,
+		DepositSlot:   slot,
+		MatureAtSlot:  slot + s.ShieldedPool.minMaturityBlocks,
+		Quota:         quota,
+	})
+}
+
+func (s *IssuerHTTPServer) handleShieldedProof(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.ShieldedPool == nil {
+		http.Error(w, "shielded pool not enabled", http.StatusServiceUnavailable)
+		return
+	}
+	leafStr := strings.TrimPrefix(r.URL.Path, "/v1/puc/shielded/proof/")
+	leafIdx, err := strconv.Atoi(strings.TrimSpace(leafStr))
+	if err != nil || leafIdx < 0 {
+		http.Error(w, "invalid leafIndex", http.StatusBadRequest)
+		return
+	}
+	proof, rootHex, err := s.ShieldedPool.ProveInclusion(leafIdx)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(shieldedProofResp{
+		LeafIndex:     leafIdx,
+		MerkleRootHex: rootHex,
+		Proof:         proof,
+	})
+}
+
+func (s *IssuerHTTPServer) handleShieldedSpend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.ShieldedPool == nil {
+		http.Error(w, "shielded pool not enabled", http.StatusServiceUnavailable)
+		return
+	}
+	var req shieldedSpendReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1*1024*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json request", http.StatusBadRequest)
+		return
+	}
+	if req.Amount == 0 || req.Amount > 365 {
+		http.Error(w, "amount must be 1..365", http.StatusBadRequest)
+		return
+	}
+	if len(req.BlindedMessages) == 0 || uint64(len(req.BlindedMessages)) > req.Amount {
+		http.Error(w, fmt.Sprintf("blindedMessages count must be 1..%d", req.Amount), http.StatusBadRequest)
+		return
+	}
+	rhoRaw, err := hex.DecodeString(strings.TrimSpace(req.RhoHex))
+	if err != nil || len(rhoRaw) != 32 {
+		http.Error(w, "rhoHex must be 64 hex chars (32 bytes)", http.StatusBadRequest)
+		return
+	}
+	skRaw, err := hex.DecodeString(strings.TrimSpace(req.SpendKeyHex))
+	if err != nil || len(skRaw) != 32 {
+		http.Error(w, "spendKeyHex must be 64 hex chars (32 bytes)", http.StatusBadRequest)
+		return
+	}
+	decodedMsgs := make([][]byte, 0, len(req.BlindedMessages))
+	for _, b64 := range req.BlindedMessages {
+		b, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			http.Error(w, "invalid base64 blindedMessage", http.StatusBadRequest)
+			return
+		}
+		decodedMsgs = append(decodedMsgs, b)
+	}
+
+	// Pre-sign blinded messages BEFORE burning the shielded nullifier so malformed RSA inputs
+	// never destroy a valid unspent shielded note.
+	s.mu.RLock()
+	activeIssuer := s.Issuer
+	s.mu.RUnlock()
+	sigs := make([]string, 0, len(decodedMsgs))
+	for _, blinded := range decodedMsgs {
+		sig, err := activeIssuer.BlindSign(blinded)
+		if err != nil {
+			http.Error(w, "blind signing failed: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
+	}
+
+	var rho32, sk32 [32]byte
+	copy(rho32[:], rhoRaw)
+	copy(sk32[:], skRaw)
+	nullifier, err := s.ShieldedPool.VerifyAndSpend(req.Amount, rho32, sk32, req.Proof, s.ShieldedPool.CurrentSlot())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if s.Analytics != nil {
+		s.Analytics.RecordBlindMint("puc_shielded", len(sigs))
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(shieldedSpendResp{
+		Epoch:           activeIssuer.Epoch,
+		Tier:            "paid_shielded",
+		NullifierHex:    hex.EncodeToString(nullifier[:]),
+		BlindSignatures: sigs,
+	})
+}

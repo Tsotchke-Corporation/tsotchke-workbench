@@ -274,11 +274,13 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, rawReceipt s
 // the RFC 9474 blind-voucher minting/verification API, and the official Stripe Checkout webhook.
 type IssuerHTTPServer struct {
 	Issuer              *VoucherIssuer
+	TrialIssuer         *VoucherIssuer             // Optional isolated RSA blind-signing key for free PoW trial vouchers (zero paid-key mixing)
 	Authority           *ScopedIdentity
 	Verifier            PaymentVerifier
 	VoucherVerifier     *VoucherVerifier           // Active-epoch verifier
 	MultiEpoch          *MultiEpochVoucherVerifier // Supports live month-end epoch rollover grace windows
 	PQVerifier          *PQVoucherVerifier         // 100% Post-Quantum (Zero-RSA) Merkle anonymous voucher verifier
+	ShieldedPool        *PQShieldedPool            // Layer 4 PUC Post-Quantum Shielded Note Pool (/v1/puc/shielded/*)
 	RelayBondVerifier   *SolanaRelayBondVerifier   // Sybil-resistant DePIN relay operator bond verifier (role == 1)
 	WhisperDeadDrop     *WhisperDeadDropServer     // Zero-metadata RAM-only Q-Veil Whisper async mailbox relay
 	BridgeDistributor   *BridgeDistributor         // Optional v1.4.0 voucher-gated partitioned Stealth/REALITY bridge distributor
@@ -500,6 +502,10 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/overlay/announce", s.handleOverlayAnnounce)
 	mux.HandleFunc("/v1/overlay/peers", s.handleOverlayPeers)
 	mux.HandleFunc("/v1/puc/verify-batch", s.handlePUCVerifyBatch)
+	mux.HandleFunc("/v1/puc/shielded/status", s.handleShieldedStatus)
+	mux.HandleFunc("/v1/puc/shielded/deposit", s.handleShieldedDeposit)
+	mux.HandleFunc("/v1/puc/shielded/proof/", s.handleShieldedProof)
+	mux.HandleFunc("/v1/puc/shielded/spend", s.handleShieldedSpend)
 	mux.HandleFunc("/v1/bridges/claim", s.handleBridgeClaim)
 	mux.HandleFunc("/v1/relays/register", s.handleRelayRegister)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)
@@ -894,9 +900,15 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// Sign all blinded messages first before committing receipt spend (validates degenerate RSA inputs too)
+	// Sign all blinded messages first before committing receipt spend (validates degenerate RSA inputs too).
+	// Key isolation: when TrialIssuer is configured, free PoW trial receipts ("pow:*") are signed
+	// exclusively with the isolated TrialIssuer key so paid-only services (e.g., GPU ZK-inference)
+	// can cryptographically distinguish free trial passes from paid passes.
 	s.mu.RLock()
 	activeIssuer := s.Issuer
+	if strings.HasPrefix(receiptID, "pow:") && s.TrialIssuer != nil {
+		activeIssuer = s.TrialIssuer
+	}
 	s.mu.RUnlock()
 
 	sigs := make([]string, 0, len(decodedMsgs))

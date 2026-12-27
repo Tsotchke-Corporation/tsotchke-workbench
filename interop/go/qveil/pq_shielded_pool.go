@@ -1,14 +1,19 @@
 package qveil
 
 import (
+	"bufio"
 	"crypto/rand"
 	"crypto/sha3"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
+	"time"
 )
 
 // ============================================================================
@@ -90,7 +95,7 @@ func NewShieldedNote(amount uint64, ownerHash [32]byte) (*ShieldedNote, error) {
 }
 
 // PQShieldedPool maintains an append-only SHA3-256 Merkle commitment tree, spent nullifier set,
-// and mandatory block-maturity window for PUC L1 shielded payments.
+// and mandatory block-maturity window for PUC L1 shielded payments, with optional crash-safe JSONL WAL.
 type PQShieldedPool struct {
 	mu                sync.RWMutex
 	minMaturityBlocks uint64
@@ -98,6 +103,26 @@ type PQShieldedPool struct {
 	depositSlots      []uint64
 	spentNullifiers   map[[32]byte]struct{}
 	totalShielded     uint64
+	journalPath       string
+	SlotFunc          func() uint64 // Optional clock/slot override for tests (defaults to Unix seconds)
+}
+
+type shieldedJournalRecord struct {
+	Kind          string `json:"kind"` // "deposit" | "spend"
+	CommitmentHex string `json:"commitmentHex,omitempty"`
+	Amount        uint64 `json:"amount,omitempty"`
+	Slot          uint64 `json:"slot,omitempty"`
+	NullifierHex  string `json:"nullifierHex,omitempty"`
+}
+
+type ShieldedPoolStatus struct {
+	NoteCount         int    `json:"noteCount"`
+	SpentCount        int    `json:"spentCount"`
+	TotalShielded     uint64 `json:"totalShielded"`
+	MinMaturityBlocks uint64 `json:"minMaturityBlocks"`
+	MerkleRootHex     string `json:"merkleRootHex"`
+	CurrentSlot       uint64 `json:"currentSlot"`
+	Persistent        bool   `json:"persistent"`
 }
 
 func NewPQShieldedPool(minMaturityBlocks uint64) *PQShieldedPool {
@@ -110,6 +135,109 @@ func NewPQShieldedPool(minMaturityBlocks uint64) *PQShieldedPool {
 	}
 }
 
+// CurrentSlot returns the active pool slot (custom SlotFunc or current UTC Unix seconds).
+func (p *PQShieldedPool) CurrentSlot() uint64 {
+	if p.SlotFunc != nil {
+		return p.SlotFunc()
+	}
+	return uint64(time.Now().Unix())
+}
+
+// Status returns a consistent read-only snapshot of the shielded pool state.
+func (p *PQShieldedPool) Status() ShieldedPoolStatus {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	root := p.rootLocked()
+	return ShieldedPoolStatus{
+		NoteCount:         len(p.commitments),
+		SpentCount:        len(p.spentNullifiers),
+		TotalShielded:     p.totalShielded,
+		MinMaturityBlocks: p.minMaturityBlocks,
+		MerkleRootHex:     hex.EncodeToString(root[:]),
+		CurrentSlot:       p.CurrentSlot(),
+		Persistent:        p.journalPath != "",
+	}
+}
+
+// AttachJournal enables crash-safe JSONL WAL persistence and replays any existing notes & nullifiers.
+func (p *PQShieldedPool) AttachJournal(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if f, err := os.Open(path); err == nil {
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
+		for sc.Scan() {
+			line := sc.Bytes()
+			if len(line) == 0 {
+				continue
+			}
+			var rec shieldedJournalRecord
+			if err := json.Unmarshal(line, &rec); err != nil {
+				return fmt.Errorf("corrupt shielded pool journal line: %w", err)
+			}
+			switch rec.Kind {
+			case "deposit":
+				raw, err := hex.DecodeString(rec.CommitmentHex)
+				if err != nil || len(raw) != 32 {
+					return errors.New("corrupt deposit commitment in shielded pool journal")
+				}
+				var c32 [32]byte
+				copy(c32[:], raw)
+				p.commitments = append(p.commitments, c32)
+				p.depositSlots = append(p.depositSlots, rec.Slot)
+				p.totalShielded += rec.Amount
+			case "spend":
+				raw, err := hex.DecodeString(rec.NullifierHex)
+				if err != nil || len(raw) != 32 {
+					return errors.New("corrupt spend nullifier in shielded pool journal")
+				}
+				var nf32 [32]byte
+				copy(nf32[:], raw)
+				p.spentNullifiers[nf32] = struct{}{}
+			}
+		}
+		if err := sc.Err(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	p.journalPath = path
+	return nil
+}
+
+func (p *PQShieldedPool) appendJournalLocked(rec shieldedJournalRecord) error {
+	if p.journalPath == "" {
+		return nil
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	f, err := os.OpenFile(p.journalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.Write(line)
+	sErr := f.Sync()
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	if sErr != nil {
+		return sErr
+	}
+	return cErr
+}
+
 // Deposit inserts a note commitment into the shielded Merkle tree at `currentSlot`.
 func (p *PQShieldedPool) Deposit(commitment [32]byte, amount, currentSlot uint64) (leafIndex int, rootHex string, err error) {
 	if amount == 0 {
@@ -117,6 +245,14 @@ func (p *PQShieldedPool) Deposit(commitment [32]byte, amount, currentSlot uint64
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := p.appendJournalLocked(shieldedJournalRecord{
+		Kind:          "deposit",
+		CommitmentHex: hex.EncodeToString(commitment[:]),
+		Amount:        amount,
+		Slot:          currentSlot,
+	}); err != nil {
+		return 0, "", fmt.Errorf("persist shielded deposit: %w", err)
+	}
 	idx := len(p.commitments)
 	p.commitments = append(p.commitments, commitment)
 	p.depositSlots = append(p.depositSlots, currentSlot)
@@ -215,6 +351,13 @@ func (p *PQShieldedPool) VerifyAndSpend(amount uint64, rho, spendKey [32]byte, p
 	wantRoot := p.rootLocked()
 	if cur != wantRoot {
 		return zero, errors.New("FAIL-CLOSED: shielded Merkle inclusion proof does not match pool root")
+	}
+	if err := p.appendJournalLocked(shieldedJournalRecord{
+		Kind:         "spend",
+		NullifierHex: hex.EncodeToString(nullifier[:]),
+		Slot:         currentSlot,
+	}); err != nil {
+		return zero, fmt.Errorf("persist shielded spend nullifier: %w", err)
 	}
 	p.spentNullifiers[nullifier] = struct{}{}
 	return nullifier, nil
