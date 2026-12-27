@@ -549,7 +549,23 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 	var mu sync.Mutex
 	streams := make(map[uint32]*asyncStreamWriter)
 	windows := make(map[uint32]*StreamCreditWindow)
+	drr := NewDRRScheduler(DefaultDRRQuantum, DefaultDRRCircuitBudget)
+	sessStop := make(chan struct{})
+	go func() {
+		for {
+			sid, mt, payload, ok := drr.DequeueFrame(sessStop)
+			if !ok {
+				return
+			}
+			if err := sess.SendFrame(mt, sid, payload); err != nil {
+				drr.Close()
+				return
+			}
+		}
+	}()
 	closeAll := func() {
+		close(sessStop)
+		drr.Close()
 		mu.Lock()
 		for id, sw := range streams {
 			sw.Close()
@@ -633,7 +649,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				for {
 					n, rErr := targetConn.Read(buf)
 					if n > 0 {
-						if wErr := sess.SendFrame(MsgStreamData, streamID, buf[:n]); wErr != nil {
+						if !drr.EnqueueFrameWait(streamID, MsgStreamData, buf[:n], sessStop) {
 							break
 						}
 					}
@@ -649,7 +665,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				mu.Unlock()
 				sw.Close()
 				win.Close()
-				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
+				drr.EnqueueFrameWait(streamID, MsgStreamClose, nil, sessStop)
 			}(sid, resolvedDest)
 
 		case MsgStreamData:
@@ -694,6 +710,59 @@ type ClientVPN struct {
 	openWait      map[uint32]chan error
 	streams       map[uint32]*asyncStreamWriter
 	packetHandler atomic.Pointer[func(ipPkt []byte)]
+	drrMu         sync.Mutex
+	drrClosed     bool
+	drr           *DRRScheduler
+	drrStop       chan struct{}
+}
+
+func (c *ClientVPN) ensureDRR() (*DRRScheduler, <-chan struct{}) {
+	c.drrMu.Lock()
+	defer c.drrMu.Unlock()
+	if c.drrClosed {
+		return nil, nil
+	}
+	if c.drr == nil {
+		drr := NewDRRScheduler(DefaultDRRQuantum, DefaultDRRCircuitBudget)
+		stop := make(chan struct{})
+		c.drr = drr
+		c.drrStop = stop
+		go func() {
+			for {
+				sid, mt, payload, ok := drr.DequeueFrame(stop)
+				if !ok {
+					return
+				}
+				if err := c.innerSess.SendFrame(mt, sid, payload); err != nil {
+					c.stopDRR()
+					return
+				}
+			}
+		}()
+	}
+	return c.drr, c.drrStop
+}
+
+func (c *ClientVPN) stopDRR() {
+	c.drrMu.Lock()
+	if !c.drrClosed {
+		c.drrClosed = true
+		if c.drrStop != nil {
+			close(c.drrStop)
+		}
+		if c.drr != nil {
+			c.drr.Close()
+		}
+	}
+	c.drrMu.Unlock()
+}
+
+func (c *ClientVPN) sendStreamFrame(sid uint32, mt byte, payload []byte) bool {
+	drr, stop := c.ensureDRR()
+	if drr == nil {
+		return false
+	}
+	return drr.EnqueueFrameWait(sid, mt, payload, stop)
 }
 
 // SetPacketHandler registers a unified L3 IPv4/IPv6 packet callback dispatched directly
@@ -834,6 +903,7 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 
 func (c *ClientVPN) Close() error {
 	c.alive.Store(false)
+	c.stopDRR()
 	_ = c.Listener.Close()
 	_ = c.innerSess.Close()
 	return c.outerSess.Close()
@@ -842,6 +912,7 @@ func (c *ClientVPN) Close() error {
 func (c *ClientVPN) rxLoop() {
 	defer func() {
 		c.alive.Store(false)
+		c.stopDRR()
 		c.mu.Lock()
 		for sid, ch := range c.openWait {
 			ch <- errors.New("Q-Veil circuit dropped (fail-closed kill switch)")
@@ -1028,12 +1099,12 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	}
 	sw.Start()
 
-	// Pump local app bytes -> encrypted Q-Veil stream (3968 B fits in 1 inner + 1 outer cell!)
+	// Pump local app bytes -> DRR-scheduled encrypted Q-Veil stream (3968 B fits in 1 inner + 1 outer cell!)
 	buf := make([]byte, 3968)
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
-			if wErr := c.innerSess.SendFrame(MsgStreamData, sid, buf[:n]); wErr != nil {
+			if !c.sendStreamFrame(sid, MsgStreamData, buf[:n]) {
 				break
 			}
 		}
@@ -1045,7 +1116,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	delete(c.streams, sid)
 	c.mu.Unlock()
 	sw.Close()
-	_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
+	c.sendStreamFrame(sid, MsgStreamClose, nil)
 }
 
 // handleHTTPConnect handles HTTP/1.1 CONNECT tunneling on the same local proxy port so Android
@@ -1118,7 +1189,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	for {
 		n, err := br.Read(buf)
 		if n > 0 {
-			if wErr := c.innerSess.SendFrame(MsgStreamData, sid, buf[:n]); wErr != nil {
+			if !c.sendStreamFrame(sid, MsgStreamData, buf[:n]) {
 				break
 			}
 		}
@@ -1130,7 +1201,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	delete(c.streams, sid)
 	c.mu.Unlock()
 	sw.Close()
-	_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
+	c.sendStreamFrame(sid, MsgStreamClose, nil)
 }
 
 // InnerSession returns the end-to-end encrypted Client <-> Exit QIP-01 session.
@@ -1186,13 +1257,13 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 			delete(c.streams, sid)
 			c.mu.Unlock()
 			sw.Close()
-			_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
+			c.sendStreamFrame(sid, MsgStreamClose, nil)
 		}()
 		buf := make([]byte, 3968)
 		for {
 			n, err := tunnelSide.Read(buf)
 			if n > 0 {
-				if wErr := c.innerSess.SendFrame(MsgStreamData, sid, buf[:n]); wErr != nil {
+				if !c.sendStreamFrame(sid, MsgStreamData, buf[:n]) {
 					return
 				}
 			}

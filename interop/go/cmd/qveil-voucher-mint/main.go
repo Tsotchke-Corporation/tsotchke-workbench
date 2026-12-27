@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go/qveil"
 )
@@ -22,10 +24,11 @@ func main() {
 	issuerURL := flag.String("issuer", "http://127.0.0.1:8443", "qveil-issuer base URL")
 	receipt := flag.String("receipt", "", "Signed Stripe receipt or finalized Solana tx signature")
 	count := flag.Int("count", 3, "Number of blind vouchers to mint")
+	shielded := flag.Bool("shielded", false, "Route payment through Layer 4 PUC Post-Quantum Shielded Note Pool (deposit -> 12-slot maturity -> Merkle spend -> blind mint)")
 	flag.Parse()
 
-	if *receipt == "" || *count < 1 || *count > 32 {
-		log.Fatal("usage: qveil-voucher-mint -issuer URL -receipt RECEIPT -count 1..32")
+	if *receipt == "" || *count < 1 || *count > 365 {
+		log.Fatal("usage: qveil-voucher-mint -issuer URL -receipt RECEIPT -count 1..365 [-shielded]")
 	}
 
 	dirResp, err := http.Get(*issuerURL + "/v1/directory")
@@ -48,6 +51,25 @@ func main() {
 	pk, ok := pubAny.(*rsa.PublicKey)
 	if !ok {
 		log.Fatal("issuer public key is not RSA")
+	}
+
+	if *shielded {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		sc := qveil.NewShieldedPoolClient(*issuerURL, nil)
+		dep, err := sc.DepositPaidReceipt(ctx, *receipt, uint64(*count))
+		if err != nil {
+			log.Fatalf("shielded deposit: %v", err)
+		}
+		log.Printf("deposited shielded note leaf=%d root=%s (waiting for maturity slot %d)...", dep.LeafIndex, dep.MerkleRootHex[:16], dep.MatureAtSlot)
+		vouchers, nfHex, err := sc.SpendAndMintVouchers(ctx, dep, sd.Payload.Epoch, pk, *count, true)
+		if err != nil {
+			log.Fatalf("shielded spend & mint: %v", err)
+		}
+		log.Printf("spent shielded nullifier=%s -> minted %d unlinkable vouchers", nfHex[:16], len(vouchers))
+		out, _ := json.Marshal(vouchers)
+		fmt.Println(string(out))
+		return
 	}
 
 	blindedB64 := make([]string, 0, *count)
