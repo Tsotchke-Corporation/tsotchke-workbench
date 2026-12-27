@@ -16,15 +16,19 @@ const (
 	tcpFlagPSH byte = 0x08
 	tcpFlagACK byte = 0x10
 
-	l3TCPMSS = 1360 // Fits cleanly inside 1400-byte TUN MTU (20B IPv4 + 20B TCP + 1360B payload)
+	l3TCPMSS         = 1360 // Fits cleanly inside 1400-byte TUN MTU (20B IPv4 + 20B TCP + 1360B payload)
+	l3MaxTCPFlows    = 256  // Hard per-session cap to prevent exit-relay FD exhaustion / SYN-flood DoS
 )
 
-// BuildIPv4TCPPacket constructs a valid RFC 791 + RFC 793 IPv4/TCP packet with exact
-// IPv4 header checksum and TCP pseudo-header checksum.
-func BuildIPv4TCPPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, seq, ack uint32, flags byte, window uint16, payload []byte) []byte {
+// BuildIPv4TCPPacketWithOptions constructs a valid RFC 791 + RFC 793 IPv4/TCP packet with optional
+// 4-byte-aligned TCP options (such as MSS clamping on SYN-ACK) and exact IPv4 + TCP checksums.
+func BuildIPv4TCPPacketWithOptions(srcIP, dstIP net.IP, srcPort, dstPort uint16, seq, ack uint32, flags byte, window uint16, opts, payload []byte) []byte {
 	s4 := srcIP.To4()
 	d4 := dstIP.To4()
-	tcpLen := 20 + len(payload)
+	// Pad TCP options to 4-byte boundary with NOP/EOL
+	paddedOptsLen := ((len(opts) + 3) / 4) * 4
+	tcpHdrLen := 20 + paddedOptsLen
+	tcpLen := tcpHdrLen + len(payload)
 	totalLen := 20 + tcpLen
 	pkt := make([]byte, totalLen)
 
@@ -38,16 +42,17 @@ func BuildIPv4TCPPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, seq, ack u
 	copy(pkt[16:20], d4)
 	binary.BigEndian.PutUint16(pkt[10:12], IPv4Checksum(pkt[:20]))
 
-	// TCP header (20 bytes)
+	// TCP header (20 + paddedOptsLen bytes)
 	tcp := pkt[20:]
 	binary.BigEndian.PutUint16(tcp[0:2], srcPort)
 	binary.BigEndian.PutUint16(tcp[2:4], dstPort)
 	binary.BigEndian.PutUint32(tcp[4:8], seq)
 	binary.BigEndian.PutUint32(tcp[8:12], ack)
-	tcp[12] = 5 << 4 // Data offset = 5 (20 bytes)
+	tcp[12] = byte(tcpHdrLen/4) << 4
 	tcp[13] = flags
 	binary.BigEndian.PutUint16(tcp[14:16], window)
-	copy(tcp[20:], payload)
+	copy(tcp[20:], opts)
+	copy(tcp[tcpHdrLen:], payload)
 
 	// TCP checksum over IPv4 pseudo-header + TCP segment
 	pseudo := make([]byte, 12+tcpLen)
@@ -58,6 +63,12 @@ func BuildIPv4TCPPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, seq, ack u
 	copy(pseudo[12:], tcp)
 	binary.BigEndian.PutUint16(tcp[16:18], IPv4Checksum(pseudo))
 	return pkt
+}
+
+// BuildIPv4TCPPacket constructs a valid RFC 791 + RFC 793 IPv4/TCP packet with exact
+// IPv4 header checksum and TCP pseudo-header checksum.
+func BuildIPv4TCPPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, seq, ack uint32, flags byte, window uint16, payload []byte) []byte {
+	return BuildIPv4TCPPacketWithOptions(srcIP, dstIP, srcPort, dstPort, seq, ack, flags, window, nil, payload)
 }
 
 type l3TCPFlow struct {
@@ -100,48 +111,79 @@ func (r *L3NATRouter) handleTCP(srcIP, dstIP net.IP, tcpSeg []byte) {
 		return
 	}
 
-	// SYN (without ACK) initiates a new L3 TCP NAT flow after strict ExitPolicy anti-SSRF check
+	// SYN (without ACK) initiates a new L3 TCP NAT flow asynchronously (never blocks rxLoop!)
 	if flags&tcpFlagSYN != 0 && flags&tcpFlagACK == 0 {
 		if _, err := ValidateExitTarget(dstIP.String(), int(dstPort), r.Policy); err != nil {
 			rst := BuildIPv4TCPPacket(dstIP, srcIP, dstPort, srcPort, 0, seq+1, tcpFlagRST|tcpFlagACK, 0, nil)
 			_ = r.Sess.SendFrame(MsgIPPacket, 0, rst)
 			return
 		}
-		targetAddr := net.JoinHostPort(dstIP.String(), fmt.Sprintf("%d", dstPort))
-		upConn, err := net.DialTimeout("tcp4", targetAddr, 8*time.Second)
-		if err != nil {
+		r.mu.Lock()
+		if existing, exists := r.tcpFlows[flowKey]; exists {
+			// Duplicate SYN retransmit for an already-established flow: re-ACK without killing upstream
+			existing.mu.Lock()
+			srvSeq := existing.serverSeq
+			ackNum := existing.clientNextSeq
+			existing.mu.Unlock()
+			r.mu.Unlock()
+			ackPkt := BuildIPv4TCPPacket(dstIP, srcIP, dstPort, srcPort, srvSeq, ackNum, tcpFlagACK, 65535, nil)
+			_ = r.Sess.SendFrame(MsgIPPacket, 0, ackPkt)
+			return
+		}
+		if len(r.tcpFlows) >= l3MaxTCPFlows {
+			r.mu.Unlock()
 			rst := BuildIPv4TCPPacket(dstIP, srcIP, dstPort, srcPort, 0, seq+1, tcpFlagRST|tcpFlagACK, 0, nil)
 			_ = r.Sess.SendFrame(MsgIPPacket, 0, rst)
 			return
 		}
-		isn := randomISN()
-		flow := &l3TCPFlow{
-			flowKey:       flowKey,
-			clientIP:      srcIP,
-			clientPort:    srcPort,
-			targetIP:      dstIP,
-			targetPort:    dstPort,
-			upstream:      upConn,
-			serverSeq:     isn,
-			clientNextSeq: seq + 1,
-		}
-		r.mu.Lock()
-		if old, exists := r.tcpFlows[flowKey]; exists {
-			_ = old.upstream.Close()
-		}
-		r.tcpFlows[flowKey] = flow
 		r.mu.Unlock()
 
-		synAck := BuildIPv4TCPPacket(dstIP, srcIP, dstPort, srcPort, isn, seq+1, tcpFlagSYN|tcpFlagACK, 65535, nil)
-		flow.mu.Lock()
-		flow.serverSeq++
-		flow.mu.Unlock()
-		if err := r.Sess.SendFrame(MsgIPPacket, 0, synAck); err != nil {
-			r.closeTCPFlow(flowKey)
-			return
-		}
-		r.TCPPackets.Add(1)
-		go r.readTCPReply(flow)
+		// Dial upstream asynchronously so a slow/blackholed SYN never stalls other flows in rxLoop
+		sIP := append(net.IP(nil), srcIP...)
+		dIP := append(net.IP(nil), dstIP...)
+		go func() {
+			targetAddr := net.JoinHostPort(dIP.String(), fmt.Sprintf("%d", dstPort))
+			upConn, err := net.DialTimeout("tcp4", targetAddr, 8*time.Second)
+			if err != nil {
+				rst := BuildIPv4TCPPacket(dIP, sIP, dstPort, srcPort, 0, seq+1, tcpFlagRST|tcpFlagACK, 0, nil)
+				_ = r.Sess.SendFrame(MsgIPPacket, 0, rst)
+				return
+			}
+			isn := randomISN()
+			flow := &l3TCPFlow{
+				flowKey:       flowKey,
+				clientIP:      sIP,
+				clientPort:    srcPort,
+				targetIP:      dIP,
+				targetPort:    dstPort,
+				upstream:      upConn,
+				serverSeq:     isn + 1,
+				clientNextSeq: seq + 1,
+			}
+			r.mu.Lock()
+			if r.closed.Load() || len(r.tcpFlows) >= l3MaxTCPFlows {
+				r.mu.Unlock()
+				_ = upConn.Close()
+				return
+			}
+			if _, exists := r.tcpFlows[flowKey]; exists {
+				r.mu.Unlock()
+				_ = upConn.Close()
+				return
+			}
+			r.tcpFlows[flowKey] = flow
+			r.mu.Unlock()
+
+			// Advertise exact MSS=1360 option (RFC 793 Kind=2, Len=4) so clients never fragment over 1400B TUN
+			mssOpt := []byte{0x02, 0x04, byte(l3TCPMSS >> 8), byte(l3TCPMSS & 0xff)}
+			synAck := BuildIPv4TCPPacketWithOptions(dIP, sIP, dstPort, srcPort, isn, seq+1, tcpFlagSYN|tcpFlagACK, 65535, mssOpt, nil)
+			if err := r.Sess.SendFrame(MsgIPPacket, 0, synAck); err != nil {
+				r.closeTCPFlow(flowKey)
+				return
+			}
+			r.TCPPackets.Add(1)
+			go r.readTCPReply(flow)
+		}()
 		return
 	}
 

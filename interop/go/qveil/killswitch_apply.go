@@ -2,13 +2,17 @@ package qveil
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // KillSwitchPlan holds validated, injection-free OS firewall commands for arming and
@@ -130,4 +134,61 @@ func RemoveKillSwitch(plan *KillSwitchPlan) error {
 		return fmt.Errorf("remove kill-switch failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func defaultKillSwitchSocket() string {
+	if p := os.Getenv("QVEIL_KILLSWITCH_SOCK"); p != "" {
+		return p
+	}
+	if runtime.GOOS == "linux" {
+		return "/run/qveil-killswitch.sock"
+	}
+	return "/var/run/qveil-killswitch.sock"
+}
+
+func callKillSwitchHelper(action, guardIP string, guardPort int) error {
+	sock := defaultKillSwitchSocket()
+	if _, err := os.Stat(sock); err != nil {
+		return err
+	}
+	cli := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sock)
+			},
+		},
+	}
+	body, _ := json.Marshal(map[string]any{"action": action, "guardIp": guardIP, "guardPort": guardPort})
+	resp, err := cli.Post("http://unix/v1/killswitch", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("kill-switch helper HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// ApplyKillSwitchViaHelperOrDirect tries the privileged qveil-killswitch Unix daemon first,
+// then falls back to direct execution when running as root.
+func ApplyKillSwitchViaHelperOrDirect(plan *KillSwitchPlan) error {
+	if plan == nil {
+		return errors.New("nil kill-switch plan")
+	}
+	if err := callKillSwitchHelper("apply", plan.GuardIP, plan.GuardPort); err == nil {
+		return nil
+	}
+	return ApplyKillSwitch(plan)
+}
+
+// RemoveKillSwitchViaHelperOrDirect tries the privileged qveil-killswitch Unix daemon first,
+// then falls back to direct execution when running as root.
+func RemoveKillSwitchViaHelperOrDirect(plan *KillSwitchPlan) error {
+	if err := callKillSwitchHelper("remove", "", 0); err == nil {
+		return nil
+	}
+	return RemoveKillSwitch(plan)
 }

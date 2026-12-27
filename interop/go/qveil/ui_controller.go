@@ -588,7 +588,7 @@ func (d *DesktopController) Handler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		applyErr := ApplyKillSwitch(plan)
+		applyErr := ApplyKillSwitchViaHelperOrDirect(plan)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"applied":      applyErr == nil,
@@ -607,7 +607,7 @@ func (d *DesktopController) Handler() http.Handler {
 		}
 		plan, err := BuildKillSwitchPlan(runtime.GOOS, "127.0.0.1", 8443)
 		if err == nil {
-			err = RemoveKillSwitch(plan)
+			err = RemoveKillSwitchViaHelperOrDirect(plan)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{

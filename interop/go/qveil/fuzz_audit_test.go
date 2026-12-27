@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net"
 	"testing"
+	"time"
 )
 
 type nopRWC struct{ *bytes.Reader }
@@ -63,6 +64,49 @@ func FuzzL3PacketParsersAndChecksums(f *testing.F) {
 			if _, err := ValidateExitTarget(host, port, ExitPolicy{AllowLoopback: false}); err == nil {
 				t.Fatalf("SSRF violation: allowed private/loopback IP %s:%d", host, port)
 			}
+		}
+	})
+}
+
+func FuzzHandshakeResponderUntrustedWire(f *testing.F) {
+	f.Add([]byte{0x00, 0x00, 0x00, 0x04, '{', '}', '\n', 0})
+	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0x01, 0x02})
+	f.Add([]byte("GET / HTTP/1.1\r\nHost: vpn.tsotchke.net\r\n\r\n"))
+	id, err := GenerateScopedIdentity("fuzz_guard")
+	if err != nil {
+		f.Fatalf("GenerateScopedIdentity: %v", err)
+	}
+	f.Fuzz(func(t *testing.T, wire []byte) {
+		if len(wire) > 65536 {
+			return
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.SetDeadline(time.Now().Add(200 * time.Millisecond))
+		go func() {
+			_, _ = c1.Write(wire)
+			_ = c1.Close()
+		}()
+		sess, err := HandshakeResponder(c2, id, true)
+		if err == nil && sess != nil {
+			_ = sess.Close()
+		}
+		_ = c2.Close()
+	})
+}
+
+func FuzzBuildIPv4TCPPacketWithOptions(f *testing.F) {
+	f.Add([]byte{0x02, 0x04, 0x05, 0x50}, []byte("hello"))
+	f.Add([]byte{0x01}, []byte{})
+	f.Fuzz(func(t *testing.T, opts, payload []byte) {
+		if len(opts) > 40 || len(payload) > 1360 {
+			return
+		}
+		pkt := BuildIPv4TCPPacketWithOptions(net.IPv4(10, 77, 0, 1), net.IPv4(10, 77, 0, 2), 443, 50000, 1, 2, tcpFlagSYN|tcpFlagACK, 65535, opts, payload)
+		if len(pkt) < 40 {
+			t.Fatalf("invalid TCP packet length %d", len(pkt))
+		}
+		if IPv4Checksum(pkt[:20]) != 0 {
+			t.Fatalf("IPv4 header checksum failed verification")
 		}
 	})
 }
