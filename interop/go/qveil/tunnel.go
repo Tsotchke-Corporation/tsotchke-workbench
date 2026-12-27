@@ -3,6 +3,7 @@ package qveil
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -759,6 +760,8 @@ type ClientVPN struct {
 	Listener     net.Listener
 	innerSess    *Session
 	outerSess    *Session
+	mobileQuic   *QuicMobileSession
+	daitaMachine *DAITACoverMachine
 	nextStreamID atomic.Uint32
 	alive        atomic.Bool
 
@@ -977,11 +980,28 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 	return c, nil
 }
 
+func (c *ClientVPN) MigrateNetwork(ctx context.Context) (string, error) {
+	if c.mobileQuic == nil {
+		return "", errors.New("active circuit is not using mobile QUIC transport")
+	}
+	newAddr, err := c.mobileQuic.MigrateLocalSocket(ctx, "")
+	if err != nil {
+		return "", err
+	}
+	return newAddr.String(), nil
+}
+
 func (c *ClientVPN) Close() error {
 	c.alive.Store(false)
 	c.stopDRR()
+	if c.daitaMachine != nil {
+		c.daitaMachine.Stop()
+	}
 	_ = c.Listener.Close()
 	_ = c.innerSess.Close()
+	if c.mobileQuic != nil {
+		return c.mobileQuic.Close()
+	}
 	return c.outerSess.Close()
 }
 

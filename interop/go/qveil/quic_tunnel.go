@@ -134,7 +134,7 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
 
 	// Dial Hop-2 Exit over QUIC/UDP (raw bidirectional stream carrying Client's inner E2E QIP-01 session)
 	tlsCfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{QuicALPN}, MinVersion: tls.VersionTLS13}
-	qCfg := &quic.Config{MaxIdleTimeout: 60 * time.Second}
+	qCfg := &quic.Config{MaxIdleTimeout: 90 * time.Second, KeepAlivePeriod: 15 * time.Second}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	qConn, err := quic.DialAddr(dialCtx, net.JoinHostPort(resolvedExitIP, ePortStr), tlsCfg, qCfg)
 	cancel()
@@ -401,66 +401,68 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 		return nil, err
 	}
 
-	outerSess, err := DialQuicSession(ctx, guardUDPAddr, id, opts.PadCells)
+	mob, err := DialQuicMobileSession(ctx, guardUDPAddr, id, opts.PadCells)
 	if err != nil {
 		return nil, fmt.Errorf("quic dial guard: %w", err)
 	}
+	outerSess := mob.Session
 	if opts.PinnedGuardIDHex != "" && outerSess.RemoteID.IDHex != opts.PinnedGuardIDHex {
-		_ = outerSess.Close()
+		_ = mob.Close()
 		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: guard IDHex %s != pinned %s", outerSess.RemoteID.IDHex, opts.PinnedGuardIDHex)
 	}
 	if opts.Voucher != nil {
 		rawV, err := json.Marshal(opts.Voucher)
 		if err != nil {
-			_ = outerSess.Close()
+			_ = mob.Close()
 			return nil, err
 		}
 		if err := outerSess.SendFrame(MsgVoucherPresent, 0, rawV); err != nil {
-			_ = outerSess.Close()
+			_ = mob.Close()
 			return nil, err
 		}
 		vmt, _, vPayload, _, err := outerSess.RecvFrame()
 		if err != nil || vmt != MsgVoucherAccepted {
-			_ = outerSess.Close()
+			_ = mob.Close()
 			return nil, fmt.Errorf("quic guard rejected blind voucher: %s", string(vPayload))
 		}
 	}
 	if err := outerSess.SendFrame(MsgGuardDialExit, 0, []byte(exitUDPAddr)); err != nil {
-		_ = outerSess.Close()
+		_ = mob.Close()
 		return nil, err
 	}
 	mt, _, payload, _, err := outerSess.RecvFrame()
 	if err != nil || mt != MsgGuardExitReady {
-		_ = outerSess.Close()
+		_ = mob.Close()
 		return nil, fmt.Errorf("quic guard failed to connect exit: %s", string(payload))
 	}
 
 	pipe := &sessionPipe{sess: outerSess}
 	innerSess, err := HandshakeInitiator(pipe, id, opts.PadCells)
 	if err != nil {
-		_ = outerSess.Close()
+		_ = mob.Close()
 		return nil, fmt.Errorf("quic exit E2E handshake: %w", err)
 	}
 	if opts.PinnedExitIDHex != "" && innerSess.RemoteID.IDHex != opts.PinnedExitIDHex {
 		_ = innerSess.Close()
-		_ = outerSess.Close()
+		_ = mob.Close()
 		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: exit IDHex %s != pinned %s", innerSess.RemoteID.IDHex, opts.PinnedExitIDHex)
 	}
 
 	ln, err := net.Listen("tcp", socksListen)
 	if err != nil {
 		_ = innerSess.Close()
-		_ = outerSess.Close()
+		_ = mob.Close()
 		return nil, err
 	}
 	c := &ClientVPN{
-		Identity:  id,
-		SOCKSAddr: ln.Addr().String(),
-		Listener:  ln,
-		innerSess: innerSess,
-		outerSess: outerSess,
-		openWait:  make(map[uint32]chan error),
-		streams:   make(map[uint32]*asyncStreamWriter),
+		Identity:   id,
+		SOCKSAddr:  ln.Addr().String(),
+		Listener:   ln,
+		innerSess:  innerSess,
+		outerSess:  outerSess,
+		mobileQuic: mob,
+		openWait:   make(map[uint32]chan error),
+		streams:    make(map[uint32]*asyncStreamWriter),
 	}
 	c.alive.Store(true)
 	go c.rxLoop()

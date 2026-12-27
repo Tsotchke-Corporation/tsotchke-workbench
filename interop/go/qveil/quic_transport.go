@@ -237,6 +237,13 @@ func (m *QuicMobileSession) LocalAddr() net.Addr {
 func (m *QuicMobileSession) MigrateLocalSocket(ctx context.Context, localBind string) (net.Addr, error) {
 	if localBind == "" {
 		localBind = ":0"
+		if raddr := m.conn.RemoteAddr(); raddr != nil {
+			if host, _, err := net.SplitHostPort(raddr.String()); err == nil {
+				if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+					localBind = "127.0.0.1:0"
+				}
+			}
+		}
 	}
 	newUDP, err := net.ListenPacket("udp", localBind)
 	if err != nil {

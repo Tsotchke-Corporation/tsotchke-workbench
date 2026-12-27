@@ -840,6 +840,43 @@ func (d *DesktopController) Handler() http.Handler {
 		d.mu.Unlock()
 		pump.Wait()
 	})
+	mux.HandleFunc("/api/network/migrate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		tunSecret := os.Getenv("QVEIL_TUN_SECRET")
+		suppliedSecret := r.Header.Get("X-QVeil-Tun-Secret")
+		if tunSecret != "" && len(suppliedSecret) == len(tunSecret) && subtle.ConstantTimeCompare([]byte(suppliedSecret), []byte(tunSecret)) == 1 {
+			// Authenticated via per-launch Android VpnService shared secret
+		} else if !d.checkCSRF(w, r) {
+			return
+		}
+		d.mu.Lock()
+		var vpn *ClientVPN
+		if d.auto != nil && d.auto.VPN != nil {
+			vpn = d.auto.VPN
+		} else if d.manual != nil {
+			vpn = d.manual
+		}
+		d.mu.Unlock()
+		if vpn == nil {
+			http.Error(w, "VPN not connected", http.StatusConflict)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		newAddr, err := vpn.MigrateNetwork(ctx)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"migrated":  true,
+			"localAddr": newAddr,
+		})
+	})
 	mux.HandleFunc("/api/killswitch/apply", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

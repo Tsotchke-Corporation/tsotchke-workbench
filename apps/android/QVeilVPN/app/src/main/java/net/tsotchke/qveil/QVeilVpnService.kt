@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
@@ -31,6 +33,8 @@ class QVeilVpnService : VpnService() {
     private var engineProcess: Process? = null
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tunSocket: Socket? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetworkId: String? = null
     private val monitoring = AtomicBoolean(false)
     private val pumping = AtomicBoolean(false)
     private var lastConnected = false
@@ -43,6 +47,7 @@ class QVeilVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             monitoring.set(false)
+            unregisterNetworkMigrationCallback()
             stopVpnInterface()
             stopEngine()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -52,7 +57,47 @@ class QVeilVpnService : VpnService() {
         startForegroundNotification(false)
         startEngineIfNeeded()
         startCircuitMonitor()
+        registerNetworkMigrationCallback()
         return START_STICKY
+    }
+
+    private fun registerNetworkMigrationCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (networkCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val nid = network.toString()
+                val prev = lastNetworkId
+                lastNetworkId = nid
+                if (prev != null && prev != nid && lastConnected) {
+                    Thread {
+                        try {
+                            val conn = URL("http://127.0.0.1:9099/api/network/migrate").openConnection() as HttpURLConnection
+                            conn.requestMethod = "POST"
+                            conn.connectTimeout = 2000
+                            conn.readTimeout = 4000
+                            conn.setRequestProperty("X-QVeil-Tun-Secret", tunSecret)
+                            conn.responseCode
+                            conn.disconnect()
+                        } catch (_: Exception) {}
+                    }.start()
+                }
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterNetworkMigrationCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {}
     }
 
     private fun startCircuitMonitor() {
