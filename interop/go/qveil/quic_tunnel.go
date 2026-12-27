@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -257,6 +258,7 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 	helper := &ExitServer{Policy: e.Policy}
 
 	var mu sync.Mutex
+	var inFlightStreams atomic.Int32
 	streams := make(map[uint32]*asyncStreamWriter)
 	windows := make(map[uint32]*StreamCreditWindow)
 	defer func() {
@@ -289,20 +291,20 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 			}
 
 		case MsgStreamOpen:
-			mu.Lock()
-			count := len(streams)
-			mu.Unlock()
-			if count >= maxStreamsPerSession {
+			if inFlightStreams.Add(1) > int32(maxStreamsPerSession) {
+				inFlightStreams.Add(-1)
 				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte("per-session stream limit exceeded"))
 				continue
 			}
 			targetAddr := string(payload)
 			resolvedDest, err := helper.resolveAllowedTarget(targetAddr)
 			if err != nil {
+				inFlightStreams.Add(-1)
 				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
 				continue
 			}
 			go func(streamID uint32, dest string) {
+				defer inFlightStreams.Add(-1)
 				target, err := net.DialTimeout("tcp", dest, 10*time.Second)
 				if err != nil {
 					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
@@ -380,15 +382,10 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 		case MsgStreamClose:
 			mu.Lock()
 			sw := streams[sid]
-			win := windows[sid]
 			delete(streams, sid)
-			delete(windows, sid)
 			mu.Unlock()
-			if win != nil {
-				win.Close()
-			}
 			if sw != nil {
-				sw.CloseGraceful()
+				sw.CloseWriteGraceful()
 			}
 		}
 	}

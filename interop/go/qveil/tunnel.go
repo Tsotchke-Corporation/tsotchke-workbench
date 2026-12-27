@@ -96,13 +96,14 @@ const (
 // asyncStreamWriter decouples multiplexed RecvFrame() dispatch from per-stream TCP socket writes
 // with mutex-serialized admission/close (zero send-on-closed-channel panics, zero silent drops).
 type asyncStreamWriter struct {
-	conn       net.Conn
-	ch         chan []byte
-	done       chan struct{}
-	mu         sync.Mutex
-	state      swState
-	started    bool
-	onConsumed func(n uint32)
+	conn           net.Conn
+	ch             chan []byte
+	done           chan struct{}
+	mu             sync.Mutex
+	state          swState
+	started        bool
+	halfCloseWrite bool
+	onConsumed     func(n uint32)
 }
 
 func newAsyncStreamWriter(conn net.Conn) *asyncStreamWriter {
@@ -134,7 +135,6 @@ func (w *asyncStreamWriter) Start() {
 
 func (w *asyncStreamWriter) loop() {
 	defer close(w.done)
-	defer w.conn.Close()
 	for data := range w.ch {
 		// Do NOT impose an artificial short write deadline on local SOCKS5/HTTP
 		// clients: an application pausing reads for 45s+ (user pause, disk stall,
@@ -153,6 +153,16 @@ func (w *asyncStreamWriter) loop() {
 			w.onConsumed(uint32(len(data)))
 		}
 	}
+	w.mu.Lock()
+	hc := w.halfCloseWrite && w.state == swDraining
+	w.mu.Unlock()
+	if hc {
+		if cw, ok := w.conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+			return
+		}
+	}
+	_ = w.conn.Close()
 }
 
 func (w *asyncStreamWriter) abortReset() {
@@ -203,6 +213,26 @@ func (w *asyncStreamWriter) CloseGraceful() {
 	w.mu.Unlock()
 	if !started {
 		_ = w.conn.Close()
+	}
+}
+
+// CloseWriteGraceful drains all queued frames and then performs TCP half-close
+// (CloseWrite) so the peer's response can still be read on the same connection.
+func (w *asyncStreamWriter) CloseWriteGraceful() {
+	w.mu.Lock()
+	if w.state == swAccepting {
+		w.state = swDraining
+		w.halfCloseWrite = true
+		close(w.ch)
+	}
+	started := w.started
+	w.mu.Unlock()
+	if !started {
+		if cw, ok := w.conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = w.conn.Close()
+		}
 	}
 }
 
@@ -566,6 +596,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 	defer sess.Close()
 
 	var mu sync.Mutex
+	var inFlightStreams atomic.Int32
 	streams := make(map[uint32]*asyncStreamWriter)
 	windows := make(map[uint32]*StreamCreditWindow)
 	drr := NewDRRScheduler(DefaultDRRQuantum, DefaultDRRCircuitBudget)
@@ -620,20 +651,20 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 			}
 
 		case MsgStreamOpen:
-			mu.Lock()
-			streamCount := len(streams)
-			mu.Unlock()
-			if streamCount >= maxStreamsPerSession {
+			if inFlightStreams.Add(1) > int32(maxStreamsPerSession) {
+				inFlightStreams.Add(-1)
 				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte("per-session stream limit exceeded"))
 				continue
 			}
 			target := string(payload)
 			resolvedDest, err := e.resolveAllowedTarget(target)
 			if err != nil {
+				inFlightStreams.Add(-1)
 				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
 				continue
 			}
 			go func(streamID uint32, dest string) {
+				defer inFlightStreams.Add(-1)
 				targetConn, err := net.DialTimeout("tcp", dest, 10*time.Second)
 				if err != nil {
 					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
@@ -714,7 +745,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 			delete(streams, sid)
 			mu.Unlock()
 			if sw != nil {
-				sw.CloseGraceful()
+				sw.CloseWriteGraceful()
 			}
 		}
 	}
@@ -1165,6 +1196,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 
 	// Pump local app bytes -> SENDME flow-controlled, DRR-scheduled encrypted Q-Veil stream
 	buf := make([]byte, 3968)
+	var readErr error
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
@@ -1176,15 +1208,25 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 			}
 		}
 		if err != nil {
+			readErr = err
 			break
 		}
 	}
 	c.mu.Lock()
-	delete(c.streams, sid)
 	c.closeSendWindowLocked(sid)
 	c.mu.Unlock()
-	sw.Close()
 	c.sendStreamFrame(sid, MsgStreamClose, nil)
+	if readErr == io.EOF {
+		// Client performed TCP half-close (CloseWrite): keep download stream alive until
+		// the Exit finishes delivering the server's reply and closes sw.done!
+		<-sw.done
+	}
+	c.mu.Lock()
+	if c.streams[sid] == sw {
+		delete(c.streams, sid)
+	}
+	c.mu.Unlock()
+	sw.Close()
 }
 
 // handleHTTPConnect handles HTTP/1.1 CONNECT tunneling on the same local proxy port so Android
