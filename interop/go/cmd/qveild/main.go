@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -55,6 +56,8 @@ func main() {
 	jurisdiction := flag.String("jurisdiction", "US", "2-letter ISO jurisdiction code advertised in RelayDescriptor")
 	asn := flag.Uint("asn", 15169, "Autonomous System Number advertised in RelayDescriptor")
 	overlayVoucherFile := flag.String("overlay-voucher", "", "Optional path to AccessVoucher JSON for autonomous /v1/overlay/announce heartbeat")
+	requireVoucher := flag.Bool("require-voucher", false, "Enforce paid RFC 9474 blind voucher admission on Guard using verified -issuer-url directory RSA key")
+	nullifierWAL := flag.String("nullifier-wal", "", "Optional crash-safe SHA3-256 nullifier WAL path for paid Guard admission")
 	flag.Parse()
 	if *stealthSecret == "" {
 		*stealthSecret = os.Getenv("QVEIL_STEALTH_SECRET")
@@ -164,23 +167,48 @@ func main() {
 			<-sigCh
 			return
 		}
+		var guardVerifier *qveil.VoucherVerifier
+		if *requireVoucher {
+			dirURL := strings.TrimRight(*issuerURL, "/") + "/v1/directory"
+			sd, err := qveil.FetchVerifiedDirectory(context.Background(), dirURL, *authorityID)
+			if err != nil {
+				log.Fatalf("FAIL-CLOSED paid guard startup: cannot verify directory %s: %v", dirURL, err)
+			}
+			rsaPK, err := qveil.ParseRSAPublicKeyDER(sd.Payload.IssuerRSAPubDER)
+			if err != nil {
+				log.Fatalf("FAIL-CLOSED paid guard startup: invalid issuer RSA pubkey: %v", err)
+			}
+			vv, err := qveil.NewVoucherVerifier(sd.Payload.Epoch, rsaPK)
+			if err != nil {
+				log.Fatalf("FAIL-CLOSED paid guard startup: voucher verifier init: %v", err)
+			}
+			if *nullifierWAL != "" {
+				wal, err := qveil.OpenNullifierJournal(*nullifierWAL)
+				if err != nil {
+					log.Fatalf("FAIL-CLOSED paid guard startup: open nullifier WAL: %v", err)
+				}
+				vv.AttachNullifierStore(wal)
+			}
+			guardVerifier = vv
+			log.Printf("qveild [guard] PAID ADMISSION ENABLED (epoch=%s, wal=%q)", sd.Payload.Epoch, *nullifierWAL)
+		}
 		if *useQuic {
-			g, err := qveil.StartGuardQuic(*listen, *padCells, nil)
+			g, err := qveil.StartGuardQuic(*listen, *padCells, guardVerifier)
 			if err != nil {
 				log.Fatalf("quic guard start failed: %v", err)
 			}
 			defer g.Close()
-			fmt.Printf("qveild [guard/quic] listening on udp://%s | id=%s | padCells=%v\n", g.Addr, g.Identity.IDHex[:16], *padCells)
+			fmt.Printf("qveild [guard/quic] listening on udp://%s | id=%s | padCells=%v | paidAdmission=%v\n", g.Addr, g.Identity.IDHex[:16], *padCells, guardVerifier != nil)
 			<-sigCh
 			return
 		}
-		g, err := qveil.StartGuard(*listen, *padCells)
+		g, err := qveil.StartGuardWithVoucherVerifier(*listen, *padCells, guardVerifier)
 		if err != nil {
 			log.Fatalf("guard start failed: %v", err)
 		}
 		defer g.Close()
 		writeDescriptor("guard", g.Listener.Addr().String(), g.Identity.Public())
-		fmt.Printf("qveild [guard] listening on %s | id=%s | padCells=%v\n", g.Listener.Addr(), g.Identity.IDHex[:16], *padCells)
+		fmt.Printf("qveild [guard] listening on %s | id=%s | padCells=%v | paidAdmission=%v\n", g.Listener.Addr(), g.Identity.IDHex[:16], *padCells, guardVerifier != nil)
 		<-sigCh
 
 	case "exit":

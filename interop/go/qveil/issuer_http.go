@@ -307,6 +307,7 @@ type IssuerHTTPServer struct {
 	prober            *DirectoryHealthProber
 	bridgeRateLimiter *IPRateLimiter
 	usedReceipt       map[string]struct{}
+	entitlements      *EntitlementLedger
 	receiptStore      NullifierStore
 	webhookEvents     map[string]struct{}
 }
@@ -471,6 +472,7 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 		relays:             relays,
 		bridgeRateLimiter:  NewIPRateLimiter(10, 20),
 		usedReceipt:        make(map[string]struct{}),
+		entitlements:       NewEntitlementLedger(),
 		webhookEvents:      make(map[string]struct{}),
 	}, nil
 }
@@ -843,17 +845,6 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Pre-check spent receipt BEFORE running up to 365 expensive RSA-2048 blind signs (anti-CPU-DoS)
-	rh := sha3.Sum256([]byte(receiptID))
-	receiptKey := hex.EncodeToString(rh[:])
-	s.mu.RLock()
-	_, alreadyUsed := s.usedReceipt[receiptKey]
-	s.mu.RUnlock()
-	if alreadyUsed {
-		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
-		return
-	}
-
 	// Pre-decode all blinded messages BEFORE burning the payment receipt so a malformed request
 	// never destroys a user's valid Stripe/Solana payment!
 	decodedMsgs := make([][]byte, 0, len(req.BlindedMessages))
@@ -864,6 +855,43 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		decodedMsgs = append(decodedMsgs, blinded)
+	}
+
+	rh := sha3.Sum256([]byte(receiptID))
+	receiptKey := hex.EncodeToString(rh[:])
+	batchDigest := ComputeBlindBatchDigest(decodedMsgs)
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	allowPartial := idemKey != "" || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-QVeil-Partial-Claim")), "true")
+
+	// Idempotent retry recovery (C7/H3): when the client supplies an Idempotency-Key header,
+	// an exact network retry after a dropped HTTP response returns the cached blind signatures!
+	if idemKey != "" && s.entitlements != nil {
+		if cachedSigs, ok := s.entitlements.LookupIdempotent(receiptKey, idemKey+":"+batchDigest); ok {
+			s.mu.RLock()
+			ep := s.Issuer.Epoch
+			s.mu.RUnlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(blindSignResp{
+				Epoch:           ep,
+				BlindSignatures: cachedSigs,
+			})
+			return
+		}
+	}
+
+	// Pre-check spent receipt BEFORE running up to 365 expensive RSA-2048 blind signs (anti-CPU-DoS)
+	s.mu.RLock()
+	_, alreadyUsed := s.usedReceipt[receiptKey]
+	s.mu.RUnlock()
+	if alreadyUsed {
+		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
+		return
+	}
+	if allowPartial && s.entitlements != nil {
+		if rem := s.entitlements.RemainingQuota(receiptKey, quota); len(decodedMsgs) > rem {
+			http.Error(w, fmt.Sprintf("requested %d vouchers exceeds remaining quota %d", len(decodedMsgs), rem), http.StatusConflict)
+			return
+		}
 	}
 
 	// Sign all blinded messages first before committing receipt spend (validates degenerate RSA inputs too)
@@ -881,28 +909,40 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
 	}
 
-	// Atomically mark payment receipt spent (RAM + optional pluggable NullifierStore) ONLY after signing succeeds
+	// Atomically debit remaining quota in EntitlementLedger when partial/idempotent mode is requested;
+	// otherwise mark the receipt single-shot spent immediately (zero cross-scheme or replay window).
+	fullyConsumed := true
+	if allowPartial && s.entitlements != nil {
+		var cErr error
+		fullyConsumed, cErr = s.entitlements.CommitMint(receiptKey, quota, idemKey+":"+batchDigest, sigs)
+		if cErr != nil {
+			http.Error(w, cErr.Error(), http.StatusConflict)
+			return
+		}
+	}
 	s.mu.Lock()
 	if _, used := s.usedReceipt[receiptKey]; used {
 		s.mu.Unlock()
 		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
 		return
 	}
-	if s.receiptStore != nil {
-		ok, err := s.receiptStore.MarkSpent(receiptKey)
-		if err != nil {
-			s.mu.Unlock()
-			http.Error(w, "receipt store write failed", http.StatusInternalServerError)
-			return
+	if fullyConsumed {
+		if s.receiptStore != nil {
+			ok, err := s.receiptStore.MarkSpent(receiptKey)
+			if err != nil {
+				s.mu.Unlock()
+				http.Error(w, "receipt store write failed", http.StatusInternalServerError)
+				return
+			}
+			if !ok {
+				s.usedReceipt[receiptKey] = struct{}{}
+				s.mu.Unlock()
+				http.Error(w, "payment receipt already redeemed", http.StatusConflict)
+				return
+			}
 		}
-		if !ok {
-			s.usedReceipt[receiptKey] = struct{}{}
-			s.mu.Unlock()
-			http.Error(w, "payment receipt already redeemed", http.StatusConflict)
-			return
-		}
+		s.usedReceipt[receiptKey] = struct{}{}
 	}
-	s.usedReceipt[receiptKey] = struct{}{}
 	s.mu.Unlock()
 	if s.Analytics != nil {
 		s.Analytics.RecordBlindMint(receiptID, len(sigs))

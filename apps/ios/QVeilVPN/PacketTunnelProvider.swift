@@ -20,8 +20,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let ipv4 = NEIPv4Settings(addresses: ["10.77.0.2"], subnetMasks: ["255.255.255.0"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
         settings.ipv4Settings = ipv4
+        let ipv6 = NEIPv6Settings(addresses: ["fd77::2"], networkPrefixLengths: [64])
+        ipv6.includedRoutes = [NEIPv6Route.default()]
+        settings.ipv6Settings = ipv6
         settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1", "8.8.8.8"])
-        settings.mtu = 1400
+        settings.mtu = 1380
+        settings.includeAllNetworks = true
 
         setTunnelNetworkSettings(settings) { [weak self] err in
             guard let self = self else { return }

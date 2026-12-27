@@ -43,7 +43,9 @@ func GenerateMacOSPFRules(cfg KillSwitchConfig) (string, error) {
 	}
 	var b strings.Builder
 	b.WriteString("# Q-Veil VPN Fail-Closed macOS pf Kill-Switch Anchor\n")
-	b.WriteString("block drop out quick all\n")
+	// Use non-quick default block so subsequent `pass ... quick` rules for lo0, utun, and Guard match!
+	b.WriteString("block drop out all\n")
+	b.WriteString("block drop out inet6 all\n")
 	b.WriteString("pass quick on lo0 all\n")
 	b.WriteString(fmt.Sprintf("pass quick on %s all\n", cfg.TunInterface))
 	if cfg.AllowLAN {

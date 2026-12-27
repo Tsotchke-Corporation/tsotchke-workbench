@@ -66,12 +66,14 @@ func BuildKillSwitchPlan(goos, guardIP string, guardPort int) (*KillSwitchPlan, 
 		}, nil
 
 	case "linux":
+		// Strict fail-closed nftables output chain: NO `ct state established` leak!
+		// Only loopback, Q-Veil TUN interface (qveil0), and the authenticated Guard IP:port may egress.
 		rules := fmt.Sprintf(
 			"table inet qveil_killswitch {\n"+
 				"  chain output {\n"+
 				"    type filter hook output priority 0; policy drop;\n"+
 				"    oifname \"lo\" accept\n"+
-				"    ct state established,related accept\n"+
+				"    oifname \"qveil0\" accept\n"+
 				"    ip daddr %s tcp dport %d accept\n"+
 				"    ip daddr %s udp dport %d accept\n"+
 				"  }\n"+
@@ -120,6 +122,16 @@ func ApplyKillSwitch(plan *KillSwitchPlan) error {
 	if err != nil {
 		return fmt.Errorf("apply kill-switch failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
+	// macOS: ensure pf is actively enabled (`pfctl -e` returns non-zero only if already enabled; ignore EBUSY)
+	if plan.OS == "darwin" {
+		_ = exec.Command("pfctl", "-e").Run()
+	}
+	// Windows: enforce WFP default-outbound-block AFTER adding the Guard allow rule!
+	if plan.OS == "windows" {
+		if wOut, wErr := exec.Command("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound").CombinedOutput(); wErr != nil {
+			return fmt.Errorf("enable Windows default-outbound-block failed: %w (%s)", wErr, strings.TrimSpace(string(wOut)))
+		}
+	}
 	return nil
 }
 
@@ -127,6 +139,9 @@ func ApplyKillSwitch(plan *KillSwitchPlan) error {
 func RemoveKillSwitch(plan *KillSwitchPlan) error {
 	if plan == nil || len(plan.RemoveCmd) == 0 {
 		return nil
+	}
+	if plan.OS == "windows" {
+		_ = exec.Command("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound").Run()
 	}
 	cmd := exec.Command(plan.RemoveCmd[0], plan.RemoveCmd[1:]...)
 	out, err := cmd.CombinedOutput()

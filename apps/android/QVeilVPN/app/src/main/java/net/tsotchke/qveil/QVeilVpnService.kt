@@ -73,9 +73,10 @@ class QVeilVpnService : VpnService() {
 
                 if (connected) {
                     startVpnInterfaceIfConsented()
-                } else {
-                    stopVpnInterface()
                 }
+                // FAIL-CLOSED (C9): NEVER tear down the OS VPN interface on transient poll loss or
+                // circuit drop! Keep TUN up to blackhole traffic until the circuit reconnects or
+                // the user explicitly stops Q-Veil via ACTION_STOP / onDestroy().
                 if (connected != lastConnected) {
                     lastConnected = connected
                     startForegroundNotification(connected)
@@ -98,8 +99,10 @@ class QVeilVpnService : VpnService() {
                 .setSession("Q-Veil Post-Quantum VPN")
                 .addAddress("10.77.0.2", 24)
                 .addRoute("0.0.0.0", 0)
+                .addAddress("fd77::2", 64)
+                .addRoute("::", 0)
                 .addDnsServer("1.1.1.1")
-                .setMtu(1400)
+                .setMtu(1380)
             try {
                 // Exclude Q-Veil itself so libqveil_engine.so reaches relays directly without a routing loop
                 builder.addDisallowedApplication(packageName)

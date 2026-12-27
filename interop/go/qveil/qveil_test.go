@@ -815,7 +815,7 @@ func TestQVeilHardenedSecurityQuic2HopKillSwitchAndFailover(t *testing.T) {
 	// 3. OS Firewall Kill-Switch Rules (macOS pf + Linux nftables)
 	ksCfg := KillSwitchConfig{GuardIP: "198.51.100.10", GuardPort: 9101, Transport: "udp", TunInterface: "utun7"}
 	pfRules, err := GenerateMacOSPFRules(ksCfg)
-	if err != nil || !strings.Contains(pfRules, "block drop out quick all") || !strings.Contains(pfRules, "198.51.100.10 port 9101") {
+	if err != nil || !strings.Contains(pfRules, "block drop out all") || !strings.Contains(pfRules, "198.51.100.10 port 9101") {
 		t.Fatalf("unexpected macOS pf rules: err=%v rules=%s", err, pfRules)
 	}
 	nftRules, err := GenerateLinuxNftablesRules(ksCfg)
