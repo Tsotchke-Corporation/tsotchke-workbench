@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // SSEPadBlockSize pads every Server-Sent Events (SSE) token chunk to a uniform 256-byte boundary
@@ -159,17 +161,49 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(upResp.StatusCode)
 
 		flusher, _ := w.(http.Flusher)
+		var wMu sync.Mutex
+		stopDecoy := make(chan struct{})
+		decoyDone := make(chan struct{})
+		// Background Poisson-timed 256-byte SSE comment cover traffic hides prefill stalls
+		// and speculative-decoding token bursts from passive network observers.
+		go func() {
+			defer close(decoyDone)
+			for {
+				waitMs := SamplePoissonDelayMs(180)
+				if waitMs < 40 {
+					waitMs = 40
+				}
+				select {
+				case <-stopDecoy:
+					return
+				case <-r.Context().Done():
+					return
+				case <-time.After(time.Duration(waitMs) * time.Millisecond):
+					wMu.Lock()
+					_, _ = w.Write(PadSSEChunk(":"))
+					if flusher != nil {
+						flusher.Flush()
+					}
+					wMu.Unlock()
+				}
+			}
+		}()
+
 		scanner := bufio.NewScanner(upResp.Body)
 		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for scanner.Scan() {
 			line := scanner.Text()
 			if strings.HasPrefix(line, "data:") {
+				wMu.Lock()
 				_, _ = w.Write(PadSSEChunk(line))
 				if flusher != nil {
 					flusher.Flush()
 				}
+				wMu.Unlock()
 			}
 		}
+		close(stopDecoy)
+		<-decoyDone
 		if scanner.Err() == nil {
 			p.RequestsServed.Add(1)
 		}

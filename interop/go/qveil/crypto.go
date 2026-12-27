@@ -117,7 +117,10 @@ type DualSig struct {
 
 func (id *ScopedIdentity) DualSign(digest []byte) DualSig {
 	edSig := ed25519.Sign(id.EdPriv, digest)
-	slhSig, _ := slhdsa.SignRandomized(&id.SlhPriv, rand.Reader, slhdsa.NewMessage(digest), nil)
+	slhSig, err := slhdsa.SignRandomized(&id.SlhPriv, rand.Reader, slhdsa.NewMessage(digest), nil)
+	if err != nil {
+		panic("FATAL: FIPS-205 SLH-DSA-SHA2-128f signing failed: " + err.Error())
+	}
 	dsaSig := make([]byte, mldsa87.SignatureSize)
 	mldsa87.SignTo(id.DsaPriv, digest, nil, false, dsaSig)
 	return DualSig{EdSig: edSig, SlhSig: slhSig, DsaSig: dsaSig}
@@ -125,7 +128,10 @@ func (id *ScopedIdentity) DualSign(digest []byte) DualSig {
 
 // SLHSign signs digest exclusively with FIPS-205 SLH-DSA-SHA2-128f (zero lattice, zero ECC).
 func (id *ScopedIdentity) SLHSign(digest []byte) DualSig {
-	slhSig, _ := slhdsa.SignRandomized(&id.SlhPriv, rand.Reader, slhdsa.NewMessage(digest), nil)
+	slhSig, err := slhdsa.SignRandomized(&id.SlhPriv, rand.Reader, slhdsa.NewMessage(digest), nil)
+	if err != nil {
+		panic("FATAL: FIPS-205 SLH-DSA-SHA2-128f signing failed: " + err.Error())
+	}
 	return DualSig{SlhSig: slhSig}
 }
 
@@ -633,8 +639,14 @@ func HandshakeResponder(conn io.ReadWriteCloser, localID *ScopedIdentity, padCel
 }
 
 func hashPair(a, b any) []byte {
-	ba, _ := json.Marshal(a)
-	bb, _ := json.Marshal(b)
+	ba, errA := json.Marshal(a)
+	if errA != nil {
+		panic("FATAL: transcript marshal(a) failed: " + errA.Error())
+	}
+	bb, errB := json.Marshal(b)
+	if errB != nil {
+		panic("FATAL: transcript marshal(b) failed: " + errB.Error())
+	}
 	h := sha3.New256()
 	h.Write(ba)
 	h.Write(bb)
