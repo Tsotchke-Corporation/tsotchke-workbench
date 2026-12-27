@@ -639,6 +639,10 @@ const desktopDashboardHTML = `<!doctype html>
       <input id="voucherFile" type="file" accept=".json,application/json" onchange="loadVoucherFile(event)" style="flex:1;" />
       <input id="receipt" placeholder="Or paste Solana $TSOTCHKE tx / Stripe receipt" style="flex:1.5;" />
     </div>
+    <div class="row" style="margin-top:8px;">
+      <button class="sm ghost" onclick="exportEncryptedVault()">Export Encrypted Vault</button>
+      <button class="sm ghost" onclick="importEncryptedVault()">Restore Encrypted Vault</button>
+    </div>
     <input id="voucherJson" type="hidden" />
   </div>
 
@@ -749,6 +753,44 @@ async function showKillSwitch() {
   const rules = await r.json();
   document.getElementById('telemetry').textContent = rules.macosPf + '\n' + rules.linuxNftables + '\n' + rules.windowsFirewall;
   document.querySelector('details').open = true;
+}
+async function exportEncryptedVault() {
+  const raw = document.getElementById('voucherJson').value.trim();
+  if (!raw) { alert('Load a qveil-vouchers.json file first.'); return; }
+  const pass = prompt('Choose a backup passphrase (min 8 chars, AES-256-GCM local encryption):');
+  if (!pass) return;
+  const parsed = JSON.parse(raw);
+  const vouchers = Array.isArray(parsed) ? parsed : [parsed];
+  const r = await fetch('/api/vault/export', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN},
+    body: JSON.stringify({ vouchers, passphrase: pass })
+  });
+  if (!r.ok) { alert('Export failed: ' + await r.text()); return; }
+  const d = await r.json();
+  const blob = new Blob([d.blob], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'qveil-vault.enc.txt';
+  a.click();
+}
+async function importEncryptedVault() {
+  const blob = prompt('Paste your encrypted Q-Veil vault string (from qveil-vault.enc.txt):');
+  if (!blob) return;
+  const pass = prompt('Enter vault passphrase:');
+  if (!pass) return;
+  const r = await fetch('/api/vault/import', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN},
+    body: JSON.stringify({ blob: blob.trim(), passphrase: pass })
+  });
+  if (!r.ok) { alert('Restore failed: ' + await r.text()); return; }
+  const d = await r.json();
+  if (d.vouchers && d.vouchers.length) {
+    document.getElementById('voucherJson').value = JSON.stringify(d.vouchers[0]);
+    const msg = document.getElementById('connect-msg');
+    if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Restored ' + d.count + ' blind voucher(s) from encrypted vault!'; }
+  }
 }
 setInterval(refresh, 2000);
 refresh();

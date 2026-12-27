@@ -788,8 +788,8 @@ const issuerPortalHTML = `<!doctype html>
           <span class="pill">25% Coin Discount · On-Chain</span>
           <h3 style="margin-top:.7rem;">Solana <code>$TSOTCHKE</code></h3>
           <div class="price">25% OFF <span>with $TSOTCHKE</span></div>
-          <p class="muted small">Send <strong>10 $TSOTCHKE</strong> (6 decimals) to the Squads Treasury for instant on-chain blind passes, then paste your finalized transaction signature below.</p>
-          <a class="btn btn-ghost" style="width:100%;margin-top:.6rem;" href="solana:3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc?amount=10&spl-token=4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump&label=Q-Veil%20VPN&message=10%20Blind%20Vouchers">Open Solana Pay Wallet ↗</a>
+          <p class="muted small" id="tsotchke-live-quote">Fetching live 25%-off DexScreener quote for 30-Day ($6.75) &amp; 1-Year ($59.25) packs…</p>
+          <a id="solana-pay-link" class="btn btn-ghost" style="width:100%;margin-top:.6rem;" href="solana:3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc?amount=10&spl-token=4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump&label=Q-Veil%20VPN&message=Q-Veil%20Blind%20Vouchers">Open Solana Pay Wallet ↗</a>
           <div class="copy-box" style="margin-top:.55rem;">
             <code title="Squads Treasury">3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc</code>
             <button class="ghost btn-sm" onclick="copyText('3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc', this)">Copy</button>
@@ -1234,9 +1234,33 @@ function copyVouchers(btn) {
   copyText(JSON.stringify(mintedVouchers, null, 2), btn);
 }
 
+async function loadTsotchkePricing() {
+  const el = document.getElementById('tsotchke-live-quote');
+  const link = document.getElementById('solana-pay-link');
+  if (!el) return;
+  try {
+    const r = await fetch('/v1/pricing/tsotchke');
+    if (!r.ok) return;
+    const d = await r.json();
+    const p30 = (d.packs || []).find(p => p.id === '30day');
+    const p1y = (d.packs || []).find(p => p.id === '1year');
+    if (p30 && p1y) {
+      el.innerHTML = 'Live 25% coin discount (spot $' + Number(d.spotUsd || 0).toFixed(6) + '): <strong>' +
+        Number(p30.tokens).toLocaleString() + ' $TSOTCHKE</strong> (30-Day · $6.75) · <strong>' +
+        Number(p1y.tokens).toLocaleString() + ' $TSOTCHKE</strong> (1-Year · $59.25). Paste your finalized Solana tx below.';
+      if (link) {
+        link.href = 'solana:3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc?amount=' + p30.tokens +
+          '&spl-token=4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump&label=Q-Veil%20VPN&message=30-Day%20Blind%20Vouchers';
+      }
+    }
+  } catch (_) {}
+}
+
 applyOSSelection(detectOSKey());
 loadLiveNetwork();
+loadTsotchkePricing();
 setInterval(loadLiveNetwork, 60000);
+setInterval(loadTsotchkePricing, 120000);
 </script>
 </body>
 </html>`

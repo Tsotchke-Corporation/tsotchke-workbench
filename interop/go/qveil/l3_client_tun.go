@@ -72,11 +72,11 @@ func (p *TUNPump) run() {
 				if ver != 4 || n < 20 {
 					continue
 				}
+				p.TxPackets.Add(1)
 				if wErr := p.sess.SendFrame(MsgIPPacket, 0, append([]byte(nil), pkt...)); wErr != nil {
 					p.Close()
 					return
 				}
-				p.TxPackets.Add(1)
 			}
 			if err != nil {
 				p.Close()
