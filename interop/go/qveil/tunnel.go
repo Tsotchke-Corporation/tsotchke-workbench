@@ -734,11 +734,31 @@ type ClientVPN struct {
 	mu            sync.Mutex
 	openWait      map[uint32]chan error
 	streams       map[uint32]*asyncStreamWriter
+	sendWins      map[uint32]*StreamCreditWindow
 	packetHandler atomic.Pointer[func(ipPkt []byte)]
 	drrMu         sync.Mutex
 	drrClosed     bool
 	drr           *DRRScheduler
 	drrStop       chan struct{}
+}
+
+func (c *ClientVPN) registerSendWindowLocked(sid uint32) *StreamCreditWindow {
+	if c.sendWins == nil {
+		c.sendWins = make(map[uint32]*StreamCreditWindow)
+	}
+	win := NewStreamCreditWindow(DefaultStreamInitialWindow)
+	c.sendWins[sid] = win
+	return win
+}
+
+func (c *ClientVPN) closeSendWindowLocked(sid uint32) {
+	if c.sendWins == nil {
+		return
+	}
+	if win, ok := c.sendWins[sid]; ok {
+		win.Close()
+		delete(c.sendWins, sid)
+	}
 }
 
 func (c *ClientVPN) ensureDRR() (*DRRScheduler, <-chan struct{}) {
@@ -947,6 +967,10 @@ func (c *ClientVPN) rxLoop() {
 			sw.Close()
 			delete(c.streams, sid)
 		}
+		for sid, win := range c.sendWins {
+			win.Close()
+			delete(c.sendWins, sid)
+		}
 		c.mu.Unlock()
 	}()
 
@@ -974,6 +998,15 @@ func (c *ClientVPN) rxLoop() {
 				delete(c.openWait, sid)
 			}
 			c.mu.Unlock()
+		case MsgStreamWindow:
+			if credit, ok := DecodeStreamWindow(payload); ok {
+				c.mu.Lock()
+				win := c.sendWins[sid]
+				c.mu.Unlock()
+				if win != nil {
+					win.AddCredit(credit)
+				}
+			}
 		case MsgStreamData:
 			c.mu.Lock()
 			sw := c.streams[sid]
@@ -984,6 +1017,7 @@ func (c *ClientVPN) rxLoop() {
 				if c.streams[sid] == sw {
 					delete(c.streams, sid)
 				}
+				c.closeSendWindowLocked(sid)
 				c.mu.Unlock()
 				sw.Close()
 				_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
@@ -992,6 +1026,7 @@ func (c *ClientVPN) rxLoop() {
 			c.mu.Lock()
 			sw := c.streams[sid]
 			delete(c.streams, sid)
+			c.closeSendWindowLocked(sid)
 			c.mu.Unlock()
 			if sw != nil {
 				sw.CloseGraceful()
@@ -1090,12 +1125,14 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	c.mu.Lock()
 	c.openWait[sid] = ch
 	c.streams[sid] = sw
+	uploadWin := c.registerSendWindowLocked(sid)
 	c.mu.Unlock()
 
 	if err := c.innerSess.SendFrame(MsgStreamOpen, sid, []byte(target)); err != nil {
 		c.mu.Lock()
 		delete(c.openWait, sid)
 		delete(c.streams, sid)
+		c.closeSendWindowLocked(sid)
 		c.mu.Unlock()
 		_, _ = conn.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
 		sw.Close()
@@ -1105,6 +1142,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	if err := <-ch; err != nil {
 		c.mu.Lock()
 		delete(c.streams, sid)
+		c.closeSendWindowLocked(sid)
 		c.mu.Unlock()
 		_, _ = conn.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0}) // Connection not allowed / failed
 		sw.Close()
@@ -1117,6 +1155,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 		if c.streams[sid] == sw {
 			delete(c.streams, sid)
 		}
+		c.closeSendWindowLocked(sid)
 		c.mu.Unlock()
 		sw.Close()
 		_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
@@ -1124,11 +1163,14 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	}
 	sw.Start()
 
-	// Pump local app bytes -> DRR-scheduled encrypted Q-Veil stream (3968 B fits in 1 inner + 1 outer cell!)
+	// Pump local app bytes -> SENDME flow-controlled, DRR-scheduled encrypted Q-Veil stream
 	buf := make([]byte, 3968)
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
+			if !uploadWin.WaitConsume(uint32(n), sw.done) {
+				break
+			}
 			if !c.sendStreamFrame(sid, MsgStreamData, buf[:n]) {
 				break
 			}
@@ -1139,6 +1181,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	}
 	c.mu.Lock()
 	delete(c.streams, sid)
+	c.closeSendWindowLocked(sid)
 	c.mu.Unlock()
 	sw.Close()
 	c.sendStreamFrame(sid, MsgStreamClose, nil)
@@ -1179,12 +1222,14 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	c.mu.Lock()
 	c.openWait[sid] = ch
 	c.streams[sid] = sw
+	uploadWin := c.registerSendWindowLocked(sid)
 	c.mu.Unlock()
 
 	if err := c.innerSess.SendFrame(MsgStreamOpen, sid, []byte(target)); err != nil {
 		c.mu.Lock()
 		delete(c.openWait, sid)
 		delete(c.streams, sid)
+		c.closeSendWindowLocked(sid)
 		c.mu.Unlock()
 		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		sw.Close()
@@ -1193,6 +1238,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	if err := <-ch; err != nil {
 		c.mu.Lock()
 		delete(c.streams, sid)
+		c.closeSendWindowLocked(sid)
 		c.mu.Unlock()
 		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		sw.Close()
@@ -1203,6 +1249,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 		if c.streams[sid] == sw {
 			delete(c.streams, sid)
 		}
+		c.closeSendWindowLocked(sid)
 		c.mu.Unlock()
 		sw.Close()
 		_ = c.innerSess.SendFrame(MsgStreamClose, sid, nil)
@@ -1214,6 +1261,9 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	for {
 		n, err := br.Read(buf)
 		if n > 0 {
+			if !uploadWin.WaitConsume(uint32(n), sw.done) {
+				break
+			}
 			if !c.sendStreamFrame(sid, MsgStreamData, buf[:n]) {
 				break
 			}
@@ -1224,6 +1274,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	}
 	c.mu.Lock()
 	delete(c.streams, sid)
+	c.closeSendWindowLocked(sid)
 	c.mu.Unlock()
 	sw.Close()
 	c.sendStreamFrame(sid, MsgStreamClose, nil)
@@ -1257,12 +1308,14 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 	c.mu.Lock()
 	c.openWait[sid] = ch
 	c.streams[sid] = sw
+	uploadWin := c.registerSendWindowLocked(sid)
 	c.mu.Unlock()
 
 	if err := c.innerSess.SendFrame(MsgStreamOpen, sid, []byte(target)); err != nil {
 		c.mu.Lock()
 		delete(c.openWait, sid)
 		delete(c.streams, sid)
+		c.closeSendWindowLocked(sid)
 		c.mu.Unlock()
 		sw.Close()
 		_ = clientSide.Close()
@@ -1271,6 +1324,7 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 	if err := <-ch; err != nil {
 		c.mu.Lock()
 		delete(c.streams, sid)
+		c.closeSendWindowLocked(sid)
 		c.mu.Unlock()
 		sw.Close()
 		_ = clientSide.Close()
@@ -1281,6 +1335,7 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 		defer func() {
 			c.mu.Lock()
 			delete(c.streams, sid)
+			c.closeSendWindowLocked(sid)
 			c.mu.Unlock()
 			sw.Close()
 			c.sendStreamFrame(sid, MsgStreamClose, nil)
@@ -1289,6 +1344,9 @@ func (c *ClientVPN) Dial(target string) (net.Conn, error) {
 		for {
 			n, err := tunnelSide.Read(buf)
 			if n > 0 {
+				if !uploadWin.WaitConsume(uint32(n), sw.done) {
+					return
+				}
 				if !c.sendStreamFrame(sid, MsgStreamData, buf[:n]) {
 					return
 				}
