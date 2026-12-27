@@ -196,3 +196,37 @@ func TestWave53HalfCloseThenServerCrashGivesError(t *testing.T) {
 		})
 	}
 }
+
+// 5. Anticipated edge case: client app crashes (TCP RST) mid-upload;
+// server MUST receive an error (TCP RST), NEVER a false clean EOF!
+func TestWave53ClientCrashMidUploadGivesServerError(t *testing.T) {
+	for name, quic := range map[string]bool{"tcp": false, "quic": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, _ := wave53EndingVPN(t, quic)
+			srvErrCh := make(chan error, 1)
+			addr := wave53EndingServer(t, func(s *net.TCPConn) {
+				defer s.Close()
+				_, err := io.Copy(io.Discard, s)
+				srvErrCh <- err
+			})
+			a, err := dialSOCKS5(c.SOCKSAddr, addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = a.Write(make([]byte, 200_000))
+			time.Sleep(250 * time.Millisecond)
+			_ = a.(*net.TCPConn).SetLinger(0)
+			_ = a.Close()
+
+			select {
+			case err := <-srvErrCh:
+				if err == nil {
+					t.Fatal("client crashed (RST) mid-upload, but server saw a normal EOF")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("server timed out waiting for client crash RST")
+			}
+		})
+	}
+}

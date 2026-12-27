@@ -687,8 +687,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 					abortOnce.Do(func() {
 						close(streamAbortCh)
 						win.Close()
-						sw.Close()
-						_ = targetConn.Close()
+						sw.Abort()
 					})
 				}
 				mu.Lock()
@@ -1311,11 +1310,15 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	c.mu.Lock()
 	c.closeSendWindowLocked(sid)
 	c.mu.Unlock()
-	c.sendStreamFrame(sid, MsgStreamClose, nil)
 	if readErr == io.EOF {
-		// Client performed TCP half-close (CloseWrite): keep download stream alive until
-		// the Exit finishes delivering the server's reply and closes sw.done!
+		// Client performed clean TCP half-close (CloseWrite): send FIN and keep download
+		// stream alive until the Exit finishes delivering the server's reply!
+		c.sendStreamFrame(sid, MsgStreamClose, nil)
 		<-sw.done
+	} else {
+		// Client crashed / TCP RST / read error: propagate MsgStreamReset so the server
+		// sees an explicit TCP RST instead of a false clean EOF on a truncated upload!
+		c.sendStreamFrame(sid, MsgStreamReset, nil)
 	}
 	c.mu.Lock()
 	if c.streams[sid] == sw {
@@ -1416,9 +1419,11 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	c.mu.Lock()
 	c.closeSendWindowLocked(sid)
 	c.mu.Unlock()
-	c.sendStreamFrame(sid, MsgStreamClose, nil)
 	if readErr == io.EOF {
+		c.sendStreamFrame(sid, MsgStreamClose, nil)
 		<-sw.done
+	} else {
+		c.sendStreamFrame(sid, MsgStreamReset, nil)
 	}
 	c.mu.Lock()
 	if c.streams[sid] == sw {

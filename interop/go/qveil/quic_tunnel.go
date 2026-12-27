@@ -324,8 +324,7 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 					abortOnce.Do(func() {
 						close(streamAbortCh)
 						win.Close()
-						sw.Close()
-						_ = target.Close()
+						sw.Abort()
 					})
 				}
 				mu.Lock()
