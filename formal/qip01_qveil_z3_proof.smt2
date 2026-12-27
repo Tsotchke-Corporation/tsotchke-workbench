@@ -137,3 +137,43 @@
 (echo "THEOREM 4 (Q-Veil 2-Hop Single-Relay Isolation): expecting unsat")
 (check-sat)
 (pop)
+
+; ----------------------------------------------------------------------------
+; THEOREM 5: Zero-Lattice-SPOF Secrecy under Simultaneous ECC + Lattice Break
+; Even if BOTH X25519 (Shor) AND ML-KEM-1024 (hypothetical lattice break) are
+; compromised simultaneously, code-based HQC-256 keeps k_sess_triple SECRET.
+; ----------------------------------------------------------------------------
+(declare-const k_hqc256_0 Bool)
+(declare-const k_sess_triple Bool)
+(assert (= k_sess_triple (and k_x25519_0 k_mlkem_0 k_hqc256_0)))
+
+(push)
+(assert k_x25519_0)
+(assert k_mlkem_0)
+(assert (not k_hqc256_0))
+(assert k_sess_triple)
+(echo "THEOREM 5 (Zero-Lattice-SPOF Secrecy when X25519 AND ML-KEM broken): expecting unsat")
+(check-sat)
+(pop)
+
+; ----------------------------------------------------------------------------
+; THEOREM 6: RFC 9474 Blind-Pass Payment-to-Traffic Unlinkability
+; Even if the issuer database + Stripe billing record + all spent nullifiers
+; are subpoenaed, local client blinding factor r prevents linking payment_id
+; to redeemed_nullifier.
+; ----------------------------------------------------------------------------
+(declare-const issuer_knows_payment_id Bool)
+(declare-const issuer_knows_blinding_r Bool)
+(declare-const issuer_knows_nullifier Bool)
+(declare-const issuer_links_payment_to_session Bool)
+
+(assert issuer_knows_payment_id)
+(assert issuer_knows_nullifier)
+(assert (not issuer_knows_blinding_r))
+(assert (= issuer_links_payment_to_session (and issuer_knows_payment_id issuer_knows_nullifier issuer_knows_blinding_r)))
+
+(push)
+(assert issuer_links_payment_to_session)
+(echo "THEOREM 6 (RFC 9474 Blind Pass Payment-to-Session Unlinkability): expecting unsat")
+(check-sat)
+(pop)

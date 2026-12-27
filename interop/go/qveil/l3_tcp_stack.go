@@ -16,8 +16,10 @@ const (
 	tcpFlagPSH byte = 0x08
 	tcpFlagACK byte = 0x10
 
-	l3TCPMSS         = 1360 // Fits cleanly inside 1400-byte TUN MTU (20B IPv4 + 20B TCP + 1360B payload)
-	l3MaxTCPFlows    = 256  // Hard per-session cap to prevent exit-relay FD exhaustion / SYN-flood DoS
+	l3TCPMSS         = 1360  // Fits cleanly inside 1400-byte TUN MTU (20B IPv4 + 20B TCP + 1360B payload)
+	l3MaxTCPFlows    = 256   // Hard per-session cap to prevent exit-relay FD exhaustion / SYN-flood DoS
+	l3MaxOOOBufBytes = 65536 // Hard per-flow out-of-order reassembly buffer cap (64 KiB DoS barrier)
+	l3MaxOOOSegments = 48    // Hard per-flow out-of-order segment count cap
 )
 
 // BuildIPv4TCPPacketWithOptions constructs a valid RFC 791 + RFC 793 IPv4/TCP packet with optional
@@ -81,7 +83,90 @@ type l3TCPFlow struct {
 	upstream      net.Conn
 	serverSeq     uint32
 	clientNextSeq uint32
+	oooBuf        map[uint32][]byte // RFC 793 bounded out-of-order segment reassembly queue
+	oooBytes      int
 	closed        bool
+}
+
+// seqBefore returns true if TCP sequence number a is strictly before b (mod 2^32 wrap-safe).
+func seqBefore(a, b uint32) bool {
+	return int32(a-b) < 0
+}
+
+// insertAndDrainOOO inserts an incoming TCP segment into the flow's bounded reassembly queue,
+// trims any already-acknowledged overlap, and returns contiguous in-order bytes ready for upstream.
+// Caller must hold flow.mu.
+func (f *l3TCPFlow) insertAndDrainOOO(seq uint32, payload []byte) []byte {
+	if len(payload) == 0 {
+		return nil
+	}
+	// Trim any prefix already delivered (handles partial-overlap retransmits cleanly)
+	if seqBefore(seq, f.clientNextSeq) {
+		overlap := int(f.clientNextSeq - seq)
+		if overlap >= len(payload) {
+			return nil // Pure duplicate retransmit
+		}
+		payload = payload[overlap:]
+		seq = f.clientNextSeq
+	}
+	var ready []byte
+	if seq == f.clientNextSeq {
+		ready = append(ready, payload...)
+		f.clientNextSeq += uint32(len(payload))
+	} else {
+		// Out-of-order future segment: buffer if within hard memory & segment DoS caps
+		if f.oooBuf == nil {
+			f.oooBuf = make(map[uint32][]byte)
+		}
+		if _, dup := f.oooBuf[seq]; !dup && len(f.oooBuf) < l3MaxOOOSegments && f.oooBytes+len(payload) <= l3MaxOOOBufBytes {
+			cp := append([]byte(nil), payload...)
+			f.oooBuf[seq] = cp
+			f.oooBytes += len(cp)
+		}
+		return nil
+	}
+	// Drain any buffered segments that are now contiguous (or partially overlapping) with clientNextSeq
+	for len(f.oooBuf) > 0 {
+		progressed := false
+		for segSeq, segData := range f.oooBuf {
+			if segSeq == f.clientNextSeq {
+				delete(f.oooBuf, segSeq)
+				f.oooBytes -= len(segData)
+				ready = append(ready, segData...)
+				f.clientNextSeq += uint32(len(segData))
+				progressed = true
+				break
+			}
+			if seqBefore(segSeq, f.clientNextSeq) {
+				delete(f.oooBuf, segSeq)
+				f.oooBytes -= len(segData)
+				overlap := int(f.clientNextSeq - segSeq)
+				if overlap < len(segData) {
+					tail := segData[overlap:]
+					ready = append(ready, tail...)
+					f.clientNextSeq += uint32(len(tail))
+				}
+				progressed = true
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return ready
+}
+
+// advertisedWindow computes the RFC 793 receive window reflecting remaining OOO buffer headroom.
+func (f *l3TCPFlow) advertisedWindow() uint16 {
+	rem := l3MaxOOOBufBytes - f.oooBytes
+	if rem < 0 {
+		return 0
+	}
+	if rem > 65535 {
+		return 65535
+	}
+	return uint16(rem)
 }
 
 func randomISN() uint32 {
@@ -194,27 +279,25 @@ func (r *L3NATRouter) handleTCP(srcIP, dstIP net.IP, tcpSeg []byte) {
 		return
 	}
 
-	// Forward in-order client payload to upstream TCP socket
+	// Forward in-order + reassembled out-of-order client payload to upstream TCP socket
 	if len(payload) > 0 {
 		flow.mu.Lock()
-		expected := flow.clientNextSeq
-		if seq == expected {
-			flow.clientNextSeq = seq + uint32(len(payload))
-		}
+		ready := flow.insertAndDrainOOO(seq, payload)
 		ackNum := flow.clientNextSeq
 		srvSeq := flow.serverSeq
+		win := flow.advertisedWindow()
 		up := flow.upstream
 		flow.mu.Unlock()
 
-		if seq == expected {
+		if len(ready) > 0 {
 			_ = up.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			if _, err := up.Write(payload); err != nil {
+			if _, err := up.Write(ready); err != nil {
 				r.closeTCPFlow(flowKey)
 				return
 			}
 			r.TCPPackets.Add(1)
 		}
-		ackPkt := BuildIPv4TCPPacket(dstIP, srcIP, dstPort, srcPort, srvSeq, ackNum, tcpFlagACK, 65535, nil)
+		ackPkt := BuildIPv4TCPPacket(dstIP, srcIP, dstPort, srcPort, srvSeq, ackNum, tcpFlagACK, win, nil)
 		_ = r.Sess.SendFrame(MsgIPPacket, 0, ackPkt)
 	}
 
