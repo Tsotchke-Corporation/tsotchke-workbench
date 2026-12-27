@@ -10,19 +10,40 @@ import (
 )
 
 func main() {
-	listen := flag.String("listen", "127.0.0.1:8090", "HTTP listen address for qveil-compute coordinator")
+	listen := flag.String("listen", "127.0.0.1:8090", "HTTP listen address for qveil-compute coordinator & WebGPU worker portal")
 	maxNorm := flag.Float64("max-delta-norm", 100.0, "Maximum accepted L2 norm per DiLoCo delta fragment")
+	enableCredits := flag.Bool("enable-blind-credits", false, "Enable denominated RFC 9474 BlindCreditLedger metering")
+	creditWAL := flag.String("credit-wal", "", "Path to crash-safe fsync WAL for BlindCreditLedger")
+	epoch := flag.String("epoch", time.Now().UTC().Format("2006-01"), "Blind-credit denomination epoch")
 	flag.Parse()
 
 	coord := qveil.NewComputeCoordinator(*maxNorm)
-	srv := qveil.NewComputeHTTPServer(coord, nil)
+	var credits *qveil.BlindCreditLedger
+	var creditKeys *qveil.DenominatedKeyDirectory
+	if *enableCredits {
+		dir, err := qveil.NewDenominatedKeyDirectory(*epoch, 2048)
+		if err != nil {
+			log.Fatalf("[qveil-compute] credit directory init failed: %v", err)
+		}
+		creditKeys = dir
+		credits = qveil.NewBlindCreditLedger(dir)
+		if *creditWAL != "" {
+			if err := credits.AttachWAL(*creditWAL); err != nil {
+				log.Fatalf("[qveil-compute] attach credit WAL failed: %v", err)
+			}
+		}
+	}
+
+	srv := qveil.NewComputeHTTPServer(coord, credits)
+	srv.CreditKeys = creditKeys
 
 	httpSrv := &http.Server{
 		Addr:              *listen,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	log.Printf("[qveil-compute] listening on %s (primitives: LEASE/BLOB/RESULT/COMMIT, maxDeltaL2Norm=%.1f)", *listen, *maxNorm)
+	log.Printf("[qveil-compute] listening on %s (WebGPU UI: http://%s/worker | blindCredits=%v | maxDeltaL2Norm=%.1f)",
+		*listen, *listen, *enableCredits, *maxNorm)
 	if err := httpSrv.ListenAndServe(); err != nil {
 		log.Fatalf("[qveil-compute] fatal: %v", err)
 	}

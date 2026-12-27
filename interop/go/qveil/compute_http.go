@@ -30,6 +30,7 @@ import (
 
 type ComputeHTTPServer struct {
 	Coord      *ComputeCoordinator
+	Market     *ComputeMarketplace
 	CreditKeys *DenominatedKeyDirectory
 	Credits    *BlindCreditLedger // Optional: if non-nil, enforces prepaid credit reservation on leases
 
@@ -43,13 +44,18 @@ func NewComputeHTTPServer(coord *ComputeCoordinator, credits *BlindCreditLedger)
 	}
 	return &ComputeHTTPServer{
 		Coord:             coord,
+		Market:            NewComputeMarketplace(),
 		Credits:           credits,
 		leaseReservations: make(map[string]string),
 	}
 }
 
 func (s *ComputeHTTPServer) Handler() http.Handler {
+	if s.Market == nil {
+		s.Market = NewComputeMarketplace()
+	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/worker", s.handleBrowserWebGPUWorker)
 	mux.HandleFunc("/v1/compute/health", s.handleHealth)
 	mux.HandleFunc("/v1/compute/credits/directory", s.handleCreditDirectory)
 	mux.HandleFunc("/v1/compute/blobs", s.handlePutBlob)
@@ -57,6 +63,11 @@ func (s *ComputeHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/compute/lease", s.handleLease)
 	mux.HandleFunc("/v1/compute/result", s.handleResult)
 	mux.HandleFunc("/v1/compute/commit", s.handleCommit)
+	mux.HandleFunc("/v1/compute/workers/register", s.handleWorkerRegister)
+	mux.HandleFunc("/v1/compute/workers", s.handleWorkerList)
+	mux.HandleFunc("/v1/compute/tasks/enqueue", s.handleTaskEnqueue)
+	mux.HandleFunc("/v1/compute/workers/claim", s.handleWorkerClaim)
+	mux.HandleFunc("/v1/compute/workers/submit-verified", s.handleWorkerSubmitVerified)
 	return mux
 }
 
