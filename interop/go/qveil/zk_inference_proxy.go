@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,11 +53,13 @@ func PadSSEChunk(eventLine string) []byte {
 // 2. Complete stripping of client-identifying headers (IP, Cookie, User-Agent, Origin, Referer)
 // 3. Uniform 256-byte SSE chunk padding to defeat encrypted token-length side-channel attacks
 type ZKInferenceProxy struct {
-	BackendURL      string
-	VoucherVerifier *VoucherVerifier
-	HTTPClient      *http.Client
+	BackendURL           string
+	VoucherVerifier      *VoucherVerifier
+	CreditLedger         *BlindCreditLedger // Optional: enables metered denominated blind-credit streaming + blind change
+	MicrocreditsPerToken uint64             // Default 100 uC ($0.0001/token) when CreditLedger is enabled
+	HTTPClient           *http.Client
 
-	RequestsServed  atomic.Uint64
+	RequestsServed   atomic.Uint64
 	VouchersRejected atomic.Uint64
 }
 
@@ -89,24 +92,76 @@ func (p *ZKInferenceProxy) Handler() http.Handler {
 
 func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Request) {
 	rawHdr := strings.TrimSpace(r.Header.Get("X-QVeil-Voucher"))
-	if rawHdr == "" {
+	rawCreditsHdr := strings.TrimSpace(r.Header.Get("X-QVeil-Credit-Notes"))
+	if rawHdr == "" && rawCreditsHdr == "" {
 		p.VouchersRejected.Add(1)
-		http.Error(w, "missing X-QVeil-Voucher (RFC 9474 blind voucher required for ZK inference)", http.StatusUnauthorized)
+		http.Error(w, "missing X-QVeil-Voucher or X-QVeil-Credit-Notes", http.StatusUnauthorized)
 		return
 	}
-	vBytes, err := base64.StdEncoding.DecodeString(rawHdr)
-	if err != nil {
-		p.VouchersRejected.Add(1)
-		http.Error(w, "invalid base64 X-QVeil-Voucher", http.StatusBadRequest)
-		return
-	}
+
 	var voucher AccessVoucher
-	if err := json.Unmarshal(vBytes, &voucher); err != nil {
-		p.VouchersRejected.Add(1)
-		http.Error(w, "malformed AccessVoucher JSON", http.StatusBadRequest)
-		return
+	var creditNotes []*DenominatedNote
+	var blindedChange map[uint64][][]byte
+	useCredits := rawCreditsHdr != ""
+
+	if useCredits {
+		if p.CreditLedger == nil {
+			http.Error(w, "blind-credit metering not enabled on this proxy", http.StatusServiceUnavailable)
+			return
+		}
+		cBytes, err := base64.StdEncoding.DecodeString(rawCreditsHdr)
+		if err != nil {
+			p.VouchersRejected.Add(1)
+			http.Error(w, "invalid base64 X-QVeil-Credit-Notes", http.StatusBadRequest)
+			return
+		}
+		if err := json.Unmarshal(cBytes, &creditNotes); err != nil || len(creditNotes) == 0 {
+			p.VouchersRejected.Add(1)
+			http.Error(w, "malformed DenominatedNote JSON array", http.StatusBadRequest)
+			return
+		}
+		if chHdr := strings.TrimSpace(r.Header.Get("X-QVeil-Blinded-Change")); chHdr != "" {
+			chRaw, err := base64.StdEncoding.DecodeString(chHdr)
+			if err != nil {
+				http.Error(w, "invalid base64 X-QVeil-Blinded-Change", http.StatusBadRequest)
+				return
+			}
+			var rawMap map[string][]string
+			if err := json.Unmarshal(chRaw, &rawMap); err != nil {
+				http.Error(w, "malformed X-QVeil-Blinded-Change JSON", http.StatusBadRequest)
+				return
+			}
+			blindedChange = make(map[uint64][][]byte, len(rawMap))
+			for k, list := range rawMap {
+				d, err := strconv.ParseUint(k, 10, 64)
+				if err != nil {
+					http.Error(w, "invalid denomination key in X-QVeil-Blinded-Change", http.StatusBadRequest)
+					return
+				}
+				for _, b64 := range list {
+					b, err := base64.StdEncoding.DecodeString(b64)
+					if err != nil {
+						http.Error(w, "invalid base64 change entry", http.StatusBadRequest)
+						return
+					}
+					blindedChange[d] = append(blindedChange[d], b)
+				}
+			}
+		}
+	} else {
+		vBytes, err := base64.StdEncoding.DecodeString(rawHdr)
+		if err != nil {
+			p.VouchersRejected.Add(1)
+			http.Error(w, "invalid base64 X-QVeil-Voucher", http.StatusBadRequest)
+			return
+		}
+		if err := json.Unmarshal(vBytes, &voucher); err != nil {
+			p.VouchersRejected.Add(1)
+			http.Error(w, "malformed AccessVoucher JSON", http.StatusBadRequest)
+			return
+		}
 	}
-	// Validate request path & body size BEFORE redeeming the user's paid blind voucher!
+	// Validate request path & body size BEFORE redeeming the user's paid blind voucher/credits!
 	cleanPath := path.Clean("/" + r.URL.Path)
 	if strings.Contains(r.URL.Path, "..") || strings.Contains(r.URL.RequestURI(), "@") || !strings.HasPrefix(cleanPath, "/v1/") {
 		http.Error(w, "invalid inference endpoint path", http.StatusBadRequest)
@@ -123,10 +178,25 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if err := p.VoucherVerifier.Redeem(&voucher); err != nil {
-		p.VouchersRejected.Add(1)
-		http.Error(w, "voucher rejected: "+err.Error(), http.StatusForbidden)
-		return
+	var creditRes *CreditReservation
+	pricePerTok := p.MicrocreditsPerToken
+	if pricePerTok == 0 {
+		pricePerTok = 100 // $0.0001/token default
+	}
+	if useCredits {
+		res, err := p.CreditLedger.Reserve("selene_zk_inference", creditNotes, pricePerTok)
+		if err != nil {
+			p.VouchersRejected.Add(1)
+			http.Error(w, "credit reservation rejected: "+err.Error(), http.StatusPaymentRequired)
+			return
+		}
+		creditRes = res
+	} else {
+		if err := p.VoucherVerifier.Redeem(&voucher); err != nil {
+			p.VouchersRejected.Add(1)
+			http.Error(w, "voucher rejected: "+err.Error(), http.StatusForbidden)
+			return
+		}
 	}
 
 	// Build sanitized upstream request: strip ALL client-identifying headers (zero IP/UA/cookie leakage!)
@@ -149,6 +219,10 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 
 	upResp, err := p.HTTPClient.Do(upReq)
 	if err != nil {
+		if creditRes != nil {
+			// Upstream failed before delivering any tokens: 0-debit settlement (100% blind change refund)
+			_, _ = p.CreditLedger.Settle(creditRes.ID, 0, blindedChange)
+		}
 		http.Error(w, fmt.Sprintf("upstream backend error: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -192,9 +266,18 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 
 		scanner := bufio.NewScanner(upResp.Body)
 		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		var tokensStreamed uint64
 		for scanner.Scan() {
 			line := scanner.Text()
 			if strings.HasPrefix(line, "data:") {
+				payloadStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				isDone := payloadStr == "[DONE]"
+				if creditRes != nil && !isDone {
+					if (tokensStreamed+1)*pricePerTok > creditRes.Tendered {
+						break // Hard prepaid budget cap — never overrun tendered credits!
+					}
+					tokensStreamed++
+				}
 				wMu.Lock()
 				_, _ = w.Write(PadSSEChunk(line))
 				if flusher != nil {
@@ -205,6 +288,19 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 		}
 		close(stopDecoy)
 		<-decoyDone
+		if creditRes != nil {
+			actualDebit := tokensStreamed * pricePerTok
+			if settled, sErr := p.CreditLedger.Settle(creditRes.ID, actualDebit, blindedChange); sErr == nil {
+				if metaBytes, mErr := json.Marshal(map[string]any{"qveil_settlement": settled}); mErr == nil {
+					wMu.Lock()
+					_, _ = w.Write(PadSSEChunk("data: " + string(metaBytes)))
+					if flusher != nil {
+						flusher.Flush()
+					}
+					wMu.Unlock()
+				}
+			}
+		}
 		if scanner.Err() == nil {
 			p.RequestsServed.Add(1)
 		}
