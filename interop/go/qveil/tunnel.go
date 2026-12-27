@@ -1300,6 +1300,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	sw.Start()
 
 	buf := make([]byte, 3968)
+	var readErr error
 	for {
 		n, err := br.Read(buf)
 		if n > 0 {
@@ -1311,15 +1312,23 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 			}
 		}
 		if err != nil {
+			readErr = err
 			break
 		}
 	}
 	c.mu.Lock()
-	delete(c.streams, sid)
 	c.closeSendWindowLocked(sid)
 	c.mu.Unlock()
-	sw.Close()
 	c.sendStreamFrame(sid, MsgStreamClose, nil)
+	if readErr == io.EOF {
+		<-sw.done
+	}
+	c.mu.Lock()
+	if c.streams[sid] == sw {
+		delete(c.streams, sid)
+	}
+	c.mu.Unlock()
+	sw.Close()
 }
 
 // InnerSession returns the end-to-end encrypted Client <-> Exit QIP-01 session.
