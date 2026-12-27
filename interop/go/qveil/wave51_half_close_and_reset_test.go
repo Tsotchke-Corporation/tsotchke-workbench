@@ -140,3 +140,49 @@ func TestWave51AppQuitReachesServerFast(t *testing.T) {
 		})
 	}
 }
+
+// TestWave51ServerHalfCloseBigUpload4MB verifies symmetric half-close in the
+// opposite direction: server immediately calls CloseWrite() (sending FIN), then
+// reads a 4 MB upload from the client!
+func TestWave51ServerHalfCloseBigUpload4MB(t *testing.T) {
+	for name, quic := range map[string]bool{"tcp": false, "quic": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := wave51Circuit(t, quic)
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			want := bytes.Repeat([]byte("upload-4"), 500_000) // 4 MB
+			gotCh := make(chan []byte, 1)
+			go func() {
+				if s, err := ln.Accept(); err == nil {
+					defer s.Close()
+					_ = s.(*net.TCPConn).CloseWrite() // Server half-closes immediately!
+					got, _ := io.ReadAll(s)
+					gotCh <- got
+				}
+			}()
+			a, err := dialSOCKS5(c.SOCKSAddr, ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			_ = a.SetDeadline(time.Now().Add(30 * time.Second))
+			// Wait for server FIN (clean EOF on read side)
+			if _, err := io.ReadAll(a); err != nil {
+				t.Fatalf("read after server CloseWrite: %v", err)
+			}
+			// Now upload 4 MB AFTER server already half-closed!
+			if _, err := a.Write(want); err != nil {
+				t.Fatalf("write after server CloseWrite: %v", err)
+			}
+			_ = a.(*net.TCPConn).CloseWrite()
+			got := <-gotCh
+			if !bytes.Equal(got, want) {
+				t.Fatalf("server got %d of %d bytes after server half-close", len(got), len(want))
+			}
+		})
+	}
+}

@@ -351,8 +351,10 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 					return
 				}
 				buf := make([]byte, 3968)
+				var rErr error
 				for {
-					n, rErr := target.Read(buf)
+					var n int
+					n, rErr = target.Read(buf)
 					if n > 0 {
 						if !win.WaitConsume(uint32(n), streamAbortCh) {
 							break
@@ -365,6 +367,15 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 						break
 					}
 				}
+				if rErr == io.EOF {
+					_ = sess.SendFrame(MsgStreamClose, streamID, nil)
+					select {
+					case <-sw.done:
+					case <-streamAbortCh:
+					}
+				} else {
+					_ = sess.SendFrame(MsgStreamClose, streamID, nil)
+				}
 				mu.Lock()
 				if streams[streamID] == sw {
 					delete(streams, streamID)
@@ -375,7 +386,6 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 				delete(aborts, streamID)
 				mu.Unlock()
 				abortStream()
-				_ = sess.SendFrame(MsgStreamClose, streamID, nil)
 			}(sid, resolvedDest)
 
 		case MsgStreamData:

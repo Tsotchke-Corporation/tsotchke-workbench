@@ -717,8 +717,10 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 					return
 				}
 				buf := make([]byte, 3968) // 3968 + 4 = 3972 <= 4050 inner cell -> 1 outer 4096B cell
+				var rErr error
 				for {
-					n, rErr := targetConn.Read(buf)
+					var n int
+					n, rErr = targetConn.Read(buf)
 					if n > 0 {
 						// Protocol v2 per-stream byte-credit backpressure: use streamAbortCh (NOT sw.done!)
 						// so a client TCP half-close (CloseWrite) NEVER cuts off large (>512 KiB) server replies,
@@ -734,6 +736,19 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 						break
 					}
 				}
+				if rErr == io.EOF {
+					// Server half-closed its write side (FIN): notify client and wait for
+					// client's upload side (sw.done) or hard reset (streamAbortCh) before
+					// tearing down targetConn, so client-to-server uploads still finish intact!
+					drr.EnqueueFrameWait(streamID, MsgStreamClose, nil, sessStop)
+					select {
+					case <-sw.done:
+					case <-streamAbortCh:
+					case <-sessStop:
+					}
+				} else {
+					drr.EnqueueFrameWait(streamID, MsgStreamClose, nil, sessStop)
+				}
 				mu.Lock()
 				if streams[streamID] == sw {
 					delete(streams, streamID)
@@ -744,7 +759,6 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				delete(aborts, streamID)
 				mu.Unlock()
 				abortStream()
-				drr.EnqueueFrameWait(streamID, MsgStreamClose, nil, sessStop)
 			}(sid, resolvedDest)
 
 		case MsgStreamData:
@@ -1123,13 +1137,14 @@ func (c *ClientVPN) rxLoop() {
 				_ = c.innerSess.SendFrame(MsgStreamReset, sid, nil)
 			}
 		case MsgStreamClose:
+			// Server half-closed its write side (FIN): deliver clean EOF to local app's
+			// read side while keeping uploadWin alive so client uploads can finish!
 			c.mu.Lock()
 			sw := c.streams[sid]
 			delete(c.streams, sid)
-			c.closeSendWindowLocked(sid)
 			c.mu.Unlock()
 			if sw != nil {
-				sw.CloseGraceful()
+				sw.CloseWriteGraceful()
 			}
 		case MsgStreamReset:
 			c.mu.Lock()
@@ -1279,7 +1294,7 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
-			if !uploadWin.WaitConsume(uint32(n), sw.done) {
+			if !uploadWin.WaitConsume(uint32(n), nil) {
 				break
 			}
 			if !c.sendStreamFrame(sid, MsgStreamData, buf[:n]) {
@@ -1384,7 +1399,7 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	for {
 		n, err := br.Read(buf)
 		if n > 0 {
-			if !uploadWin.WaitConsume(uint32(n), sw.done) {
+			if !uploadWin.WaitConsume(uint32(n), nil) {
 				break
 			}
 			if !c.sendStreamFrame(sid, MsgStreamData, buf[:n]) {
