@@ -192,6 +192,7 @@ type IssuerHTTPServer struct {
 	BridgeDistributor   *BridgeDistributor         // Optional v1.4.0 voucher-gated partitioned Stealth/REALITY bridge distributor
 	PoWVerifier         *PoWTrialVerifier          // Optional server-signed PoW challenge issuer (GET /v1/pow/challenge)
 	PriceOracle         *TokenPriceOracle          // Live bounded DexScreener $TSOTCHKE USD spot oracle (25% off quotes)
+	ZKProxy             *ZKInferenceProxy          // Optional zero-knowledge padded LLM inference proxy (/v1/zk/*)
 	Analytics           *PrivacyAnalytics          // Zero-PII, zero-IP, zero-cookie aggregate operational counters
 	AnalyticsToken      []byte                     // Required bearer/cookie secret for admin portal & /v1/analytics (fail-closed 404 if unset)
 	AdminPath           string                     // Secret high-entropy URL prefix for the owner-only admin console (e.g. "/_ops-<rand>")
@@ -411,6 +412,9 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 		ddh := s.WhisperDeadDrop.Handler()
 		mux.Handle("/v1/whisper/drop/", ddh)
 		mux.Handle("/v1/whisper/fetch/", ddh)
+	}
+	if s.ZKProxy != nil {
+		mux.Handle("/v1/zk/", http.StripPrefix("/v1/zk", s.ZKProxy.Handler()))
 	}
 	mux.HandleFunc("/v1/billing/stripe-checkout", s.handleStripeCheckout)
 	mux.HandleFunc("/v1/billing/stripe-session", s.handleStripeSessionVerify)

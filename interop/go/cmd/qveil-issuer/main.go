@@ -145,6 +145,14 @@ func main() {
 	}
 	srv.PoWVerifier = powVerifier
 	srv.PriceOracle = priceOracle
+	if zkUpstream := os.Getenv("QVEIL_ZK_UPSTREAM_URL"); zkUpstream != "" {
+		if zkp, zErr := qveil.NewZKInferenceProxy(zkUpstream, srv.VoucherVerifier); zErr == nil {
+			srv.ZKProxy = zkp
+			log.Printf("qveil-issuer enabled /v1/zk/* Zero-Knowledge Inference Proxy -> %s", zkUpstream)
+		} else {
+			log.Printf("warn: QVEIL_ZK_UPSTREAM_URL init failed: %v", zErr)
+		}
+	}
 	if mev, mErr := qveil.LoadRollingEpochVerifiers(stateDir, *epoch, issuer.PublicKey(), 12); mErr == nil {
 		srv.MultiEpoch = mev
 	}
