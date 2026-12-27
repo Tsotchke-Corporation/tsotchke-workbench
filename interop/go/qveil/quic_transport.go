@@ -81,8 +81,8 @@ func ListenQuic(listenUDPAddr string, id *ScopedIdentity, padCells bool) (*QuicL
 		return nil, err
 	}
 	qCfg := &quic.Config{
-		MaxIdleTimeout:  90 * time.Second,
-		KeepAlivePeriod: 15 * time.Second,
+		MaxIdleTimeout:  35 * time.Second,
+		KeepAlivePeriod: 10 * time.Second,
 	}
 	ln, err := quic.ListenAddr(listenUDPAddr, tlsCfg, qCfg)
 	if err != nil {
@@ -128,8 +128,8 @@ func DialQuicSession(ctx context.Context, addr string, localID *ScopedIdentity, 
 		MinVersion:         tls.VersionTLS13,
 	}
 	qCfg := &quic.Config{
-		MaxIdleTimeout:  90 * time.Second,
-		KeepAlivePeriod: 15 * time.Second,
+		MaxIdleTimeout:  35 * time.Second,
+		KeepAlivePeriod: 10 * time.Second,
 	}
 	conn, err := quic.DialAddr(ctx, addr, tlsCfg, qCfg)
 	if err != nil {
@@ -188,8 +188,8 @@ func DialQuicMobileSession(ctx context.Context, addr string, localID *ScopedIden
 		MinVersion:         tls.VersionTLS13,
 	}
 	qCfg := &quic.Config{
-		MaxIdleTimeout:  90 * time.Second,
-		KeepAlivePeriod: 15 * time.Second,
+		MaxIdleTimeout:  35 * time.Second,
+		KeepAlivePeriod: 10 * time.Second,
 	}
 	raddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {

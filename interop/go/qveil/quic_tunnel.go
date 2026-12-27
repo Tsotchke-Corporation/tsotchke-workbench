@@ -374,7 +374,7 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 					case <-streamAbortCh:
 					}
 				} else {
-					_ = sess.SendFrame(MsgStreamClose, streamID, nil)
+					_ = sess.SendFrame(MsgStreamReset, streamID, nil)
 				}
 				mu.Lock()
 				if streams[streamID] == sw {

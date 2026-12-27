@@ -208,22 +208,20 @@ func (w *asyncStreamWriter) Enqueue(payload []byte) bool {
 }
 
 // CloseGraceful stops accepting new frames and lets loop() drain ALL queued frames
-// cleanly (with progress-based per-chunk idle timeout) before closing conn.
+// cleanly before closing conn. Never touches conn if Start() hasn't run yet!
 func (w *asyncStreamWriter) CloseGraceful() {
 	w.mu.Lock()
 	if w.state == swAccepting {
 		w.state = swDraining
 		close(w.ch)
 	}
-	started := w.started
 	w.mu.Unlock()
-	if !started {
-		_ = w.conn.Close()
-	}
 }
 
 // CloseWriteGraceful drains all queued frames and then performs TCP half-close
 // (CloseWrite) so the peer's response can still be read on the same connection.
+// Never touches conn if Start() hasn't run yet so SOCKS5/HTTP replies and early
+// server banners are never truncated!
 func (w *asyncStreamWriter) CloseWriteGraceful() {
 	w.mu.Lock()
 	if w.state == swAccepting {
@@ -231,18 +229,17 @@ func (w *asyncStreamWriter) CloseWriteGraceful() {
 		w.halfCloseWrite = true
 		close(w.ch)
 	}
-	started := w.started
 	w.mu.Unlock()
-	if !started {
-		if cw, ok := w.conn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			_ = w.conn.Close()
-		}
-	}
 }
 
-// Close immediately aborts conn (even if draining) and closes the channel safely under mu.
+// Abort immediately tears down conn with TCP RST (SetLinger(0)) so the local app
+// receives an explicit connection-reset error instead of a false clean EOF on
+// server crashes, VPN link drops, or mid-stream saturation!
+func (w *asyncStreamWriter) Abort() {
+	w.abortReset()
+}
+
+// Close immediately closes conn and the channel safely under mu.
 func (w *asyncStreamWriter) Close() {
 	w.mu.Lock()
 	if w.state == swAccepting {
@@ -737,7 +734,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 					}
 				}
 				if rErr == io.EOF {
-					// Server half-closed its write side (FIN): notify client and wait for
+					// Server cleanly closed its write side (FIN): notify client and wait for
 					// client's upload side (sw.done) or hard reset (streamAbortCh) before
 					// tearing down targetConn, so client-to-server uploads still finish intact!
 					drr.EnqueueFrameWait(streamID, MsgStreamClose, nil, sessStop)
@@ -747,7 +744,9 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 					case <-sessStop:
 					}
 				} else {
-					drr.EnqueueFrameWait(streamID, MsgStreamClose, nil, sessStop)
+					// Server crashed / TCP RST / read error: send MsgStreamReset (NOT MsgStreamClose!)
+					// so the local app receives an explicit TCP RST error instead of a false clean EOF!
+					drr.EnqueueFrameWait(streamID, MsgStreamReset, nil, sessStop)
 				}
 				mu.Lock()
 				if streams[streamID] == sw {
@@ -1075,7 +1074,9 @@ func (c *ClientVPN) rxLoop() {
 			delete(c.openWait, sid)
 		}
 		for sid, sw := range c.streams {
-			sw.Close()
+			// VPN circuit dropped mid-stream: send TCP RST (SetLinger(0)) so local apps
+			// NEVER see a false clean EOF on half-downloaded files!
+			sw.Abort()
 			delete(c.streams, sid)
 		}
 		for sid, win := range c.sendWins {
@@ -1133,7 +1134,7 @@ func (c *ClientVPN) rxLoop() {
 				}
 				c.closeSendWindowLocked(sid)
 				c.mu.Unlock()
-				sw.Close()
+				sw.Abort()
 				_ = c.innerSess.SendFrame(MsgStreamReset, sid, nil)
 			}
 		case MsgStreamClose:
@@ -1147,13 +1148,14 @@ func (c *ClientVPN) rxLoop() {
 				sw.CloseWriteGraceful()
 			}
 		case MsgStreamReset:
+			// Server crashed / Exit reset: deliver TCP RST (SetLinger(0)) to local app!
 			c.mu.Lock()
 			sw := c.streams[sid]
 			delete(c.streams, sid)
 			c.closeSendWindowLocked(sid)
 			c.mu.Unlock()
 			if sw != nil {
-				sw.Close()
+				sw.Abort()
 			}
 		}
 	}
