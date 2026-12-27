@@ -18,6 +18,8 @@ func main() {
 	backend := flag.String("backend", "http://127.0.0.1:8000", "Upstream OpenAI-compatible inference backend (e.g. Mothra openai_gateway_v1.py)")
 	epoch := flag.String("epoch", time.Now().UTC().Format("2006-01"), "Active RFC 9474 blind voucher billing epoch")
 	issuerPubDERB64 := flag.String("issuer-rsa-pub-b64", "", "Base64 PKIX DER RSA public key from qveil-issuer /v1/directory")
+	enableCredits := flag.Bool("enable-blind-credits", true, "Enable token-metered Denominated Blind Credit Notes with blind change settlement")
+	microcreditsPerToken := flag.Uint64("microcredits-per-token", 100, "Microcredits charged per output token ($0.0001/tok = 100 uC)")
 	flag.Parse()
 
 	if *issuerPubDERB64 == "" {
@@ -44,8 +46,16 @@ func main() {
 	if err != nil {
 		log.Fatalf("zk inference proxy init: %v", err)
 	}
+	if *enableCredits {
+		dir, err := qveil.NewDenominatedKeyDirectory(*epoch, 2048)
+		if err != nil {
+			log.Fatalf("denominated credit directory init: %v", err)
+		}
+		proxy.CreditLedger = qveil.NewBlindCreditLedger(dir)
+		proxy.MicrocreditsPerToken = *microcreditsPerToken
+	}
 
-	fmt.Printf("qveil-zk-proxy listening on http://%s -> backend %s | epoch=%s | SSE-pad=%d B\n",
-		*listen, *backend, *epoch, qveil.SSEPadBlockSize)
+	fmt.Printf("qveil-zk-proxy listening on http://%s -> backend %s | epoch=%s | SSE-pad=%d B | blind-credits=%v (%d uC/tok)\n",
+		*listen, *backend, *epoch, qveil.SSEPadBlockSize, *enableCredits, *microcreditsPerToken)
 	log.Fatal(http.ListenAndServe(*listen, proxy.Handler()))
 }
