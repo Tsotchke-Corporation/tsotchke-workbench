@@ -84,8 +84,8 @@ class QVeilVpnService : VpnService() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-            .setContentTitle("Q-Veil VPN Active")
-            .setContentText("Zero-Lattice-SPOF Post-Quantum Engine Running")
+            .setContentTitle("Q-Veil Engine Running")
+            .setContentText("Tap to connect Post-Quantum tunnel (HTTP/SOCKS5 proxy active)")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(openIntent)
             .setOngoing(true)

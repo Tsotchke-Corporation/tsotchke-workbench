@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"strings"
 	"sync/atomic"
 )
@@ -120,7 +121,17 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "request body exceeds 16 MiB limit", http.StatusRequestEntityTooLarge)
 		return
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, p.BackendURL+r.URL.RequestURI(), bytes.NewReader(bodyBytes))
+	// Sanitize upstream path strictly to prevent path-traversal / host-confusion SSRF
+	cleanPath := path.Clean("/" + r.URL.Path)
+	if strings.Contains(r.URL.Path, "..") || strings.Contains(r.URL.RequestURI(), "@") || !strings.HasPrefix(cleanPath, "/v1/") {
+		http.Error(w, "invalid inference endpoint path", http.StatusBadRequest)
+		return
+	}
+	targetURL := p.BackendURL + cleanPath
+	if r.URL.RawQuery != "" {
+		targetURL += "?" + r.URL.RawQuery
+	}
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		http.Error(w, "upstream request build failed", http.StatusInternalServerError)
 		return
@@ -159,14 +170,32 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 				}
 			}
 		}
-		p.RequestsServed.Add(1)
+		if scanner.Err() == nil {
+			p.RequestsServed.Add(1)
+		}
 		return
 	}
 
+	// Pad non-streaming JSON responses to uniform 4096-byte multiples (trailing JSON whitespace)
+	// so response Content-Length cannot fingerprint model or answer length.
+	const jsonPadBlock = 4096
+	rawResp, readErr := io.ReadAll(io.LimitReader(upResp.Body, 16*1024*1024))
+	if readErr != nil {
+		http.Error(w, "upstream response read failed", http.StatusBadGateway)
+		return
+	}
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
+	if strings.Contains(ct, "application/json") && len(rawResp) > 0 {
+		rem := len(rawResp) % jsonPadBlock
+		if rem != 0 {
+			pad := bytes.Repeat([]byte(" "), jsonPadBlock-rem)
+			rawResp = append(rawResp, pad...)
+		}
+		w.Header().Set("X-QVeil-Padded", fmt.Sprintf("%d", jsonPadBlock))
+	}
 	w.WriteHeader(upResp.StatusCode)
-	_, _ = io.Copy(w, upResp.Body)
+	_, _ = w.Write(rawResp)
 	p.RequestsServed.Add(1)
 }

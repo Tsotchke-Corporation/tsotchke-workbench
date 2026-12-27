@@ -295,6 +295,7 @@ type MixNodeServer struct {
 	activeEpoch    uint64
 	currReplay     map[[32]byte]struct{}
 	prevReplay     map[[32]byte]struct{}
+	prevPrevReplay map[[32]byte]struct{}
 	closed         atomic.Bool
 	Forwarded      atomic.Uint64
 	Delivered      atomic.Uint64
@@ -318,6 +319,7 @@ func StartMixNode(listenAddr string, deliveryHandler func(payload []byte)) (*Mix
 		activeEpoch:     CurrentMixEpoch(time.Now()),
 		currReplay:      make(map[[32]byte]struct{}),
 		prevReplay:      make(map[[32]byte]struct{}),
+		prevPrevReplay:  make(map[[32]byte]struct{}),
 	}
 	go m.acceptLoop()
 	return m, nil
@@ -361,9 +363,15 @@ func (m *MixNodeServer) checkAndBurnReplay(pktEpoch uint64, tag [32]byte) error 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if nowEpoch > m.activeEpoch {
-		if nowEpoch == m.activeEpoch+1 {
+		switch nowEpoch - m.activeEpoch {
+		case 1:
+			m.prevPrevReplay = m.prevReplay
 			m.prevReplay = m.currReplay
-		} else {
+		case 2:
+			m.prevPrevReplay = m.currReplay
+			m.prevReplay = make(map[[32]byte]struct{})
+		default:
+			m.prevPrevReplay = make(map[[32]byte]struct{})
 			m.prevReplay = make(map[[32]byte]struct{})
 		}
 		m.currReplay = make(map[[32]byte]struct{})
@@ -376,6 +384,10 @@ func (m *MixNodeServer) checkAndBurnReplay(pktEpoch uint64, tag [32]byte) error 
 	if _, ok := m.prevReplay[tag]; ok {
 		m.ReplaysBlocked.Add(1)
 		return errors.New("FAIL-CLOSED: mix packet replay blocked (previous epoch)")
+	}
+	if _, ok := m.prevPrevReplay[tag]; ok {
+		m.ReplaysBlocked.Add(1)
+		return errors.New("FAIL-CLOSED: mix packet replay blocked (t-2 epoch)")
 	}
 	if pktEpoch < m.activeEpoch {
 		m.prevReplay[tag] = struct{}{}

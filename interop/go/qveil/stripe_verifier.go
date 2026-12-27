@@ -99,7 +99,7 @@ func (s *StripeReceiptVerifier) VerifyPayment(_ context.Context, receipt string)
 		return 0, "", errors.New("invalid stripe receipt format")
 	}
 	quota, err := strconv.Atoi(parts[2])
-	if err != nil || quota < 1 || quota > 32 {
+	if err != nil || quota < 1 || quota > 365 {
 		return 0, "", errors.New("invalid stripe voucher quota")
 	}
 	expected := SignStripeReceipt(s.SigningSecret, parts[1], quota)

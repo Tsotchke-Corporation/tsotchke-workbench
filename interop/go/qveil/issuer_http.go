@@ -190,6 +190,8 @@ type IssuerHTTPServer struct {
 	DefaultStripeQuota  int                        // Default blind voucher quota per paid checkout session (default 10)
 
 	mu                sync.RWMutex
+	regMu             sync.Mutex
+	operatorRelays    map[string]map[string]struct{}
 	signedDir         *SignedDirectory
 	thresholdDir      *ThresholdSignedDirectory
 	dirTTL            time.Duration

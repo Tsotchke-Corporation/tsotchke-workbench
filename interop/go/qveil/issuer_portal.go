@@ -778,7 +778,7 @@ const issuerPortalHTML = `<!doctype html>
           <span class="pill beta">Most Popular · No Account</span>
           <h3 style="margin-top:.7rem;">30-Day Pack</h3>
           <div class="price">$9 <span>/ 30 passes ($0.30/day)</span></div>
-          <p class="muted small">1 pass = 24h unlimited VPN + 100k ZK AI tokens. One-time Stripe payment (no auto-renewal, no account). Passes blind-signed in your browser immediately.</p>
+          <p class="muted small">1 pass = 1 unlinkable VPN session or 1 private AI request. One-time Stripe payment (no auto-renewal, no account). Passes blind-signed in your browser immediately.</p>
           <button class="primary" style="width:100%;margin-top:.6rem;" onclick="startStripeCheckout('vpn_monthly')">Buy 30-Day Pack — $9</button>
           <button class="ghost btn-sm" style="width:100%;margin-top:.5rem;" onclick="startStripeCheckout('vpn_yearly')">1-Year Pack: 365 Passes — $79 (Save 27%)</button>
         </div>

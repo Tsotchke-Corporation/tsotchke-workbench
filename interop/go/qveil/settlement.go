@@ -118,8 +118,13 @@ func (l *OperatorSettlementLedger) PayoutSummary() (counts map[string]uint64, me
 		next := make([][32]byte, 0, (len(level)+1)/2)
 		for i := 0; i < len(level); i += 2 {
 			if i+1 >= len(level) {
-				// Promote odd node cleanly (no CVE-2012-2459 duplicate-tail collision)
-				next = append(next, level[i])
+				// Domain-separated 0x02 odd-tail promotion (prevents second-preimage / CVE-2012-2459)
+				oh := sha3.New256()
+				oh.Write([]byte{0x02})
+				oh.Write(level[i][:])
+				var oddNode [32]byte
+				copy(oddNode[:], oh.Sum(nil))
+				next = append(next, oddNode)
 				continue
 			}
 			h := sha3.New256()

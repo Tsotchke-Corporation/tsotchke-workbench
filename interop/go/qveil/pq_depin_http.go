@@ -268,7 +268,24 @@ func (s *IssuerHTTPServer) handleRelayRegister(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	const maxRelaysPerOperator = 5
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
+
 	s.mu.Lock()
+	if s.operatorRelays == nil {
+		s.operatorRelays = make(map[string]map[string]struct{})
+	}
+	opSet := s.operatorRelays[operatorHex]
+	if opSet == nil {
+		opSet = make(map[string]struct{})
+		s.operatorRelays[operatorHex] = opSet
+	}
+	if _, alreadyOwned := opSet[req.Relay.Identity.IDHex]; !alreadyOwned && len(opSet) >= maxRelaysPerOperator {
+		s.mu.Unlock()
+		http.Error(w, fmt.Sprintf("operator relay limit reached (%d max per bond)", maxRelaysPerOperator), http.StatusTooManyRequests)
+		return
+	}
 	updated := false
 	next := make([]RelayDescriptor, len(s.relays))
 	copy(next, s.relays)
@@ -282,6 +299,7 @@ func (s *IssuerHTTPServer) handleRelayRegister(w http.ResponseWriter, r *http.Re
 	if !updated {
 		next = append(next, req.Relay)
 	}
+	opSet[req.Relay.Identity.IDHex] = struct{}{}
 	s.mu.Unlock()
 
 	if err := s.UpdateLiveRelays(next); err != nil {

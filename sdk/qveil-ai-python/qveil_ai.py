@@ -33,7 +33,7 @@ class QVeilVoucherWallet:
         if not self.vouchers:
             raise RuntimeError(
                 f"No unspent Q-Veil blind vouchers left in {self.path}. "
-                "Mint fresh unlinkable vouchers at https://issuer.tsotchke.net"
+                "Mint fresh unlinkable vouchers at https://vpn.tsotchke.net"
             )
         voucher = self.vouchers.pop(0)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
@@ -75,7 +75,6 @@ class QVeilAI:
         max_tokens: int = 512,
         temperature: float = 0.7,
     ) -> dict:
-        voucher_b64 = self.wallet.pop_header_value()
         body = json.dumps({
             "model": model,
             "messages": messages,
@@ -83,6 +82,7 @@ class QVeilAI:
             "temperature": temperature,
             "stream": False,
         }).encode("utf-8")
+        voucher_b64 = self.wallet.pop_header_value()
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=body,
@@ -102,7 +102,6 @@ class QVeilAI:
         max_tokens: int = 512,
         temperature: float = 0.7,
     ) -> Iterator[dict]:
-        voucher_b64 = self.wallet.pop_header_value()
         body = json.dumps({
             "model": model,
             "messages": messages,
@@ -110,6 +109,7 @@ class QVeilAI:
             "temperature": temperature,
             "stream": True,
         }).encode("utf-8")
+        voucher_b64 = self.wallet.pop_header_value()
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=body,

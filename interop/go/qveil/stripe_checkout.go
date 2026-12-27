@@ -23,12 +23,12 @@ type StripePlan struct {
 }
 
 // DefaultStripePlans are the official commercial Q-Veil VPN & Zero-Knowledge Inference SKUs.
-// 1 Blind Pass = 24h unlimited Q-Veil VPN + 100k ZK AI inference tokens.
+// 1 Blind Pass = 1 unlinkable VPN session or 1 Zero-Knowledge AI inference request.
 var DefaultStripePlans = map[string]StripePlan{
 	"vpn_monthly": {
 		ID:           "vpn_monthly",
 		Name:         "Q-Veil VPN — 30-Day Pack (30 Blind Passes)",
-		Description:  "30 unlinkable RFC 9474 Blind Passes (1 pass = 24h unlimited VPN + 100k ZK AI tokens). Zero-Lattice-SPOF PQC (HQC-256 + SLH-DSA + ML-KEM-1024 + ML-DSA-87).",
+		Description:  "30 unlinkable RFC 9474 Blind Passes (1 pass = 1 unlinkable VPN session or 1 private AI request). Zero-Lattice-SPOF PQC (HQC-256 + SLH-DSA + ML-KEM-1024 + ML-DSA-87).",
 		AmountCents:  900,
 		Currency:     "usd",
 		VoucherQuota: 30,
@@ -87,6 +87,10 @@ func (s *IssuerHTTPServer) publicOrigin(r *http.Request) string {
 func (s *IssuerHTTPServer) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(r.RemoteAddr) {
+		http.Error(w, "too many checkout requests — please wait a moment", http.StatusTooManyRequests)
 		return
 	}
 	if s.StripeAPIKey == "" || len(s.StripeReceiptSecret) < 16 {

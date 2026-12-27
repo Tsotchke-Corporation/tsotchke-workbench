@@ -25,15 +25,18 @@ func SelectThreeHopCircuit(dir *DirectoryPayload) (guard, middle, exit RelayDesc
 			exits = append(exits, r)
 		}
 	}
-	type triple struct {
-		g, m, e RelayDescriptor
-	}
-	var candidates []triple
+	// Exact O(1)-RAM cryptographic reservoir sampling over all valid (guard, middle, exit) triples
+	// (avoids O(N^3) slice materialization / OOM on large P2P relay directories).
+	var chosenG, chosenM, chosenE RelayDescriptor
+	var validCount int64
 	for _, g := range guards {
+		if g.Jurisdiction == "" || g.ASN == 0 {
+			continue
+		}
 		for _, m := range guards {
 			if g.Addr == m.Addr || g.Identity.IDHex == m.Identity.IDHex ||
-				g.Jurisdiction == "" || m.Jurisdiction == "" || g.Jurisdiction == m.Jurisdiction ||
-				g.ASN == 0 || m.ASN == 0 || g.ASN == m.ASN {
+				m.Jurisdiction == "" || g.Jurisdiction == m.Jurisdiction ||
+				m.ASN == 0 || g.ASN == m.ASN {
 				continue
 			}
 			for _, e := range exits {
@@ -43,19 +46,21 @@ func SelectThreeHopCircuit(dir *DirectoryPayload) (guard, middle, exit RelayDesc
 					e.ASN == 0 || e.ASN == g.ASN || e.ASN == m.ASN {
 					continue
 				}
-				candidates = append(candidates, triple{g: g, m: m, e: e})
+				validCount++
+				r, rErr := rand.Int(rand.Reader, big.NewInt(validCount))
+				if rErr != nil {
+					return guard, middle, exit, rErr
+				}
+				if r.Int64() == 0 {
+					chosenG, chosenM, chosenE = g, m, e
+				}
 			}
 		}
 	}
-	if len(candidates) == 0 {
+	if validCount == 0 {
 		return guard, middle, exit, errors.New("FAIL-CLOSED: no 3-hop circuit satisfies 3 distinct Jurisdictions + 3 distinct ASNs + 3 distinct NodeIDs")
 	}
-	idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(candidates))))
-	if err != nil {
-		return guard, middle, exit, err
-	}
-	chosen := candidates[idx.Int64()]
-	return chosen.g, chosen.m, chosen.e, nil
+	return chosenG, chosenM, chosenE, nil
 }
 
 // ThreeHopOptions configures cryptographic relay pinning for all 3 hops (Guard -> Middle -> Exit).

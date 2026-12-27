@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"sort"
 	"sync"
 	"time"
 )
@@ -113,13 +114,20 @@ func (l *IPRateLimiter) Allow(remoteAddr string) bool {
 				delete(l.buckets, k)
 			}
 		}
-		// Hard cap: if still over 10000 under distributed flood, shed oldest half
+		// Hard cap: if still over 10000 under distributed flood, deterministically evict oldest half (LRU)
 		if len(l.buckets) > 10000 {
-			for k := range l.buckets {
-				delete(l.buckets, k)
-				if len(l.buckets) <= 5000 {
-					break
-				}
+			type kv struct {
+				k    string
+				last time.Time
+			}
+			all := make([]kv, 0, len(l.buckets))
+			for k, b := range l.buckets {
+				all = append(all, kv{k: k, last: b.last})
+			}
+			sort.Slice(all, func(i, j int) bool { return all[i].last.Before(all[j].last) })
+			toEvict := len(all) - 5000
+			for i := 0; i < toEvict; i++ {
+				delete(l.buckets, all[i].k)
 			}
 		}
 	}

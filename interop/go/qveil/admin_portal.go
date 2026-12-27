@@ -13,11 +13,18 @@ import (
 	"time"
 )
 
-const adminSessionCookieName = "__Host-qveil_admin"
+const adminSessionCookieName = "qveil_admin_sess"
+
+func (s *IssuerHTTPServer) adminCookieKey() []byte {
+	h := sha256.New()
+	h.Write([]byte("qveil-admin-cookie-key-v2:"))
+	h.Write(s.AnalyticsToken)
+	return h.Sum(nil)
+}
 
 func (s *IssuerHTTPServer) adminCookieToken(expUnix int64) string {
-	mac := hmac.New(sha256.New, s.AnalyticsToken)
-	mac.Write([]byte("qveil-admin-session-v1:"))
+	mac := hmac.New(sha256.New, s.adminCookieKey())
+	mac.Write([]byte("qveil-admin-session-v2:"))
 	mac.Write([]byte(strconv.FormatInt(expUnix, 10)))
 	return strconv.FormatInt(expUnix, 10) + "." + hex.EncodeToString(mac.Sum(nil))
 }
@@ -103,14 +110,10 @@ func (s *IssuerHTTPServer) handleSecretAdmin(w http.ResponseWriter, r *http.Requ
 		exp := time.Now().UTC().Add(12 * time.Hour)
 		val := s.adminCookieToken(exp.Unix())
 		secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-		cookieName := "qveil_admin_sess"
-		if secure {
-			cookieName = adminSessionCookieName
-		}
 		http.SetCookie(w, &http.Cookie{
-			Name:     cookieName,
+			Name:     adminSessionCookieName,
 			Value:    val,
-			Path:     "/",
+			Path:     base,
 			Expires:  exp,
 			MaxAge:   12 * 3600,
 			HttpOnly: true,
@@ -125,17 +128,16 @@ func (s *IssuerHTTPServer) handleSecretAdmin(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		for _, name := range []string{adminSessionCookieName, "qveil_admin_sess"} {
-			http.SetCookie(w, &http.Cookie{
-				Name:     name,
-				Value:    "",
-				Path:     "/",
-				MaxAge:   -1,
-				HttpOnly: true,
-				Secure:   name == adminSessionCookieName,
-				SameSite: http.SameSiteStrictMode,
-			})
-		}
+		secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		http.SetCookie(w, &http.Cookie{
+			Name:     adminSessionCookieName,
+			Value:    "",
+			Path:     base,
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteStrictMode,
+		})
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 
