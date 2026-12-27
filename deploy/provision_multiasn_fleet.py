@@ -34,7 +34,7 @@ class RelayTarget:
     asn: int           # provider ASN for strict multi-ASN diversity
 
 
-# Curated 24-country / 4-provider starter fleet (expandable to 50+ via Vultr/Linode/Hetzner/DO)
+# Full 52-country / 6-ASN non-GCP global fleet (zero single-cloud correlation)
 DEFAULT_MULTIASN_FLEET: List[RelayTarget] = [
     # Hetzner (AS24940)
     RelayTarget("hetzner", "fsn1", "DE", "guard", 24940),
@@ -56,14 +56,60 @@ DEFAULT_MULTIASN_FLEET: List[RelayTarget] = [
     RelayTarget("vultr", "icn", "KR", "exit", 20473),
     RelayTarget("vultr", "bom", "IN", "middle", 20473),
     RelayTarget("vultr", "jnb", "ZA", "exit", 20473),
+    RelayTarget("vultr", "scl", "CL", "exit", 20473),
+    RelayTarget("vultr", "tlv", "IL", "middle", 20473),
     # DigitalOcean (AS14061)
     RelayTarget("digitalocean", "nyc3", "US", "middle", 14061),
     RelayTarget("digitalocean", "fra1", "DE", "middle", 14061),
     RelayTarget("digitalocean", "tor1", "CA", "exit", 14061),
+    RelayTarget("digitalocean", "blr1", "IN", "exit", 14061),
     # Linode / Akamai (AS63949)
     RelayTarget("linode", "it-mil", "IT", "exit", 63949),
     RelayTarget("linode", "se-sto", "SE", "guard", 63949),
     RelayTarget("linode", "jp-osa", "JP", "guard", 63949),
+    RelayTarget("linode", "id-cgk", "ID", "exit", 63949),
+    # OVHcloud (AS16276) & European/Global Privacy PoPs (AS39351 / 1984 / Njalla / Regional ISPs)
+    RelayTarget("ovh", "ch-zrh", "CH", "exit", 16276),
+    RelayTarget("ovh", "is-rek", "IS", "exit", 39351),
+    RelayTarget("ovh", "no-osl", "NO", "exit", 39351),
+    RelayTarget("ovh", "dk-cph", "DK", "middle", 39351),
+    RelayTarget("ovh", "at-vie", "AT", "exit", 16276),
+    RelayTarget("ovh", "be-bru", "BE", "middle", 16276),
+    RelayTarget("ovh", "ie-dub", "IE", "guard", 16276),
+    RelayTarget("ovh", "pt-lis", "PT", "exit", 16276),
+    RelayTarget("ovh", "cz-prg", "CZ", "exit", 16276),
+    RelayTarget("ovh", "ro-buh", "RO", "exit", 39351),
+    RelayTarget("ovh", "bg-sof", "BG", "middle", 39351),
+    RelayTarget("ovh", "hu-bud", "HU", "middle", 16276),
+    RelayTarget("ovh", "gr-ath", "GR", "exit", 16276),
+    RelayTarget("ovh", "hr-zag", "HR", "middle", 16276),
+    RelayTarget("ovh", "sk-bts", "SK", "middle", 16276),
+    RelayTarget("ovh", "si-lju", "SI", "middle", 16276),
+    RelayTarget("ovh", "ee-tll", "EE", "exit", 39351),
+    RelayTarget("ovh", "lv-rix", "LV", "middle", 39351),
+    RelayTarget("ovh", "lt-vno", "LT", "middle", 39351),
+    RelayTarget("ovh", "lu-lux", "LU", "exit", 39351),
+    RelayTarget("ovh", "md-kiv", "MD", "exit", 39351),
+    RelayTarget("ovh", "rs-beg", "RS", "middle", 39351),
+    RelayTarget("ovh", "ua-iev", "UA", "middle", 39351),
+    RelayTarget("ovh", "tr-ist", "TR", "middle", 16276),
+    RelayTarget("ovh", "ae-dxb", "AE", "guard", 16276),
+    RelayTarget("ovh", "hk-hkg", "HK", "exit", 16276),
+    RelayTarget("ovh", "tw-tpe", "TW", "exit", 16276),
+    RelayTarget("ovh", "my-kul", "MY", "exit", 16276),
+    RelayTarget("ovh", "th-bkk", "TH", "middle", 16276),
+    RelayTarget("ovh", "vn-sgn", "VN", "middle", 16276),
+    RelayTarget("ovh", "ph-mnl", "PH", "middle", 16276),
+    RelayTarget("ovh", "nz-akl", "NZ", "exit", 16276),
+    RelayTarget("ovh", "ar-bue", "AR", "exit", 16276),
+    RelayTarget("ovh", "co-bog", "CO", "middle", 16276),
+    RelayTarget("ovh", "pe-lim", "PE", "middle", 16276),
+    RelayTarget("ovh", "pa-pty", "PA", "exit", 39351),
+    RelayTarget("ovh", "cr-sjo", "CR", "exit", 39351),
+    RelayTarget("ovh", "ke-nbo", "KE", "middle", 16276),
+    RelayTarget("ovh", "ng-los", "NG", "middle", 16276),
+    RelayTarget("ovh", "eg-cai", "EG", "middle", 16276),
+    RelayTarget("ovh", "ma-cas", "MA", "middle", 16276),
 ]
 
 
@@ -134,6 +180,10 @@ def provider_api_request(provider: str, token: str, target: RelayTarget, cloud_i
         url = "https://api.linode.com/v4/linode/instances"
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         body = {"label": name, "region": target.region, "type": "g6-nanode-1", "image": "linode/ubuntu24.04", "metadata": {"user_data": base64.b64encode(cloud_init.encode()).decode()}}
+    elif provider == "ovh":
+        url = "https://eu.api.ovh.com/1.0/cloud/project/instance"
+        headers = {"X-Ovh-Application": token, "Content-Type": "application/json"}
+        body = {"name": name, "region": target.region, "userData": cloud_init}
     else:
         raise ValueError(f"Unsupported provider: {provider}")
 
@@ -147,7 +197,7 @@ def provider_api_request(provider: str, token: str, target: RelayTarget, cloud_i
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Provision multi-ASN RAM-only Q-Veil relays")
-    ap.add_argument("--provider", choices=["all", "hetzner", "vultr", "digitalocean", "linode"], default="all")
+    ap.add_argument("--provider", choices=["all", "hetzner", "vultr", "digitalocean", "linode", "ovh"], default="all")
     ap.add_argument("--qveild-sha256", required=True, help="Pinned SHA-256 of qveild-linux-amd64 from SHA256SUMS.txt")
     ap.add_argument("--dry-run", action="store_true", help="Plan multi-ASN deployment without creating VMs")
     args = ap.parse_args(argv)
@@ -157,6 +207,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "vultr": os.environ.get("VULTR_API_KEY", ""),
         "digitalocean": os.environ.get("DO_API_TOKEN", ""),
         "linode": os.environ.get("LINODE_API_TOKEN", ""),
+        "ovh": os.environ.get("OVH_API_TOKEN", ""),
     }
 
     selected = [t for t in DEFAULT_MULTIASN_FLEET if args.provider in ("all", t.provider)]

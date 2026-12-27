@@ -37,7 +37,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             self.running = true
             self.pumpUplinkPackets()
+            self.pumpDownlinkPackets()
             completionHandler(nil)
+        }
+    }
+
+    private func pumpDownlinkPackets() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            while let self = self, self.running {
+                var recvErr: NSError?
+                guard let pkt = MobileRecvIPPacket(&recvErr), recvErr == nil else {
+                    if !self.running { break }
+                    Thread.sleep(forTimeInterval: 0.05)
+                    continue
+                }
+                self.packetFlow.writePackets([pkt], withProtocols: [NSNumber(value: AF_INET)])
+            }
         }
     }
 

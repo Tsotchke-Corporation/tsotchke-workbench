@@ -399,6 +399,7 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/directory/threshold", s.handleThresholdDirectory)
 	mux.HandleFunc("/v1/pow/challenge", s.handlePoWChallenge)
 	mux.HandleFunc("/v1/pricing/tsotchke", s.handleTSOTCHKEPricing)
+	mux.HandleFunc("/v1/security/posture", s.handleSecurityPosture)
 	mux.HandleFunc("/v1/bridges/claim", s.handleBridgeClaim)
 	mux.HandleFunc("/v1/relays/register", s.handleRelayRegister)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)

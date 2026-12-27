@@ -136,6 +136,33 @@ func SendIPPacket(pkt []byte) error {
 	return sess.SendFrame(qveil.MsgIPPacket, 0, pkt)
 }
 
+// RecvIPPacket blocks until the next decrypted Layer-3 IPv4 packet arrives from the active
+// Q-Veil inner session (used by iOS NEPacketTunnelProvider downlink pump). Non-IPv4 packets
+// are dropped fail-closed.
+func RecvIPPacket() ([]byte, error) {
+	mu.Lock()
+	var sess *qveil.Session
+	if active != nil && active.VPN != nil {
+		sess = active.VPN.InnerSession()
+	} else if manual != nil {
+		sess = manual.InnerSession()
+	}
+	mu.Unlock()
+	if sess == nil {
+		return nil, errors.New("Q-Veil mobile VPN is not connected")
+	}
+	for {
+		mt, _, payload, _, err := sess.RecvFrame()
+		if err != nil {
+			return nil, err
+		}
+		if mt != qveil.MsgIPPacket || len(payload) < 20 || (payload[0]>>4) != 4 {
+			continue
+		}
+		return payload, nil
+	}
+}
+
 // StartDirectVPN connects a direct 2-hop Q-Veil circuit on mobile (returns bound SOCKS5 host:port).
 func StartDirectVPN(socksListen, guardAddr, exitAddr string, padCells bool) (string, error) {
 	mu.Lock()

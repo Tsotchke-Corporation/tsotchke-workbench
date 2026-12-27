@@ -25,9 +25,9 @@ class TestMultiASNProvisioner(unittest.TestCase):
         providers = {t.provider for t in prov.DEFAULT_MULTIASN_FLEET}
         asns = {t.asn for t in prov.DEFAULT_MULTIASN_FLEET}
         countries = {t.jurisdiction for t in prov.DEFAULT_MULTIASN_FLEET}
-        self.assertGreaterEqual(len(providers), 4)
-        self.assertGreaterEqual(len(asns), 4)
-        self.assertGreaterEqual(len(countries), 15)
+        self.assertGreaterEqual(len(providers), 5)
+        self.assertGreaterEqual(len(asns), 6)
+        self.assertGreaterEqual(len(countries), 50)
 
 
 if __name__ == "__main__":
