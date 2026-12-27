@@ -284,6 +284,7 @@ type IssuerHTTPServer struct {
 	BridgeDistributor   *BridgeDistributor         // Optional v1.4.0 voucher-gated partitioned Stealth/REALITY bridge distributor
 	PoWVerifier         *PoWTrialVerifier          // Optional server-signed PoW challenge issuer (GET /v1/pow/challenge)
 	PriceOracle         *TokenPriceOracle          // Live bounded DexScreener $TSOTCHKE USD spot oracle (25% off quotes)
+	StealthInvoices     *StealthInvoiceStore       // One-time unlinkable Solana stealth deposit addresses (POST /v1/billing/stealth-invoice)
 	ZKProxy             *ZKInferenceProxy          // Optional zero-knowledge padded LLM inference proxy (/v1/zk/*)
 	OverlayPeers        *OverlayPeerTable          // Blind-pass-gated, anti-eclipse P2P overlay gossip table (/v1/overlay/*)
 	Analytics           *PrivacyAnalytics          // Zero-PII, zero-IP, zero-cookie aggregate operational counters
@@ -517,6 +518,7 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/billing/stripe-checkout", s.handleStripeCheckout)
 	mux.HandleFunc("/v1/billing/stripe-session", s.handleStripeSessionVerify)
 	mux.HandleFunc("/v1/billing/stripe-webhook", s.handleStripeWebhook)
+	mux.HandleFunc("/v1/billing/stealth-invoice", s.handleStealthInvoiceCreate)
 	mux.HandleFunc("/checkout/success", s.handleCheckoutSuccess)
 	mux.HandleFunc("/terms", s.handleLegalTerms)
 	mux.HandleFunc("/privacy", s.handleLegalPrivacy)

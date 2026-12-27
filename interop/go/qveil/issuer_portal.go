@@ -790,8 +790,20 @@ const issuerPortalHTML = `<!doctype html>
           <div class="price">25% OFF <span>with $TSOTCHKE</span></div>
           <p class="muted small" id="tsotchke-live-quote">Fetching live 25%-off DexScreener quote for 30-Day ($6.75) &amp; 1-Year ($59.25) packs…</p>
           <a id="solana-pay-link" class="btn btn-ghost" style="width:100%;margin-top:.6rem;" href="solana:3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc?amount=10&spl-token=4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump&label=Q-Veil%20VPN&message=Q-Veil%20Blind%20Vouchers">Open Solana Pay Wallet ↗</a>
+          <div class="row" style="margin-top:.55rem;gap:.4rem;">
+            <button class="primary btn-sm" style="flex:1;" onclick="createStealthInvoice('30day')" title="Generates a brand-new one-time Solana address so Solscan cannot link your wallet to Q-Veil">Stealth 30-Day Address</button>
+            <button class="ghost btn-sm" style="flex:1;" onclick="createStealthInvoice('1year')" title="Generates a brand-new one-time Solana address for the 1-Year pack">Stealth 1-Year</button>
+          </div>
+          <div id="stealth-box" style="display:none;margin-top:.55rem;padding:.55rem;border:1px solid rgba(52,211,153,.4);border-radius:10px;background:rgba(16,185,129,.08);">
+            <div class="small" style="color:#34d399;font-weight:700;">One-Time Private Stealth Address (Zero Solscan Link · 30m Locked Quote)</div>
+            <div class="copy-box" style="margin-top:.35rem;">
+              <code id="stealth-addr">—</code>
+              <button class="ghost btn-sm" onclick="copyText(document.getElementById('stealth-addr').textContent, this)">Copy</button>
+            </div>
+            <div id="stealth-meta" class="muted small" style="margin-top:.35rem;"></div>
+          </div>
           <div class="copy-box" style="margin-top:.55rem;">
-            <code title="Squads Treasury">3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc</code>
+            <code title="Squads Treasury (direct)">3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc</code>
             <button class="ghost btn-sm" onclick="copyText('3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc', this)">Copy</button>
           </div>
           <p class="muted small" style="margin-top:.45rem;">Mint: <code>4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump</code> · On-chain transfers are final.</p>
@@ -1182,13 +1194,64 @@ async function startStripeCheckout(planId) {
   }
 }
 
+let activeStealthInvoice = null;
+
+async function createStealthInvoice(packId) {
+  const status = document.getElementById('mint-status');
+  const box = document.getElementById('stealth-box');
+  const addrEl = document.getElementById('stealth-addr');
+  const metaEl = document.getElementById('stealth-meta');
+  try {
+    const secret = new Uint8Array(32);
+    crypto.getRandomValues(secret);
+    const secretHex = Array.from(secret).map(b => b.toString(16).padStart(2, '0')).join('');
+    const prefix = new TextEncoder().encode('qveil-stealth-claim-v1:');
+    const msg = new Uint8Array(prefix.length + secret.length);
+    msg.set(prefix, 0);
+    msg.set(secret, prefix.length);
+    const digestBuf = await crypto.subtle.digest('SHA-256', msg);
+    const commitHex = Array.from(new Uint8Array(digestBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+
+    const res = await fetch('/v1/billing/stealth-invoice', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ packId: packId, claimCommitHex: commitHex })
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const inv = await res.json();
+    activeStealthInvoice = { invoiceId: inv.invoiceId, secretHex: secretHex, quota: inv.voucherQuota, address: inv.stealthAddress };
+    box.style.display = 'block';
+    addrEl.textContent = inv.stealthAddress;
+    metaEl.textContent = 'Send ' + inv.requiredTokens + ' $TSOTCHKE (' + inv.voucherQuota + ' passes) from ANY wallet or exchange. After sending, paste your tx signature below and click "Sign Solana Claim" to build your private stealthclaim receipt.';
+    const link = document.getElementById('solana-pay-link');
+    if (link) {
+      link.href = 'solana:' + inv.stealthAddress + '?amount=' + inv.requiredTokens + '&spl-token=' + inv.tokenMint + '&label=Private%20Transfer';
+      link.textContent = 'Pay Stealth Address (' + inv.requiredTokens + ' $TSOTCHKE) ↗';
+    }
+    const sel = document.getElementById('count');
+    if (sel && (inv.voucherQuota === 30 || inv.voucherQuota === 365)) sel.value = String(inv.voucherQuota);
+    status.style.color = '#34d399';
+    status.textContent = 'Private one-time stealth address ready! Send ' + inv.requiredTokens + ' $TSOTCHKE to ' + inv.stealthAddress + ', then paste the tx signature below.';
+  } catch (err) {
+    status.style.color = '#f87171';
+    status.textContent = 'Stealth invoice error: ' + err.message;
+  }
+}
+
 async function signSolanaClaim() {
   const status = document.getElementById('mint-status');
   const inp = document.getElementById('receipt');
   const raw = (inp.value || '').trim();
-  if (!raw || raw.startsWith('stripe:') || raw.startsWith('pow:') || raw.startsWith('solclaim:')) {
+  if (!raw || raw.startsWith('stripe:') || raw.startsWith('pow:') || raw.startsWith('solclaim:') || raw.startsWith('stealthclaim:')) {
     status.style.color = '#fbbf24';
     status.textContent = 'Paste your finalized Solana transaction signature first, then click Sign Solana Claim.';
+    return;
+  }
+  // If user created a one-time Stealth Invoice, bind their local claimSecret preimage (no wallet signMessage needed — works from CEX/Ledger/burners!)
+  if (activeStealthInvoice) {
+    inp.value = 'stealthclaim:' + activeStealthInvoice.invoiceId + ':' + raw + ':' + activeStealthInvoice.secretHex;
+    status.style.color = '#34d399';
+    status.textContent = 'Stealth claim secret attached (zero Solscan treasury link, front-run proof)! Click "Get My Access Passes" now.';
     return;
   }
   const provider = (window.solana && window.solana.signMessage) ? window.solana : (window.solflare && window.solflare.signMessage ? window.solflare : null);

@@ -98,12 +98,20 @@ func main() {
 	}
 
 	priceOracle := qveil.NewTSOTCHKEPriceOracle(*tokenMint)
+	var stealthStore *qveil.StealthInvoiceStore
 	var verifiers []qveil.PaymentVerifier
 	if *stripeSecret != "" {
 		verifiers = append(verifiers, &qveil.StripeReceiptVerifier{SigningSecret: []byte(*stripeSecret)})
 	}
 	if *solanaRPC != "" {
+		stealthSeed := []byte(os.Getenv("QVEIL_STEALTH_SEED"))
+		if len(stealthSeed) == 0 {
+			// Deterministic fallback derived from persisted authority Ed25519 private key so stealth addresses survive restarts
+			stealthSeed = append([]byte("qveil-stealth-master-v1:"), authority.EdPriv...)
+		}
+		stealthStore = qveil.NewStealthInvoiceStore(stealthSeed, *solanaRPC, *tokenMint, priceOracle)
 		verifiers = append(verifiers,
+			stealthStore,
 			&qveil.SolanaTreasuryVerifier{
 				RPCURL:           *solanaRPC,
 				TreasuryAddress:  *treasury,
@@ -145,6 +153,7 @@ func main() {
 	}
 	srv.PoWVerifier = powVerifier
 	srv.PriceOracle = priceOracle
+	srv.StealthInvoices = stealthStore
 	if zkUpstream := os.Getenv("QVEIL_ZK_UPSTREAM_URL"); zkUpstream != "" {
 		if zkp, zErr := qveil.NewZKInferenceProxy(zkUpstream, srv.VoucherVerifier); zErr == nil {
 			srv.ZKProxy = zkp
