@@ -28,6 +28,7 @@ type AutoConnectConfig struct {
 	DNSListen               string
 	DNSUpstream             string
 	PadCells                bool
+	PureNonLattice          bool // When true, uses exclusively HQC-256 + SLH-DSA (zero lattice, zero ECC)
 	DAITAInterval           time.Duration
 	RekeyInterval           time.Duration
 	HTTPClient              *http.Client
@@ -168,6 +169,7 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 	// Automatically prefers native QUIC/UDP (ALPN=h3-qveil) when both relays advertise QuicAddr.
 	opts := ClientCircuitOptions{
 		PadCells:         cfg.PadCells,
+		PureNonLattice:   cfg.PureNonLattice,
 		Voucher:          voucher,
 		PinnedGuardIDHex: guard.Identity.IDHex,
 		PinnedExitIDHex:  exit.Identity.IDHex,

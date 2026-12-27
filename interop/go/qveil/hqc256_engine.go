@@ -43,7 +43,6 @@ var (
 	hqcRuntime  wazero.Runtime
 	hqcCompiled wazero.CompiledModule
 	hqcInitErr  error
-	hqcPool     sync.Pool
 )
 
 func initHQCEngine() error {
@@ -76,12 +75,11 @@ func initHQCEngine() error {
 	return hqcInitErr
 }
 
-func borrowHQCInstance() (*hqcWasmInstance, error) {
+// newIsolatedHQCInstance instantiates a fresh, single-use wazero module from the pre-compiled
+// moonlab_pqc.wasm artifact so zero WASM heap/allocator state ever persists across callers.
+func newIsolatedHQCInstance() (*hqcWasmInstance, error) {
 	if err := initHQCEngine(); err != nil {
 		return nil, err
-	}
-	if v := hqcPool.Get(); v != nil {
-		return v.(*hqcWasmInstance), nil
 	}
 	ctx := context.Background()
 	mod, err := hqcRuntime.InstantiateModule(ctx, hqcCompiled, wazero.NewModuleConfig().WithName(""))
@@ -93,6 +91,7 @@ func borrowHQCInstance() (*hqcWasmInstance, error) {
 	}
 	skRes, err := mod.ExportedFunction("wasm_hqc256_sk_size").Call(ctx)
 	if err != nil || len(skRes) == 0 {
+		_ = mod.Close(ctx)
 		return nil, errors.New("moonlab_pqc.wasm missing wasm_hqc256_sk_size")
 	}
 	return &hqcWasmInstance{
@@ -127,11 +126,11 @@ func (h *hqcWasmInstance) freeZero(ptr, n uint32) {
 
 // HQC256Keygen generates a NIST IR 8545 HQC-256 (Category 5 Code-Based KEM — ZERO lattice assumptions) keypair.
 func HQC256Keygen() (pk []byte, sk []byte, err error) {
-	inst, err := borrowHQCInstance()
+	inst, err := newIsolatedHQCInstance()
 	if err != nil {
 		return nil, nil, err
 	}
-	defer hqcPool.Put(inst)
+	defer func() { _ = inst.mod.Close(context.Background()) }()
 
 	var seed [40]byte
 	if _, err := io.ReadFull(rand.Reader, seed[:]); err != nil {
@@ -180,11 +179,11 @@ func HQC256Encaps(pk []byte) (ct []byte, ss []byte, err error) {
 	if len(pk) != HQC256PKBytes {
 		return nil, nil, fmt.Errorf("invalid HQC-256 pk length: %d", len(pk))
 	}
-	inst, err := borrowHQCInstance()
+	inst, err := newIsolatedHQCInstance()
 	if err != nil {
 		return nil, nil, err
 	}
-	defer hqcPool.Put(inst)
+	defer func() { _ = inst.mod.Close(context.Background()) }()
 
 	var coins [48]byte
 	if _, err := io.ReadFull(rand.Reader, coins[:]); err != nil {
@@ -238,11 +237,11 @@ func HQC256Decaps(ct, sk []byte) (ss []byte, err error) {
 	if len(ct) != HQC256CTBytes {
 		return nil, fmt.Errorf("invalid HQC-256 ct length: %d", len(ct))
 	}
-	inst, err := borrowHQCInstance()
+	inst, err := newIsolatedHQCInstance()
 	if err != nil {
 		return nil, err
 	}
-	defer hqcPool.Put(inst)
+	defer func() { _ = inst.mod.Close(context.Background()) }()
 	if uint32(len(sk)) != inst.skSize {
 		return nil, fmt.Errorf("invalid HQC-256 sk length: %d", len(sk))
 	}

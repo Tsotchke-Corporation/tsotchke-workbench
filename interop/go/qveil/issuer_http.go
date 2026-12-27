@@ -179,6 +179,7 @@ type IssuerHTTPServer struct {
 	RelayBondVerifier   *SolanaRelayBondVerifier   // Sybil-resistant DePIN relay operator bond verifier (role == 1)
 	WhisperDeadDrop     *WhisperDeadDropServer     // Zero-metadata RAM-only Q-Veil Whisper async mailbox relay
 	BridgeDistributor   *BridgeDistributor         // Optional v1.4.0 voucher-gated partitioned Stealth/REALITY bridge distributor
+	PoWVerifier         *PoWTrialVerifier          // Optional server-signed PoW challenge issuer (GET /v1/pow/challenge)
 	Analytics           *PrivacyAnalytics          // Zero-PII, zero-IP, zero-cookie aggregate operational counters
 	AnalyticsToken      []byte                     // Required bearer/cookie secret for admin portal & /v1/analytics (fail-closed 404 if unset)
 	AdminPath           string                     // Secret high-entropy URL prefix for the owner-only admin console (e.g. "/_ops-<rand>")
@@ -383,6 +384,7 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/health/relays", s.handleRelayHealth)
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/directory/threshold", s.handleThresholdDirectory)
+	mux.HandleFunc("/v1/pow/challenge", s.handlePoWChallenge)
 	mux.HandleFunc("/v1/bridges/claim", s.handleBridgeClaim)
 	mux.HandleFunc("/v1/relays/register", s.handleRelayRegister)
 	mux.HandleFunc("/v1/vouchers/blind-sign", s.handleBlindSign)
@@ -644,6 +646,47 @@ type blindSignReq struct {
 type blindSignResp struct {
 	Epoch           string   `json:"epoch"`
 	BlindSignatures []string `json:"blindSignatures"` // base64-encoded RFC 9474 blind signatures
+}
+
+// handlePoWChallenge issues a rate-limited, server-signed 5-minute PoW challenge
+// to prevent offline GPU pre-computation/farming of free trial vouchers.
+func (s *IssuerHTTPServer) handlePoWChallenge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(r.RemoteAddr) {
+		http.Error(w, "too many PoW challenge requests", http.StatusTooManyRequests)
+		return
+	}
+	epoch := s.Issuer.Epoch
+	diff := 20
+	var chal string
+	var err error
+	if s.PoWVerifier != nil {
+		if s.PoWVerifier.Epoch != "" {
+			epoch = s.PoWVerifier.Epoch
+		}
+		if s.PoWVerifier.DifficultyBits > 0 {
+			diff = s.PoWVerifier.DifficultyBits
+		}
+		chal, err = s.PoWVerifier.IssueChallenge(time.Now())
+	} else {
+		tmp := &PoWTrialVerifier{Epoch: epoch, DifficultyBits: diff}
+		chal, err = tmp.IssueChallenge(time.Now())
+	}
+	if err != nil {
+		http.Error(w, "challenge generation failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"epoch":          epoch,
+		"difficultyBits": diff,
+		"challengeHex":   chal,
+		"ttlSeconds":     300,
+	})
 }
 
 func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Request) {

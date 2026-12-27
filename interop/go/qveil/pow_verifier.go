@@ -2,13 +2,17 @@ package qveil
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ============================================================================
@@ -24,9 +28,70 @@ import (
 // ============================================================================
 
 type PoWTrialVerifier struct {
-	Epoch          string
-	DifficultyBits int // Default 20 leading zero bits (~1-2s in browser WebCrypto)
-	TrialQuota     int // Default 3 free blind vouchers per solved PoW
+	Epoch           string
+	DifficultyBits  int    // Default 20 leading zero bits (~1-2s in browser WebCrypto)
+	TrialQuota      int    // Default 3 free blind vouchers per solved PoW
+	ChallengeSecret []byte // Optional HMAC-SHA256 key; when set, requires server-issued timestamped challenges (blocks offline GPU farming)
+	ChallengeTTL    time.Duration
+}
+
+// IssueChallenge mints a 32-hex-char server-bound challenge tied to a 5-minute window:
+//
+//	challengeHex = rand16hex(16 chars) || hmac16hex(16 chars)
+//	mac = HMAC-SHA256(ChallengeSecret, "qveil-pow-chal-v1:" || epoch || ":" || bucket || ":" || rand16hex)[:8]
+func (p *PoWTrialVerifier) IssueChallenge(now time.Time) (string, error) {
+	if len(p.ChallengeSecret) < 16 {
+		var chal [16]byte
+		if _, err := rand.Read(chal[:]); err != nil {
+			return "", err
+		}
+		return hex.EncodeToString(chal[:]), nil
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	rndHex := hex.EncodeToString(rnd[:])
+	ttl := p.ChallengeTTL
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	bucket := now.UTC().Unix() / int64(ttl.Seconds())
+	return rndHex + p.signChallengeBucket(rndHex, bucket), nil
+}
+
+func (p *PoWTrialVerifier) signChallengeBucket(rndHex string, bucket int64) string {
+	mac := hmac.New(sha256.New, p.ChallengeSecret)
+	mac.Write([]byte("qveil-pow-chal-v1:"))
+	mac.Write([]byte(p.Epoch))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(strconv.FormatInt(bucket, 10)))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(rndHex))
+	return hex.EncodeToString(mac.Sum(nil)[:8])
+}
+
+func (p *PoWTrialVerifier) verifyChallenge(challengeHex string, now time.Time) error {
+	if len(p.ChallengeSecret) < 16 {
+		return nil
+	}
+	if len(challengeHex) != 32 {
+		return errors.New("invalid server challenge length")
+	}
+	rndHex, gotMac := challengeHex[:16], challengeHex[16:]
+	ttl := p.ChallengeTTL
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	curBucket := now.UTC().Unix() / int64(ttl.Seconds())
+	// Accept current or immediately preceding bucket to avoid edge-of-window rejections
+	for _, b := range []int64{curBucket, curBucket - 1} {
+		want := p.signChallengeBucket(rndHex, b)
+		if hmac.Equal([]byte(gotMac), []byte(want)) {
+			return nil
+		}
+	}
+	return errors.New("FAIL-CLOSED: PoW challenge is expired or not server-issued (fetch GET /v1/pow/challenge)")
 }
 
 func hasLeadingZeroBits(hash []byte, bits int) bool {
@@ -64,6 +129,9 @@ func (p *PoWTrialVerifier) VerifyPayment(_ context.Context, receipt string) (int
 	if _, err := hex.DecodeString(challengeHex); err != nil {
 		return 0, "", errors.New("invalid challengeHex")
 	}
+	if err := p.verifyChallenge(challengeHex, time.Now()); err != nil {
+		return 0, "", err
+	}
 	if len(nonceHex) == 0 || len(nonceHex) > 32 {
 		return 0, "", errors.New("invalid nonceHex")
 	}
@@ -82,20 +150,21 @@ func (p *PoWTrialVerifier) VerifyPayment(_ context.Context, receipt string) (int
 	return quota, "pow:" + epoch + ":" + challengeHex + ":" + nonceHex, nil
 }
 
-// SolvePoWTrial mines a valid 20-bit SHA-256 Hashcash receipt ("pow:<epoch>:<challengeHex>:<nonceHex>")
-// locally in ~100ms so desktop users can 1-click connect with zero account or payment friction.
-func SolvePoWTrial(epoch string, difficultyBits int) (string, error) {
+// SolvePoWTrialWithChallenge mines a valid SHA-256 Hashcash receipt for a specific challengeHex.
+func SolvePoWTrialWithChallenge(epoch, chalHex string, difficultyBits int) (string, error) {
 	if epoch == "" {
-		epoch = "2026-12"
+		epoch = time.Now().UTC().Format("2006-01")
 	}
 	if difficultyBits <= 0 {
 		difficultyBits = 20
 	}
-	var chal [16]byte
-	if _, err := rand.Read(chal[:]); err != nil {
-		return "", err
+	if len(chalHex) != 32 {
+		var chal [16]byte
+		if _, err := rand.Read(chal[:]); err != nil {
+			return "", err
+		}
+		chalHex = hex.EncodeToString(chal[:])
 	}
-	chalHex := hex.EncodeToString(chal[:])
 	prefix := "qveil-pow-v1:" + epoch + ":" + chalHex + ":"
 	for nonce := uint64(0); ; nonce++ {
 		nonceHex := strconv.FormatUint(nonce, 16)
@@ -104,4 +173,44 @@ func SolvePoWTrial(epoch string, difficultyBits int) (string, error) {
 			return "pow:" + epoch + ":" + chalHex + ":" + nonceHex, nil
 		}
 	}
+}
+
+// SolvePoWTrial mines a valid 20-bit SHA-256 Hashcash receipt ("pow:<epoch>:<challengeHex>:<nonceHex>")
+// locally in ~100ms so desktop users can 1-click connect with zero account or payment friction.
+func SolvePoWTrial(epoch string, difficultyBits int) (string, error) {
+	return SolvePoWTrialWithChallenge(epoch, "", difficultyBits)
+}
+
+// SolvePoWTrialForIssuer fetches a server-signed HMAC challenge from GET <issuerURL>/v1/pow/challenge
+// before mining the Hashcash proof (falling back to a local challenge if the server is older).
+func SolvePoWTrialForIssuer(ctx context.Context, issuerURL, fallbackEpoch string, fallbackDiff int) (string, error) {
+	epoch := fallbackEpoch
+	diff := fallbackDiff
+	chalHex := ""
+	if issuerURL != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(issuerURL, "/")+"/v1/pow/challenge", nil)
+		if err == nil {
+			client := &http.Client{Timeout: 8 * time.Second}
+			if resp, err := client.Do(req); err == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var ch struct {
+						Epoch          string `json:"epoch"`
+						DifficultyBits int    `json:"difficultyBits"`
+						ChallengeHex   string `json:"challengeHex"`
+					}
+					if json.NewDecoder(resp.Body).Decode(&ch) == nil && len(ch.ChallengeHex) == 32 {
+						if ch.Epoch != "" {
+							epoch = ch.Epoch
+						}
+						if ch.DifficultyBits > 0 {
+							diff = ch.DifficultyBits
+						}
+						chalHex = ch.ChallengeHex
+					}
+				}
+			}
+		}
+	}
+	return SolvePoWTrialWithChallenge(epoch, chalHex, diff)
 }

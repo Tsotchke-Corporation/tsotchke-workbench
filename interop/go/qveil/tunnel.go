@@ -469,6 +469,7 @@ type ClientVPN struct {
 // ClientCircuitOptions configures cryptographic relay pinning and commercial voucher admission.
 type ClientCircuitOptions struct {
 	PadCells         bool
+	PureNonLattice   bool // When true, uses exclusively HQC-256 KEM + SLH-DSA-SHA2-128f signatures (zero lattice, zero ECC)
 	Voucher          *AccessVoucher
 	PinnedGuardIDHex string // If non-empty, fails closed on active-MITM Guard key mismatch
 	PinnedExitIDHex  string // If non-empty, fails closed on active-MITM Exit key mismatch
@@ -496,7 +497,12 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 	if err != nil {
 		return nil, fmt.Errorf("dial guard: %w", err)
 	}
-	outerSess, err := HandshakeInitiator(rawGuard, id, opts.PadCells)
+	var outerSess *Session
+	if opts.PureNonLattice {
+		outerSess, err = HandshakeInitiatorPureNonLattice(rawGuard, id, opts.PadCells)
+	} else {
+		outerSess, err = HandshakeInitiator(rawGuard, id, opts.PadCells)
+	}
 	if err != nil {
 		_ = rawGuard.Close()
 		return nil, fmt.Errorf("guard handshake: %w", err)
@@ -540,7 +546,12 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 
 	// Hop 2: Full E2E QIP-01 inner session to Exit tunneled INSIDE Guard's encrypted session!
 	pipe := &sessionPipe{sess: outerSess}
-	innerSess, err := HandshakeInitiator(pipe, id, opts.PadCells)
+	var innerSess *Session
+	if opts.PureNonLattice {
+		innerSess, err = HandshakeInitiatorPureNonLattice(pipe, id, opts.PadCells)
+	} else {
+		innerSess, err = HandshakeInitiator(pipe, id, opts.PadCells)
+	}
 	if err != nil {
 		_ = outerSess.Close()
 		return nil, fmt.Errorf("exit E2E handshake: %w", err)

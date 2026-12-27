@@ -231,6 +231,20 @@ func (pv *PQVoucherVerifier) AttachNullifierStore(store NullifierStore) {
 	pv.mu.Unlock()
 }
 
+// RotateEpoch advances the active PQ voucher epoch and clears prior-epoch RAM nullifiers
+// so long-running servers maintain strictly O(active-epoch) memory usage.
+func (pv *PQVoucherVerifier) RotateEpoch(newEpoch string) {
+	if newEpoch == "" {
+		return
+	}
+	pv.mu.Lock()
+	if pv.Epoch != newEpoch {
+		pv.Epoch = newEpoch
+		pv.spent = make(map[string]struct{})
+	}
+	pv.mu.Unlock()
+}
+
 // Redeem verifies:
 // 1. Pinned IssuerID + Triple-Family (Ed25519 + SLH-DSA + ML-DSA-87) Batch Root signature
 // 2. BatchSize >= MinAnonymitySet

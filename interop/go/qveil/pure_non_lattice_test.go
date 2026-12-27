@@ -63,4 +63,47 @@ func TestPureNonLatticeHandshakeRoundTrip(t *testing.T) {
 	if msgType != 0x01 || streamID != 42 || !bytes.Equal(got, payload) {
 		t.Fatalf("unexpected frame: type=%d stream=%d payload=%q", msgType, streamID, string(got))
 	}
+
+	// Verify Pure Non-Lattice SPQR epoch rekey (pure HQC-256, zero lattice, zero ECC)
+	postPayload := []byte("post-pure-non-lattice-spqr-rekey-ok")
+	respDone := make(chan error, 1)
+	go func() {
+		// Responder processes MsgRekeyInit -> sends MsgRekeyResp -> receives postPayload on epoch 1
+		mt, sid, got2, _, err := respSess.RecvFrame()
+		if err != nil {
+			respDone <- err
+			return
+		}
+		if mt != 0x01 || sid != 43 || !bytes.Equal(got2, postPayload) {
+			respDone <- err
+			return
+		}
+		respDone <- respSess.SendFrame(0x01, 44, []byte("ack"))
+	}()
+
+	initRxDone := make(chan error, 1)
+	go func() {
+		// Initiator processes MsgRekeyResp (advancing to epoch 1) and waits for responder's epoch-1 ack
+		_, _, _, _, err := initSess.RecvFrame()
+		initRxDone <- err
+	}()
+
+	if err := initSess.InitiateRekey(); err != nil {
+		t.Fatalf("InitiateRekey(pure-non-lattice) failed: %v", err)
+	}
+	// Wait briefly for MsgRekeyResp to advance initiator's epoch before sending postPayload
+	for initSess.rekeyCount.Load() == 0 {
+		// spin-yield until RecvFrame goroutine processes MsgRekeyResp
+	}
+	if err := initSess.SendFrame(0x01, 43, postPayload); err != nil {
+		t.Fatalf("SendFrame post-rekey failed: %v", err)
+	}
+	if err := <-respDone; err != nil {
+		t.Fatalf("responder post-rekey failed: %v", err)
+	}
+	if err := <-initRxDone; err != nil {
+		t.Fatalf("initiator post-rekey ack failed: %v", err)
+	}
+	_ = initSess.Close()
+	_ = respSess.Close()
 }

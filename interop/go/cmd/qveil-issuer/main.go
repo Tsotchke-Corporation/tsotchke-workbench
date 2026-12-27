@@ -123,12 +123,15 @@ func main() {
 	if *devPrefix != "" {
 		verifiers = append(verifiers, &devReceiptVerifier{prefix: *devPrefix})
 	}
-	// Always enable zero-PII 20-bit SHA-256 Hashcash PoW trial (3 free blind vouchers, ~1-2s in browser)
-	verifiers = append(verifiers, &qveil.PoWTrialVerifier{
-		Epoch:          *epoch,
-		DifficultyBits: 20,
-		TrialQuota:     3,
-	})
+	// Always enable zero-PII 20-bit SHA-256 Hashcash PoW trial (3 free blind vouchers, ~1-2s in browser).
+	// Bind to server-issued HMAC challenge secret when stripeSecret is configured (anti-GPU-farming).
+	powVerifier := &qveil.PoWTrialVerifier{
+		Epoch:           *epoch,
+		DifficultyBits:  20,
+		TrialQuota:      3,
+		ChallengeSecret: []byte(*stripeSecret),
+	}
+	verifiers = append(verifiers, powVerifier)
 	if len(verifiers) == 0 {
 		log.Fatal("must specify at least one payment rail: -stripe-secret, -solana-rpc, or -dev-receipt-prefix")
 	}
@@ -138,6 +141,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("issuer server init: %v", err)
 	}
+	srv.PoWVerifier = powVerifier
 	if *solanaRPC != "" {
 		srv.RelayBondVerifier = &qveil.SolanaRelayBondVerifier{
 			RPCURL:       *solanaRPC,

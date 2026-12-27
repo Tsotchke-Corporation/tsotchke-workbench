@@ -1107,17 +1107,28 @@ async function runFreePoWTrial() {
   status.style.color = '#94a3b8';
   status.textContent = 'Solving 20-bit anti-abuse proof locally in your browser (~2 seconds)...';
   try {
-    const epoch = '__EPOCH__';
-    const chal = new Uint8Array(16);
-    crypto.getRandomValues(chal);
-    const chalHex = Array.from(chal).map(b => b.toString(16).padStart(2, '0')).join('');
+    let epoch = '__EPOCH__';
+    let diff = 20;
+    let chalHex = '';
+    const chResp = await fetch('/v1/pow/challenge');
+    if (chResp.ok) {
+      const chData = await chResp.json();
+      if (chData.epoch) epoch = chData.epoch;
+      if (chData.difficultyBits) diff = chData.difficultyBits;
+      if (chData.challengeHex) chalHex = chData.challengeHex;
+    }
+    if (!chalHex) {
+      const chal = new Uint8Array(16);
+      crypto.getRandomValues(chal);
+      chalHex = Array.from(chal).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
     const prefix = 'qveil-pow-v1:' + epoch + ':' + chalHex + ':';
     const enc = new TextEncoder();
     let receipt = '';
     for (let nonce = 0; ; nonce++) {
       const nonceHex = nonce.toString(16);
       const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(prefix + nonceHex)));
-      if (hasLeadingZeroBits(digest, 20)) {
+      if (hasLeadingZeroBits(digest, diff)) {
         receipt = 'pow:' + epoch + ':' + chalHex + ':' + nonceHex;
         break;
       }

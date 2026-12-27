@@ -99,6 +99,7 @@ type uiConnectReq struct {
 	DNSListen               string `json:"dnsListen"`
 	DNSUpstream             string `json:"dnsUpstream"`
 	PadCells                bool   `json:"padCells"`
+	PureNonLattice          bool   `json:"pureNonLattice"`
 	DAITAMs                 int    `json:"daitaMs"`
 }
 
@@ -193,7 +194,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		}
 		if req.PaymentReceipt == "" && preMintedVoucher == nil {
 			epoch := time.Now().UTC().Format("2006-01")
-			if powReceipt, err := SolvePoWTrial(epoch, 20); err == nil {
+			if powReceipt, err := SolvePoWTrialForIssuer(ctx, req.IssuerURL, epoch, 20); err == nil {
 				req.PaymentReceipt = powReceipt
 			}
 		}
@@ -208,6 +209,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			DNSListen:               req.DNSListen,
 			DNSUpstream:             req.DNSUpstream,
 			PadCells:                req.PadCells,
+			PureNonLattice:          req.PureNonLattice,
 			DAITAInterval:           daita,
 			RekeyInterval:           5 * time.Minute,
 		})
@@ -525,6 +527,7 @@ const desktopDashboardHTML = `<!doctype html>
     <div class="grid">
       <div><label>Mode</label><select id="mode"><option value="auto">Commercial Auto-Connect</option><option value="stealth3hop">3-Hop uTLS Stealth (:443)</option><option value="stealth">2-Hop uTLS Stealth (:443)</option><option value="direct">Direct 2-Hop</option></select></div>
       <div><label>uTLS Fingerprint</label><select id="stealthProfile"><option value="chrome">Chrome TLS 1.3</option><option value="firefox">Firefox TLS 1.3</option><option value="safari">Safari TLS 1.3</option><option value="ios">iOS Safari</option><option value="edge">Edge TLS 1.3</option></select></div>
+      <div><label>Handshake Suite</label><select id="pureNonLattice"><option value="false">Triple-Hybrid (X25519 + HQC-256 + ML-KEM-1024)</option><option value="true">Pure Non-Lattice (HQC-256 + SLH-DSA only)</option></select></div>
       <div><label>Local SOCKS5 Bind</label><input id="socksListen" value="127.0.0.1:1080" /></div>
       <div><label>DAITA Cover (ms)</label><input id="daitaMs" type="number" value="250" /></div>
       <div><label>Guard Address</label><input id="guardAddr" value="127.0.0.1:9101" /></div>
@@ -595,6 +598,7 @@ async function doConnect() {
     receipt: document.getElementById('receipt').value,
     voucherJson: document.getElementById('voucherJson').value,
     padCells: true,
+    pureNonLattice: document.getElementById('pureNonLattice').value === 'true',
     daitaMs: parseInt(document.getElementById('daitaMs').value || '0', 10)
   };
   const r = await fetch('/api/connect', { method:'POST', headers:{'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN}, body:JSON.stringify(body) });
