@@ -122,12 +122,20 @@ func StartClient3HopSOCKS5(socksListen, guardAddr, middleAddr, exitAddr string, 
 		return nil, errors.New("3-hop guard failed to dial middle relay")
 	}
 
-	// Hop 2: Client <-> Middle (tunneled inside Guard!)
+	// Hop 2: Client <-> Middle (tunneled inside Guard!) with a fresh unlinkable ephemeral identity
+	midClientID, err := GenerateScopedIdentity("vpn_client")
+	if err != nil {
+		_ = guardSess.Close()
+		return nil, err
+	}
 	guardPipe := &sessionPipe{sess: guardSess}
-	middleSess, err := HandshakeInitiator(guardPipe, id, opts.PadCells)
+	middleSess, err := HandshakeInitiator(guardPipe, midClientID, opts.PadCells)
 	if err != nil {
 		_ = guardSess.Close()
 		return nil, fmt.Errorf("3-hop middle handshake: %w", err)
+	}
+	if opts.PadCells {
+		middleSess.cellSize = 4050 // 22+4050+16 = 4088 <= 4092 (1 outer 4096 B cell)
 	}
 	if opts.PinnedMiddleIDHex != "" && middleSess.RemoteID.IDHex != opts.PinnedMiddleIDHex {
 		_ = middleSess.Close()
@@ -146,13 +154,22 @@ func StartClient3HopSOCKS5(socksListen, guardAddr, middleAddr, exitAddr string, 
 		return nil, errors.New("3-hop middle failed to dial exit")
 	}
 
-	// Hop 3: Client <-> Exit (tunneled inside Middle -> Guard!)
+	// Hop 3: Client <-> Exit (tunneled inside Middle -> Guard!) with a fresh unlinkable ephemeral identity
+	exitClientID, err := GenerateScopedIdentity("vpn_client")
+	if err != nil {
+		_ = middleSess.Close()
+		_ = guardSess.Close()
+		return nil, err
+	}
 	middlePipe := &sessionPipe{sess: middleSess}
-	exitSess, err := HandshakeInitiator(middlePipe, id, opts.PadCells)
+	exitSess, err := HandshakeInitiator(middlePipe, exitClientID, opts.PadCells)
 	if err != nil {
 		_ = middleSess.Close()
 		_ = guardSess.Close()
 		return nil, fmt.Errorf("3-hop exit E2E handshake: %w", err)
+	}
+	if opts.PadCells {
+		exitSess.cellSize = 4008 // 22+4008+16 = 4046 <= 4046 (1 middle 4050 B cell -> 1 outer 4096 B cell!)
 	}
 	if opts.PinnedExitIDHex != "" && exitSess.RemoteID.IDHex != opts.PinnedExitIDHex {
 		_ = exitSess.Close()

@@ -26,7 +26,7 @@ func TestPoWTrialVerifier(t *testing.T) {
 	}
 
 	quota, recID, err := v.VerifyPayment(context.Background(), validReceipt)
-	if err != nil || quota != 3 || recID != validReceipt {
+	if err != nil || quota != 3 || recID != "pow:2026-12:"+challenge {
 		t.Fatalf("valid PoW rejected: quota=%d recID=%s err=%v", quota, recID, err)
 	}
 

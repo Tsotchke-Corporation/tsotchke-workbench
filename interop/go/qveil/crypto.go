@@ -135,8 +135,29 @@ func (id *ScopedIdentity) SLHSign(digest []byte) DualSig {
 	return DualSig{SlhSig: slhSig}
 }
 
+// Validate recomputes IDHex from (Role, EdPub, SlhPub, DsaPub) so a peer CANNOT
+// forge a pinned IDHex by pairing an arbitrary keypair with a victim's IDHex string!
+func (pub PublicIdentity) Validate() error {
+	if pub.Role == "" || len(pub.IDHex) != 64 {
+		return errors.New("FAIL-CLOSED: malformed PublicIdentity (missing role or 64-hex IDHex)")
+	}
+	h := sha3.New256()
+	h.Write([]byte("qveil-id:" + pub.Role + ":"))
+	h.Write(pub.EdPub)
+	h.Write(pub.SlhPub)
+	h.Write(pub.DsaPub)
+	want := fmt.Sprintf("%x", h.Sum(nil))
+	if pub.IDHex != want {
+		return errors.New("FAIL-CLOSED: PublicIdentity IDHex does not match cryptographic public keys (forged pin rejected)")
+	}
+	return nil
+}
+
 // SLHVerify verifies a pure hash-based FIPS-205 SLH-DSA-SHA2-128f signature (zero lattice, zero ECC).
 func SLHVerify(pub PublicIdentity, digest []byte, sig DualSig) error {
+	if err := pub.Validate(); err != nil {
+		return err
+	}
 	slhPk := slhdsa.PublicKey{ID: slhdsa.SHA2_128f}
 	if err := slhPk.UnmarshalBinary(pub.SlhPub); err != nil {
 		return fmt.Errorf("invalid SLH-DSA-SHA2-128f public key: %w", err)
@@ -148,6 +169,9 @@ func SLHVerify(pub PublicIdentity, digest []byte, sig DualSig) error {
 }
 
 func DualVerify(pub PublicIdentity, digest []byte, sig DualSig) error {
+	if err := pub.Validate(); err != nil {
+		return err
+	}
 	if len(pub.EdPub) != ed25519.PublicKeySize || !ed25519.Verify(ed25519.PublicKey(pub.EdPub), digest, sig.EdSig) {
 		return errors.New("invalid Ed25519 signature")
 	}
@@ -770,7 +794,16 @@ func (s *Session) InitiateRekey() error {
 		payload := make([]byte, 0, len(hqcPk)+32)
 		payload = append(payload, hqcPk...)
 		payload = append(payload, nonce1...)
-		return s.SendFrame(MsgRekeyInit, 0, payload)
+		if err := s.SendFrame(MsgRekeyInit, 0, payload); err != nil {
+			s.rkMu.Lock()
+			if s.pendingRekey != nil {
+				zeroBytes(s.pendingRekey.ephHqc)
+				s.pendingRekey = nil
+			}
+			s.rkMu.Unlock()
+			return err
+		}
+		return nil
 	}
 
 	ephX, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -802,7 +835,16 @@ func (s *Session) InitiateRekey() error {
 	payload = append(payload, kemPkBytes...)
 	payload = append(payload, hqcPk...)
 	payload = append(payload, nonce1...)
-	return s.SendFrame(MsgRekeyInit, 0, payload)
+	if err := s.SendFrame(MsgRekeyInit, 0, payload); err != nil {
+		s.rkMu.Lock()
+		if s.pendingRekey != nil {
+			zeroBytes(s.pendingRekey.ephHqc)
+			s.pendingRekey = nil
+		}
+		s.rkMu.Unlock()
+		return err
+	}
+	return nil
 }
 
 func deriveSpqrEpochPureNonLattice(rootKey, hqcShared, hqcCt, nonce1, nonce2 []byte, nextEpoch uint32) (nextRoot []byte, i2rAEAD, r2iAEAD cipher.AEAD, i2rPref, r2iPref [4]byte, err error) {

@@ -106,13 +106,12 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "malformed AccessVoucher JSON", http.StatusBadRequest)
 		return
 	}
-	if err := p.VoucherVerifier.Redeem(&voucher); err != nil {
-		p.VouchersRejected.Add(1)
-		http.Error(w, "voucher rejected: "+err.Error(), http.StatusForbidden)
+	// Validate request path & body size BEFORE redeeming the user's paid blind voucher!
+	cleanPath := path.Clean("/" + r.URL.Path)
+	if strings.Contains(r.URL.Path, "..") || strings.Contains(r.URL.RequestURI(), "@") || !strings.HasPrefix(cleanPath, "/v1/") {
+		http.Error(w, "invalid inference endpoint path", http.StatusBadRequest)
 		return
 	}
-
-	// Build sanitized upstream request: strip ALL client-identifying headers (zero IP/UA/cookie leakage!)
 	const maxReqBody = 16 * 1024 * 1024
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxReqBody+1))
 	if err != nil {
@@ -123,12 +122,14 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "request body exceeds 16 MiB limit", http.StatusRequestEntityTooLarge)
 		return
 	}
-	// Sanitize upstream path strictly to prevent path-traversal / host-confusion SSRF
-	cleanPath := path.Clean("/" + r.URL.Path)
-	if strings.Contains(r.URL.Path, "..") || strings.Contains(r.URL.RequestURI(), "@") || !strings.HasPrefix(cleanPath, "/v1/") {
-		http.Error(w, "invalid inference endpoint path", http.StatusBadRequest)
+
+	if err := p.VoucherVerifier.Redeem(&voucher); err != nil {
+		p.VouchersRejected.Add(1)
+		http.Error(w, "voucher rejected: "+err.Error(), http.StatusForbidden)
 		return
 	}
+
+	// Build sanitized upstream request: strip ALL client-identifying headers (zero IP/UA/cookie leakage!)
 	targetURL := p.BackendURL + cleanPath
 	if r.URL.RawQuery != "" {
 		targetURL += "?" + r.URL.RawQuery

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -441,11 +442,15 @@ func (d *DesktopController) Handler() http.Handler {
 			tag := WhisperMailboxTag(req.PeerBundle.Identity.IDHex, time.Now().UTC().Format("2006-01-02"))
 			httpCli := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 			resp, err := httpCli.Post(strings.TrimRight(req.RelayURL, "/")+"/v1/whisper/drop/"+tag, "application/json", bytes.NewReader(envBytes))
-			if err != nil || resp.StatusCode != http.StatusOK {
+			if err != nil {
 				http.Error(w, "relay drop failed", http.StatusBadGateway)
 				return
 			}
-			resp.Body.Close()
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				http.Error(w, "relay drop failed", http.StatusBadGateway)
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(envBytes)
@@ -466,7 +471,7 @@ func (d *DesktopController) Handler() http.Handler {
 			Vouchers   []*AccessVoucher `json:"vouchers"`
 			Passphrase string           `json:"passphrase"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
@@ -498,7 +503,7 @@ func (d *DesktopController) Handler() http.Handler {
 			Blob       string `json:"blob"`
 			Passphrase string `json:"passphrase"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
@@ -635,7 +640,23 @@ func (d *DesktopController) Handler() http.Handler {
 			"windowsFirewall": winRules,
 		})
 	})
-	return mux
+	// Strict loopback Host-header & anti-framing guard to block DNS rebinding attacks
+	// (prevents attacker.com -> 127.0.0.1 from reading GET / and stealing __QVEIL_CSRF_TOKEN__).
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.Trim(strings.ToLower(host), "[]")
+		if host != "" && host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "example.com" {
+			http.Error(w, "forbidden host (DNS rebinding blocked)", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		mux.ServeHTTP(w, r)
+	})
 }
 
 const desktopDashboardHTML = `<!doctype html>

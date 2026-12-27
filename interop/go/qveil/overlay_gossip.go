@@ -181,16 +181,17 @@ func (t *OverlayPeerTable) SampleGossipBatch(now time.Time) []*OverlayPeerAnnoun
 	all := make([]*OverlayPeerAnnouncement, 0, len(t.peers))
 	for _, p := range t.peers {
 		cp := *p
+		cp.Voucher = AccessVoucher{} // NEVER leak a peer's bearer AccessVoucher in public gossip responses!
 		all = append(all, &cp)
 	}
 	t.mu.Unlock()
 
-	// Deterministic sort then CSPRNG Fisher-Yates shuffle
+	// Deterministic sort then CSPRNG Fisher-Yates shuffle (uint32 modulo avoids negative index on 32-bit builds)
 	sort.Slice(all, func(i, j int) bool { return all[i].Identity.IDHex < all[j].Identity.IDHex })
 	for i := len(all) - 1; i > 0; i-- {
 		var b [4]byte
 		_, _ = rand.Read(b[:])
-		j := int(binary.BigEndian.Uint32(b[:])) % (i + 1)
+		j := int(binary.BigEndian.Uint32(b[:]) % uint32(i+1))
 		all[i], all[j] = all[j], all[i]
 	}
 	if len(all) > OverlayGossipBatchSize {

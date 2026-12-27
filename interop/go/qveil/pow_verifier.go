@@ -149,7 +149,9 @@ func (p *PoWTrialVerifier) VerifyPayment(_ context.Context, receipt string) (int
 	if !hasLeadingZeroBits(sum[:], diff) {
 		return 0, "", fmt.Errorf("FAIL-CLOSED: insufficient PoW difficulty (need %d leading zero bits)", diff)
 	}
-	return quota, "pow:" + epoch + ":" + challengeHex + ":" + nonceHex, nil
+	// Key receipt ID strictly on (epoch, challengeHex) — NOT nonceHex — so one server challenge
+	// can NEVER be mined with multiple nonces to farm unlimited free passes!
+	return quota, "pow:" + epoch + ":" + challengeHex, nil
 }
 
 // SolvePoWTrialWithChallenge mines a valid SHA-256 Hashcash receipt for a specific challengeHex.

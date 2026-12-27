@@ -205,9 +205,11 @@ func StartPUCRelayReceiptEmitter(issuerURL, beaconURL string, provider *ScopedId
 		if err != nil {
 			return
 		}
-		inCommit := hex.EncodeToString(sha3.New256().Sum([]byte("qveil-relay-epoch:" + epoch)))
-		outCommit := hex.EncodeToString(sha3.New256().Sum([]byte(fmt.Sprintf("units:%d:seq:%d", units, pulse.Sequence))))
-		rec, err := SignPUCComputeReceipt(provider, PUCWorkKindRelayTransport, epoch, units, inCommit[:64], outCommit[:64], pulse.Sequence, pulse.EffectivePulseHex())
+		inSum := sha3.Sum256([]byte("qveil-relay-epoch:" + epoch))
+		outSum := sha3.Sum256([]byte(fmt.Sprintf("units:%d:seq:%d", units, pulse.Sequence)))
+		inCommit := hex.EncodeToString(inSum[:])
+		outCommit := hex.EncodeToString(outSum[:])
+		rec, err := SignPUCComputeReceipt(provider, PUCWorkKindRelayTransport, epoch, units, inCommit, outCommit, pulse.Sequence, pulse.EffectivePulseHex())
 		if err != nil {
 			return
 		}

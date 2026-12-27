@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"time"
 )
@@ -179,16 +181,29 @@ func BuildPUCReceiptBatch(epoch string, receipts []*PUCComputeReceipt, requireDu
 		return nil, errors.New("empty PUC receipt batch")
 	}
 	var total uint64
+	seen := make(map[string]struct{}, len(receipts))
 	level := make([][32]byte, len(receipts))
 	for i, r := range receipts {
+		if r == nil {
+			return nil, fmt.Errorf("nil receipt at index %d", i)
+		}
 		if r.Epoch != epoch {
 			return nil, errors.New("receipt epoch mismatch in batch")
 		}
 		if err := VerifyPUCComputeReceipt(r, requireDualAttestation); err != nil {
 			return nil, err
 		}
+		digest := r.CanonicalDigest()
+		key := string(digest)
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("duplicate PUC receipt at index %d", i)
+		}
+		seen[key] = struct{}{}
+		if r.WorkUnits > math.MaxUint64-total {
+			return nil, errors.New("PUC batch total work units overflow")
+		}
 		total += r.WorkUnits
-		level[i] = pucLeafHash(r.CanonicalDigest())
+		level[i] = pucLeafHash(digest)
 	}
 	for len(level) > 1 {
 		next := make([][32]byte, 0, (len(level)+1)/2)

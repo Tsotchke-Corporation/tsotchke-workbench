@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -256,11 +257,13 @@ func (s *SolanaTreasuryVerifier) VerifyPayment(ctx context.Context, rawReceipt s
 	if quota <= 0 {
 		quota = 10
 	}
-	// Automatic 25%-off oracle tier upgrade (with 5% confirmation slippage grace)
+	// Automatic 25%-off oracle tier upgrade (with 5% confirmation slippage grace).
+	// FAIL-CLOSED: require a positive live/cached spotUSD > 0 so an offline fallback quote
+	// NEVER collapses starter payments into the 365-day annual tier!
 	if creditedTokenDelta > 0 && s.PriceOracle != nil {
-		if u1y, _, _, err := s.PriceOracle.QuoteDiscountedUnits(ctx, 7900, 25); err == nil && u1y > 0 && creditedTokenDelta >= (u1y*95)/100 {
+		if u1y, _, spot1y, err := s.PriceOracle.QuoteDiscountedUnits(ctx, 7900, 25); err == nil && spot1y > 0 && u1y > 0 && creditedTokenDelta >= (u1y*95)/100 {
 			quota = 365
-		} else if u30, _, _, err := s.PriceOracle.QuoteDiscountedUnits(ctx, 900, 25); err == nil && u30 > 0 && creditedTokenDelta >= (u30*95)/100 {
+		} else if u30, _, spot30, err := s.PriceOracle.QuoteDiscountedUnits(ctx, 900, 25); err == nil && spot30 > 0 && u30 > 0 && creditedTokenDelta >= (u30*95)/100 {
 			quota = 30
 		}
 	}
@@ -522,8 +525,16 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 		origin := r.Header.Get("Origin")
 		// Do not expose wildcard CORS on relay directory, threshold directory, bridges, or health endpoints (anti-scraping defense).
 		if r.URL.Path != "/v1/directory" && r.URL.Path != "/v1/directory/threshold" && r.URL.Path != "/v1/bridges/claim" && r.URL.Path != "/v1/health/relays" {
-			if origin == "https://pq.tsotchke.net" || origin == "https://vpn.tsotchke.net" ||
-				origin == s.PublicURL || strings.HasPrefix(origin, "http://127.0.0.1") || strings.HasPrefix(origin, "http://localhost") {
+			allowedOrigin := origin == "https://pq.tsotchke.net" || origin == "https://vpn.tsotchke.net" || (s.PublicURL != "" && origin == s.PublicURL)
+			if !allowedOrigin && origin != "" {
+				if u, uErr := url.Parse(origin); uErr == nil && u.Scheme == "http" {
+					h := u.Hostname()
+					if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+						allowedOrigin = true
+					}
+				}
+			}
+			if allowedOrigin {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -670,7 +681,9 @@ func (s *IssuerHTTPServer) handleVoucherVerify(w http.ResponseWriter, r *http.Re
 
 func (s *IssuerHTTPServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
+	s.mu.RLock()
 	epoch := s.Issuer.Epoch
+	s.mu.RUnlock()
 	s.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -771,7 +784,9 @@ func (s *IssuerHTTPServer) handlePoWChallenge(w http.ResponseWriter, r *http.Req
 		http.Error(w, "too many PoW challenge requests", http.StatusTooManyRequests)
 		return
 	}
+	s.mu.RLock()
 	epoch := s.Issuer.Epoch
+	s.mu.RUnlock()
 	diff := 20
 	var chal string
 	var err error
@@ -826,6 +841,17 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Pre-check spent receipt BEFORE running up to 365 expensive RSA-2048 blind signs (anti-CPU-DoS)
+	rh := sha3.Sum256([]byte(receiptID))
+	receiptKey := hex.EncodeToString(rh[:])
+	s.mu.RLock()
+	_, alreadyUsed := s.usedReceipt[receiptKey]
+	s.mu.RUnlock()
+	if alreadyUsed {
+		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
+		return
+	}
+
 	// Pre-decode all blinded messages BEFORE burning the payment receipt so a malformed request
 	// never destroys a user's valid Stripe/Solana payment!
 	decodedMsgs := make([][]byte, 0, len(req.BlindedMessages))
@@ -854,9 +880,6 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Atomically mark payment receipt spent (RAM + optional pluggable NullifierStore) ONLY after signing succeeds
-	rh := sha3.Sum256([]byte(receiptID))
-	receiptKey := hex.EncodeToString(rh[:])
-
 	s.mu.Lock()
 	if _, used := s.usedReceipt[receiptKey]; used {
 		s.mu.Unlock()

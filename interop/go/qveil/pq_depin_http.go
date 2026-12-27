@@ -169,7 +169,9 @@ func (s *IssuerHTTPServer) handlePQVoucherMint(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	recHash := sha3.Sum256([]byte("pq-receipt:" + receiptID))
+	// Canonical unified receipt key shared with RFC 9474 /v1/vouchers/blind-sign
+	// so ONE payment receipt can NEVER be redeemed once for RSA and a second time for PQ!
+	recHash := sha3.Sum256([]byte(receiptID))
 	recKey := hex.EncodeToString(recHash[:])
 
 	s.mu.Lock()

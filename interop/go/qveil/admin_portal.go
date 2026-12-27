@@ -335,15 +335,16 @@ async function refresh() {
       '<span class="pill ' + (v ? 'ok' : 'off') + '">' + k + ': ' + (v ? 'ON' : 'OFF') + '</span>'
     ).join('');
 
+    const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
     const dl = an.downloadsByPlatform || {};
     const entries = Object.entries(dl).sort((a,b) => b[1]-a[1]);
     document.getElementById('platforms').innerHTML = entries.length
-      ? entries.map(([p,c]) => '<span style="display:inline-block;margin:.2rem .55rem .2rem 0;padding:.3rem .65rem;background:#0a101d;border:1px solid #1f2a44;border-radius:8px;color:#e2e8f0;"><strong>' + p + '</strong>: ' + c + '</span>').join('')
+      ? entries.map(([p,c]) => '<span style="display:inline-block;margin:.2rem .55rem .2rem 0;padding:.3rem .65rem;background:#0a101d;border:1px solid #1f2a44;border-radius:8px;color:#e2e8f0;"><strong>' + esc(p) + '</strong>: ' + Number(c) + '</span>').join('')
       : 'No downloads recorded since last restart.';
 
     const relays = d.relays || [];
     document.getElementById('relays-body').innerHTML = relays.map(r =>
-      '<tr><td><strong>' + r.role + '</strong></td><td>' + r.jurisdiction + '</td><td><code>' + r.addr + '</code></td><td>AS' + r.asn + '</td><td><code>' + ((r.identity && r.identity.idHex) || '').slice(0,16) + '…</code></td></tr>'
+      '<tr><td><strong>' + esc(r.role) + '</strong></td><td>' + esc(r.jurisdiction) + '</td><td><code>' + esc(r.addr) + '</code></td><td>AS' + Number(r.asn || 0) + '</td><td><code>' + esc(((r.identity && r.identity.idHex) || '').slice(0,16)) + '…</code></td></tr>'
     ).join('');
 
     const days = an.daily || [];

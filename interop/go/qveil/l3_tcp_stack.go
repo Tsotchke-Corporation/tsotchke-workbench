@@ -16,7 +16,7 @@ const (
 	tcpFlagPSH byte = 0x08
 	tcpFlagACK byte = 0x10
 
-	l3TCPMSS         = 1360  // Fits cleanly inside 1400-byte TUN MTU (20B IPv4 + 20B TCP + 1360B payload)
+	l3TCPMSS         = 1340  // Fits cleanly inside 1380-byte TUN MTU (20B IPv4 + 20B TCP + 1340B payload)
 	l3MaxTCPFlows    = 256   // Hard per-session cap to prevent exit-relay FD exhaustion / SYN-flood DoS
 	l3MaxOOOBufBytes = 65536 // Hard per-flow out-of-order reassembly buffer cap (64 KiB DoS barrier)
 	l3MaxOOOSegments = 48    // Hard per-flow out-of-order segment count cap

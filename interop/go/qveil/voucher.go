@@ -168,7 +168,11 @@ func OpenNullifierJournal(path string) (*NullifierJournal, error) {
 				}
 			}
 		}
+		scanErr := sc.Err()
 		_ = f.Close()
+		if scanErr != nil {
+			return nil, fmt.Errorf("nullifier journal scan failed: %w", scanErr)
+		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}

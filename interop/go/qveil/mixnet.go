@@ -485,7 +485,25 @@ func (m *MixNodeServer) ProcessPacket(pkt []byte) error {
 		if len(body) < PQMixWireSize {
 			_, _ = io.ReadFull(rand.Reader, outPkt[len(body):])
 		}
-		if err := SendPQMixPacket(nextAddr, outPkt); err != nil {
+		// Anti-SSRF on mix forwarding: block private LANs & cloud metadata on public mixnodes
+		mHost, mPortStr, sErr := net.SplitHostPort(nextAddr)
+		if sErr != nil {
+			return errors.New("invalid mix nextAddr")
+		}
+		mPort := 0
+		for _, ch := range mPortStr {
+			if ch < '0' || ch > '9' {
+				return errors.New("invalid mix nextAddr port")
+			}
+			mPort = mPort*10 + int(ch-'0')
+		}
+		lHost, _, _ := net.SplitHostPort(m.Listener.Addr().String())
+		isLocalMix := lHost == "127.0.0.1" || lHost == "::1" || lHost == "localhost"
+		resolvedNextIP, vErr := ValidateExitTarget(mHost, mPort, ExitPolicy{AllowLoopback: isLocalMix, BlockSMTPPort25: true})
+		if vErr != nil {
+			return fmt.Errorf("mix forward blocked by egress policy: %w", vErr)
+		}
+		if err := SendPQMixPacket(net.JoinHostPort(resolvedNextIP, mPortStr), outPkt); err != nil {
 			return err
 		}
 		m.Forwarded.Add(1)
