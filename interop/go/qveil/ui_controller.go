@@ -687,7 +687,8 @@ const desktopDashboardHTML = `<!doctype html>
     <div class="row">
       <button class="sm ghost" onclick="doRekey()">Rotate Quantum Keys</button>
       <a class="sm ghost" href="https://vpn.tsotchke.net/" target="_blank" rel="noopener" style="text-decoration:none;">Get Blind Vouchers ↗</a>
-      <button class="sm ghost" onclick="showKillSwitch()">OS Kill-Switch</button>
+      <button class="sm ghost" id="ks-toggle-btn" onclick="toggleKillSwitch()">Arm OS Kill-Switch</button>
+      <button class="sm ghost" onclick="showKillSwitch()">View Rules</button>
     </div>
   </div>
 
@@ -728,6 +729,8 @@ const desktopDashboardHTML = `<!doctype html>
 const QVEIL_TOKEN = '__QVEIL_CSRF_TOKEN__';
 let selectedExit = '';
 let isConnected = false;
+let ksArmed = false;
+let lastGuardAddr = '';
 function pickExit(code, btn) {
   selectedExit = code;
   document.querySelectorAll('#country-pills .pill-btn').forEach(b => b.classList.remove('active'));
@@ -750,6 +753,7 @@ async function refresh() {
   const r = await fetch('/api/status');
   const s = await r.json();
   isConnected = !!s.connected;
+  if (s.guard && s.guard.addr) lastGuardAddr = s.guard.addr;
   const b = document.getElementById('state-badge');
   const p = document.getElementById('power-btn');
   const lbl = document.getElementById('power-label');
@@ -811,6 +815,35 @@ async function showKillSwitch() {
   const rules = await r.json();
   document.getElementById('telemetry').textContent = rules.macosPf + '\n' + rules.linuxNftables + '\n' + rules.windowsFirewall;
   document.querySelector('details').open = true;
+}
+async function toggleKillSwitch() {
+  const msg = document.getElementById('connect-msg');
+  const btn = document.getElementById('ks-toggle-btn');
+  if (ksArmed) {
+    const r = await fetch('/api/killswitch/remove', { method: 'POST', headers: {'X-QVeil-Token': QVEIL_TOKEN} });
+    const d = await r.json();
+    ksArmed = !d.removed;
+    if (btn) btn.textContent = ksArmed ? 'Disarm OS Kill-Switch' : 'Arm OS Kill-Switch';
+    if (msg) { msg.style.color = d.removed ? '#10b981' : '#f87171'; msg.textContent = d.removed ? 'OS Kill-Switch disarmed.' : ('Disarm requires qveil-killswitch daemon or root: ' + d.error); }
+    return;
+  }
+  const rawAddr = lastGuardAddr || document.getElementById('guardAddr').value || '';
+  const parts = rawAddr.split(':');
+  const guardIp = parts[0] || '';
+  const guardPort = parseInt(parts[1] || '8443', 10);
+  if (!guardIp) { alert('Connect first (or enter a Guard IP) before arming the OS Kill-Switch.'); return; }
+  const r = await fetch('/api/killswitch/apply', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN},
+    body: JSON.stringify({ guardIp, guardPort })
+  });
+  const d = await r.json();
+  ksArmed = !!d.applied;
+  if (btn) btn.textContent = ksArmed ? 'Disarm OS Kill-Switch' : 'Arm OS Kill-Switch';
+  if (msg) {
+    msg.style.color = d.applied ? '#10b981' : '#fbbf24';
+    msg.textContent = d.applied ? ('OS Kill-Switch ARMED (only ' + guardIp + ':' + guardPort + ' allowed)') : ('Install qveil-killswitch helper daemon or run as root: ' + (d.error || ''));
+  }
 }
 async function exportEncryptedVault() {
   const raw = document.getElementById('voucherJson').value.trim();

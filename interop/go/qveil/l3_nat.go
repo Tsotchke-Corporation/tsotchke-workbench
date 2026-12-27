@@ -178,7 +178,11 @@ func (r *L3NATRouter) rxLoop() {
 			}
 			srcPort := binary.BigEndian.Uint16(body[0:2])
 			dstPort := binary.BigEndian.Uint16(body[2:4])
-			udpPayload := body[8:]
+			udpLen := int(binary.BigEndian.Uint16(body[4:6]))
+			if udpLen < 8 || udpLen > len(body) {
+				continue
+			}
+			udpPayload := body[8:udpLen]
 			if _, err := ValidateExitTarget(dstIP.String(), int(dstPort), r.Policy); err != nil {
 				continue // Strictly enforce anti-SSRF + port 25 block on L3 NAT!
 			}
@@ -187,11 +191,21 @@ func (r *L3NATRouter) rxLoop() {
 	}
 }
 
+const l3MaxUDPFlows = 256 // Hard per-session UDP socket cap to prevent FD-exhaustion DoS
+
 func (r *L3NATRouter) forwardUDP(clientIP net.IP, clientPort uint16, targetIP net.IP, targetPort uint16, payload []byte) {
 	flowKey := fmt.Sprintf("%s:%d->%s:%d", clientIP.String(), clientPort, targetIP.String(), targetPort)
 	r.mu.Lock()
+	if r.closed.Load() {
+		r.mu.Unlock()
+		return
+	}
 	uc, exists := r.udpFlows[flowKey]
 	if !exists {
+		if len(r.udpFlows) >= l3MaxUDPFlows {
+			r.mu.Unlock()
+			return
+		}
 		dstAddr := &net.UDPAddr{IP: targetIP, Port: int(targetPort)}
 		conn, err := net.DialUDP("udp4", nil, dstAddr)
 		if err != nil {
