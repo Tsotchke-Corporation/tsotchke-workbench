@@ -54,6 +54,7 @@ func main() {
 	publicAddr := flag.String("public-addr", "", "Public host:port advertised in RelayDescriptor (defaults to -listen)")
 	jurisdiction := flag.String("jurisdiction", "US", "2-letter ISO jurisdiction code advertised in RelayDescriptor")
 	asn := flag.Uint("asn", 15169, "Autonomous System Number advertised in RelayDescriptor")
+	overlayVoucherFile := flag.String("overlay-voucher", "", "Optional path to AccessVoucher JSON for autonomous /v1/overlay/announce heartbeat")
 	flag.Parse()
 	if *stealthSecret == "" {
 		*stealthSecret = os.Getenv("QVEIL_STEALTH_SECRET")
@@ -374,7 +375,21 @@ func main() {
 			log.Fatalf("overlay node start failed: %v", err)
 		}
 		defer ov.Close()
-		writeDescriptor("middle", ov.Listener.Addr().String(), ov.Identity.Public())
+		advAddr := *publicAddr
+		if advAddr == "" {
+			advAddr = ov.Listener.Addr().String()
+		}
+		writeDescriptor("middle", advAddr, ov.Identity.Public())
+		if *issuerURL != "" && *overlayVoucherFile != "" {
+			if rawV, rErr := os.ReadFile(*overlayVoucherFile); rErr == nil {
+				var v qveil.AccessVoucher
+				if json.Unmarshal(rawV, &v) == nil {
+					hb := qveil.StartOverlayAnnounceHeartbeat(*issuerURL, ov.Identity, advAddr, *jurisdiction, uint32(*asn), &v, 10*time.Minute)
+					defer hb.Stop()
+					fmt.Printf("qveild [overlay] autonomous /v1/overlay/announce heartbeat active -> %s\n", *issuerURL)
+				}
+			}
+		}
 		fmt.Printf("qveild [overlay] listening on %s | id=%s | allowedNextHops=%d | clearnetExit=FORBIDDEN\n",
 			ov.Listener.Addr(), ov.Identity.IDHex[:16], len(allowed))
 		<-sigCh
