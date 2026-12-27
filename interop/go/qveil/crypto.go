@@ -195,10 +195,11 @@ func hkdfSha3(ikm, salt []byte, info string, length int) []byte {
 // Authentication: Ed25519 (Classical) + SLH-DSA-SHA2-128f (Hash-Based, ZERO Lattice) + ML-DSA-87 (Lattice Defense-in-Depth)
 type hsMsg1 struct {
 	Protocol  string `json:"protocol"`
-	EphX25519 []byte `json:"ephX25519"`
-	EphMlKem  []byte `json:"ephMlKem"`
+	EphX25519 []byte `json:"ephX25519,omitempty"`
+	EphMlKem  []byte `json:"ephMlKem,omitempty"`
 	EphHqc256 []byte `json:"ephHqc256"`
 	Nonce     []byte `json:"nonce"`
+	Pad       []byte `json:"pad,omitempty"` // Equalizes Pure Non-Lattice & Triple-Hybrid handshake wire size
 }
 
 type hsMsg2Body struct {
@@ -475,10 +476,13 @@ func HandshakeInitiatorPureNonLattice(conn io.ReadWriteCloser, localID *ScopedId
 		return nil, err
 	}
 
+	m1Pad := make([]byte, 32+mlkem1024.PublicKeySize)
+	_, _ = io.ReadFull(rand.Reader, m1Pad)
 	m1 := hsMsg1{
 		Protocol:  ProtocolIDPureNonLattice,
 		EphHqc256: hqcPk,
 		Nonce:     nonce1,
+		Pad:       m1Pad,
 	}
 	if err := writeJSONFrame(conn, m1); err != nil {
 		return nil, err
@@ -1251,6 +1255,10 @@ func (s *Session) RecvFrame() (msgType byte, streamID uint32, payload []byte, wi
 }
 
 func (s *Session) Close() error {
+	// Close underlying transport FIRST so any goroutine blocked in SendFrame/RecvFrame
+	// unblocks and releases txMu before we zeroize session keys (prevents Close deadlock!).
+	err := s.conn.Close()
+
 	s.rkMu.Lock()
 	zeroBytes(s.rootKey)
 	s.rootKey = nil
@@ -1268,5 +1276,5 @@ func (s *Session) Close() error {
 	zeroBytes(s.txPrefix[:])
 	s.txMu.Unlock()
 
-	return s.conn.Close()
+	return err
 }

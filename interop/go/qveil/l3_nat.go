@@ -90,11 +90,14 @@ type L3NATRouter struct {
 	Policy    ExitPolicy
 	Sess      *Session
 
-	mu         sync.Mutex
-	udpFlows   map[string]*net.UDPConn
-	closed     atomic.Bool
-	NATPackets atomic.Uint64
+	mu          sync.Mutex
+	udpFlows    map[string]*net.UDPConn
+	tcpFlows    map[string]*l3TCPFlow
+	closed      atomic.Bool
+	NATPackets  atomic.Uint64
+	TCPPackets  atomic.Uint64
 	ICMPReplied atomic.Uint64
+	IPv6Blocked atomic.Uint64
 }
 
 func StartL3NATRouter(sess *Session, gatewayIP string, policy ExitPolicy) *L3NATRouter {
@@ -107,6 +110,7 @@ func StartL3NATRouter(sess *Session, gatewayIP string, policy ExitPolicy) *L3NAT
 		Policy:    policy,
 		Sess:      sess,
 		udpFlows:  make(map[string]*net.UDPConn),
+		tcpFlows:  make(map[string]*l3TCPFlow),
 	}
 	go r.rxLoop()
 	return r
@@ -119,6 +123,10 @@ func (r *L3NATRouter) Close() error {
 		_ = c.Close()
 		delete(r.udpFlows, k)
 	}
+	for k, f := range r.tcpFlows {
+		_ = f.upstream.Close()
+		delete(r.tcpFlows, k)
+	}
 	r.mu.Unlock()
 	return r.Sess.Close()
 }
@@ -129,7 +137,16 @@ func (r *L3NATRouter) rxLoop() {
 		if err != nil {
 			return
 		}
-		if mt != MsgIPPacket || len(pkt) < 20 || (pkt[0]>>4) != 4 {
+		if mt != MsgIPPacket || len(pkt) < 20 {
+			continue
+		}
+		ver := pkt[0] >> 4
+		if ver == 6 {
+			// Fail-closed IPv6 leak barrier: drop IPv6 packets cleanly & record telemetry
+			r.IPv6Blocked.Add(1)
+			continue
+		}
+		if ver != 4 {
 			continue
 		}
 		ihl := int(pkt[0]&0x0f) * 4
@@ -151,6 +168,9 @@ func (r *L3NATRouter) rxLoop() {
 					r.ICMPReplied.Add(1)
 				}
 			}
+
+		case 6: // Full RFC 793 IPv4/TCP NAT over TUN (fixes silent TCP drop in L3 TUN mode)
+			r.handleTCP(srcIP, dstIP, body)
 
 		case 17: // UDP NAT masquerade
 			if len(body) < 8 {

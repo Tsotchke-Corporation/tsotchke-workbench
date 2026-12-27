@@ -19,7 +19,7 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "", "Node mode: guard | middle | exit | client | auto | rendezvous | hidden | mix")
+	mode := flag.String("mode", "", "Node mode: guard | middle | exit | overlay | client | auto | rendezvous | hidden | mix")
 	rendezvousAddr := flag.String("rendezvous", "", "Rendezvous relay host:port (hidden mode)")
 	backendAddr := flag.String("backend", "", "Local TCP service host:port to expose at <id>.qveil (hidden mode)")
 	identityKey := flag.String("identity-key", "", "Optional 0600 file path to persist permanent <id>.qveil identity (hidden mode)")
@@ -334,6 +334,51 @@ func main() {
 			host.Address, *backendAddr, *rendezvousAddr)
 		<-sigCh
 
+	case "overlay":
+		// Opt-in client-as-overlay-node P2P middle relay: blind-pass Sybil resistance,
+		// strictly overlay-only (NEVER dials clearnet internet targets!).
+		allowed := make(map[string]struct{})
+		var mev *qveil.MultiEpochVoucherVerifier
+		if *issuerURL != "" {
+			resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(*issuerURL + "/v1/directory")
+			if err != nil {
+				log.Fatalf("overlay fetch directory failed: %v", err)
+			}
+			var sd qveil.SignedDirectory
+			decErr := json.NewDecoder(resp.Body).Decode(&sd)
+			_ = resp.Body.Close()
+			if decErr != nil {
+				log.Fatalf("overlay decode directory failed: %v", decErr)
+			}
+			pk, err := qveil.VerifyDirectory(&sd, *authorityID, time.Now())
+			if err != nil {
+				log.Fatalf("overlay verify directory failed: %v", err)
+			}
+			for _, rel := range sd.Payload.Relays {
+				if rel.Addr != "" {
+					allowed[rel.Addr] = struct{}{}
+				}
+			}
+			if pk != nil {
+				mev = qveil.NewMultiEpochVoucherVerifier()
+				_ = mev.AddEpoch(sd.Payload.Epoch, pk)
+			}
+		}
+		ov, err := qveil.StartOverlayNode(qveil.OverlayNodeConfig{
+			ListenAddr:      *listen,
+			PadCells:        *padCells,
+			MultiEpoch:      mev,
+			AllowedNextHops: allowed,
+		})
+		if err != nil {
+			log.Fatalf("overlay node start failed: %v", err)
+		}
+		defer ov.Close()
+		writeDescriptor("middle", ov.Listener.Addr().String(), ov.Identity.Public())
+		fmt.Printf("qveild [overlay] listening on %s | id=%s | allowedNextHops=%d | clearnetExit=FORBIDDEN\n",
+			ov.Listener.Addr(), ov.Identity.IDHex[:16], len(allowed))
+		<-sigCh
+
 	case "mix":
 		mx, err := qveil.StartMixNode(*listen, nil)
 		if err != nil {
@@ -345,7 +390,7 @@ func main() {
 		<-sigCh
 
 	default:
-		fmt.Fprintf(os.Stderr, "Usage: qveild -mode <guard|exit|client|auto|rendezvous|hidden|mix> [flags]\n")
+		fmt.Fprintf(os.Stderr, "Usage: qveild -mode <guard|middle|exit|overlay|client|auto|rendezvous|hidden|mix> [flags]\n")
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
