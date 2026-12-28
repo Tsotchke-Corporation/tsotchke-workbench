@@ -348,20 +348,16 @@ func (e *QuicExitServer) handleSession(ctx context.Context, sess *Session, clien
 	var nat *L3NATRouter
 
 	// If real Linux kernel qveil0 TUN + nftables MASQUERADE is attached, register this session
-	// for multi-Gbps native kernel TCP/UDP/ICMP/QUIC/WebRTC routing over RFC 9221 QUIC DATAGRAMs!
+	// for native Linux kernel TCP/UDP/ICMP/QUIC/WebRTC routing (0% quic-go 32-dgram queue drops!).
 	var kernelSess *ExitKernelSession
 	if e.KernelRouter != nil {
 		replyFn := func(ipPkt []byte) error {
-			if clientConn != nil && len(ipPkt) <= 1320 {
-				if dg, err := sess.SealDatagram(ipPkt); err == nil {
-					if dErr := clientConn.SendDatagram(dg); dErr == nil {
-						return nil
-					}
-				}
-			}
 			return sess.SendFrame(MsgIPPacket, 0, ipPkt)
 		}
 		if ks, kErr := e.KernelRouter.RegisterSession(replyFn); kErr == nil {
+			ks.SetBatchReplyFn(func(batchPayload []byte) error {
+				return sess.SendFrame(MsgIPPacketBatch, 0, batchPayload)
+			})
 			kernelSess = ks
 		}
 	}

@@ -27,10 +27,14 @@ type PacketDevice interface {
 
 // OSTunDevice wraps golang.zx2c4.com/wireguard/tun for macOS utun, Linux IFF_TUN, and Windows Wintun.
 type OSTunDevice struct {
-	dev    tun.Device
-	name   string
-	mtu    int
-	offset int
+	dev      tun.Device
+	name     string
+	mtu      int
+	offset   int
+	rmu      sync.Mutex
+	wmu      sync.Mutex
+	readBuf  []byte
+	writeBuf []byte
 }
 
 // OpenOSTunDevice opens a real OS Layer-3 TUN interface (requires root / CAP_NET_ADMIN).
@@ -61,8 +65,13 @@ func (d *OSTunDevice) MTU() int     { return d.mtu }
 func (d *OSTunDevice) Close() error { return d.dev.Close() }
 
 func (d *OSTunDevice) ReadPacket(dst []byte) (int, error) {
-	buf := make([]byte, d.offset+len(dst))
-	bufs := [][]byte{buf}
+	d.rmu.Lock()
+	defer d.rmu.Unlock()
+	need := d.offset + len(dst)
+	if len(d.readBuf) < need {
+		d.readBuf = make([]byte, need)
+	}
+	bufs := [][]byte{d.readBuf[:need]}
 	sizes := []int{0}
 	n, err := d.dev.Read(bufs, sizes, d.offset)
 	if err != nil {
@@ -71,7 +80,7 @@ func (d *OSTunDevice) ReadPacket(dst []byte) (int, error) {
 	if n == 0 || sizes[0] <= 0 {
 		return 0, nil
 	}
-	copied := copy(dst, buf[d.offset:d.offset+sizes[0]])
+	copied := copy(dst, d.readBuf[d.offset:d.offset+sizes[0]])
 	return copied, nil
 }
 
@@ -79,9 +88,14 @@ func (d *OSTunDevice) WritePacket(pkt []byte) (int, error) {
 	if len(pkt) == 0 {
 		return 0, nil
 	}
-	buf := make([]byte, d.offset+len(pkt))
-	copy(buf[d.offset:], pkt)
-	_, err := d.dev.Write([][]byte{buf}, d.offset)
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	need := d.offset + len(pkt)
+	if len(d.writeBuf) < need {
+		d.writeBuf = make([]byte, need)
+	}
+	copy(d.writeBuf[d.offset:need], pkt)
+	_, err := d.dev.Write([][]byte{d.writeBuf[:need]}, d.offset)
 	if err != nil {
 		return 0, err
 	}
