@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+pub mod chacha20poly1305;
+pub mod tunnel;
+
 /// Standard L3 packet slab size (fits MTU 1280 + outer headers + AmneziaWG padding).
 pub const PACKET_SLAB_BYTES: usize = 2048;
 

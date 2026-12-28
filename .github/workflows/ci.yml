@@ -115,3 +115,6 @@ jobs:
       - name: Run zero-dependency DEEP-ALI Circle-STARK M31 tests
         working-directory: interop/rust/qveil-stark-prover
         run: cargo test --release -- --nocapture
+      - name: Run zero-dependency Rust qveil-tun L3 dataplane tests (RFC 8439 + PQ PSK + Replay + Benchmark)
+        working-directory: interop/rust/qveil-tun
+        run: cargo test --release -- --nocapture
