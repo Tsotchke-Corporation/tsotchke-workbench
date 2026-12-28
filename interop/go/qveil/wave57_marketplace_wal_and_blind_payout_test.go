@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestWave57CircularComputeToBlindCreditEconomy proves the COMPLETE circular
@@ -128,5 +129,46 @@ func TestWave57CircularComputeToBlindCreditEconomy(t *testing.T) {
 	h2.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/compute/workers/withdraw-credits", bytes.NewReader(wdBody)))
 	if rec2.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on over-withdrawal, got %d", rec2.Code)
+	}
+}
+
+// TestWave58DesktopMintCreditsFromReceiptEndToEnd verifies the one-click desktop
+// POST /api/credits/mint flow: DesktopController fetches /v1/credits/directory,
+// blinds $2.00 in standard notes, calls /v1/credits/mint, unblinds, and persists
+// directly into DurableBlindCreditWallet!
+func TestWave58DesktopMintCreditsFromReceiptEndToEnd(t *testing.T) {
+	iss, _ := NewVoucherIssuer("2026-12", 2048)
+	auth, _ := GenerateScopedIdentity("directory_authority")
+	srv, _ := NewIssuerHTTPServer(iss, auth, nil, fixedQuotaVerifier{quota: 5}, time.Hour)
+	dir, _ := NewDenominatedKeyDirectory("2026-12", 2048)
+	srv.CreditKeys = dir
+	srv.CreditLedger = NewBlindCreditLedger(dir)
+	issTS := httptest.NewServer(srv.Handler())
+	defer issTS.Close()
+
+	cw, err := OpenDurableBlindCreditWallet(filepath.Join(t.TempDir(), "credits.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc := NewDesktopController()
+	defer dc.Close()
+	dc.AttachCreditWallet(cw, nil)
+	h := dc.Handler()
+
+	body, _ := json.Marshal(map[string]any{
+		"issuerUrl":      issTS.URL,
+		"paymentReceipt": "stripe:cs_live_test_2usd",
+		"microcredits":   2 * Denom1Dollar,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/credits/mint", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-QVeil-Token", dc.AuthToken())
+	rw := httptest.NewRecorder()
+	h.ServeHTTP(rw, req)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("desktop /api/credits/mint failed: HTTP %d %s", rw.Code, rw.Body.String())
+	}
+	if cw.BalanceMicrocredits() != 2*Denom1Dollar {
+		t.Fatalf("expected wallet balance %d, got %d", 2*Denom1Dollar, cw.BalanceMicrocredits())
 	}
 }

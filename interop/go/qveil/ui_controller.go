@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -379,6 +380,152 @@ func (d *DesktopController) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"imported":            added,
+			"balanceMicrocredits": cw.BalanceMicrocredits(),
+		})
+	})
+	mux.HandleFunc("/api/credits/mint", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		d.mu.Lock()
+		cw := d.creditWallet
+		d.mu.Unlock()
+		if cw == nil {
+			http.Error(w, "blind-credit wallet not attached", http.StatusServiceUnavailable)
+			return
+		}
+		var req struct {
+			IssuerURL      string `json:"issuerUrl"`
+			PaymentReceipt string `json:"paymentReceipt"`
+			Microcredits   uint64 `json:"microcredits"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid mint JSON: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.IssuerURL == "" {
+			req.IssuerURL = "https://vpn.tsotchke.net"
+		}
+		if strings.TrimSpace(req.PaymentReceipt) == "" {
+			http.Error(w, "paymentReceipt is required", http.StatusBadRequest)
+			return
+		}
+		if req.Microcredits == 0 {
+			req.Microcredits = Denom1Dollar
+		}
+		httpCli := &http.Client{Timeout: 30 * time.Second}
+		dirResp, err := httpCli.Get(strings.TrimRight(req.IssuerURL, "/") + "/v1/credits/directory")
+		if err != nil {
+			http.Error(w, "fetch credit directory failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer dirResp.Body.Close()
+		if dirResp.StatusCode != http.StatusOK {
+			http.Error(w, "issuer credit directory unavailable", http.StatusBadGateway)
+			return
+		}
+		var dirOut struct {
+			Epoch               string            `json:"epoch"`
+			DenominationPubKeys map[string]string `json:"denominationPubKeys"`
+		}
+		if err := json.NewDecoder(io.LimitReader(dirResp.Body, 256*1024)).Decode(&dirOut); err != nil {
+			http.Error(w, "invalid credit directory JSON", http.StatusBadGateway)
+			return
+		}
+		pubKeys := make(map[uint64]*rsa.PublicKey, len(dirOut.DenominationPubKeys))
+		for k, b64 := range dirOut.DenominationPubKeys {
+			denom, err := strconv.ParseUint(k, 10, 64)
+			if err != nil {
+				continue
+			}
+			der, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				continue
+			}
+			pkAny, err := x509.ParsePKIXPublicKey(der)
+			if err != nil {
+				continue
+			}
+			if rsaPK, ok := pkAny.(*rsa.PublicKey); ok {
+				pubKeys[denom] = rsaPK
+			}
+		}
+		counts, _ := DecomposeChange(req.Microcredits)
+		blindedByDenom := make(map[string][]string)
+		pendingByDenom := make(map[uint64][]*PendingVoucher)
+		for denom, count := range counts {
+			pk, ok := pubKeys[denom]
+			if !ok {
+				continue
+			}
+			keyStr := strconv.FormatUint(denom, 10)
+			for i := 0; i < count; i++ {
+				b, pend, err := NewBlindedVoucherRequest(dirOut.Epoch, pk)
+				if err != nil {
+					http.Error(w, "blind request failed: "+err.Error(), http.StatusInternalServerError)
+					return
+				}
+				blindedByDenom[keyStr] = append(blindedByDenom[keyStr], base64.StdEncoding.EncodeToString(b))
+				pendingByDenom[denom] = append(pendingByDenom[denom], pend)
+			}
+		}
+		mintBody, _ := json.Marshal(map[string]any{
+			"paymentReceipt": req.PaymentReceipt,
+			"blindedByDenom": blindedByDenom,
+		})
+		mintResp, err := httpCli.Post(strings.TrimRight(req.IssuerURL, "/")+"/v1/credits/mint", "application/json", bytes.NewReader(mintBody))
+		if err != nil {
+			http.Error(w, "issuer mint failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer mintResp.Body.Close()
+		if mintResp.StatusCode != http.StatusOK {
+			errTxt, _ := io.ReadAll(io.LimitReader(mintResp.Body, 4096))
+			http.Error(w, string(errTxt), mintResp.StatusCode)
+			return
+		}
+		var mintOut struct {
+			MintedMicrocredits     uint64              `json:"mintedMicrocredits"`
+			BlindSignaturesByDenom map[string][]string `json:"blindSignaturesByDenom"`
+		}
+		if err := json.NewDecoder(io.LimitReader(mintResp.Body, 2*1024*1024)).Decode(&mintOut); err != nil {
+			http.Error(w, "invalid mint response JSON", http.StatusBadGateway)
+			return
+		}
+		var notes []*DenominatedNote
+		for denom, pends := range pendingByDenom {
+			sigs := mintOut.BlindSignaturesByDenom[strconv.FormatUint(denom, 10)]
+			for i, pend := range pends {
+				if i >= len(sigs) {
+					break
+				}
+				rawSig, err := base64.StdEncoding.DecodeString(sigs[i])
+				if err != nil {
+					continue
+				}
+				if v, err := pend.Finalize(rawSig); err == nil {
+					notes = append(notes, &DenominatedNote{Denomination: denom, Voucher: v})
+				}
+			}
+		}
+		added, err := cw.ImportNotes(notes)
+		if err != nil {
+			http.Error(w, "wallet import failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		d.mu.Lock()
+		if len(pubKeys) > 0 {
+			d.creditPubKeys = pubKeys
+		}
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"mintedNotes":         added,
+			"mintedMicrocredits":  mintOut.MintedMicrocredits,
 			"balanceMicrocredits": cw.BalanceMicrocredits(),
 		})
 	})
