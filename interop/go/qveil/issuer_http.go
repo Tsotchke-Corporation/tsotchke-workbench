@@ -290,6 +290,7 @@ type IssuerHTTPServer struct {
 	PriceOracle         *TokenPriceOracle          // Live bounded DexScreener $TSOTCHKE USD spot oracle (25% off quotes)
 	StealthInvoices     *StealthInvoiceStore       // One-time unlinkable Solana stealth deposit addresses (POST /v1/billing/stealth-invoice)
 	ZKProxy             *ZKInferenceProxy          // Optional zero-knowledge padded LLM inference proxy (/v1/zk/*)
+	ComputeServer       *ComputeHTTPServer         // Heterogeneous WebGPU/Metal/Cluster Compute Marketplace (/worker, /v1/compute/*)
 	OverlayPeers        *OverlayPeerTable          // Blind-pass-gated, anti-eclipse P2P overlay gossip table (/v1/overlay/*)
 	Analytics           *PrivacyAnalytics          // Zero-PII, zero-IP, zero-cookie aggregate operational counters
 	AnalyticsToken      []byte                     // Required bearer/cookie secret for admin portal & /v1/analytics (fail-closed 404 if unset)
@@ -534,6 +535,11 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	}
 	if s.ZKProxy != nil {
 		mux.Handle("/v1/zk/", http.StripPrefix("/v1/zk", s.ZKProxy.Handler()))
+	}
+	if s.ComputeServer != nil {
+		ch := s.ComputeServer.Handler()
+		mux.Handle("/worker", ch)
+		mux.Handle("/v1/compute/", ch)
 	}
 	mux.HandleFunc("/v1/billing/stripe-checkout", s.handleStripeCheckout)
 	mux.HandleFunc("/v1/billing/stripe-session", s.handleStripeSessionVerify)

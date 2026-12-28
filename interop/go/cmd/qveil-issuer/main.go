@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go/qveil"
@@ -177,7 +178,23 @@ func main() {
 	if ck, cErr := qveil.NewDenominatedKeyDirectory(*epoch, 2048); cErr == nil {
 		srv.CreditKeys = ck
 		srv.CreditLedger = qveil.NewBlindCreditLedger(ck)
+		if stateDir != "" {
+			if wErr := srv.CreditLedger.AttachWAL(filepath.Join(stateDir, "blind-credits.wal")); wErr != nil {
+				log.Printf("warn: blind-credits WAL init failed: %v", wErr)
+			}
+		}
 		log.Printf("qveil-issuer enabled /v1/credits/* Denominated Blind-Credit Ledger ($10/$1/$0.10/$0.01)")
+
+		coord := qveil.NewComputeCoordinator(100.0)
+		csrv := qveil.NewComputeHTTPServer(coord, srv.CreditLedger)
+		csrv.CreditKeys = srv.CreditKeys
+		if stateDir != "" {
+			if mErr := csrv.Market.AttachWAL(filepath.Join(stateDir, "compute-marketplace.wal")); mErr != nil {
+				log.Printf("warn: compute marketplace WAL init failed: %v", mErr)
+			}
+		}
+		srv.ComputeServer = csrv
+		log.Printf("qveil-issuer enabled /worker & /v1/compute/* Heterogeneous Compute Marketplace (WebGPU/Metal/Cluster + Blind-Credit Payouts)")
 	}
 	if zkUpstream := os.Getenv("QVEIL_ZK_UPSTREAM_URL"); zkUpstream != "" {
 		if zkp, zErr := qveil.NewZKInferenceProxy(zkUpstream, srv.VoucherVerifier); zErr == nil {
@@ -216,7 +233,28 @@ func main() {
 	if adminPath := os.Getenv("QVEIL_ADMIN_PATH"); adminPath != "" {
 		srv.AdminPath = adminPath
 	}
-	if *pgDSN != "" {
+	if cometRPCs := strings.TrimSpace(os.Getenv("QVEIL_COMETPQC_RPCS")); cometRPCs != "" {
+		endpoints := strings.Split(cometRPCs, ",")
+		var vLocal, rLocal qveil.NullifierStore
+		if *nullifierDir != "" {
+			if w, wErr := qveil.OpenNullifierJournal(*nullifierDir + "/voucher_nullifiers.wal"); wErr == nil {
+				vLocal = w
+			}
+			if w, wErr := qveil.OpenNullifierJournal(*nullifierDir + "/receipt_nullifiers.wal"); wErr == nil {
+				rLocal = w
+			}
+		}
+		vBFT, err := qveil.NewCometPQCNullifierStore("qveil-vouchers", endpoints, vLocal)
+		if err != nil {
+			log.Fatalf("init cometpqc voucher nullifier store: %v", err)
+		}
+		rBFT, err := qveil.NewCometPQCNullifierStore("qveil-receipts", endpoints, rLocal)
+		if err != nil {
+			log.Fatalf("init cometpqc receipt nullifier store: %v", err)
+		}
+		srv.AttachNullifierStores(vBFT, rBFT)
+		log.Printf("qveil-issuer attached CometPQC BFT multi-region nullifier consensus (%d validators, quorum=%d)", len(vBFT.Endpoints), vBFT.Quorum)
+	} else if *pgDSN != "" {
 		db, err := sql.Open("pgx", *pgDSN)
 		if err != nil {
 			log.Fatalf("open postgres nullifier pool: %v", err)

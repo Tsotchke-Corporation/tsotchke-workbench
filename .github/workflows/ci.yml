@@ -106,3 +106,12 @@ jobs:
           go build -o /tmp/qveil-issuer ./cmd/qveil-issuer
           go build -o /tmp/qveil-zk-proxy ./cmd/qveil-zk-proxy
           go build -o /tmp/qveil-compute ./cmd/qveil-compute
+
+  rust-stark:
+    name: Rust Circle-STARK M31 — DEEP-ALI AIR Prover & Verifier
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run zero-dependency DEEP-ALI Circle-STARK M31 tests
+        working-directory: interop/rust/qveil-stark-prover
+        run: cargo test --release -- --nocapture
