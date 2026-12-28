@@ -215,6 +215,11 @@ func main() {
 			log.Fatalf("guard start failed: %v", err)
 		}
 		defer g.Close()
+		// Also bind native QUIC/UDP on the same port with the SAME identity (dual TCP+QUIC!)
+		if qg, qErr := qveil.StartGuardQuicWithIdentity(*listen, *padCells, guardVerifier, g.Identity); qErr == nil {
+			defer qg.Close()
+			fmt.Printf("qveild [guard/quic] also listening on udp://%s | id=%s\n", qg.Addr, g.Identity.IDHex[:16])
+		}
 		writeDescriptor("guard", g.Listener.Addr().String(), g.Identity.Public())
 		fmt.Printf("qveild [guard] listening on %s | id=%s | padCells=%v | paidAdmission=%v\n", g.Listener.Addr(), g.Identity.IDHex[:16], *padCells, guardVerifier != nil)
 		<-sigCh
@@ -247,6 +252,11 @@ func main() {
 			log.Fatalf("exit start failed: %v", err)
 		}
 		defer e.Close()
+		// Also bind native QUIC/UDP on the same port with the SAME identity (dual TCP+QUIC!)
+		if qe, qErr := qveil.StartExitQuicWithIdentity(*listen, policy, *padCells, e.Identity); qErr == nil {
+			defer qe.Close()
+			fmt.Printf("qveild [exit/quic] also listening on udp://%s | id=%s\n", qe.Addr, e.Identity.IDHex[:16])
+		}
 		writeDescriptor("exit", e.Listener.Addr().String(), e.Identity.Public())
 		fmt.Printf("qveild [exit] listening on %s | id=%s | padCells=%v | blockPort25=true\n", e.Listener.Addr(), e.Identity.IDHex[:16], *padCells)
 		<-sigCh

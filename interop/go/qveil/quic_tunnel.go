@@ -30,9 +30,16 @@ type QuicGuardServer struct {
 }
 
 func StartGuardQuic(listenUDPAddr string, padCells bool, vv *VoucherVerifier) (*QuicGuardServer, error) {
-	id, err := GenerateScopedIdentity("guard_relay")
-	if err != nil {
-		return nil, err
+	return StartGuardQuicWithIdentity(listenUDPAddr, padCells, vv, nil)
+}
+
+func StartGuardQuicWithIdentity(listenUDPAddr string, padCells bool, vv *VoucherVerifier, id *ScopedIdentity) (*QuicGuardServer, error) {
+	if id == nil {
+		var err error
+		id, err = GenerateScopedIdentity("guard_relay")
+		if err != nil {
+			return nil, err
+		}
 	}
 	ql, err := ListenQuic(listenUDPAddr, id, padCells)
 	if err != nil {
@@ -225,9 +232,16 @@ type QuicExitServer struct {
 }
 
 func StartExitQuic(listenUDPAddr string, policy ExitPolicy, padCells bool) (*QuicExitServer, error) {
-	id, err := GenerateScopedIdentity("exit_node")
-	if err != nil {
-		return nil, err
+	return StartExitQuicWithIdentity(listenUDPAddr, policy, padCells, nil)
+}
+
+func StartExitQuicWithIdentity(listenUDPAddr string, policy ExitPolicy, padCells bool, id *ScopedIdentity) (*QuicExitServer, error) {
+	if id == nil {
+		var err error
+		id, err = GenerateScopedIdentity("exit_node")
+		if err != nil {
+			return nil, err
+		}
 	}
 	ql, err := ListenQuic(listenUDPAddr, id, padCells)
 	if err != nil {

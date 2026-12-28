@@ -1,6 +1,7 @@
 package qveil
 
 import (
+	"bufio"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -323,13 +324,17 @@ type Session struct {
 	daitaTxCells atomic.Uint64
 	daitaRxCells atomic.Uint64
 
-	txMu     sync.Mutex
-	txAEAD   cipher.AEAD
-	txPrefix [4]byte
-	txEpoch  uint32
-	txSeq    uint64
+	txMu       sync.Mutex
+	txAEAD     cipher.AEAD
+	txPrefix   [4]byte
+	txEpoch    uint32
+	txSeq      uint64
+	txPtBuf    []byte // Reusable padded plaintext scratch buffer (guarded by txMu; zero alloc/frame!)
+	txFrameBuf []byte // Reusable wire frame scratch buffer (guarded by txMu; zero alloc/frame!)
 
 	rxMu      sync.Mutex
+	rxReader  *bufio.Reader // 64 KiB buffered reader (cuts RecvFrame read syscalls by ~32x!)
+	rxCtBuf   []byte        // Reusable ciphertext scratch buffer (guarded by rxMu)
 	rxAEAD    cipher.AEAD
 	rxPrefix  [4]byte
 	rxEpoch   uint32
@@ -371,6 +376,7 @@ func newSessionFromIKM(conn io.ReadWriteCloser, role string, remoteID PublicIden
 
 	s := &Session{
 		conn:           conn,
+		rxReader:       bufio.NewReaderSize(conn, 64*1024),
 		role:           role,
 		RemoteID:       remoteID,
 		Transcript:     append([]byte(nil), salt...),
@@ -702,22 +708,30 @@ func (s *Session) sendFrameLocked(msgType byte, streamID uint32, payload []byte)
 	}
 	if s.padCells && len(payload)+4 <= targetCell {
 		flags = 1
-		// Go zero-initializes pt; because the entire targetCell is encrypted under
-		// ChaCha20-Poly1305 with a unique per-frame 96-bit nonce, zero-padding is
-		// IND-CPA indistinguishable from random padding (same as TLS 1.3 RFC 8446 §5.4
-		// and WireGuard) while eliminating thousands of getrandom() syscalls/sec.
-		pt = make([]byte, targetCell)
+		// Reuse per-session txPtBuf (guarded by s.txMu) for ZERO heap allocations per frame.
+		// Zero-fill only the trailing padding region; ChaCha/AES-GCM with unique 96-bit nonce
+		// makes zero-padding IND-CPA indistinguishable from random padding (TLS 1.3 RFC 8446 §5.4).
+		if cap(s.txPtBuf) < targetCell {
+			s.txPtBuf = make([]byte, targetCell)
+		}
+		pt = s.txPtBuf[:targetCell]
 		binary.BigEndian.PutUint32(pt[:4], uint32(len(payload)))
 		copy(pt[4:], payload)
+		if tail := pt[4+len(payload):]; len(tail) > 0 {
+			clear(tail)
+		}
 	}
 
 	var nonce [12]byte
 	copy(nonce[:4], s.txPrefix[:])
 	binary.BigEndian.PutUint64(nonce[4:], seq)
 
-	// Coalesce header + ciphertext into ONE buffer & ONE s.conn.Write call!
-	// Prevents header and ciphertext from being framed into separate outer cells (eliminates 4x upload overhead).
-	frame := make([]byte, binHeaderLen, binHeaderLen+len(pt)+s.txAEAD.Overhead())
+	// Coalesce header + ciphertext into ONE reusable buffer & ONE s.conn.Write call (zero alloc/frame!).
+	needCap := binHeaderLen + len(pt) + s.txAEAD.Overhead()
+	if cap(s.txFrameBuf) < needCap {
+		s.txFrameBuf = make([]byte, binHeaderLen, needCap)
+	}
+	frame := s.txFrameBuf[:binHeaderLen]
 	frame[0] = flags
 	frame[1] = msgType
 	binary.BigEndian.PutUint32(frame[2:6], streamID)
@@ -1229,9 +1243,13 @@ func (s *Session) RecvFrame() (msgType byte, streamID uint32, payload []byte, wi
 	s.rxMu.Lock()
 	defer s.rxMu.Unlock()
 
+	rxSrc := io.Reader(s.conn)
+	if s.rxReader != nil {
+		rxSrc = s.rxReader
+	}
 	for {
 		var hdr [binHeaderLen]byte
-		if _, err = io.ReadFull(s.conn, hdr[:]); err != nil {
+		if _, err = io.ReadFull(rxSrc, hdr[:]); err != nil {
 			return 0, 0, nil, 0, err
 		}
 		flags := hdr[0]
@@ -1273,8 +1291,11 @@ func (s *Session) RecvFrame() (msgType byte, streamID uint32, payload []byte, wi
 			}
 		}
 
-		ct := make([]byte, cLen)
-		if _, err = io.ReadFull(s.conn, ct); err != nil {
+		if cap(s.rxCtBuf) < int(cLen) {
+			s.rxCtBuf = make([]byte, cLen)
+		}
+		ct := s.rxCtBuf[:cLen]
+		if _, err = io.ReadFull(rxSrc, ct); err != nil {
 			return 0, 0, nil, 0, err
 		}
 

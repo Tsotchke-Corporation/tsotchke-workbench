@@ -98,6 +98,13 @@ func main() {
 		if err := json.Unmarshal(raw, &relays); err != nil {
 			log.Fatalf("parse relays JSON: %v", err)
 		}
+		if os.Getenv("QVEIL_DISABLE_DUAL_QUIC") != "1" {
+			for i := range relays {
+				if relays[i].QuicAddr == "" && relays[i].Addr != "" {
+					relays[i].QuicAddr = relays[i].Addr
+				}
+			}
+		}
 	}
 
 	priceOracle := qveil.NewTSOTCHKEPriceOracle(*tokenMint)
