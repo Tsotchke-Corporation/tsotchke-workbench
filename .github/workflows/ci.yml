@@ -65,23 +65,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install ProVerif (fast opam / mirror fallback, zero INRIA hang)
+      - name: Install ProVerif 2.05 (content-addressed opam.ocaml.org CDN mirror, zero INRIA hang)
         run: |
           sudo apt-get update
-          if sudo apt-get install -y proverif; then
-            echo "Installed ProVerif from Ubuntu apt"
-          elif curl -fsSL --max-time 20 https://gitlab.inria.fr/bblanche/proverif/-/archive/v2.05/proverif-v2.05.tar.gz -o /tmp/proverif.tar.gz; then
-            sudo apt-get install -y ocaml ocaml-findlib
-            mkdir -p /tmp/pvsrc && tar -xzf /tmp/proverif.tar.gz -C /tmp/pvsrc --strip-components=1
-            cd /tmp/pvsrc && ./build -nointeract
-            sudo cp /tmp/pvsrc/proverif /usr/local/bin/proverif
-          else
-            sudo apt-get install -y opam m4
-            opam init --disable-sandboxing --bare -y
-            opam switch create pv --empty -y || true
-            opam install -y ocaml-system proverif
-            sudo cp "$(opam var bin)/proverif" /usr/local/bin/proverif
-          fi
+          sudo apt-get install -y ocaml ocaml-findlib
+          SHA="4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4"
+          curl -fsSL --retry 3 --max-time 30 \
+            "https://opam.ocaml.org/cache/sha256/48/${SHA}" \
+            -o /tmp/proverif2.05.tar.gz
+          echo "${SHA}  /tmp/proverif2.05.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/pvsrc
+          tar -xzf /tmp/proverif2.05.tar.gz -C /tmp/pvsrc --strip-components=1
+          cd /tmp/pvsrc && ./build -nointeract
+          sudo cp /tmp/pvsrc/proverif /usr/local/bin/proverif
           proverif -help | head -n 2
       - name: Verify secrecy & mutual authentication in ProVerif
         run: |
