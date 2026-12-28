@@ -1,0 +1,10 @@
+[package]
+name = "qveil-tun"
+version = "0.1.0"
+edition = "2021"
+description = "Q-Veil Phase 2 zero-copy Rust L3 dataplane core (PacketBufPool, async ML-KEM-1024+HQC-256 PSK rotation, AmneziaWG-style header protection, bounded Maybenot DAITA safety caps, and sleep-aware monitor)"
+license = "MIT"
+
+[lib]
+name = "qveil_tun"
+path = "src/lib.rs"
