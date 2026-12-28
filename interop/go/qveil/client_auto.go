@@ -20,6 +20,7 @@ type AutoConnectConfig struct {
 	PinnedAuthorityIDs      []string // Optional v1.4.0 k-of-n threshold directory authority IDs
 	AuthorityQuorum         int      // Optional v1.4.0 minimum quorum k (>= 2) when PinnedAuthorityIDs is set
 	Voucher                 *AccessVoucher // Optional pre-minted RFC 9474 blind voucher (from qveil-vouchers.json)
+	ResumeTicket            string         // Optional 24h RAM-only AEAD ticket from Guard (avoids burning another pass on auto-reconnect)
 	PaymentReceipt          string
 	PreferGuardJurisdiction string
 	PreferExitJurisdiction  string
@@ -121,8 +122,11 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 	}
 
 	// 3. Use pre-minted RFC 9474 blind voucher if supplied, otherwise mint & unblind from payment receipt
+	// (skipped when resuming an existing 24h Guard session ticket so auto-reconnect burns ZERO extra passes!)
 	voucher := cfg.Voucher
-	if voucher == nil && cfg.PaymentReceipt != "" {
+	if cfg.ResumeTicket != "" {
+		voucher = nil
+	} else if voucher == nil && cfg.PaymentReceipt != "" {
 		if issuerRSAPub == nil {
 			return nil, errors.New("directory missing issuer RSA public key for RFC 9474 blinding")
 		}
@@ -171,6 +175,7 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		PadCells:         cfg.PadCells,
 		PureNonLattice:   cfg.PureNonLattice,
 		Voucher:          voucher,
+		ResumeTicket:     cfg.ResumeTicket,
 		PinnedGuardIDHex: guard.Identity.IDHex,
 		PinnedExitIDHex:  exit.Identity.IDHex,
 	}

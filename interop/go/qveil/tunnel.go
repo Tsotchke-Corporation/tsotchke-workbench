@@ -23,8 +23,9 @@ const (
 	MsgGuardExitReady  byte = 0x02 // Guard -> Client: exit connected
 	MsgGuardTunnelRaw  byte = 0x03 // Bidirectional opaque inner Q-Veil bytes between Client and Exit
 	MsgVoucherPresent  byte = 0x05 // Client -> Guard: JSON-encoded RFC 9474 AccessVoucher
-	MsgVoucherAccepted byte = 0x06 // Guard -> Client: blind voucher verified & nullifier spent
+	MsgVoucherAccepted byte = 0x06 // Guard -> Client: blind voucher verified (optional JSON {"resumeTicket": ...})
 	MsgVoucherRejected byte = 0x07 // Guard -> Client: blind voucher rejected (error payload)
+	MsgVoucherResume   byte = 0x08 // Client -> Guard: RAM-only 24h AEAD session resumption ticket (zero extra pass burned!)
 
 	MsgStreamOpen   byte = 0x10 // Client -> Exit: payload = "targetHost:targetPort"
 	MsgStreamOpenOK byte = 0x11 // Exit -> Client: stream established
@@ -261,7 +262,8 @@ type GuardServer struct {
 	Identity           *ScopedIdentity
 	Listener           net.Listener
 	PadCells           bool
-	VoucherVerifier    *VoucherVerifier // Optional: if non-nil, requires valid RFC 9474 blind voucher before dialing Exit
+	VoucherVerifier    *VoucherVerifier        // Optional: if non-nil, requires valid RFC 9474 blind voucher before dialing Exit
+	Resumption         *ResumptionTicketIssuer // RAM-only 24h AEAD session resumption tickets (zero extra pass on reconnect!)
 	rateLimiter        atomic.Pointer[IPRateLimiter]
 	handshakeTimeoutNs atomic.Int64
 	maxConcurrentConns atomic.Int64
@@ -302,6 +304,7 @@ func StartGuardWithIdentity(listenAddr string, padCells bool, vv *VoucherVerifie
 		Listener:        ln,
 		PadCells:        padCells,
 		VoucherVerifier: vv,
+		Resumption:      NewResumptionTicketIssuer(DefaultResumptionTicketTTL),
 	}
 	g.rateLimiter.Store(NewIPRateLimiter(20, 40))
 	g.handshakeTimeoutNs.Store(int64(10 * time.Second))
@@ -399,35 +402,51 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	defer sess.Close()
 
 	// If commercial RFC 9474 blind voucher admission is enabled, enforce it strictly before dialing Exit.
+	// Also accepts RAM-only 24h AEAD Session Resumption Tickets (MsgVoucherResume) so Wi-Fi blinks,
+	// 5G handoffs, and laptop sleeps reconnect with ZERO extra passes burned from the user's wallet.
 	if g.VoucherVerifier != nil {
 		mt, _, payload, _, err := sess.RecvFrame()
 		if err != nil {
 			return
 		}
-		if mt != MsgVoucherPresent {
+		switch mt {
+		case MsgVoucherResume:
+			if g.Resumption == nil || g.Resumption.Verify(string(payload)) != nil {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
+				return
+			}
+			if err := sess.SendFrame(MsgVoucherAccepted, 0, encodeVoucherAccepted(string(payload))); err != nil {
+				return
+			}
+		case MsgVoucherPresent:
+			var voucher AccessVoucher
+			if err := json.Unmarshal(payload, &voucher); err != nil {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("malformed access voucher"))
+				return
+			}
+			if err := g.VoucherVerifier.Redeem(&voucher); err != nil {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(err.Error()))
+				return
+			}
+			ticket := ""
+			if g.Resumption != nil {
+				ticket, _ = g.Resumption.Mint(voucher.Epoch)
+			}
+			if err := sess.SendFrame(MsgVoucherAccepted, 0, encodeVoucherAccepted(ticket)); err != nil {
+				return
+			}
+		default:
 			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("RFC 9474 blind voucher required"))
-			return
-		}
-		var voucher AccessVoucher
-		if err := json.Unmarshal(payload, &voucher); err != nil {
-			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("malformed access voucher"))
-			return
-		}
-		if err := g.VoucherVerifier.Redeem(&voucher); err != nil {
-			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(err.Error()))
-			return
-		}
-		if err := sess.SendFrame(MsgVoucherAccepted, 0, nil); err != nil {
 			return
 		}
 	}
 
-	// Next frame: either optional MsgVoucherPresent (when guard is open-access) or MsgGuardDialExit
+	// Next frame: either optional MsgVoucherPresent/MsgVoucherResume (when guard is open-access) or MsgGuardDialExit
 	mt, _, payload, _, err := sess.RecvFrame()
 	if err != nil {
 		return
 	}
-	if mt == MsgVoucherPresent && g.VoucherVerifier == nil {
+	if (mt == MsgVoucherPresent || mt == MsgVoucherResume) && g.VoucherVerifier == nil {
 		if err := sess.SendFrame(MsgVoucherAccepted, 0, nil); err != nil {
 			return
 		}
@@ -890,6 +909,7 @@ type ClientVPN struct {
 	Identity     *ScopedIdentity
 	SOCKSAddr    string
 	Listener     net.Listener
+	ResumeTicket string // Optional 24h RAM-only AEAD ticket from Guard for zero-extra-pass auto-reconnect
 	innerSess    *Session
 	outerSess    *Session
 	mobileQuic   *QuicMobileSession
@@ -991,6 +1011,7 @@ type ClientCircuitOptions struct {
 	PadCells         bool
 	PureNonLattice   bool // When true, uses exclusively HQC-256 KEM + SLH-DSA-SHA2-128f signatures (zero lattice, zero ECC)
 	Voucher          *AccessVoucher
+	ResumeTicket     string // Optional 24h RAM-only AEAD ticket from Guard (avoids burning another pass on auto-reconnect)
 	PinnedGuardIDHex string // If non-empty, fails closed on active-MITM Guard key mismatch
 	PinnedExitIDHex  string // If non-empty, fails closed on active-MITM Exit key mismatch
 }
@@ -1036,7 +1057,27 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 		_ = outerSess.Close()
 		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: guard IDHex %s != pinned %s", outerSess.RemoteID.IDHex, opts.PinnedGuardIDHex)
 	}
-	if opts.Voucher != nil {
+	var grantedTicket string
+	if opts.ResumeTicket != "" {
+		if err := outerSess.SendFrame(MsgVoucherResume, 0, []byte(opts.ResumeTicket)); err != nil {
+			_ = outerSess.Close()
+			return nil, err
+		}
+		vmt, _, vPayload, _, err := outerSess.RecvFrame()
+		if err != nil {
+			_ = outerSess.Close()
+			return nil, fmt.Errorf("guard resume handshake failed: %w", err)
+		}
+		if vmt != MsgVoucherAccepted {
+			_ = outerSess.Close()
+			return nil, fmt.Errorf("guard rejected resumption ticket: %s", string(vPayload))
+		}
+		if tk := decodeVoucherAcceptedTicket(vPayload); tk != "" {
+			grantedTicket = tk
+		} else {
+			grantedTicket = opts.ResumeTicket
+		}
+	} else if opts.Voucher != nil {
 		rawV, err := json.Marshal(opts.Voucher)
 		if err != nil {
 			_ = outerSess.Close()
@@ -1055,6 +1096,7 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 			_ = outerSess.Close()
 			return nil, fmt.Errorf("guard rejected blind voucher: %s", string(vPayload))
 		}
+		grantedTicket = decodeVoucherAcceptedTicket(vPayload)
 	}
 	if err := outerSess.SendFrame(MsgGuardDialExit, 0, []byte(exitAddr)); err != nil {
 		_ = outerSess.Close()
@@ -1103,11 +1145,12 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 	}
 
 	c := &ClientVPN{
-		Identity:  id,
-		SOCKSAddr: ln.Addr().String(),
-		Listener:  ln,
-		innerSess: innerSess,
-		outerSess: outerSess,
+		Identity:     id,
+		SOCKSAddr:    ln.Addr().String(),
+		Listener:     ln,
+		ResumeTicket: grantedTicket,
+		innerSess:    innerSess,
+		outerSess:    outerSess,
 		openWait:  make(map[uint32]chan error),
 		streams:   make(map[uint32]*asyncStreamWriter),
 	}

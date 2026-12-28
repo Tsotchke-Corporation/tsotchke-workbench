@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,9 +43,13 @@ type DesktopController struct {
 	wallet          *DurableVoucherWallet
 	creditWallet    *DurableBlindCreditWallet
 	creditPubKeys   map[uint64]*rsa.PublicKey
-	wantConnected   bool
-	lastConnectReq  *uiConnectReq
-	reconnectStop   chan struct{}
+	wantConnected    bool
+	lastConnectReq   *uiConnectReq
+	lastResumeTicket string
+	reconnectStop    chan struct{}
+	tunStreamActive  atomic.Bool
+	tunTxPkts        atomic.Uint64
+	tunRxPkts        atomic.Uint64
 }
 
 // AttachWallet binds an encrypted on-disk DurableVoucherWallet to DesktopController.
@@ -113,6 +118,7 @@ type uiConnectReq struct {
 	Mode                    string `json:"mode"` // "auto", "direct", or "stealth"
 	IssuerURL               string `json:"issuerUrl"`
 	PinnedAuthorityIDHex    string `json:"authorityId"`
+	ResumeTicket            string `json:"resumeTicket,omitempty"`
 	PaymentReceipt          string `json:"receipt"`
 	PreferGuardJurisdiction string `json:"preferGuard"`
 	PreferExitJurisdiction  string `json:"preferExit"`
@@ -177,6 +183,9 @@ func (d *DesktopController) Status() map[string]any {
 		snap := d.auto.StatusSnapshot()
 		snap["mode"] = "auto"
 		snap["persistent"] = d.wantConnected
+		snap["tunStreamActive"] = d.tunStreamActive.Load()
+		snap["tunTxPkts"] = d.tunTxPkts.Load()
+		snap["tunRxPkts"] = d.tunRxPkts.Load()
 		return snap
 	}
 	if d.manual != nil {
@@ -191,6 +200,9 @@ func (d *DesktopController) Status() map[string]any {
 		return map[string]any{
 			"connected":           d.manual.alive.Load(),
 			"persistent":          d.wantConnected,
+			"tunStreamActive":     d.tunStreamActive.Load(),
+			"tunTxPkts":           d.tunTxPkts.Load(),
+			"tunRxPkts":           d.tunRxPkts.Load(),
 			"mode":                "direct",
 			"protocol":            ProtocolID,
 			"socks5":              d.manual.SOCKSAddr,
@@ -234,7 +246,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			}
 			preMintedVoucher = &v
 		}
-		if req.PaymentReceipt == "" && preMintedVoucher == nil {
+		if req.PaymentReceipt == "" && preMintedVoucher == nil && req.ResumeTicket == "" {
 			epoch := time.Now().UTC().Format("2006-01")
 			if powReceipt, err := SolvePoWTrialForIssuer(ctx, req.IssuerURL, epoch, 20); err == nil {
 				req.PaymentReceipt = powReceipt
@@ -244,6 +256,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			IssuerURL:               req.IssuerURL,
 			PinnedAuthorityIDHex:    req.PinnedAuthorityIDHex,
 			Voucher:                 preMintedVoucher,
+			ResumeTicket:            req.ResumeTicket,
 			PaymentReceipt:          req.PaymentReceipt,
 			PreferGuardJurisdiction: req.PreferGuardJurisdiction,
 			PreferExitJurisdiction:  req.PreferExitJurisdiction,
@@ -259,7 +272,11 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			return err
 		}
 		d.auto = ac
+		if ac.VPN != nil && ac.VPN.ResumeTicket != "" {
+			d.lastResumeTicket = ac.VPN.ResumeTicket
+		}
 		reqCopy := req
+		reqCopy.ResumeTicket = ""
 		d.lastConnectReq = &reqCopy
 		d.wantConnected = true
 		d.startReconnectSupervisorLocked()
@@ -341,6 +358,7 @@ func (d *DesktopController) startReconnectSupervisorLocked() {
 				d.mu.Lock()
 				want := d.wantConnected
 				req := d.lastConnectReq
+				resumeTicket := d.lastResumeTicket
 				alive := false
 				if d.auto != nil && d.auto.VPN != nil {
 					alive = d.auto.VPN.alive.Load()
@@ -356,7 +374,21 @@ func (d *DesktopController) startReconnectSupervisorLocked() {
 					continue
 				}
 				rCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				err := d.Connect(rCtx, *req)
+				attemptReq := *req
+				if resumeTicket != "" {
+					// Reuse the 24h RAM-only Guard resumption ticket so Wi-Fi blinks, 5G switches,
+					// and laptop sleeps reconnect with ZERO extra passes burned from the wallet!
+					attemptReq.ResumeTicket = resumeTicket
+					attemptReq.VoucherJSON = ""
+				}
+				err := d.Connect(rCtx, attemptReq)
+				if err != nil && resumeTicket != "" {
+					// Ticket expired (>24h) or Guard rotated RAM key: fall back to wallet pass once
+					d.mu.Lock()
+					d.lastResumeTicket = ""
+					d.mu.Unlock()
+					err = d.Connect(rCtx, *req)
+				}
 				cancel()
 				if err == nil {
 					backoff = time.Second
@@ -1048,16 +1080,19 @@ func (d *DesktopController) Handler() http.Handler {
 		}
 		_, _ = bufrw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: qveil-l3-tun\r\nConnection: Upgrade\r\n\r\n")
 		_ = bufrw.Flush()
-		pktConn := NewLengthPrefixedPacketConn(conn)
+		pktConn := NewLengthPrefixedPacketConn(&hijackBufferedConn{r: bufrw.Reader, Conn: conn})
 		defer pktConn.Close()
 
 		// CRITICAL: NEVER call StartTUNPump(pktConn, sess) on a ClientVPN — ClientVPN.rxLoop()
 		// is ALREADY the sole RecvFrame() reader! Dispatch downlink MsgIPPacket safely via SetPacketHandler.
+		d.tunStreamActive.Store(true)
+		defer d.tunStreamActive.Store(false)
 		var writeMu sync.Mutex
 		vpn.SetPacketHandler(func(ipPkt []byte) {
 			if len(ipPkt) < 20 || (ipPkt[0]>>4) != 4 {
 				return
 			}
+			d.tunRxPkts.Add(1)
 			writeMu.Lock()
 			_, wErr := pktConn.Write(ipPkt)
 			writeMu.Unlock()
@@ -1071,6 +1106,7 @@ func (d *DesktopController) Handler() http.Handler {
 		for vpn.alive.Load() {
 			n, rErr := pktConn.Read(buf)
 			if n >= 20 && (buf[0]>>4) == 4 {
+				d.tunTxPkts.Add(1)
 				if sErr := vpn.InnerSession().SendFrame(MsgIPPacket, 0, append([]byte(nil), buf[:n]...)); sErr != nil {
 					break
 				}
@@ -1576,3 +1612,12 @@ refresh();
 </script>
 </body>
 </html>`
+
+type hijackBufferedConn struct {
+	r *bufio.Reader
+	net.Conn
+}
+
+func (b *hijackBufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}

@@ -23,6 +23,7 @@ type QuicGuardServer struct {
 	Addr            string
 	PadCells        bool
 	VoucherVerifier *VoucherVerifier
+	Resumption      *ResumptionTicketIssuer
 	RateLimiter     *IPRateLimiter
 	ql              *QuicListener
 	cancel          context.CancelFunc
@@ -43,6 +44,7 @@ func StartGuardQuic(listenUDPAddr string, padCells bool, vv *VoucherVerifier) (*
 		Addr:            ql.Addr,
 		PadCells:        padCells,
 		VoucherVerifier: vv,
+		Resumption:      NewResumptionTicketIssuer(DefaultResumptionTicketTTL),
 		RateLimiter:     NewIPRateLimiter(20, 40),
 		ql:              ql,
 		cancel:          cancel,
@@ -99,20 +101,34 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
 		if err != nil {
 			return
 		}
-		if mt != MsgVoucherPresent {
+		switch mt {
+		case MsgVoucherResume:
+			if g.Resumption == nil || g.Resumption.Verify(string(payload)) != nil {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
+				return
+			}
+			if err := sess.SendFrame(MsgVoucherAccepted, 0, encodeVoucherAccepted(string(payload))); err != nil {
+				return
+			}
+		case MsgVoucherPresent:
+			var voucher AccessVoucher
+			if err := json.Unmarshal(payload, &voucher); err != nil {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("malformed access voucher"))
+				return
+			}
+			if err := g.VoucherVerifier.Redeem(&voucher); err != nil {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(err.Error()))
+				return
+			}
+			ticket := ""
+			if g.Resumption != nil {
+				ticket, _ = g.Resumption.Mint(voucher.Epoch)
+			}
+			if err := sess.SendFrame(MsgVoucherAccepted, 0, encodeVoucherAccepted(ticket)); err != nil {
+				return
+			}
+		default:
 			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("RFC 9474 blind voucher required"))
-			return
-		}
-		var voucher AccessVoucher
-		if err := json.Unmarshal(payload, &voucher); err != nil {
-			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("malformed access voucher"))
-			return
-		}
-		if err := g.VoucherVerifier.Redeem(&voucher); err != nil {
-			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(err.Error()))
-			return
-		}
-		if err := sess.SendFrame(MsgVoucherAccepted, 0, nil); err != nil {
 			return
 		}
 	}
@@ -514,7 +530,23 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 		_ = mob.Close()
 		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: guard IDHex %s != pinned %s", outerSess.RemoteID.IDHex, opts.PinnedGuardIDHex)
 	}
-	if opts.Voucher != nil {
+	var grantedTicket string
+	if opts.ResumeTicket != "" {
+		if err := outerSess.SendFrame(MsgVoucherResume, 0, []byte(opts.ResumeTicket)); err != nil {
+			_ = mob.Close()
+			return nil, err
+		}
+		vmt, _, vPayload, _, err := outerSess.RecvFrame()
+		if err != nil || vmt != MsgVoucherAccepted {
+			_ = mob.Close()
+			return nil, fmt.Errorf("quic guard rejected resumption ticket: %s", string(vPayload))
+		}
+		if tk := decodeVoucherAcceptedTicket(vPayload); tk != "" {
+			grantedTicket = tk
+		} else {
+			grantedTicket = opts.ResumeTicket
+		}
+	} else if opts.Voucher != nil {
 		rawV, err := json.Marshal(opts.Voucher)
 		if err != nil {
 			_ = mob.Close()
@@ -529,6 +561,7 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 			_ = mob.Close()
 			return nil, fmt.Errorf("quic guard rejected blind voucher: %s", string(vPayload))
 		}
+		grantedTicket = decodeVoucherAcceptedTicket(vPayload)
 	}
 	if err := outerSess.SendFrame(MsgGuardDialExit, 0, []byte(exitUDPAddr)); err != nil {
 		_ = mob.Close()
@@ -559,12 +592,13 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 		return nil, err
 	}
 	c := &ClientVPN{
-		Identity:   id,
-		SOCKSAddr:  ln.Addr().String(),
-		Listener:   ln,
-		innerSess:  innerSess,
-		outerSess:  outerSess,
-		mobileQuic: mob,
+		Identity:     id,
+		SOCKSAddr:    ln.Addr().String(),
+		Listener:     ln,
+		ResumeTicket: grantedTicket,
+		innerSess:    innerSess,
+		outerSess:    outerSess,
+		mobileQuic:   mob,
 		openWait:   make(map[uint32]chan error),
 		streams:    make(map[uint32]*asyncStreamWriter),
 	}

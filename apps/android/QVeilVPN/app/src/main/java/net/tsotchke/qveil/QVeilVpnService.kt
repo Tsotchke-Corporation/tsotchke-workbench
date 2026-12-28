@@ -12,6 +12,7 @@ import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.File
@@ -218,7 +219,11 @@ class QVeilVpnService : VpnService() {
                     ) break
                 }
                 val hdrStr = String(hdrBuf, 0, hdrLen, Charsets.US_ASCII)
-                if (!hdrStr.startsWith("HTTP/1.1 101")) return@Thread
+                if (!hdrStr.startsWith("HTTP/1.1 101")) {
+                    Log.w("QVeilTUN", "TUN upgrade rejected: ${hdrStr.trim()}")
+                    return@Thread
+                }
+                Log.i("QVeilTUN", "L3 TUN stream attached (101 Switching Protocols)")
 
                 val tunIn = FileInputStream(pfd.fileDescriptor)
                 val tunOut = FileOutputStream(pfd.fileDescriptor)
@@ -266,7 +271,8 @@ class QVeilVpnService : VpnService() {
                     rawOut.write(txFrame, 0, n + 2)
                 }
                 rxThread.interrupt()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w("QVeilTUN", "L3 TUN pump exited: ${e.message}")
             } finally {
                 pumping.set(false)
                 try { sock?.close() } catch (_: Exception) {}
