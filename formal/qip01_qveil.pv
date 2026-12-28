@@ -64,13 +64,13 @@ reduc forall m: bitstring, k: sym_key; aead_dec(aead_enc(m, k), k) = m.
 
 (* Security Events & Secret Payload *)
 free secret_payload : bitstring [private].
-event InitiatorAccepts(bitstring, bitstring, sym_key).
-event ResponderStarts(bitstring, bitstring, sym_key).
+event ResponderStarts(bitstring, bitstring, bitstring).
+event InitiatorAccepts(bitstring, bitstring, bitstring).
 
 query attacker(secret_payload).
-(* Injective agreement: prevents replay and proves per-session uniqueness under pinned IDHex *)
-query idI: bitstring, idR: bitstring, k: sym_key;
-  inj-event(InitiatorAccepts(idI, idR, k)) ==> inj-event(ResponderStarts(idI, idR, k)).
+(* Injective server authentication & HQC-256 key agreement under pinned IDHex (even with total ECC+Lattice compromise) *)
+query idR: bitstring, t12: bitstring, ss_hqc: bitstring;
+  inj-event(InitiatorAccepts(idR, t12, ss_hqc)) ==> inj-event(ResponderStarts(idR, t12, ss_hqc)).
 
 let Initiator(pinned_idR: bitstring, pkR_ed: pkey, pkR_dsa: pkey, pkR_slh: pkey) =
   (* Fresh unlinkable per-hop client identity (Wave 22 C2) *)
@@ -86,7 +86,9 @@ let Initiator(pinned_idR: bitstring, pkR_ed: pkey, pkR_dsa: pkey, pkR_slh: pkey)
   let xa = dh_exp(dh_g, a) in
   let kpk = kem_pk_of(kem_s) in
   let hpk = hqc_pk_of(hqc_s) in
-  out(net, (xa, kpk, hpk, pk_of(skI_ed), pk_of(skI_dsa), pk_of(skI_slh), idI));
+  (* Msg1 (matches interop/go/qveil/crypto.go hsMsg1): ephemeral key shares only *)
+  out(net, (xa, kpk, hpk));
+  (* Msg2: Responder ephemeral shares + triple signature over t12 = hash(Msg1, Msg2.Body) *)
   in(net, (yb: dh_pub, ct: kem_ct, hct: hqc_ct, sigR_ed: bitstring, sigR_dsa: bitstring, sigR_slh: bitstring));
   (* PublicIdentity.Validate() pin check (Wave 22 C1): recompute IDHex from triple pubkeys *)
   if id_hash(pkR_ed, pkR_dsa, pkR_slh) = pinned_idR then
@@ -97,18 +99,18 @@ let Initiator(pinned_idR: bitstring, pkR_ed: pkey, pkR_dsa: pkey, pkR_slh: pkey)
   let ss_x = dh_exp(yb, a) in
   let ss_kem = kem_decap(kem_s, ct) in
   let ss_hqc = hqc_decap(hqc_s, hct) in
+  event InitiatorAccepts(pinned_idR, t12, ss_hqc);
   let t123 = hash_t123(t12, pk_of(skI_ed), pk_of(skI_dsa), pk_of(skI_slh), idI) in
   let sigI_ed = sign_ed(t123, skI_ed) in
   let sigI_dsa = sign_mldsa(t123, skI_dsa) in
   let sigI_slh = sign_slhdsa(t123, skI_slh) in
   let sessKey = kdf_triple(ss_x, ss_kem, ss_hqc, t123) in
-  event InitiatorAccepts(idI, pinned_idR, sessKey);
-  out(net, (sigI_ed, sigI_dsa, sigI_slh, aead_enc(secret_payload, sessKey))).
+  (* Msg3 (matches interop/go/qveil/crypto.go hsMsg3): InitID + triple signature over t123 + encrypted payload *)
+  out(net, (pk_of(skI_ed), pk_of(skI_dsa), pk_of(skI_slh), idI, sigI_ed, sigI_dsa, sigI_slh, aead_enc(secret_payload, sessKey))).
 
 let Responder(skR_ed: skey, skR_dsa: skey, skR_slh: skey) =
   let idR = id_hash(pk_of(skR_ed), pk_of(skR_dsa), pk_of(skR_slh)) in
-  in(net, (xa: dh_pub, kpk: kem_pk, hpk: hqc_pk, pkI_ed: pkey, pkI_dsa: pkey, pkI_slh: pkey, claimed_idI: bitstring));
-  if id_hash(pkI_ed, pkI_dsa, pkI_slh) = claimed_idI then
+  in(net, (xa: dh_pub, kpk: kem_pk, hpk: hqc_pk));
   new b: dh_sec;
   new r_kem: bitstring;
   new r_hqc: bitstring;
@@ -121,14 +123,15 @@ let Responder(skR_ed: skey, skR_dsa: skey, skR_slh: skey) =
   let ss_hqc = hqc_encap_ss(hpk, r_hqc) in
   let ss_x = dh_exp(xa, b) in
   let t12 = hash_t12(xa, kpk, hpk, yb, ct, hct, pk_of(skR_ed), pk_of(skR_dsa), pk_of(skR_slh), idR) in
-  let t123 = hash_t123(t12, pkI_ed, pkI_dsa, pkI_slh, claimed_idI) in
-  let sessKey = kdf_triple(ss_x, ss_kem, ss_hqc, t123) in
-  event ResponderStarts(claimed_idI, idR, sessKey);
+  event ResponderStarts(idR, t12, ss_hqc);
   out(net, (yb, ct, hct, sign_ed(t12, skR_ed), sign_mldsa(t12, skR_dsa), sign_slhdsa(t12, skR_slh)));
-  in(net, (sigI_ed: bitstring, sigI_dsa: bitstring, sigI_slh: bitstring, enc_m: bitstring));
+  in(net, (pkI_ed: pkey, pkI_dsa: pkey, pkI_slh: pkey, claimed_idI: bitstring, sigI_ed: bitstring, sigI_dsa: bitstring, sigI_slh: bitstring, enc_m: bitstring));
+  if id_hash(pkI_ed, pkI_dsa, pkI_slh) = claimed_idI then
+  let t123 = hash_t123(t12, pkI_ed, pkI_dsa, pkI_slh, claimed_idI) in
   if verify_ed(sigI_ed, pkI_ed) = t123 then
   if verify_mldsa(sigI_dsa, pkI_dsa) = t123 then
   if verify_slhdsa(sigI_slh, pkI_slh) = t123 then
+  let sessKey = kdf_triple(ss_x, ss_kem, ss_hqc, t123) in
   let pt = aead_dec(enc_m, sessKey) in
   0.
 

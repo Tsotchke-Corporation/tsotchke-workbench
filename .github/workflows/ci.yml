@@ -83,8 +83,9 @@ jobs:
         run: |
           proverif formal/qip01_qveil.pv | tee /tmp/pv.out
           grep -q "RESULT not attacker(secret_payload\[\]) is true." /tmp/pv.out
-          grep -q "RESULT event(InitiatorAccepts" /tmp/pv.out
+          grep -q "RESULT inj-event(InitiatorAccepts" /tmp/pv.out
           grep -q "is true." /tmp/pv.out
+          ! grep -q "is false\." /tmp/pv.out
 
   go-interop:
     name: Go Q-Veil VPN & Interop — ML-KEM-1024 + ML-DSA-87 + QUIC + TUN + RFC 9474
