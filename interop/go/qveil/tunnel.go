@@ -267,6 +267,8 @@ type GuardServer struct {
 	maxConcurrentConns atomic.Int64
 	activeConns        atomic.Int64
 	rejectedConns      atomic.Uint64
+	connMu             sync.Mutex
+	conns              map[net.Conn]struct{}
 }
 
 func StartGuard(listenAddr string, padCells bool) (*GuardServer, error) {
@@ -326,7 +328,31 @@ func (g *GuardServer) SetDoSLimits(handshakeTimeout time.Duration, maxConns int6
 // RejectedConns returns the number of connections dropped by rate-limit or MaxConcurrentConns DoS guards.
 func (g *GuardServer) RejectedConns() uint64 { return g.rejectedConns.Load() }
 
-func (g *GuardServer) Close() error { return g.Listener.Close() }
+func (g *GuardServer) Close() error {
+	err := g.Listener.Close()
+	g.connMu.Lock()
+	for c := range g.conns {
+		_ = c.Close()
+		delete(g.conns, c)
+	}
+	g.connMu.Unlock()
+	return err
+}
+
+func (g *GuardServer) trackConn(c net.Conn) {
+	g.connMu.Lock()
+	if g.conns == nil {
+		g.conns = make(map[net.Conn]struct{})
+	}
+	g.conns[c] = struct{}{}
+	g.connMu.Unlock()
+}
+
+func (g *GuardServer) untrackConn(c net.Conn) {
+	g.connMu.Lock()
+	delete(g.conns, c)
+	g.connMu.Unlock()
+}
 
 func (g *GuardServer) serve() {
 	for {
@@ -346,7 +372,9 @@ func (g *GuardServer) serve() {
 			_ = conn.Close()
 			continue
 		}
+		g.trackConn(conn)
 		go func(c net.Conn) {
+			defer g.untrackConn(c)
 			defer g.activeConns.Add(-1)
 			g.handleClient(c)
 		}(conn)

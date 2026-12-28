@@ -62,6 +62,11 @@ type quicStreamConn struct {
 func (q *quicStreamConn) Read(p []byte) (int, error)  { return q.stream.Read(p) }
 func (q *quicStreamConn) Write(p []byte) (int, error) { return q.stream.Write(p) }
 func (q *quicStreamConn) Close() error {
+	// Cancel both directions & expire deadlines FIRST so any goroutine blocked inside
+	// quic.SendStream.Write or Read unblocks immediately and releases Session.txMu!
+	q.stream.CancelWrite(0)
+	q.stream.CancelRead(0)
+	_ = q.stream.SetDeadline(time.Unix(1, 0))
 	_ = q.stream.Close()
 	return q.conn.CloseWithError(0, "qveil-close")
 }

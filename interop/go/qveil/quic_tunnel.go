@@ -262,7 +262,23 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 	streams := make(map[uint32]*asyncStreamWriter)
 	windows := make(map[uint32]*StreamCreditWindow)
 	aborts := make(map[uint32]func())
+	drr := NewDRRScheduler(DefaultDRRQuantum, DefaultDRRCircuitBudget)
+	sessStop := make(chan struct{})
+	go func() {
+		for {
+			sid, mt, payload, ok := drr.DequeueFrame(sessStop)
+			if !ok {
+				return
+			}
+			if err := sess.SendFrame(mt, sid, payload); err != nil {
+				drr.Close()
+				return
+			}
+		}
+	}()
 	defer func() {
+		close(sessStop)
+		drr.Close()
 		mu.Lock()
 		for id, ab := range aborts {
 			ab()
@@ -364,7 +380,7 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 						if !win.WaitConsume(uint32(n), streamAbortCh) {
 							break
 						}
-						if wErr := sess.SendFrame(MsgStreamData, streamID, buf[:n]); wErr != nil {
+						if !drr.EnqueueFrameWait(streamID, MsgStreamData, buf[:n], streamAbortCh) {
 							break
 						}
 					}
@@ -373,13 +389,14 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 					}
 				}
 				if rErr == io.EOF {
-					_ = sess.SendFrame(MsgStreamClose, streamID, nil)
+					drr.EnqueueFrameWait(streamID, MsgStreamClose, nil, sessStop)
 					select {
 					case <-sw.done:
 					case <-streamAbortCh:
+					case <-sessStop:
 					}
 				} else {
-					_ = sess.SendFrame(MsgStreamReset, streamID, nil)
+					drr.EnqueueFrameWait(streamID, MsgStreamReset, nil, sessStop)
 				}
 				closeOrderly := func() {
 					abortOnce.Do(func() {
