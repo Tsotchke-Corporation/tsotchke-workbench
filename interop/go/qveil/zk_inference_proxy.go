@@ -54,6 +54,7 @@ func PadSSEChunk(eventLine string) []byte {
 // 3. Uniform 256-byte SSE chunk padding to defeat encrypted token-length side-channel attacks
 type ZKInferenceProxy struct {
 	BackendURL           string
+	UpstreamBearerToken  string // Optional server-side Bearer API key injected to upstream (never exposed to client)
 	VoucherVerifier      *VoucherVerifier
 	CreditLedger         *BlindCreditLedger // Optional: enables metered denominated blind-credit streaming + blind change
 	MicrocreditsPerToken uint64             // Default 100 uC ($0.0001/token) when CreditLedger is enabled
@@ -82,6 +83,7 @@ func (p *ZKInferenceProxy) Handler() http.Handler {
 			"ok":               true,
 			"service":          "qveil-zk-inference-proxy",
 			"blindScheme":      "RFC9474-RSABSSA-SHA384-PSS-Randomized",
+			"creditsMetered":   p.CreditLedger != nil,
 			"ssePadBlockBytes": SSEPadBlockSize,
 			"requestsServed":   p.RequestsServed.Load(),
 		})
@@ -214,6 +216,9 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 	}
 	if acc := r.Header.Get("Accept"); acc != "" {
 		upReq.Header.Set("Accept", acc)
+	}
+	if p.UpstreamBearerToken != "" {
+		upReq.Header.Set("Authorization", "Bearer "+p.UpstreamBearerToken)
 	}
 	upReq.Header.Set("X-QVeil-ZK-Verified", "true")
 

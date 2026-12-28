@@ -199,8 +199,10 @@ func main() {
 	}
 	if zkUpstream := os.Getenv("QVEIL_ZK_UPSTREAM_URL"); zkUpstream != "" {
 		if zkp, zErr := qveil.NewZKInferenceProxy(zkUpstream, srv.VoucherVerifier); zErr == nil {
+			zkp.CreditLedger = srv.CreditLedger
+			zkp.UpstreamBearerToken = os.Getenv("QVEIL_ZK_UPSTREAM_API_KEY")
 			srv.ZKProxy = zkp
-			log.Printf("qveil-issuer enabled /v1/zk/* Zero-Knowledge Inference Proxy -> %s", zkUpstream)
+			log.Printf("qveil-issuer enabled /v1/zk/* Zero-Knowledge Inference Proxy -> %s (creditsMetered=%v)", zkUpstream, zkp.CreditLedger != nil)
 		} else {
 			log.Printf("warn: QVEIL_ZK_UPSTREAM_URL init failed: %v", zErr)
 		}
