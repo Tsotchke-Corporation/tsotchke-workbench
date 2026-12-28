@@ -172,13 +172,13 @@ func (a *PrivacyAnalytics) Snapshot() map[string]any {
 }
 
 var downloadReleaseTargets = map[string]string{
-	"macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/Q-Veil-v1.5.7-darwin-arm64.dmg",
-	"darwin-arm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/Q-Veil-v1.5.7-darwin-arm64.dmg",
-	"darwin-amd64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/qveil-v1.5.7-darwin-amd64.tar.gz",
-	"android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/Q-Veil-v1.5.7-android-arm64.apk",
-	"windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/qveil-v1.5.7-windows-amd64.zip",
-	"linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/qveil-v1.5.7-linux-amd64.tar.gz",
-	"linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/qveil-v1.5.7-linux-arm64.tar.gz",
+	"macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.8/Q-Veil-v1.5.8-darwin-arm64.dmg",
+	"darwin-arm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.8/Q-Veil-v1.5.8-darwin-arm64.dmg",
+	"darwin-amd64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.8/qveil-v1.5.8-darwin-amd64.tar.gz",
+	"android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.8/Q-Veil-v1.5.8-android-arm64.apk",
+	"windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.8/qveil-v1.5.8-windows-amd64.zip",
+	"linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.8/qveil-v1.5.8-linux-amd64.tar.gz",
+	"linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.8/qveil-v1.5.8-linux-arm64.tar.gz",
 }
 
 func (s *IssuerHTTPServer) handleDownloadRedirect(w http.ResponseWriter, r *http.Request) {

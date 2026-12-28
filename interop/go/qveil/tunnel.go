@@ -983,10 +983,15 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 		return nil, err
 	}
 
-	// Hop 1: Persistent QIP-01 outer session to Guard
+	// Hop 1: Persistent QIP-01 outer session to Guard (enable OS TCP KeepAlive + NoDelay for NAT traversal)
 	rawGuard, err := net.DialTimeout("tcp", guardAddr, 10*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("dial guard: %w", err)
+	}
+	if tc, ok := rawGuard.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
+		_ = tc.SetNoDelay(true)
 	}
 	var outerSess *Session
 	if opts.PureNonLattice {
@@ -1080,7 +1085,28 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 	c.alive.Store(true)
 	go c.rxLoop()
 	go c.acceptSOCKS()
+	c.startTCPKeepalive(20 * time.Second)
 	return c, nil
+}
+
+// startTCPKeepalive sends lightweight MsgPadding frames on idle TCP circuits so hotel/cellular
+// NAT pinholes stay open and silent blackholes are detected promptly instead of hanging for hours.
+func (c *ClientVPN) startTCPKeepalive(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	go func() {
+		tk := time.NewTicker(interval)
+		defer tk.Stop()
+		for range tk.C {
+			if !c.alive.Load() {
+				return
+			}
+			if err := c.innerSess.SendFrame(MsgPadding, 0, nil); err != nil {
+				return
+			}
+		}
+	}()
 }
 
 func (c *ClientVPN) MigrateNetwork(ctx context.Context) (string, error) {
