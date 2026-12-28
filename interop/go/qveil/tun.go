@@ -1,9 +1,11 @@
 package qveil
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -246,5 +248,205 @@ func (b *TunBridge) rxLoop() {
 		}
 		b.RxPkts.Add(1)
 		b.RxBytes.Add(uint64(len(payload)))
+	}
+}
+
+// ClientTUNBridge safely bridges a PacketDevice (macOS utun, Linux TUN, Windows Wintun, or Android fd)
+// to a ClientVPN WITHOUT spawning a competing RecvFrame() reader!
+// Downlink packets arrive via ClientVPN.SetPacketHandler into a bounded non-blocking rxCh;
+// uplink packets are coalesced into MsgIPPacketBatch (up to 4004B per cell) to eliminate
+// 102x TCP ACK padding amplification.
+type ClientTUNBridge struct {
+	Dev      PacketDevice
+	VPN      *ClientVPN
+	TxPkts   atomic.Uint64
+	RxPkts   atomic.Uint64
+	TxBytes  atomic.Uint64
+	RxBytes  atomic.Uint64
+	rxCh     chan []byte
+	txCh     chan []byte
+	stopOnce sync.Once
+	stopCh   chan struct{}
+}
+
+// StartClientTUNBridge attaches dev to vpn using the single-reader SetPacketHandler path.
+func StartClientTUNBridge(dev PacketDevice, vpn *ClientVPN) *ClientTUNBridge {
+	b := &ClientTUNBridge{
+		Dev:    dev,
+		VPN:    vpn,
+		rxCh:   make(chan []byte, 512),
+		txCh:   make(chan []byte, 512),
+		stopCh: make(chan struct{}),
+	}
+	vpn.SetPacketHandler(func(ipPkt []byte) {
+		if len(ipPkt) < 20 || (ipPkt[0]>>4) != 4 {
+			return
+		}
+		select {
+		case b.rxCh <- ipPkt:
+		default: // Drop tail on saturated TUN queue — never stall ClientVPN.rxLoop!
+		}
+	})
+	go b.rxWriteLoop()
+	go b.txReadLoop()
+	go b.txBatchLoop()
+	return b
+}
+
+// fdPacketDevice wraps a raw OS TUN file descriptor (e.g. Android VpnService.detachFd()) as a PacketDevice.
+type fdPacketDevice struct {
+	f   *os.File
+	mtu int
+}
+
+func (d *fdPacketDevice) Name() string               { return d.f.Name() }
+func (d *fdPacketDevice) MTU() int                   { return d.mtu }
+func (d *fdPacketDevice) ReadPacket(dst []byte) (int, error) { return d.f.Read(dst) }
+func (d *fdPacketDevice) WritePacket(pkt []byte) (int, error) { return d.f.Write(pkt) }
+func (d *fdPacketDevice) Close() error               { return d.f.Close() }
+
+// StartClientTUNBridgeFromFD attaches a raw OS TUN fd to vpn without competing RecvFrame() loops.
+func StartClientTUNBridgeFromFD(fd int, vpn *ClientVPN) (*ClientTUNBridge, error) {
+	if fd < 0 {
+		return nil, errors.New("invalid TUN file descriptor")
+	}
+	if vpn == nil {
+		return nil, errors.New("nil ClientVPN")
+	}
+	f := os.NewFile(uintptr(fd), "qveil-tun-fd")
+	if f == nil {
+		return nil, errors.New("os.NewFile failed for TUN fd")
+	}
+	return StartClientTUNBridge(&fdPacketDevice{f: f, mtu: 1280}, vpn), nil
+}
+
+func (b *ClientTUNBridge) Close() error {
+	b.stopOnce.Do(func() {
+		b.VPN.SetPacketHandler(nil)
+		close(b.stopCh)
+		_ = b.Dev.Close()
+	})
+	return nil
+}
+
+func (b *ClientTUNBridge) rxWriteLoop() {
+	for {
+		select {
+		case <-b.stopCh:
+			return
+		case pkt := <-b.rxCh:
+			if _, err := b.Dev.WritePacket(pkt); err != nil {
+				_ = b.Close()
+				return
+			}
+			b.RxPkts.Add(1)
+			b.RxBytes.Add(uint64(len(pkt)))
+		}
+	}
+}
+
+func (b *ClientTUNBridge) txReadLoop() {
+	defer close(b.txCh)
+	buf := make([]byte, b.Dev.MTU()+128)
+	for {
+		n, err := b.Dev.ReadPacket(buf)
+		if err != nil {
+			_ = b.Close()
+			return
+		}
+		if n < 20 || (buf[0]>>4) != 4 {
+			continue
+		}
+		cp := make([]byte, n)
+		copy(cp, buf[:n])
+		select {
+		case b.txCh <- cp:
+			b.TxPkts.Add(1)
+			b.TxBytes.Add(uint64(n))
+		case <-b.stopCh:
+			return
+		default: // Drop tail on saturated uplink queue
+		}
+	}
+}
+
+func (b *ClientTUNBridge) txBatchLoop() {
+	batch := make([]byte, 0, 4004)
+	var hdr [2]byte
+	for pkt := range b.txCh {
+		select {
+		case <-b.stopCh:
+			return
+		default:
+		}
+		// Interactive UDP/ICMP packets bypass batching to hit RFC 9221 QUIC DATAGRAM immediately!
+		if pkt[9] != 6 {
+			if err := b.VPN.SendIPPacket(pkt); err != nil {
+				_ = b.Close()
+				return
+			}
+			continue
+		}
+		batch = batch[:0]
+		binary.BigEndian.PutUint16(hdr[:], uint16(len(pkt)))
+		batch = append(batch, hdr[:]...)
+		batch = append(batch, pkt...)
+		count := 1
+		first := pkt
+		for len(batch) < 4004 {
+			select {
+			case next, ok := <-b.txCh:
+				if !ok {
+					goto flush
+				}
+				if next[9] != 6 {
+					// Flush pending TCP batch then send UDP/ICMP immediately
+					if count == 1 {
+						_ = b.VPN.SendIPPacket(first)
+					} else {
+						_ = b.VPN.SendIPPacketBatch(batch)
+					}
+					if err := b.VPN.SendIPPacket(next); err != nil {
+						_ = b.Close()
+						return
+					}
+					count = 0
+					goto nextIter
+				}
+				if len(batch)+2+len(next) > 4004 {
+					if count == 1 {
+						_ = b.VPN.SendIPPacket(first)
+					} else {
+						_ = b.VPN.SendIPPacketBatch(batch)
+					}
+					batch = batch[:0]
+					binary.BigEndian.PutUint16(hdr[:], uint16(len(next)))
+					batch = append(batch, hdr[:]...)
+					batch = append(batch, next...)
+					count = 1
+					first = next
+				} else {
+					binary.BigEndian.PutUint16(hdr[:], uint16(len(next)))
+					batch = append(batch, hdr[:]...)
+					batch = append(batch, next...)
+					count++
+				}
+			default:
+				goto flush
+			}
+		}
+	flush:
+		if count == 1 {
+			if err := b.VPN.SendIPPacket(first); err != nil {
+				_ = b.Close()
+				return
+			}
+		} else if count > 1 {
+			if err := b.VPN.SendIPPacketBatch(batch); err != nil {
+				_ = b.Close()
+				return
+			}
+		}
+	nextIter:
 	}
 }

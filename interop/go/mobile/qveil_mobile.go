@@ -17,7 +17,8 @@ var (
 	mu        sync.Mutex
 	active    *qveil.AutoClient
 	manual    *qveil.ClientVPN
-	activeTUN *qveil.TUNPump
+	activeTUN *qveil.ClientTUNBridge
+	rxQueue   chan []byte
 )
 
 // StartAutoVPN connects a 2-hop or 3-hop commercial Q-Veil circuit using the signed directory + RFC 9474 blind voucher.
@@ -95,72 +96,82 @@ func StartStealth3HopVPN(socksListen, guardAddr, serverName, middleAddr, exitAdd
 func StartTUNFromFD(fd int) error {
 	mu.Lock()
 	defer mu.Unlock()
-	var sess *qveil.Session
+	var vpn *qveil.ClientVPN
 	if active != nil && active.VPN != nil {
-		sess = active.VPN.InnerSession()
+		vpn = active.VPN
 	} else if manual != nil {
-		sess = manual.InnerSession()
+		vpn = manual
 	}
-	if sess == nil {
+	if vpn == nil {
 		return errors.New("Q-Veil mobile VPN is not connected")
 	}
 	if activeTUN != nil {
 		_ = activeTUN.Close()
 		activeTUN = nil
 	}
-	pump, err := qveil.StartTUNPumpFromFD(fd, sess)
+	bridge, err := qveil.StartClientTUNBridgeFromFD(fd, vpn)
 	if err != nil {
 		return err
 	}
-	activeTUN = pump
+	activeTUN = bridge
 	return nil
 }
 
 // SendIPPacket injects a raw Layer-3 IPv4/IPv6 packet from iOS NEPacketTunnelProvider or Android VpnService
-// directly into the active encrypted Q-Veil inner session (MsgIPPacket framing).
+// directly into the active encrypted Q-Veil inner session via the single-reader ClientVPN fast-path.
 func SendIPPacket(pkt []byte) error {
 	mu.Lock()
-	var sess *qveil.Session
+	var vpn *qveil.ClientVPN
 	if active != nil && active.VPN != nil {
-		sess = active.VPN.InnerSession()
+		vpn = active.VPN
 	} else if manual != nil {
-		sess = manual.InnerSession()
+		vpn = manual
 	}
 	mu.Unlock()
-	if sess == nil {
+	if vpn == nil {
 		return errors.New("Q-Veil mobile VPN is not connected")
 	}
 	if len(pkt) < 20 || len(pkt) > 65535 {
 		return errors.New("invalid L3 IP packet length")
 	}
-	return sess.SendFrame(qveil.MsgIPPacket, 0, pkt)
+	return vpn.SendIPPacket(pkt)
 }
 
 // RecvIPPacket blocks until the next decrypted Layer-3 IPv4 packet arrives from the active
-// Q-Veil inner session (used by iOS NEPacketTunnelProvider downlink pump). Non-IPv4 packets
+// Q-Veil ClientVPN via SetPacketHandler (ZERO competing RecvFrame() race!). Non-IPv4 packets
 // are dropped fail-closed.
 func RecvIPPacket() ([]byte, error) {
 	mu.Lock()
-	var sess *qveil.Session
+	var vpn *qveil.ClientVPN
 	if active != nil && active.VPN != nil {
-		sess = active.VPN.InnerSession()
+		vpn = active.VPN
 	} else if manual != nil {
-		sess = manual.InnerSession()
+		vpn = manual
 	}
-	mu.Unlock()
-	if sess == nil {
+	if vpn == nil {
+		mu.Unlock()
 		return nil, errors.New("Q-Veil mobile VPN is not connected")
 	}
-	for {
-		mt, _, payload, _, err := sess.RecvFrame()
-		if err != nil {
-			return nil, err
-		}
-		if mt != qveil.MsgIPPacket || len(payload) < 20 || (payload[0]>>4) != 4 {
-			continue
-		}
-		return payload, nil
+	if rxQueue == nil {
+		q := make(chan []byte, 512)
+		rxQueue = q
+		vpn.SetPacketHandler(func(ipPkt []byte) {
+			if len(ipPkt) < 20 || (ipPkt[0]>>4) != 4 {
+				return
+			}
+			select {
+			case q <- ipPkt:
+			default:
+			}
+		})
 	}
+	q := rxQueue
+	mu.Unlock()
+	pkt, ok := <-q
+	if !ok {
+		return nil, errors.New("Q-Veil mobile VPN disconnected")
+	}
+	return pkt, nil
 }
 
 // StartDirectVPN connects a direct 2-hop Q-Veil circuit on mobile (returns bound SOCKS5 host:port).
@@ -221,6 +232,16 @@ func stopLocked() {
 	if activeTUN != nil {
 		_ = activeTUN.Close()
 		activeTUN = nil
+	}
+	if rxQueue != nil {
+		if active != nil && active.VPN != nil {
+			active.VPN.SetPacketHandler(nil)
+		}
+		if manual != nil {
+			manual.SetPacketHandler(nil)
+		}
+		close(rxQueue)
+		rxQueue = nil
 	}
 	if active != nil {
 		_ = active.Close()

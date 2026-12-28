@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -26,6 +27,15 @@ const QuicALPN = "h3"
 // Cryptographic peer identity is NEVER trusted from this cert; mutual authentication is strictly
 // enforced inside the QIP-01 ML-KEM-1024 + ML-DSA-87 + Ed25519 + X25519 handshake running over the stream.
 func generateEphemeralQuicTLS() (*tls.Config, error) {
+	if certFile, keyFile := os.Getenv("QVEIL_TLS_CERT"), os.Getenv("QVEIL_TLS_KEY"); certFile != "" && keyFile != "" {
+		if cert, err := tls.LoadX509KeyPair(certFile, keyFile); err == nil {
+			return &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				NextProtos:   []string{QuicALPN},
+				MinVersion:   tls.VersionTLS13,
+			}, nil
+		}
+	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -34,9 +44,14 @@ func generateEphemeralQuicTLS() (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	cn := os.Getenv("QVEIL_QUIC_SNI")
+	if cn == "" {
+		cn = "vpn.tsotchke.net"
+	}
 	tmpl := x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "edge-node.internal"},
+		Subject:      pkix.Name{CommonName: cn},
+		DNSNames:     []string{cn},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(30 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -138,9 +153,20 @@ func (q *QuicListener) Close() error {
 	return q.ln.Close()
 }
 
+func quicClientSNI(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil && host != "" && net.ParseIP(host) == nil {
+		return host
+	}
+	if envSNI := os.Getenv("QVEIL_QUIC_SNI"); envSNI != "" {
+		return envSNI
+	}
+	return "vpn.tsotchke.net"
+}
+
 // DialQuicSession dials a Q-Veil relay over QUIC/UDP and completes the QIP-01 initiator handshake.
 func DialQuicSession(ctx context.Context, addr string, localID *ScopedIdentity, padCells bool) (*Session, error) {
 	tlsCfg := &tls.Config{
+		ServerName:         quicClientSNI(addr),
 		InsecureSkipVerify: true, // Outer TLS is transport obfuscation only; inner QIP-01 ML-DSA-87+Ed25519 authenticates peer
 		NextProtos:         []string{QuicALPN},
 		MinVersion:         tls.VersionTLS13,
@@ -202,6 +228,7 @@ func DialQuicMobileSession(ctx context.Context, addr string, localID *ScopedIden
 	}
 	tr := &quic.Transport{Conn: udpConn}
 	tlsCfg := &tls.Config{
+		ServerName:         quicClientSNI(addr),
 		InsecureSkipVerify: true,
 		NextProtos:         []string{QuicALPN},
 		MinVersion:         tls.VersionTLS13,

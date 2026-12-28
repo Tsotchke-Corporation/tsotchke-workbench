@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1115,19 +1116,107 @@ func (d *DesktopController) Handler() http.Handler {
 			<-rxDone
 		}()
 
+		// Uplink coalescer: packs bursts of TCP ACKs/segments into 4004B MsgIPPacketBatch cells
+		// (eliminating 102x TCP ACK padding amplification) while sending UDP/ICMP immediately
+		// over RFC 9221 QUIC DATAGRAM for zero HoL blocking!
+		txCh := make(chan []byte, 512)
+		txDone := make(chan struct{})
+		go func() {
+			defer close(txDone)
+			batch := make([]byte, 0, 4004)
+			var hdr [2]byte
+			for pkt := range txCh {
+				if !vpn.alive.Load() {
+					return
+				}
+				if pkt[9] != 6 {
+					if sErr := vpn.SendIPPacket(pkt); sErr != nil {
+						_ = pktConn.Close()
+						return
+					}
+					continue
+				}
+				batch = batch[:0]
+				binary.BigEndian.PutUint16(hdr[:], uint16(len(pkt)))
+				batch = append(batch, hdr[:]...)
+				batch = append(batch, pkt...)
+				count := 1
+				first := pkt
+				for len(batch) < 4004 {
+					select {
+					case next, ok := <-txCh:
+						if !ok {
+							goto flushTx
+						}
+						if next[9] != 6 {
+							if count == 1 {
+								_ = vpn.SendIPPacket(first)
+							} else {
+								_ = vpn.SendIPPacketBatch(batch)
+							}
+							if sErr := vpn.SendIPPacket(next); sErr != nil {
+								_ = pktConn.Close()
+								return
+							}
+							count = 0
+							goto nextTx
+						}
+						if len(batch)+2+len(next) > 4004 {
+							if count == 1 {
+								_ = vpn.SendIPPacket(first)
+							} else {
+								_ = vpn.SendIPPacketBatch(batch)
+							}
+							batch = batch[:0]
+							binary.BigEndian.PutUint16(hdr[:], uint16(len(next)))
+							batch = append(batch, hdr[:]...)
+							batch = append(batch, next...)
+							count = 1
+							first = next
+						} else {
+							binary.BigEndian.PutUint16(hdr[:], uint16(len(next)))
+							batch = append(batch, hdr[:]...)
+							batch = append(batch, next...)
+							count++
+						}
+					default:
+						goto flushTx
+					}
+				}
+			flushTx:
+				if count == 1 {
+					if sErr := vpn.SendIPPacket(first); sErr != nil {
+						_ = pktConn.Close()
+						return
+					}
+				} else if count > 1 {
+					if sErr := vpn.SendIPPacketBatch(batch); sErr != nil {
+						_ = pktConn.Close()
+						return
+					}
+				}
+			nextTx:
+			}
+		}()
+
 		buf := make([]byte, 2048)
 		for vpn.alive.Load() {
 			n, rErr := pktConn.Read(buf)
 			if n >= 20 && (buf[0]>>4) == 4 {
 				d.tunTxPkts.Add(1)
-				if sErr := vpn.SendIPPacket(buf[:n]); sErr != nil {
-					break
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				select {
+				case txCh <- cp:
+				default:
 				}
 			}
 			if rErr != nil {
 				break
 			}
 		}
+		close(txCh)
+		<-txDone
 	})
 	mux.HandleFunc("/api/network/migrate", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

@@ -189,7 +189,19 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 			PinnedExitIDHex:   exit.Identity.IDHex,
 		})
 	} else if guard.QuicAddr != "" && exit.QuicAddr != "" {
-		vpn, err = StartClientSOCKS5Quic(ctx, cfg.SOCKSListen, guard.QuicAddr, exit.QuicAddr, opts)
+		quicCtx, quicCancel := context.WithTimeout(ctx, 6*time.Second)
+		vpn, err = StartClientSOCKS5Quic(quicCtx, cfg.SOCKSListen, guard.QuicAddr, exit.QuicAddr, opts)
+		quicCancel()
+		if err != nil && guard.Addr != "" && exit.Addr != "" {
+			// Automatic unblockable UDP-blocked fallback (hotel/corporate/censored networks):
+			// seamlessly fall back to TCP with strict Guard & Exit IDHex pinning!
+			vpn, err = StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, opts)
+			if err != nil && opts.Voucher != nil && errors.Is(err, io.EOF) {
+				openOpts := opts
+				openOpts.Voucher = nil
+				vpn, err = StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, openOpts)
+			}
+		}
 	} else {
 		vpn, err = StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, opts)
 		if err != nil && opts.Voucher != nil && errors.Is(err, io.EOF) {

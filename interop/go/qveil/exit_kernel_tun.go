@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // ExitKernelTUNRouter terminates Layer-3 client IPv4 packets directly into a real OS Linux
@@ -24,7 +25,7 @@ type ExitKernelTUNRouter struct {
 type ExitKernelSession struct {
 	router       *ExitKernelTUNRouter
 	assignedIP   [4]byte
-	clientIP     [4]byte
+	clientIP     atomic.Uint32 // IPv4 packed big-endian (atomic to prevent race between InjectFromClient & readLoop)
 	replyFn      func(ipPkt []byte) error
 	replyBatchFn func(batchPayload []byte) error
 	txCh         chan []byte
@@ -81,10 +82,10 @@ func (r *ExitKernelTUNRouter) RegisterSession(replyFn func(ipPkt []byte) error) 
 	s := &ExitKernelSession{
 		router:     r,
 		assignedIP: ip,
-		clientIP:   [4]byte{10, 77, 0, 2},
 		replyFn:    replyFn,
 		txCh:       make(chan []byte, 512),
 	}
+	s.clientIP.Store(binary.BigEndian.Uint32([]byte{10, 77, 0, 2}))
 	r.sessions[ip] = s
 	go s.txBatchLoop()
 	return s, nil
@@ -98,6 +99,7 @@ func (s *ExitKernelSession) SetBatchReplyFn(fn func(batchPayload []byte) error) 
 
 func (s *ExitKernelSession) txBatchLoop() {
 	batch := make([]byte, 0, 4004)
+	var coalesceTimer *time.Timer
 	for pkt := range s.txCh {
 		if s.closed.Load() {
 			return
@@ -113,7 +115,10 @@ func (s *ExitKernelSession) txBatchLoop() {
 		batch = append(batch, pkt...)
 		count := 1
 		first := pkt
-		// Coalesce any additional already-queued packets up to 4004B (1 full 3-hop cell!)
+		// Coalesce any additional queued packets up to 4004B (1 full 3-hop padded cell = 99.1% fill).
+		// For full-MTU bulk TCP segments (>=1200B), allow up to 150us for the kernel to push
+		// the next 1-2 segments in the burst; small interactive packets (ICMP/DNS/ACK) flush with 0us delay!
+		waited := false
 		for len(batch) < 4004 {
 			select {
 			case next, ok := <-s.txCh:
@@ -137,6 +142,7 @@ func (s *ExitKernelSession) txBatchLoop() {
 					batch = append(batch, next...)
 					count = 1
 					first = next
+					waited = false
 				} else {
 					binary.BigEndian.PutUint16(hdr[:], uint16(len(next)))
 					batch = append(batch, hdr[:]...)
@@ -144,7 +150,54 @@ func (s *ExitKernelSession) txBatchLoop() {
 					count++
 				}
 			default:
-				goto flush
+				if !waited && len(first) >= 1200 && len(batch) <= 2700 {
+					waited = true
+					if coalesceTimer == nil {
+						coalesceTimer = time.NewTimer(150 * time.Microsecond)
+					} else {
+						coalesceTimer.Reset(150 * time.Microsecond)
+					}
+					select {
+					case next, ok := <-s.txCh:
+						if !coalesceTimer.Stop() {
+							select {
+							case <-coalesceTimer.C:
+							default:
+							}
+						}
+						if !ok {
+							if count == 1 {
+								_ = s.replyFn(first)
+							} else {
+								_ = s.replyBatchFn(batch)
+							}
+							return
+						}
+						if len(batch)+2+len(next) > 4004 {
+							if count == 1 {
+								_ = s.replyFn(first)
+							} else {
+								_ = s.replyBatchFn(batch)
+							}
+							batch = batch[:0]
+							binary.BigEndian.PutUint16(hdr[:], uint16(len(next)))
+							batch = append(batch, hdr[:]...)
+							batch = append(batch, next...)
+							count = 1
+							first = next
+							waited = false
+						} else {
+							binary.BigEndian.PutUint16(hdr[:], uint16(len(next)))
+							batch = append(batch, hdr[:]...)
+							batch = append(batch, next...)
+							count++
+						}
+					case <-coalesceTimer.C:
+						goto flush
+					}
+				} else {
+					goto flush
+				}
 			}
 		}
 	flush:
@@ -179,7 +232,7 @@ func (s *ExitKernelSession) InjectFromClient(pkt []byte) error {
 	cp := make([]byte, len(pkt))
 	copy(cp, pkt)
 	if cp[12] != s.assignedIP[0] || cp[13] != s.assignedIP[1] || cp[14] != s.assignedIP[2] || cp[15] != s.assignedIP[3] {
-		s.clientIP = [4]byte{cp[12], cp[13], cp[14], cp[15]}
+		s.clientIP.Store(binary.BigEndian.Uint32(cp[12:16]))
 		rewriteIPv4AddrAndChecksums(cp, 12, s.assignedIP)
 	}
 	_, err := s.router.dev.WritePacket(cp)
@@ -208,7 +261,9 @@ func (r *ExitKernelTUNRouter) readLoop() {
 		}
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
-		rewriteIPv4AddrAndChecksums(pkt, 16, s.clientIP)
+		var cip [4]byte
+		binary.BigEndian.PutUint32(cip[:], s.clientIP.Load())
+		rewriteIPv4AddrAndChecksums(pkt, 16, cip)
 		select {
 		case s.txCh <- pkt:
 		default: // Drop tail on saturated session queue — never stall other sessions on qveil0!

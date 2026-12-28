@@ -328,13 +328,13 @@ func main() {
 		}
 
 		if *tunName != "" {
-			dev, err := qveil.OpenOSTunDevice(*tunName, 1380)
+			dev, err := qveil.OpenOSTunDevice(*tunName, 1280)
 			if err != nil {
 				log.Fatalf("OS TUN device open failed: %v", err)
 			}
-			bridge := qveil.StartTunBridge(dev, c.InnerSession())
+			bridge := qveil.StartClientTUNBridge(dev, c)
 			defer bridge.Close()
-			fmt.Printf("qveild [tun] Layer-3 interface %s (MTU %d) attached to 2-hop Q-Veil\n", dev.Name(), dev.MTU())
+			fmt.Printf("qveild [tun] Layer-3 interface %s (MTU %d) attached to 2-hop Q-Veil (race-free batched)\n", dev.Name(), dev.MTU())
 		}
 
 		fmt.Printf("qveild [client] SOCKS5 on %s -> Guard(%s) -> Exit(%s) | id=%s | padCells=%v | rekey=%s | daita=%s\n",
@@ -365,6 +365,15 @@ func main() {
 				log.Printf("qveild [status] telemetry on http://%s/status", *statusListen)
 				_ = http.ListenAndServe(*statusListen, ac.StatusHandler())
 			}()
+		}
+		if *tunName != "" && ac.VPN != nil {
+			dev, err := qveil.OpenOSTunDevice(*tunName, 1280)
+			if err != nil {
+				log.Fatalf("OS TUN device open failed: %v", err)
+			}
+			bridge := qveil.StartClientTUNBridge(dev, ac.VPN)
+			defer bridge.Close()
+			fmt.Printf("qveild [tun] Layer-3 interface %s (MTU %d) attached to Auto Q-Veil (race-free batched)\n", dev.Name(), dev.MTU())
 		}
 		fmt.Printf("qveild [auto] SOCKS5=%s | %s(%s/AS%d) -> %s(%s/AS%d) | epoch=%s\n",
 			ac.VPN.SOCKSAddr,

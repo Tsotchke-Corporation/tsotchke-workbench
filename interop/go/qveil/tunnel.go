@@ -1010,14 +1010,17 @@ func (c *ClientVPN) SetPacketHandler(fn func(ipPkt []byte)) {
 	c.packetHandler.Store(&fn)
 }
 
-// SendIPPacket sends one raw L3 IPv4 packet over the fastest available E2E PQ channel:
-// RFC 9221 QUIC DATAGRAM (zero HoL blocking, zero txMu, zero padding amplification) when
-// running over QUIC, falling back seamlessly to MsgIPPacket on TCP circuits or jumbo frames.
+// SendIPPacket sends one raw L3 IPv4 packet over the optimal E2E PQ channel:
+// - UDP (DNS, HTTP/3, WebRTC) and ICMP (ping) use RFC 9221 QUIC DATAGRAM on QUIC circuits
+//   for zero Head-of-Line blocking and flat latency under load.
+// - TCP segments use the zero-drop ordered inner stream (MsgIPPacket / MsgIPPacketBatch)
+//   to avoid quic-go's 32-datagram burst queue cap on high-speed TCP windows.
 func (c *ClientVPN) SendIPPacket(pkt []byte) error {
 	if len(pkt) < 20 {
 		return nil
 	}
-	if c.mobileQuic != nil && len(pkt) <= 1320 {
+	proto := pkt[9]
+	if c.mobileQuic != nil && len(pkt) <= 1320 && proto != 6 {
 		if dg, err := c.innerSess.SealDatagram(pkt); err == nil {
 			if dErr := c.mobileQuic.SendDatagram(dg); dErr == nil {
 				return nil
@@ -1025,6 +1028,15 @@ func (c *ClientVPN) SendIPPacket(pkt []byte) error {
 		}
 	}
 	return c.innerSess.SendFrame(MsgIPPacket, 0, pkt)
+}
+
+// SendIPPacketBatch sends a packed MsgIPPacketBatch payload ([uint16 BE len | IPv4 pkt]...)
+// up to 4004 bytes in a single 4008B padded cell (packs up to 3x 1280B MTU segments or 90x 40B ACKs).
+func (c *ClientVPN) SendIPPacketBatch(batchPayload []byte) error {
+	if len(batchPayload) == 0 {
+		return nil
+	}
+	return c.innerSess.SendFrame(MsgIPPacketBatch, 0, batchPayload)
 }
 
 // rxDatagramLoop receives RFC 9221 E2E PQ-encrypted L3 datagrams on QUIC circuits with zero HoL blocking.
