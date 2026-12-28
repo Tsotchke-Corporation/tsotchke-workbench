@@ -100,23 +100,30 @@ type L3NATRouter struct {
 	IPv6Blocked atomic.Uint64
 }
 
-func StartL3NATRouter(sess *Session, gatewayIP string, policy ExitPolicy) *L3NATRouter {
+// NewL3NATRouterInline creates a per-session L3NATRouter without spawning a competing RecvFrame loop,
+// allowing ExitServer / QuicExitServer to dispatch MsgIPPacket frames inline via HandlePacket().
+func NewL3NATRouterInline(sess *Session, gatewayIP string, policy ExitPolicy) *L3NATRouter {
 	gw := net.ParseIP(gatewayIP)
 	if gw == nil {
 		gw = net.IPv4(10, 77, 0, 1)
 	}
-	r := &L3NATRouter{
+	return &L3NATRouter{
 		GatewayIP: gw.To4(),
 		Policy:    policy,
 		Sess:      sess,
 		udpFlows:  make(map[string]*net.UDPConn),
 		tcpFlows:  make(map[string]*l3TCPFlow),
 	}
+}
+
+func StartL3NATRouter(sess *Session, gatewayIP string, policy ExitPolicy) *L3NATRouter {
+	r := NewL3NATRouterInline(sess, gatewayIP, policy)
 	go r.rxLoop()
 	return r
 }
 
-func (r *L3NATRouter) Close() error {
+// CloseFlows closes all active UDP/TCP NAT flows without closing the underlying Q-Veil Session.
+func (r *L3NATRouter) CloseFlows() {
 	r.closed.Store(true)
 	r.mu.Lock()
 	for k, c := range r.udpFlows {
@@ -128,6 +135,10 @@ func (r *L3NATRouter) Close() error {
 		delete(r.tcpFlows, k)
 	}
 	r.mu.Unlock()
+}
+
+func (r *L3NATRouter) Close() error {
+	r.CloseFlows()
 	return r.Sess.Close()
 }
 
@@ -137,57 +148,65 @@ func (r *L3NATRouter) rxLoop() {
 		if err != nil {
 			return
 		}
-		if mt != MsgIPPacket || len(pkt) < 20 {
+		if mt != MsgIPPacket {
 			continue
 		}
-		ver := pkt[0] >> 4
-		if ver == 6 {
-			// Fail-closed IPv6 leak barrier: drop IPv6 packets cleanly & record telemetry
-			r.IPv6Blocked.Add(1)
-			continue
-		}
-		if ver != 4 {
-			continue
-		}
-		ihl := int(pkt[0]&0x0f) * 4
-		if ihl < 20 || len(pkt) < ihl {
-			continue
-		}
-		proto := pkt[9]
-		srcIP := net.IP(append([]byte(nil), pkt[12:16]...))
-		dstIP := net.IP(append([]byte(nil), pkt[16:20]...))
-		body := pkt[ihl:]
+		r.HandlePacket(pkt)
+	}
+}
 
-		switch proto {
-		case 1: // ICMP Echo Request to tunnel gateway (10.77.0.1)
-			if len(body) >= 8 && body[0] == 8 && dstIP.Equal(r.GatewayIP) {
-				id := binary.BigEndian.Uint16(body[4:6])
-				seq := binary.BigEndian.Uint16(body[6:8])
-				reply := BuildIPv4ICMPEcho(r.GatewayIP, srcIP, 0, id, seq, body[8:])
-				if err := r.Sess.SendFrame(MsgIPPacket, 0, reply); err == nil {
-					r.ICMPReplied.Add(1)
-				}
-			}
+// HandlePacket processes one raw IPv4/IPv6 packet received inside a MsgIPPacket frame.
+func (r *L3NATRouter) HandlePacket(pkt []byte) {
+	if len(pkt) < 20 || r.closed.Load() {
+		return
+	}
+	ver := pkt[0] >> 4
+	if ver == 6 {
+		// Fail-closed IPv6 leak barrier: drop IPv6 packets cleanly & record telemetry
+		r.IPv6Blocked.Add(1)
+		return
+	}
+	if ver != 4 {
+		return
+	}
+	ihl := int(pkt[0]&0x0f) * 4
+	if ihl < 20 || len(pkt) < ihl {
+		return
+	}
+	proto := pkt[9]
+	srcIP := net.IP(append([]byte(nil), pkt[12:16]...))
+	dstIP := net.IP(append([]byte(nil), pkt[16:20]...))
+	body := pkt[ihl:]
 
-		case 6: // Full RFC 793 IPv4/TCP NAT over TUN (fixes silent TCP drop in L3 TUN mode)
-			r.handleTCP(srcIP, dstIP, body)
-
-		case 17: // UDP NAT masquerade
-			if len(body) < 8 {
-				continue
+	switch proto {
+	case 1: // ICMP Echo Request to tunnel gateway (10.77.0.1)
+		if len(body) >= 8 && body[0] == 8 && dstIP.Equal(r.GatewayIP) {
+			id := binary.BigEndian.Uint16(body[4:6])
+			seq := binary.BigEndian.Uint16(body[6:8])
+			reply := BuildIPv4ICMPEcho(r.GatewayIP, srcIP, 0, id, seq, body[8:])
+			if err := r.Sess.SendFrame(MsgIPPacket, 0, reply); err == nil {
+				r.ICMPReplied.Add(1)
 			}
-			srcPort := binary.BigEndian.Uint16(body[0:2])
-			dstPort := binary.BigEndian.Uint16(body[2:4])
-			udpLen := int(binary.BigEndian.Uint16(body[4:6]))
-			if udpLen < 8 || udpLen > len(body) {
-				continue
-			}
-			udpPayload := body[8:udpLen]
-			if _, err := ValidateExitTarget(dstIP.String(), int(dstPort), r.Policy); err != nil {
-				continue // Strictly enforce anti-SSRF + port 25 block on L3 NAT!
-			}
-			r.forwardUDP(srcIP, srcPort, dstIP, dstPort, udpPayload)
 		}
+
+	case 6: // Full RFC 793 IPv4/TCP NAT over TUN (fixes silent TCP drop in L3 TUN mode)
+		r.handleTCP(srcIP, dstIP, body)
+
+	case 17: // UDP NAT masquerade
+		if len(body) < 8 {
+			return
+		}
+		srcPort := binary.BigEndian.Uint16(body[0:2])
+		dstPort := binary.BigEndian.Uint16(body[2:4])
+		udpLen := int(binary.BigEndian.Uint16(body[4:6]))
+		if udpLen < 8 || udpLen > len(body) {
+			return
+		}
+		udpPayload := body[8:udpLen]
+		if _, err := ValidateExitTarget(dstIP.String(), int(dstPort), r.Policy); err != nil {
+			return // Strictly enforce anti-SSRF + port 25 block on L3 NAT!
+		}
+		r.forwardUDP(srcIP, srcPort, dstIP, dstPort, udpPayload)
 	}
 }
 

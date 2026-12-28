@@ -645,7 +645,11 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 			}
 		}
 	}()
+	var nat *L3NATRouter
 	closeAll := func() {
+		if nat != nil {
+			nat.CloseFlows()
+		}
 		close(sessStop)
 		drr.Close()
 		mu.Lock()
@@ -684,6 +688,11 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 		case MsgIPPacket:
 			if h := e.packetHandler.Load(); h != nil && *h != nil {
 				(*h)(sess, append([]byte(nil), payload...))
+			} else {
+				if nat == nil {
+					nat = NewL3NATRouterInline(sess, "10.77.0.1", e.Policy)
+				}
+				nat.HandlePacket(payload)
 			}
 
 		case MsgStreamOpen:

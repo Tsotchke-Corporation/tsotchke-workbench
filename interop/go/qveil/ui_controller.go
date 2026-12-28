@@ -42,6 +42,9 @@ type DesktopController struct {
 	wallet          *DurableVoucherWallet
 	creditWallet    *DurableBlindCreditWallet
 	creditPubKeys   map[uint64]*rsa.PublicKey
+	wantConnected   bool
+	lastConnectReq  *uiConnectReq
+	reconnectStop   chan struct{}
 }
 
 // AttachWallet binds an encrypted on-disk DurableVoucherWallet to DesktopController.
@@ -132,6 +135,11 @@ type uiConnectReq struct {
 func (d *DesktopController) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.wantConnected = false
+	if d.reconnectStop != nil {
+		close(d.reconnectStop)
+		d.reconnectStop = nil
+	}
 	return d.disconnectLocked()
 }
 
@@ -168,6 +176,7 @@ func (d *DesktopController) Status() map[string]any {
 	if d.auto != nil {
 		snap := d.auto.StatusSnapshot()
 		snap["mode"] = "auto"
+		snap["persistent"] = d.wantConnected
 		return snap
 	}
 	if d.manual != nil {
@@ -181,6 +190,7 @@ func (d *DesktopController) Status() map[string]any {
 		}
 		return map[string]any{
 			"connected":           d.manual.alive.Load(),
+			"persistent":          d.wantConnected,
 			"mode":                "direct",
 			"protocol":            ProtocolID,
 			"socks5":              d.manual.SOCKSAddr,
@@ -195,7 +205,8 @@ func (d *DesktopController) Status() map[string]any {
 	}
 	return map[string]any{
 		"connected":        false,
-		"userDisconnected": true,
+		"userDisconnected": !d.wantConnected,
+		"reconnecting":     d.wantConnected,
 		"protocol":         ProtocolID,
 		"killSwitch":       "NOT ARMED (apply OS rules manually)",
 	}
@@ -248,6 +259,10 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			return err
 		}
 		d.auto = ac
+		reqCopy := req
+		d.lastConnectReq = &reqCopy
+		d.wantConnected = true
+		d.startReconnectSupervisorLocked()
 		return nil
 	}
 
@@ -298,7 +313,66 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		}
 		d.dns = p
 	}
+	reqCopy := req
+	d.lastConnectReq = &reqCopy
+	d.wantConnected = true
+	d.startReconnectSupervisorLocked()
 	return nil
+}
+
+// startReconnectSupervisorLocked runs a lightweight persistent watchdog so unexpected
+// drops (Wi-Fi<->5G switch, NAT timeout, relay restart) automatically reconnect with backoff
+// until the user explicitly calls Close() (/api/disconnect).
+func (d *DesktopController) startReconnectSupervisorLocked() {
+	if d.reconnectStop != nil {
+		return
+	}
+	stopCh := make(chan struct{})
+	d.reconnectStop = stopCh
+	go func() {
+		backoff := time.Second
+		tk := time.NewTicker(2 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-tk.C:
+				d.mu.Lock()
+				want := d.wantConnected
+				req := d.lastConnectReq
+				alive := false
+				if d.auto != nil && d.auto.VPN != nil {
+					alive = d.auto.VPN.alive.Load()
+				} else if d.manual != nil {
+					alive = d.manual.alive.Load()
+				}
+				d.mu.Unlock()
+				if !want || req == nil {
+					return
+				}
+				if alive {
+					backoff = time.Second
+					continue
+				}
+				rCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				err := d.Connect(rCtx, *req)
+				cancel()
+				if err == nil {
+					backoff = time.Second
+				} else {
+					select {
+					case <-stopCh:
+						return
+					case <-time.After(backoff):
+					}
+					if backoff < 15*time.Second {
+						backoff *= 2
+					}
+				}
+			}
+		}
+	}()
 }
 
 func (d *DesktopController) TriggerRekey() error {
@@ -952,14 +1026,14 @@ func (d *DesktopController) Handler() http.Handler {
 			return
 		}
 		d.mu.Lock()
-		var sess *Session
+		var vpn *ClientVPN
 		if d.auto != nil && d.auto.VPN != nil {
-			sess = d.auto.VPN.InnerSession()
+			vpn = d.auto.VPN
 		} else if d.manual != nil {
-			sess = d.manual.InnerSession()
+			vpn = d.manual
 		}
 		d.mu.Unlock()
-		if sess == nil {
+		if vpn == nil || !vpn.alive.Load() {
 			http.Error(w, "VPN not connected", http.StatusConflict)
 			return
 		}
@@ -975,18 +1049,36 @@ func (d *DesktopController) Handler() http.Handler {
 		_, _ = bufrw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: qveil-l3-tun\r\nConnection: Upgrade\r\n\r\n")
 		_ = bufrw.Flush()
 		pktConn := NewLengthPrefixedPacketConn(conn)
-		pump, err := StartTUNPump(pktConn, sess)
-		if err != nil {
-			_ = conn.Close()
-			return
+		defer pktConn.Close()
+
+		// CRITICAL: NEVER call StartTUNPump(pktConn, sess) on a ClientVPN — ClientVPN.rxLoop()
+		// is ALREADY the sole RecvFrame() reader! Dispatch downlink MsgIPPacket safely via SetPacketHandler.
+		var writeMu sync.Mutex
+		vpn.SetPacketHandler(func(ipPkt []byte) {
+			if len(ipPkt) < 20 || (ipPkt[0]>>4) != 4 {
+				return
+			}
+			writeMu.Lock()
+			_, wErr := pktConn.Write(ipPkt)
+			writeMu.Unlock()
+			if wErr != nil {
+				_ = pktConn.Close()
+			}
+		})
+		defer vpn.SetPacketHandler(nil)
+
+		buf := make([]byte, 2048)
+		for vpn.alive.Load() {
+			n, rErr := pktConn.Read(buf)
+			if n >= 20 && (buf[0]>>4) == 4 {
+				if sErr := vpn.InnerSession().SendFrame(MsgIPPacket, 0, append([]byte(nil), buf[:n]...)); sErr != nil {
+					break
+				}
+			}
+			if rErr != nil {
+				break
+			}
 		}
-		d.mu.Lock()
-		if d.tunPump != nil {
-			_ = d.tunPump.Close()
-		}
-		d.tunPump = pump
-		d.mu.Unlock()
-		pump.Wait()
 	})
 	mux.HandleFunc("/api/network/migrate", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

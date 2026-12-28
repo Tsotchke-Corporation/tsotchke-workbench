@@ -122,6 +122,10 @@ class QVeilVpnService : VpnService() {
 
                 if (connected) {
                     startVpnInterfaceIfConsented()
+                    val pfd = vpnInterface
+                    if (pfd != null && !pumping.get()) {
+                        startL3TunPump(pfd)
+                    }
                 } else if (userDisconnected) {
                     // User explicitly tapped Disconnect: tear down tun0 immediately so normal
                     // Wi-Fi/5G internet is restored while keeping fail-closed kill switch on drops.

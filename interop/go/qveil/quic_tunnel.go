@@ -276,7 +276,11 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 			}
 		}
 	}()
+	var nat *L3NATRouter
 	defer func() {
+		if nat != nil {
+			nat.CloseFlows()
+		}
 		close(sessStop)
 		drr.Close()
 		mu.Lock()
@@ -310,6 +314,12 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 					win.AddCredit(delta)
 				}
 			}
+
+		case MsgIPPacket:
+			if nat == nil {
+				nat = NewL3NATRouterInline(sess, "10.77.0.1", e.Policy)
+			}
+			nat.HandlePacket(payload)
 
 		case MsgStreamOpen:
 			if inFlightStreams.Add(1) > int32(maxStreamsPerSession) {
