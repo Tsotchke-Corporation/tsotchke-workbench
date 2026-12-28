@@ -253,7 +253,11 @@ class QVeilVpnService : VpnService() {
                 val txFrame = ByteArray(2050)
                 while (pumping.get()) {
                     val n = tunIn.read(txFrame, 2, 2048)
-                    if (n <= 0) break
+                    if (n < 0) break
+                    if (n == 0) {
+                        Thread.sleep(2)
+                        continue
+                    }
                     val ver = (txFrame[2].toInt() ushr 4) and 0x0F
                     if (ver == 6 && n >= 40) {
                         val v6Slice = txFrame.copyOfRange(2, 2 + n)
