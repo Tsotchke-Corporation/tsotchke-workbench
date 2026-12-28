@@ -141,7 +141,19 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
 	}
 
 	mt, _, payload, _, err := sess.RecvFrame()
-	if err != nil || mt != MsgGuardDialExit {
+	if err != nil {
+		return
+	}
+	if (mt == MsgVoucherPresent || mt == MsgVoucherResume) && g.VoucherVerifier == nil {
+		if err := sess.SendFrame(MsgVoucherAccepted, 0, nil); err != nil {
+			return
+		}
+		mt, _, payload, _, err = sess.RecvFrame()
+		if err != nil {
+			return
+		}
+	}
+	if mt != MsgGuardDialExit {
 		return
 	}
 	exitAddr := string(payload)
