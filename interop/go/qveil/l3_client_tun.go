@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"os"
 	"sync"
 	"sync/atomic"
 )
@@ -36,19 +35,6 @@ func StartTUNPump(tunRW io.ReadWriteCloser, sess *Session) (*TUNPump, error) {
 	}
 	go p.run()
 	return p, nil
-}
-
-// StartTUNPumpFromFD wraps a raw OS TUN file descriptor (e.g. Android VpnService.Builder.establish().detachFd())
-// into a zero-CGO *os.File and starts bidirectional encrypted QIP-01 L3 packet pumping.
-func StartTUNPumpFromFD(fd int, sess *Session) (*TUNPump, error) {
-	if fd < 0 {
-		return nil, errors.New("invalid TUN file descriptor")
-	}
-	f := os.NewFile(uintptr(fd), "qveil-tun")
-	if f == nil {
-		return nil, errors.New("os.NewFile failed for TUN fd")
-	}
-	return StartTUNPump(f, sess)
 }
 
 func (p *TUNPump) run() {

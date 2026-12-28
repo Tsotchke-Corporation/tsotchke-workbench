@@ -11,8 +11,8 @@ android {
         applicationId = "net.tsotchke.qveil"
         minSdk = 26
         targetSdk = 35
-        versionCode = 156
-        versionName = "1.5.6"
+        versionCode = 159
+        versionName = "1.5.9"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
