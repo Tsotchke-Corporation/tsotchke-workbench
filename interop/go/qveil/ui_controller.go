@@ -194,9 +194,10 @@ func (d *DesktopController) Status() map[string]any {
 		}
 	}
 	return map[string]any{
-		"connected":  false,
-		"protocol":   ProtocolID,
-		"killSwitch": "NOT ARMED (apply OS rules manually)",
+		"connected":        false,
+		"userDisconnected": true,
+		"protocol":         ProtocolID,
+		"killSwitch":       "NOT ARMED (apply OS rules manually)",
 	}
 }
 

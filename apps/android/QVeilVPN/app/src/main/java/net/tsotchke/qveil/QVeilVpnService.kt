@@ -107,6 +107,7 @@ class QVeilVpnService : VpnService() {
         Thread {
             while (monitoring.get()) {
                 var connected = false
+                var userDisconnected = false
                 try {
                     val conn = URL("http://127.0.0.1:9099/api/status").openConnection() as HttpURLConnection
                     conn.connectTimeout = 800
@@ -114,16 +115,18 @@ class QVeilVpnService : VpnService() {
                     if (conn.responseCode == 200) {
                         val body = conn.inputStream.bufferedReader().use { it.readText() }
                         connected = body.contains("\"connected\":true") || body.contains("\"connected\": true")
+                        userDisconnected = body.contains("\"userDisconnected\":true") || body.contains("\"userDisconnected\": true")
                     }
                     conn.disconnect()
                 } catch (_: Exception) {}
 
                 if (connected) {
                     startVpnInterfaceIfConsented()
+                } else if (userDisconnected) {
+                    // User explicitly tapped Disconnect: tear down tun0 immediately so normal
+                    // Wi-Fi/5G internet is restored while keeping fail-closed kill switch on drops.
+                    stopVpnInterface()
                 }
-                // FAIL-CLOSED (C9): NEVER tear down the OS VPN interface on transient poll loss or
-                // circuit drop! Keep TUN up to blackhole traffic until the circuit reconnects or
-                // the user explicitly stops Q-Veil via ACTION_STOP / onDestroy().
                 if (connected != lastConnected) {
                     lastConnected = connected
                     startForegroundNotification(connected)
