@@ -219,8 +219,8 @@ func (s *ExitKernelSession) Close() {
 	}
 	s.router.mu.Lock()
 	delete(s.router.sessions, s.assignedIP)
-	s.router.mu.Unlock()
 	close(s.txCh)
+	s.router.mu.Unlock()
 }
 
 // InjectFromClient rewrites the client's tunnel source IP (10.77.0.2 -> assigned 10.77.x.y)
@@ -255,19 +255,18 @@ func (r *ExitKernelTUNRouter) readLoop() {
 		dst := [4]byte{buf[16], buf[17], buf[18], buf[19]}
 		r.mu.RLock()
 		s := r.sessions[dst]
+		if s != nil && !s.closed.Load() {
+			pkt := make([]byte, n)
+			copy(pkt, buf[:n])
+			var cip [4]byte
+			binary.BigEndian.PutUint32(cip[:], s.clientIP.Load())
+			rewriteIPv4AddrAndChecksums(pkt, 16, cip)
+			select {
+			case s.txCh <- pkt:
+			default: // Drop tail on saturated session queue — never stall other sessions on qveil0!
+			}
+		}
 		r.mu.RUnlock()
-		if s == nil || s.closed.Load() {
-			continue
-		}
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
-		var cip [4]byte
-		binary.BigEndian.PutUint32(cip[:], s.clientIP.Load())
-		rewriteIPv4AddrAndChecksums(pkt, 16, cip)
-		select {
-		case s.txCh <- pkt:
-		default: // Drop tail on saturated session queue — never stall other sessions on qveil0!
-		}
 	}
 }
 

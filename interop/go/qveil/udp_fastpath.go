@@ -1,0 +1,347 @@
+package qveil
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+)
+
+// Phase 2B: Wire-Speed 2-Hop Raw-UDP L3 Fast-Path
+//
+// Eliminates BOTH TCP-over-TCP and quic-go's 32-datagram burst queue cap by carrying
+// E2E Post-Quantum ChaCha20-Poly1305 L3 datagrams directly over 8 MiB-buffered raw UDP
+// sockets while strictly preserving 2-hop anonymity:
+//   - Guard sees ONLY [4B clientRouteID | opaque E2E PQ ciphertext] (zero decryption!)
+//   - Exit sees ONLY Guard's UDP source IP + decrypted L3 packet (zero client IP!)
+//   - Automatic WireGuard-style Wi-Fi <-> 5G roaming: Guard updates clientUDPAddr on
+//     any valid packet for clientRouteID.
+//
+// Wire format: [4-byte big-endian routeID | SealDatagram(ipPkt)] (or 4-byte [routeID]
+// alone as a 0-payload NAT keepalive / roaming register packet).
+
+const udpFastPathBufSize = 8 * 1024 * 1024 // 8 MiB kernel socket buffers
+
+func randomRouteID() uint32 {
+	var b [4]byte
+	for {
+		_, _ = rand.Read(b[:])
+		id := binary.BigEndian.Uint32(b[:])
+		if id != 0 {
+			return id
+		}
+	}
+}
+
+type guardUDPRoute struct {
+	clientRouteID uint32
+	exitRouteID   uint32
+	exitAddr      *net.UDPAddr
+	clientAddr    atomic.Pointer[net.UDPAddr]
+}
+
+// GuardUDPFastPath is a zero-decrypt, lock-free 2-hop UDP L3 forwarder on the Guard relay.
+type GuardUDPFastPath struct {
+	conn         *net.UDPConn
+	Addr         string
+	byClientID   sync.Map // uint32 -> *guardUDPRoute
+	byExitID     sync.Map // uint32 -> *guardUDPRoute
+	closed       atomic.Bool
+	FwdUpPkts    atomic.Uint64
+	FwdDownPkts  atomic.Uint64
+}
+
+func StartGuardUDPFastPath(listenAddr string) (*GuardUDPFastPath, error) {
+	uAddr, err := net.ResolveUDPAddr("udp", listenAddr)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.ListenUDP("udp", uAddr)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetReadBuffer(udpFastPathBufSize)
+	_ = conn.SetWriteBuffer(udpFastPathBufSize)
+
+	g := &GuardUDPFastPath{
+		conn: conn,
+		Addr: conn.LocalAddr().String(),
+	}
+	go g.serveLoop()
+	return g, nil
+}
+
+// RegisterRoute binds a new ephemeral clientRouteID to an Exit UDP endpoint + exitRouteID.
+func (g *GuardUDPFastPath) RegisterRoute(exitUDPAddr string, exitRouteID uint32) (uint32, error) {
+	eAddr, err := net.ResolveUDPAddr("udp", exitUDPAddr)
+	if err != nil {
+		return 0, err
+	}
+	cid := randomRouteID()
+	rt := &guardUDPRoute{
+		clientRouteID: cid,
+		exitRouteID:   exitRouteID,
+		exitAddr:      eAddr,
+	}
+	g.byClientID.Store(cid, rt)
+	g.byExitID.Store(exitRouteID, rt)
+	return cid, nil
+}
+
+func (g *GuardUDPFastPath) UnregisterRoute(clientRouteID uint32) {
+	if v, ok := g.byClientID.LoadAndDelete(clientRouteID); ok {
+		rt := v.(*guardUDPRoute)
+		g.byExitID.Delete(rt.exitRouteID)
+	}
+}
+
+func (g *GuardUDPFastPath) Close() error {
+	g.closed.Store(true)
+	return g.conn.Close()
+}
+
+func (g *GuardUDPFastPath) serveLoop() {
+	buf := make([]byte, 2048)
+	for !g.closed.Load() {
+		n, src, err := g.conn.ReadFromUDP(buf)
+		if err != nil {
+			if g.closed.Load() {
+				return
+			}
+			continue
+		}
+		if n < 4 {
+			continue
+		}
+		rid := binary.BigEndian.Uint32(buf[:4])
+
+		// 1. Check Client -> Exit direction (matches clientRouteID)
+		if v, ok := g.byClientID.Load(rid); ok {
+			rt := v.(*guardUDPRoute)
+			// Seamless WireGuard-style Wi-Fi <-> 5G roaming: update client's latest UDP endpoint
+			cpAddr := *src
+			rt.clientAddr.Store(&cpAddr)
+			// Rewrite 4-byte routeID to exitRouteID and forward raw ciphertext to Exit
+			binary.BigEndian.PutUint32(buf[:4], rt.exitRouteID)
+			_, _ = g.conn.WriteToUDP(buf[:n], rt.exitAddr)
+			g.FwdUpPkts.Add(1)
+			continue
+		}
+
+		// 2. Check Exit -> Client direction (matches exitRouteID)
+		if v, ok := g.byExitID.Load(rid); ok {
+			rt := v.(*guardUDPRoute)
+			if cAddr := rt.clientAddr.Load(); cAddr != nil {
+				binary.BigEndian.PutUint32(buf[:4], rt.clientRouteID)
+				_, _ = g.conn.WriteToUDP(buf[:n], cAddr)
+				g.FwdDownPkts.Add(1)
+			}
+		}
+	}
+}
+
+type exitUDPSession struct {
+	routeID   uint32
+	sess      *Session
+	onPacket  func(ipPkt []byte)
+	guardAddr atomic.Pointer[net.UDPAddr]
+}
+
+// ExitUDPFastPath terminates E2E PQ ChaCha20-Poly1305 L3 UDP datagrams on the Exit relay
+// and injects decrypted IPv4 packets directly into ExitKernelTUNRouter (or callback).
+type ExitUDPFastPath struct {
+	conn     *net.UDPConn
+	Addr     string
+	sessions sync.Map // uint32 -> *exitUDPSession
+	closed   atomic.Bool
+	RxPkts   atomic.Uint64
+	TxPkts   atomic.Uint64
+}
+
+func StartExitUDPFastPath(listenAddr string) (*ExitUDPFastPath, error) {
+	uAddr, err := net.ResolveUDPAddr("udp", listenAddr)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.ListenUDP("udp", uAddr)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetReadBuffer(udpFastPathBufSize)
+	_ = conn.SetWriteBuffer(udpFastPathBufSize)
+
+	e := &ExitUDPFastPath{
+		conn: conn,
+		Addr: conn.LocalAddr().String(),
+	}
+	go e.serveLoop()
+	return e, nil
+}
+
+// RegisterSession allocates an ephemeral exitRouteID bound to `sess` and returns
+// `(exitRouteID, replyFn, unregisterFn)`. Calling `replyFn(ipPkt)` seals and sends the
+// downlink L3 packet straight back over raw UDP (zero HoL, zero 32-datagram cap!).
+func (e *ExitUDPFastPath) RegisterSession(sess *Session, onPacket func(ipPkt []byte)) (uint32, func([]byte) error, func()) {
+	rid := randomRouteID()
+	es := &exitUDPSession{
+		routeID:  rid,
+		sess:     sess,
+		onPacket: onPacket,
+	}
+	e.sessions.Store(rid, es)
+
+	replyFn := func(ipPkt []byte) error {
+		gAddr := es.guardAddr.Load()
+		if gAddr == nil {
+			return errors.New("exit UDP fast-path: guard address not yet learned")
+		}
+		dg, err := sess.SealDatagram(ipPkt)
+		if err != nil {
+			return err
+		}
+		wire := make([]byte, 4+len(dg))
+		binary.BigEndian.PutUint32(wire[:4], rid)
+		copy(wire[4:], dg)
+		_, err = e.conn.WriteToUDP(wire, gAddr)
+		if err == nil {
+			e.TxPkts.Add(1)
+		}
+		return err
+	}
+	unregister := func() {
+		e.sessions.Delete(rid)
+	}
+	return rid, replyFn, unregister
+}
+
+func (e *ExitUDPFastPath) Close() error {
+	e.closed.Store(true)
+	return e.conn.Close()
+}
+
+func (e *ExitUDPFastPath) serveLoop() {
+	buf := make([]byte, 2048)
+	for !e.closed.Load() {
+		n, src, err := e.conn.ReadFromUDP(buf)
+		if err != nil {
+			if e.closed.Load() {
+				return
+			}
+			continue
+		}
+		if n < 4 {
+			continue
+		}
+		rid := binary.BigEndian.Uint32(buf[:4])
+		v, ok := e.sessions.Load(rid)
+		if !ok {
+			continue
+		}
+		es := v.(*exitUDPSession)
+		// 4-byte keepalive/register probe learns Guard's UDP return address
+		if n == 4 {
+			cpAddr := *src
+			es.guardAddr.Store(&cpAddr)
+			continue
+		}
+		pkt, oErr := es.sess.OpenDatagram(buf[4:n])
+		if oErr != nil {
+			continue // Drop tampered/replayed packets BEFORE updating guardAddr!
+		}
+		cpAddr := *src
+		es.guardAddr.Store(&cpAddr)
+		e.RxPkts.Add(1)
+		if es.onPacket != nil {
+			es.onPacket(pkt)
+		}
+	}
+}
+
+// ClientUDPFastPath is the client-side raw-UDP L3 dataplane talking to GuardUDPFastPath.
+type ClientUDPFastPath struct {
+	conn     *net.UDPConn
+	routeID  uint32
+	sess     *Session
+	onPacket func(ipPkt []byte)
+	closed   atomic.Bool
+	TxPkts   atomic.Uint64
+	RxPkts   atomic.Uint64
+}
+
+func DialClientUDPFastPath(guardUDPAddr string, clientRouteID uint32, innerSess *Session, onPacket func(ipPkt []byte)) (*ClientUDPFastPath, error) {
+	rAddr, err := net.ResolveUDPAddr("udp", guardUDPAddr)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.DialUDP("udp", nil, rAddr)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetReadBuffer(udpFastPathBufSize)
+	_ = conn.SetWriteBuffer(udpFastPathBufSize)
+
+	c := &ClientUDPFastPath{
+		conn:     conn,
+		routeID:  clientRouteID,
+		sess:     innerSess,
+		onPacket: onPacket,
+	}
+	// Send immediate 4-byte register probe so Guard & Exit learn return UDP endpoints
+	var probe [4]byte
+	binary.BigEndian.PutUint32(probe[:], clientRouteID)
+	_, _ = conn.Write(probe[:])
+	go c.rxLoop()
+	return c, nil
+}
+
+func (c *ClientUDPFastPath) SendIPPacket(ipPkt []byte) error {
+	if c.closed.Load() {
+		return errors.New("client UDP fast-path closed")
+	}
+	dg, err := c.sess.SealDatagram(ipPkt)
+	if err != nil {
+		return err
+	}
+	wire := make([]byte, 4+len(dg))
+	binary.BigEndian.PutUint32(wire[:4], c.routeID)
+	copy(wire[4:], dg)
+	_, err = c.conn.Write(wire)
+	if err == nil {
+		c.TxPkts.Add(1)
+	}
+	return err
+}
+
+func (c *ClientUDPFastPath) Close() error {
+	c.closed.Store(true)
+	return c.conn.Close()
+}
+
+func (c *ClientUDPFastPath) rxLoop() {
+	buf := make([]byte, 2048)
+	for !c.closed.Load() {
+		n, err := c.conn.Read(buf)
+		if err != nil {
+			if c.closed.Load() {
+				return
+			}
+			continue
+		}
+		if n <= 4 {
+			continue
+		}
+		if binary.BigEndian.Uint32(buf[:4]) != c.routeID {
+			continue
+		}
+		pkt, oErr := c.sess.OpenDatagram(buf[4:n])
+		if oErr != nil {
+			continue
+		}
+		c.RxPkts.Add(1)
+		if c.onPacket != nil {
+			c.onPacket(pkt)
+		}
+	}
+}
