@@ -257,7 +257,7 @@ func main() {
 		if qe, qErr := qveil.StartExitQuicWithIdentity(*listen, policy, *padCells, e.Identity); qErr == nil {
 			defer qe.Close()
 			if *exitTun != "" {
-				dev, tErr := qveil.OpenOSTunDevice(*exitTun, 1200)
+				dev, tErr := qveil.OpenOSTunDevice(*exitTun, 1280)
 				if tErr != nil {
 					log.Fatalf("open exit kernel TUN %s: %v", *exitTun, tErr)
 				}

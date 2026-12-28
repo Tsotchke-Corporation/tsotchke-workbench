@@ -1017,7 +1017,7 @@ func (c *ClientVPN) SendIPPacket(pkt []byte) error {
 	if len(pkt) < 20 {
 		return nil
 	}
-	if c.mobileQuic != nil && len(pkt) <= 1220 {
+	if c.mobileQuic != nil && len(pkt) <= 1320 {
 		if dg, err := c.innerSess.SealDatagram(pkt); err == nil {
 			if dErr := c.mobileQuic.SendDatagram(dg); dErr == nil {
 				return nil

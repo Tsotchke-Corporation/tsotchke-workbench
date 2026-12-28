@@ -352,7 +352,7 @@ func (e *QuicExitServer) handleSession(ctx context.Context, sess *Session, clien
 	var kernelSess *ExitKernelSession
 	if e.KernelRouter != nil {
 		replyFn := func(ipPkt []byte) error {
-			if clientConn != nil && len(ipPkt) <= 1220 {
+			if clientConn != nil && len(ipPkt) <= 1320 {
 				if dg, err := sess.SealDatagram(ipPkt); err == nil {
 					if dErr := clientConn.SendDatagram(dg); dErr == nil {
 						return nil

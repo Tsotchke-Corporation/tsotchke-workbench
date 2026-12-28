@@ -164,7 +164,7 @@ class QVeilVpnService : VpnService() {
                 .addAddress("fd77::2", 64)
                 .addRoute("::", 0)
                 .addDnsServer("1.1.1.1")
-                .setMtu(1200) // Fits 100% of IPv4 packets inside 1 RFC 9221 QUIC DATAGRAM (1200+25=1225B, zero fragmentation!)
+                .setMtu(1280) // RFC 8200 min IPv6 MTU (accepted by Android VpnService + fits in RFC 9221 QUIC DATAGRAM!)
             try {
                 // Exclude Q-Veil itself so libqveil_engine.so reaches relays directly without a routing loop
                 builder.addDisallowedApplication(packageName)
