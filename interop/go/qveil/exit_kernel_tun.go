@@ -23,13 +23,15 @@ type ExitKernelTUNRouter struct {
 
 // ExitKernelSession represents one client VPN session mapped to a unique 10.77.x.y kernel IP.
 type ExitKernelSession struct {
-	router       *ExitKernelTUNRouter
-	assignedIP   [4]byte
-	clientIP     atomic.Uint32 // IPv4 packed big-endian (atomic to prevent race between InjectFromClient & readLoop)
-	replyFn      func(ipPkt []byte) error
-	replyBatchFn func(batchPayload []byte) error
-	txCh         chan []byte
-	closed       atomic.Bool
+	router        *ExitKernelTUNRouter
+	assignedIP    [4]byte
+	clientIP      atomic.Uint32 // IPv4 packed big-endian (atomic to prevent race between InjectFromClient & readLoop)
+	replyFn       func(ipPkt []byte) error
+	replyBatchFn  func(batchPayload []byte) error
+	directReadyFn func() bool
+	directReplyFn func(ipPkt []byte) error
+	txCh          chan []byte
+	closed        atomic.Bool
 }
 
 func StartExitKernelTUNRouter(dev PacketDevice) (*ExitKernelTUNRouter, error) {
@@ -97,12 +99,23 @@ func (s *ExitKernelSession) SetBatchReplyFn(fn func(batchPayload []byte) error) 
 	s.replyBatchFn = fn
 }
 
+// SetDirectReplyFn registers a raw-UDP L3 fast-path sender that bypasses cell batching
+// and QUIC stream HoL whenever isReady() returns true (0us delay, 0% 32-dgram cap drops!).
+func (s *ExitKernelSession) SetDirectReplyFn(isReady func() bool, fn func(ipPkt []byte) error) {
+	s.directReadyFn = isReady
+	s.directReplyFn = fn
+}
+
 func (s *ExitKernelSession) txBatchLoop() {
 	batch := make([]byte, 0, 4004)
 	var coalesceTimer *time.Timer
 	for pkt := range s.txCh {
 		if s.closed.Load() {
 			return
+		}
+		if s.directReplyFn != nil && s.directReadyFn != nil && s.directReadyFn() {
+			_ = s.directReplyFn(pkt)
+			continue
 		}
 		if s.replyBatchFn == nil {
 			_ = s.replyFn(pkt)

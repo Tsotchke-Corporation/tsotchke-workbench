@@ -19,6 +19,18 @@ import (
 	"github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go/qveil"
 )
 
+func deriveUDPFastPathAddr(listenAddr string) string {
+	host, portStr, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return ""
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 || p >= 65535 {
+		return ""
+	}
+	return net.JoinHostPort(host, strconv.Itoa(p+1))
+}
+
 func main() {
 	mode := flag.String("mode", "", "Node mode: guard | middle | exit | overlay | client | auto | rendezvous | hidden | mix")
 	rendezvousAddr := flag.String("rendezvous", "", "Rendezvous relay host:port (hidden mode)")
@@ -219,6 +231,13 @@ func main() {
 		// Also bind native QUIC/UDP on the same port with the SAME identity (dual TCP+QUIC!)
 		if qg, qErr := qveil.StartGuardQuicWithIdentity(*listen, *padCells, guardVerifier, g.Identity); qErr == nil {
 			defer qg.Close()
+			if fpAddr := deriveUDPFastPathAddr(*listen); fpAddr != "" {
+				if fp, fpErr := qveil.StartGuardUDPFastPath(fpAddr); fpErr == nil {
+					defer fp.Close()
+					qg.UDPFastPath = fp
+					fmt.Printf("qveild [guard/udp-fastpath] listening on udp://%s (zero-decrypt 2-hop L3)\n", fp.Addr)
+				}
+			}
 			fmt.Printf("qveild [guard/quic] also listening on udp://%s | id=%s\n", qg.Addr, g.Identity.IDHex[:16])
 		}
 		writeDescriptor("guard", g.Listener.Addr().String(), g.Identity.Public())
@@ -267,7 +286,14 @@ func main() {
 				}
 				defer kr.Close()
 				qe.KernelRouter = kr
-				fmt.Printf("qveild [exit/kernel-tun] attached OS TUN %s (MTU 1200, RFC 9221 QUIC DATAGRAM fast-path)\n", dev.Name())
+				if fpAddr := deriveUDPFastPathAddr(*listen); fpAddr != "" {
+					if fp, fpErr := qveil.StartExitUDPFastPath(fpAddr); fpErr == nil {
+						defer fp.Close()
+						qe.UDPFastPath = fp
+						fmt.Printf("qveild [exit/udp-fastpath] listening on udp://%s (8 MiB raw-UDP L3)\n", fp.Addr)
+					}
+				}
+				fmt.Printf("qveild [exit/kernel-tun] attached OS TUN %s (MTU 1280, raw-UDP + QUIC DATAGRAM fast-path)\n", dev.Name())
 			}
 			fmt.Printf("qveild [exit/quic] also listening on udp://%s | id=%s\n", qe.Addr, e.Identity.IDHex[:16])
 		}

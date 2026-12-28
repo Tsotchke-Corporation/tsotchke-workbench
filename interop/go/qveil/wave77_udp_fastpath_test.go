@@ -2,6 +2,7 @@ package qveil
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"net"
 	"sync/atomic"
@@ -69,7 +70,7 @@ func TestWave77TwoHopRawUDPFastPathZeroDropAndThroughput(t *testing.T) {
 	defer kr.Close()
 
 	var ksPtr atomic.Pointer[ExitKernelSession]
-	exitRID, replyFn, unregExit := exitFP.RegisterSession(exitSess, func(ipPkt []byte) {
+	exitRID, _, replyFn, unregExit := exitFP.RegisterSession(exitSess, func(ipPkt []byte) {
 		if ks := ksPtr.Load(); ks != nil {
 			_ = ks.InjectFromClient(ipPkt)
 		}
@@ -175,4 +176,112 @@ func TestWave77TwoHopRawUDPFastPathZeroDropAndThroughput(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for packet after seamless UDP roaming")
 	}
+}
+
+// TestWave77AutoNegotiatedQuicUDPFastPathE2E verifies the FULL automatic control-plane
+// negotiation (QuicExitServer -> MsgL3UDPReady -> ClientVPN -> MsgL3UDPSetup -> QuicGuardServer
+// -> MsgL3UDPReady -> ClientUDPFastPath) end-to-end under -race!
+func TestWave77AutoNegotiatedQuicUDPFastPathE2E(t *testing.T) {
+	exitDev, peerDev := NewMemoryPacketDevicePair(1280)
+	defer exitDev.Close()
+	defer peerDev.Close()
+	kr, err := StartExitKernelTUNRouter(exitDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kr.Close()
+
+	g, err := StartGuardQuic("127.0.0.1:0", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	gFP, err := StartGuardUDPFastPath("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gFP.Close()
+	g.UDPFastPath = gFP
+
+	x, err := StartExitQuic("127.0.0.1:0", ExitPolicy{AllowLoopback: true}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+	xFP, err := StartExitUDPFastPath("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer xFP.Close()
+	x.KernelRouter = kr
+	x.UDPFastPath = xFP
+
+	vpn, err := StartClientSOCKS5Quic(context.Background(), "127.0.0.1:0", g.Addr, x.Addr, ClientCircuitOptions{PadCells: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vpn.Close()
+
+	// Wait up to 2s for automatic MsgL3UDPReady -> MsgL3UDPSetup -> ClientUDPFastPath handshake
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !vpn.HasUDPFastPath() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !vpn.HasUDPFastPath() {
+		t.Fatal("expected ClientVPN to auto-negotiate 2-hop raw-UDP L3 fast-path")
+	}
+
+	// Echo loop on Exit's kernel TUN peer
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, rErr := peerDev.ReadPacket(buf)
+			if rErr != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			var src, dst [4]byte
+			copy(src[:], pkt[12:16])
+			copy(dst[:], pkt[16:20])
+			rewriteIPv4AddrAndChecksums(pkt, 12, dst)
+			rewriteIPv4AddrAndChecksums(pkt, 16, src)
+			if _, wErr := peerDev.WritePacket(pkt); wErr != nil {
+				return
+			}
+		}
+	}()
+
+	rxCh := make(chan []byte, 256)
+	vpn.SetPacketHandler(func(ipPkt []byte) {
+		rxCh <- append([]byte(nil), ipPkt...)
+	})
+
+	pkt := make([]byte, 1280)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], 1280)
+	pkt[8] = 64
+	pkt[9] = 6
+	copy(pkt[12:16], []byte{10, 77, 0, 2})
+	copy(pkt[16:20], []byte{1, 1, 1, 1})
+
+	for i := 0; i < 64; i++ {
+		if err := vpn.SendIPPacket(pkt); err != nil {
+			t.Fatalf("SendIPPacket %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 64; i++ {
+		select {
+		case got := <-rxCh:
+			if len(got) != 1280 {
+				t.Fatalf("unexpected len %d", len(got))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for auto-negotiated UDP fast-path packet %d/64", i)
+		}
+	}
+	if gFP.FwdUpPkts.Load() < 64 || gFP.FwdDownPkts.Load() < 64 {
+		t.Fatalf("expected >=64 fast-path UDP packets each way at Guard, got up=%d down=%d", gFP.FwdUpPkts.Load(), gFP.FwdDownPkts.Load())
+	}
+	t.Logf("[WAVE 77 AUTO-NEGOTIATED E2E] 64/64 packets over raw-UDP fast-path! guardUp=%d guardDown=%d exitRx=%d exitTx=%d",
+		gFP.FwdUpPkts.Load(), gFP.FwdDownPkts.Load(), xFP.RxPkts.Load(), xFP.TxPkts.Load())
 }

@@ -22,7 +22,25 @@ import (
 // Wire format: [4-byte big-endian routeID | SealDatagram(ipPkt)] (or 4-byte [routeID]
 // alone as a 0-payload NAT keepalive / roaming register packet).
 
-const udpFastPathBufSize = 8 * 1024 * 1024 // 8 MiB kernel socket buffers
+const (
+	udpFastPathBufSize      = 8 * 1024 * 1024 // 8 MiB kernel socket buffers
+	MsgL3UDPSetup      byte = 0x22            // Client -> Guard (outerSess): [2B exitUDPPort | 4B exitRouteID]
+	MsgL3UDPReady      byte = 0x23            // Exit -> Client (innerSess) / Guard -> Client (outerSess): [2B udpPort | 4B routeID]
+)
+
+func encodeL3UDPInfo(port uint16, routeID uint32) []byte {
+	b := make([]byte, 6)
+	binary.BigEndian.PutUint16(b[0:2], port)
+	binary.BigEndian.PutUint32(b[2:6], routeID)
+	return b
+}
+
+func decodeL3UDPInfo(b []byte) (uint16, uint32, bool) {
+	if len(b) < 6 {
+		return 0, 0, false
+	}
+	return binary.BigEndian.Uint16(b[0:2]), binary.BigEndian.Uint32(b[2:6]), true
+}
 
 func randomRouteID() uint32 {
 	var b [4]byte
@@ -95,6 +113,13 @@ func (g *GuardUDPFastPath) UnregisterRoute(clientRouteID uint32) {
 		rt := v.(*guardUDPRoute)
 		g.byExitID.Delete(rt.exitRouteID)
 	}
+}
+
+func (g *GuardUDPFastPath) UDPPort() uint16 {
+	if ua, ok := g.conn.LocalAddr().(*net.UDPAddr); ok {
+		return uint16(ua.Port)
+	}
+	return 0
 }
 
 func (g *GuardUDPFastPath) Close() error {
@@ -181,9 +206,9 @@ func StartExitUDPFastPath(listenAddr string) (*ExitUDPFastPath, error) {
 }
 
 // RegisterSession allocates an ephemeral exitRouteID bound to `sess` and returns
-// `(exitRouteID, replyFn, unregisterFn)`. Calling `replyFn(ipPkt)` seals and sends the
+// `(exitRouteID, isReadyFn, replyFn, unregisterFn)`. Calling `replyFn(ipPkt)` seals and sends the
 // downlink L3 packet straight back over raw UDP (zero HoL, zero 32-datagram cap!).
-func (e *ExitUDPFastPath) RegisterSession(sess *Session, onPacket func(ipPkt []byte)) (uint32, func([]byte) error, func()) {
+func (e *ExitUDPFastPath) RegisterSession(sess *Session, onPacket func(ipPkt []byte)) (uint32, func() bool, func([]byte) error, func()) {
 	rid := randomRouteID()
 	es := &exitUDPSession{
 		routeID:  rid,
@@ -192,6 +217,9 @@ func (e *ExitUDPFastPath) RegisterSession(sess *Session, onPacket func(ipPkt []b
 	}
 	e.sessions.Store(rid, es)
 
+	isReady := func() bool {
+		return es.guardAddr.Load() != nil
+	}
 	replyFn := func(ipPkt []byte) error {
 		gAddr := es.guardAddr.Load()
 		if gAddr == nil {
@@ -213,7 +241,14 @@ func (e *ExitUDPFastPath) RegisterSession(sess *Session, onPacket func(ipPkt []b
 	unregister := func() {
 		e.sessions.Delete(rid)
 	}
-	return rid, replyFn, unregister
+	return rid, isReady, replyFn, unregister
+}
+
+func (e *ExitUDPFastPath) UDPPort() uint16 {
+	if ua, ok := e.conn.LocalAddr().(*net.UDPAddr); ok {
+		return uint16(ua.Port)
+	}
+	return 0
 }
 
 func (e *ExitUDPFastPath) Close() error {

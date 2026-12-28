@@ -25,6 +25,7 @@ type QuicGuardServer struct {
 	VoucherVerifier *VoucherVerifier
 	Resumption      *ResumptionTicketIssuer
 	RateLimiter     *IPRateLimiter
+	UDPFastPath     *GuardUDPFastPath
 	ql              *QuicListener
 	cancel          context.CancelFunc
 }
@@ -218,6 +219,13 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session, clie
 		}()
 	}
 
+	var registeredClientRID uint32
+	defer func() {
+		if registeredClientRID != 0 && g.UDPFastPath != nil {
+			g.UDPFastPath.UnregisterRoute(registeredClientRID)
+		}
+	}()
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -225,7 +233,23 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session, clie
 		defer exitRWC.Close()
 		for {
 			mType, _, data, _, err := sess.RecvFrame()
-			if err != nil || mType != MsgGuardTunnelRaw {
+			if err != nil {
+				return
+			}
+			if mType == MsgL3UDPSetup && g.UDPFastPath != nil {
+				if exitUDPPort, exitRID, ok := decodeL3UDPInfo(data); ok && exitUDPPort > 0 {
+					exitUDPEndpoint := net.JoinHostPort(resolvedExitIP, strconv.Itoa(int(exitUDPPort)))
+					if cid, rErr := g.UDPFastPath.RegisterRoute(exitUDPEndpoint, exitRID); rErr == nil {
+						if registeredClientRID != 0 {
+							g.UDPFastPath.UnregisterRoute(registeredClientRID)
+						}
+						registeredClientRID = cid
+						_ = sess.SendFrame(MsgL3UDPReady, 0, encodeL3UDPInfo(g.UDPFastPath.UDPPort(), cid))
+					}
+				}
+				continue
+			}
+			if mType != MsgGuardTunnelRaw {
 				return
 			}
 			if _, err := exitRWC.Write(data); err != nil {
@@ -265,6 +289,7 @@ type QuicExitServer struct {
 	Policy       ExitPolicy
 	PadCells     bool
 	KernelRouter *ExitKernelTUNRouter // Optional Linux kernel qveil0 TUN + nftables MASQUERADE router!
+	UDPFastPath  *ExitUDPFastPath     // Optional raw-UDP L3 fast-path (zero HoL, zero 32-dgram cap!)
 	ql           *QuicListener
 	cancel       context.CancelFunc
 }
@@ -349,7 +374,9 @@ func (e *QuicExitServer) handleSession(ctx context.Context, sess *Session, clien
 
 	// If real Linux kernel qveil0 TUN + nftables MASQUERADE is attached, register this session
 	// for native Linux kernel TCP/UDP/ICMP/QUIC/WebRTC routing (0% quic-go 32-dgram queue drops!).
+	// If ExitUDPFastPath is also attached, advertise it via MsgL3UDPReady for wire-speed raw-UDP L3!
 	var kernelSess *ExitKernelSession
+	var unregUDP func()
 	if e.KernelRouter != nil {
 		replyFn := func(ipPkt []byte) error {
 			return sess.SendFrame(MsgIPPacket, 0, ipPkt)
@@ -359,6 +386,14 @@ func (e *QuicExitServer) handleSession(ctx context.Context, sess *Session, clien
 				return sess.SendFrame(MsgIPPacketBatch, 0, batchPayload)
 			})
 			kernelSess = ks
+			if e.UDPFastPath != nil && e.UDPFastPath.UDPPort() > 0 {
+				exitRID, udpReady, udpReply, unreg := e.UDPFastPath.RegisterSession(sess, func(ipPkt []byte) {
+					_ = ks.InjectFromClient(ipPkt)
+				})
+				unregUDP = unreg
+				ks.SetDirectReplyFn(udpReady, udpReply)
+				_ = sess.SendFrame(MsgL3UDPReady, 0, encodeL3UDPInfo(e.UDPFastPath.UDPPort(), exitRID))
+			}
 		}
 	}
 
@@ -407,6 +442,9 @@ func (e *QuicExitServer) handleSession(ctx context.Context, sess *Session, clien
 	}()
 	defer func() {
 		dgCancel()
+		if unregUDP != nil {
+			unregUDP()
+		}
 		if kernelSess != nil {
 			kernelSess.Close()
 		}
@@ -712,8 +750,28 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 		innerSess:    innerSess,
 		outerSess:    outerSess,
 		mobileQuic:   mob,
-		openWait:   make(map[uint32]chan error),
-		streams:    make(map[uint32]*asyncStreamWriter),
+		openWait:     make(map[uint32]chan error),
+		streams:      make(map[uint32]*asyncStreamWriter),
+	}
+	if gHost, _, hErr := net.SplitHostPort(guardUDPAddr); hErr == nil && gHost != "" {
+		onGuardUDP := func(p []byte) {
+			gPort, clientRID, ok := decodeL3UDPInfo(p)
+			if !ok || gPort == 0 || clientRID == 0 {
+				return
+			}
+			fpAddr := net.JoinHostPort(gHost, strconv.Itoa(int(gPort)))
+			fp, dErr := DialClientUDPFastPath(fpAddr, clientRID, innerSess, func(ipPkt []byte) {
+				if h := c.packetHandler.Load(); h != nil && *h != nil {
+					(*h)(append([]byte(nil), ipPkt...))
+				}
+			})
+			if dErr == nil {
+				if old := c.udpFastPath.Swap(fp); old != nil {
+					_ = old.Close()
+				}
+			}
+		}
+		pipe.onL3UDPReady.Store(&onGuardUDP)
 	}
 	c.alive.Store(true)
 	go c.rxLoop()

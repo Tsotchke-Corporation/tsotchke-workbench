@@ -1129,7 +1129,7 @@ func (d *DesktopController) Handler() http.Handler {
 				if !vpn.alive.Load() {
 					return
 				}
-				if pkt[9] != 6 {
+				if vpn.HasUDPFastPath() || pkt[9] != 6 {
 					if sErr := vpn.SendIPPacket(pkt); sErr != nil {
 						_ = pktConn.Close()
 						return

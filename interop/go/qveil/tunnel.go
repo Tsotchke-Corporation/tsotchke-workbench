@@ -41,10 +41,11 @@ const (
 // sessionPipe adapts a Guard outer Session's MsgGuardTunnelRaw frames into an io.ReadWriteCloser
 // so the Client can run a FULL second inner QIP-01 handshake directly with the Exit node!
 type sessionPipe struct {
-	sess   *Session
-	rBuf   bytes.Buffer
-	rMu    sync.Mutex
-	closed atomic.Bool
+	sess         *Session
+	rBuf         bytes.Buffer
+	rMu          sync.Mutex
+	closed       atomic.Bool
+	onL3UDPReady atomic.Pointer[func([]byte)]
 }
 
 func (p *sessionPipe) Read(b []byte) (int, error) {
@@ -54,6 +55,12 @@ func (p *sessionPipe) Read(b []byte) (int, error) {
 		mt, _, payload, _, err := p.sess.RecvFrame()
 		if err != nil {
 			return 0, err
+		}
+		if mt == MsgL3UDPReady {
+			if fn := p.onL3UDPReady.Load(); fn != nil && *fn != nil {
+				(*fn)(append([]byte(nil), payload...))
+			}
+			continue
 		}
 		if mt != MsgGuardTunnelRaw {
 			return 0, fmt.Errorf("unexpected guard frame type %d", mt)
@@ -928,6 +935,7 @@ type ClientVPN struct {
 	streams       map[uint32]*asyncStreamWriter
 	sendWins      map[uint32]*StreamCreditWindow
 	packetHandler atomic.Pointer[func(ipPkt []byte)]
+	udpFastPath   atomic.Pointer[ClientUDPFastPath]
 	drrMu         sync.Mutex
 	drrClosed     bool
 	drr           *DRRScheduler
@@ -1012,14 +1020,22 @@ func (c *ClientVPN) SetPacketHandler(fn func(ipPkt []byte)) {
 	c.packetHandler.Store(&fn)
 }
 
+func (c *ClientVPN) HasUDPFastPath() bool {
+	return c.udpFastPath.Load() != nil
+}
+
 // SendIPPacket sends one raw L3 IPv4 packet over the optimal E2E PQ channel:
-// - UDP (DNS, HTTP/3, WebRTC) and ICMP (ping) use RFC 9221 QUIC DATAGRAM on QUIC circuits
-//   for zero Head-of-Line blocking and flat latency under load.
-// - TCP segments use the zero-drop ordered inner stream (MsgIPPacket / MsgIPPacketBatch)
-//   to avoid quic-go's 32-datagram burst queue cap on high-speed TCP windows.
+// - When the 2-hop raw-UDP L3 fast-path (:8444) is active, ALL IPv4 packets (TCP/UDP/ICMP)
+//   travel over 8 MiB-buffered raw UDP (zero TCP-over-TCP, zero HoL, zero 32-dgram cap!).
+// - Otherwise UDP/ICMP use RFC 9221 QUIC DATAGRAM and TCP uses zero-drop MsgIPPacket/Batch.
 func (c *ClientVPN) SendIPPacket(pkt []byte) error {
 	if len(pkt) < 20 {
 		return nil
+	}
+	if fp := c.udpFastPath.Load(); fp != nil && len(pkt) <= 1450 {
+		if err := fp.SendIPPacket(pkt); err == nil {
+			return nil
+		}
 	}
 	proto := pkt[9]
 	if c.mobileQuic != nil && len(pkt) <= 1320 && proto != 6 {
@@ -1258,6 +1274,9 @@ func (c *ClientVPN) Close() error {
 	if c.mobileQuic != nil {
 		return c.mobileQuic.Close()
 	}
+	if fp := c.udpFastPath.Swap(nil); fp != nil {
+		_ = fp.Close()
+	}
 	return c.outerSess.Close()
 }
 
@@ -1289,6 +1308,15 @@ func (c *ClientVPN) rxLoop() {
 			return
 		}
 		switch mt {
+		case MsgL3UDPReady:
+			// Exit advertised its raw-UDP L3 fast-path (exitUDPPort, exitRouteID);
+			// forward MsgL3UDPSetup to Guard over outerSess so Guard opens a zero-decrypt
+			// 2-hop UDP route and replies with (guardUDPPort, clientRouteID)!
+			if c.outerSess != nil && len(payload) >= 6 {
+				go func(p []byte) {
+					_ = c.outerSess.SendFrame(MsgL3UDPSetup, 0, p)
+				}(append([]byte(nil), payload...))
+			}
 		case MsgIPPacket:
 			if h := c.packetHandler.Load(); h != nil && *h != nil {
 				(*h)(append([]byte(nil), payload...))
