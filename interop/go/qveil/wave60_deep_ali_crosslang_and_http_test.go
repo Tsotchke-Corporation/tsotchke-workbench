@@ -57,6 +57,20 @@ func TestWave60DeepAliCircleStarkAndLiveHTTPSpend(t *testing.T) {
 		t.Fatalf("accepted mismatched Merkle root")
 	}
 
+	// Tamper 5: mutate witness-bound M31Sponge2 OOD lane -> MUST REJECT degree-35 transition check!
+	t5 := *proof
+	t5.OODNextLanes[0] = M31Add(t5.OODNextLanes[0], M31(1))
+	if VerifyM31DeepAliSpend(&t5, proof.Root) {
+		t.Fatalf("accepted tampered M31Sponge2 OODNextLanes")
+	}
+
+	// Tamper 6: mutate OODTransQuotient -> MUST REJECT!
+	t6 := *proof
+	t6.OODTransQuotient = M31Add(t6.OODTransQuotient, M31(1))
+	if VerifyM31DeepAliSpend(&t6, proof.Root) {
+		t.Fatalf("accepted tampered OODTransQuotient")
+	}
+
 	// End-to-end HTTP POST /v1/puc/shielded/spend-m31 with deepAliProof
 	issuer, err := NewVoucherIssuer("2026-12", 2048)
 	if err != nil {

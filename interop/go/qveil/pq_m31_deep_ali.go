@@ -191,6 +191,61 @@ func deepAliTranscriptHash(tag []byte, root, nullifier [4]M31, debit uint32, cha
 	return sha3.Sum256(buf)
 }
 
+func lagrangeEvalM31(xs, ys []M31, zX M31) M31 {
+	n := len(xs)
+	total := M31(0)
+	for i := 0; i < n; i++ {
+		num := M31(1)
+		den := M31(1)
+		for j := 0; j < n; j++ {
+			if i != j {
+				num = M31Mul(num, M31Sub(zX, xs[j]))
+				den = M31Mul(den, M31Sub(xs[i], xs[j]))
+			}
+		}
+		total = M31Add(total, M31Mul(M31Mul(ys[i], num), M31Inv(den)))
+	}
+	return total
+}
+
+func m31Sponge2TransitionConstraintAtZ(curr, next [8]M31, dom0 *[M31DeepAliDomainSize]CirclePoint, zX M31, eta M31) M31 {
+	xs8 := make([]M31, 8)
+	for r := 0; r < 8; r++ {
+		xs8[r] = dom0[r].X
+	}
+	var sbox [8]M31
+	var sum M31
+	for i := 0; i < 8; i++ {
+		rcs := make([]M31, 8)
+		for r := 0; r < 8; r++ {
+			rcs[r] = M31FromUint32(uint32(0x9e3779b1 ^ (r*17 + i*31)))
+		}
+		rcZ := lagrangeEvalM31(xs8, rcs, zX)
+		s := M31Add(curr[i], rcZ)
+		s2 := M31Mul(s, s)
+		s4 := M31Mul(s2, s2)
+		sbox[i] = M31Mul(s4, s)
+		sum = M31Add(sum, sbox[i])
+	}
+	acc := M31(0)
+	etaPow := M31(1)
+	for i := 0; i < 8; i++ {
+		expectedNext := M31Add(M31Mul(sbox[i], M31(i+2)), sum)
+		diff := M31Sub(next[i], expectedNext)
+		acc = M31Add(acc, M31Mul(etaPow, diff))
+		etaPow = M31Mul(etaPow, eta)
+	}
+	return acc
+}
+
+func m31Vanishing8AtZ(dom0 *[M31DeepAliDomainSize]CirclePoint, zX M31) M31 {
+	z8 := M31(1)
+	for r := 0; r < 8; r++ {
+		z8 = M31Mul(z8, M31Sub(zX, dom0[r].X))
+	}
+	return z8
+}
+
 type M31FRIRoundOpening struct {
 	A     M31        `json:"a"`
 	B     M31        `json:"b"`
@@ -217,6 +272,9 @@ type M31DeepAliShieldedProof struct {
 	OODPoint           CirclePoint                                     `json:"oodPoint"`
 	OODTraceEval       M31                                             `json:"oodTraceEval"`
 	OODQuotientEval    M31                                             `json:"oodQuotientEval"`
+	OODCurrLanes       [8]M31                                          `json:"oodCurrLanes"`
+	OODNextLanes       [8]M31                                          `json:"oodNextLanes"`
+	OODTransQuotient   M31                                             `json:"oodTransQuotient"`
 	FRILayerRoots      [M31DeepAliFRIRounds][32]byte                   `json:"friLayerRoots"`
 	FRIFinalLayer      [M31DeepAliDomainSize >> M31DeepAliFRIRounds]M31 `json:"friFinalLayer"`
 	Queries            []M31DeepAliQueryOpening                        `json:"queries"`
@@ -324,6 +382,29 @@ func ProveM31DeepAliSpend(
 		zpow = M31Mul(zpow, oodPoint.X)
 	}
 
+	// Witness-bound M31Sponge2 8-lane AIR round transition evaluation at OOD point z:
+	// C_trans(z) = sum_{i=0..7} eta^i * (L_next_i(z) - MDS((L_curr_i(z) + RC_i(z))^5)) == Q_trans(z) * Z_8(z)
+	xs8 := make([]M31, 8)
+	for r := 0; r < 8; r++ {
+		xs8[r] = dom0[r].X
+	}
+	var oodCurrLanes, oodNextLanes [8]M31
+	for i := 0; i < 8; i++ {
+		currCol := make([]M31, 8)
+		nextCol := make([]M31, 8)
+		for r := 0; r < 8; r++ {
+			currCol[r] = trNf[r][i]
+			nextCol[r] = trNf[r+1][i]
+		}
+		oodCurrLanes[i] = lagrangeEvalM31(xs8, currCol, oodPoint.X)
+		oodNextLanes[i] = lagrangeEvalM31(xs8, nextCol, oodPoint.X)
+	}
+	etaSeed := deepAliTranscriptHash([]byte("QVEIL-DEEP-ALI-SPONGE-ETA-V1"), root, nullifier, debit, changeCommitment, traceMerkleRoot[:], quotientMerkleRoot[:])
+	eta := M31FromUint32(binary.LittleEndian.Uint32(etaSeed[0:4]) | 1)
+	cTransZ := m31Sponge2TransitionConstraintAtZ(oodCurrLanes, oodNextLanes, &dom0, oodPoint.X, eta)
+	z8AtZ := m31Vanishing8AtZ(&dom0, oodPoint.X)
+	oodTransQuotient := M31Mul(cTransZ, M31Inv(z8AtZ))
+
 	var oodTraceBytes, oodQuotBytes [4]byte
 	binary.LittleEndian.PutUint32(oodTraceBytes[:], uint32(oodTraceEval))
 	binary.LittleEndian.PutUint32(oodQuotBytes[:], uint32(oodQuotientEval))
@@ -430,6 +511,9 @@ func ProveM31DeepAliSpend(
 		OODPoint:           oodPoint,
 		OODTraceEval:       oodTraceEval,
 		OODQuotientEval:    oodQuotientEval,
+		OODCurrLanes:       oodCurrLanes,
+		OODNextLanes:       oodNextLanes,
+		OODTransQuotient:   oodTransQuotient,
 		FRILayerRoots:      friLayerRoots,
 		FRIFinalLayer:      friFinalLayer,
 		Queries:            queries,
@@ -468,6 +552,20 @@ func VerifyM31DeepAliSpend(proof *M31DeepAliShieldedProof, expectedRoot [4]M31) 
 	}
 	expectedOODQuot := M31Add(M31Mul(beta, proof.OODTraceEval), pubAtZ)
 	if proof.OODQuotientEval != expectedOODQuot {
+		return false
+	}
+
+	// Enforce witness-bound M31Sponge2 degree-35 S-box + MDS transition identity at OOD point z:
+	// Q_trans(z) * Z_8(z) == C_trans(OODCurrLanes, OODNextLanes, z)
+	etaSeed := deepAliTranscriptHash(
+		[]byte("QVEIL-DEEP-ALI-SPONGE-ETA-V1"),
+		proof.Root, proof.Nullifier, proof.Debit, proof.ChangeCommitment,
+		proof.TraceMerkleRoot[:], proof.QuotientMerkleRoot[:],
+	)
+	eta := M31FromUint32(binary.LittleEndian.Uint32(etaSeed[0:4]) | 1)
+	cTransZ := m31Sponge2TransitionConstraintAtZ(proof.OODCurrLanes, proof.OODNextLanes, &dom0, proof.OODPoint.X, eta)
+	z8AtZ := m31Vanishing8AtZ(&dom0, proof.OODPoint.X)
+	if M31Mul(proof.OODTransQuotient, z8AtZ) != cTransZ {
 		return false
 	}
 

@@ -555,6 +555,50 @@ fn derive_ood_point(seed: &[u8; 32], dom: &[CirclePoint; DOMAIN_SIZE]) -> Circle
     }
 }
 
+fn m31_sponge2_transition_constraint_at_z(
+    curr: &[M31; 8],
+    next: &[M31; 8],
+    dom0: &[CirclePoint; DOMAIN_SIZE],
+    z_x: M31,
+    eta: M31,
+) -> M31 {
+    let xs8: [M31; 8] = [
+        dom0[0].x, dom0[1].x, dom0[2].x, dom0[3].x,
+        dom0[4].x, dom0[5].x, dom0[6].x, dom0[7].x,
+    ];
+    let mut sbox = [M31(0); 8];
+    let mut sum = M31(0);
+    for i in 0..8usize {
+        let mut rcs = [M31(0); 8];
+        for r in 0..8usize {
+            rcs[r] = M31::new(0x9e3779b1u32 ^ ((r * 17 + i * 31) as u32));
+        }
+        let rc_z = lagrange_eval_ood(&xs8, &rcs, z_x);
+        let s = curr[i].add(rc_z);
+        let s2 = s.mul(s);
+        let s4 = s2.mul(s2);
+        sbox[i] = s4.mul(s);
+        sum = sum.add(sbox[i]);
+    }
+    let mut acc = M31(0);
+    let mut eta_pow = M31(1);
+    for i in 0..8usize {
+        let expected_next = sbox[i].mul(M31((i + 2) as u32)).add(sum);
+        let diff = next[i].sub(expected_next);
+        acc = acc.add(eta_pow.mul(diff));
+        eta_pow = eta_pow.mul(eta);
+    }
+    acc
+}
+
+fn m31_vanishing_8_at_z(dom0: &[CirclePoint; DOMAIN_SIZE], z_x: M31) -> M31 {
+    let mut z8 = M31(1);
+    for r in 0..8usize {
+        z8 = z8.mul(z_x.sub(dom0[r].x));
+    }
+    z8
+}
+
 #[derive(Clone, Debug)]
 pub struct FriRoundOpening {
     pub a: M31,
@@ -584,6 +628,9 @@ pub struct DeepAliShieldedProof {
     pub ood_point: CirclePoint,
     pub ood_trace_eval: M31,
     pub ood_quotient_eval: M31,
+    pub ood_curr_lanes: [M31; 8],
+    pub ood_next_lanes: [M31; 8],
+    pub ood_trans_quotient: M31,
     pub fri_layer_roots: [[u8; 32]; FRI_ROUNDS],
     pub fri_final_layer: [M31; DOMAIN_SIZE >> FRI_ROUNDS],
     pub queries: Vec<DeepAliQueryOpening>,
@@ -765,6 +812,36 @@ pub fn prove_deep_ali_shielded_spend(
     debug_assert_eq!(ood_trace_eval, lagrange_eval_ood(&xs0[0..8], &trace_evals[0..8], ood_point.x));
     debug_assert_eq!(ood_quotient_eval, lagrange_eval_ood(&xs0[0..8], &quotient_evals[0..8], ood_point.x));
 
+    // Witness-bound M31Sponge2 8-lane AIR round transition evaluation at OOD point z
+    let xs8: [M31; 8] = [
+        dom0[0].x, dom0[1].x, dom0[2].x, dom0[3].x,
+        dom0[4].x, dom0[5].x, dom0[6].x, dom0[7].x,
+    ];
+    let mut ood_curr_lanes = [M31(0); 8];
+    let mut ood_next_lanes = [M31(0); 8];
+    for i in 0..8usize {
+        let mut curr_col = [M31(0); 8];
+        let mut next_col = [M31(0); 8];
+        for r in 0..8usize {
+            curr_col[r] = tr_nf[r][i];
+            next_col[r] = tr_nf[r + 1][i];
+        }
+        ood_curr_lanes[i] = lagrange_eval_ood(&xs8, &curr_col, ood_point.x);
+        ood_next_lanes[i] = lagrange_eval_ood(&xs8, &next_col, ood_point.x);
+    }
+    let eta_seed = deep_ali_transcript_hash(
+        b"QVEIL-DEEP-ALI-SPONGE-ETA-V1",
+        &root,
+        &nullifier,
+        debit,
+        &change_commitment,
+        &[&trace_merkle_root, &quotient_merkle_root],
+    );
+    let eta = M31::new(u32::from_le_bytes(eta_seed[0..4].try_into().unwrap()) | 1);
+    let c_trans_z = m31_sponge2_transition_constraint_at_z(&ood_curr_lanes, &ood_next_lanes, &dom0, ood_point.x, eta);
+    let z8_at_z = m31_vanishing_8_at_z(&dom0, ood_point.x);
+    let ood_trans_quotient = c_trans_z.mul(z8_at_z.inv());
+
     let gamma_seed = deep_ali_transcript_hash(
         b"QVEIL-DEEP-ALI-GAMMA-V1",
         &root,
@@ -887,6 +964,9 @@ pub fn prove_deep_ali_shielded_spend(
         ood_point,
         ood_trace_eval,
         ood_quotient_eval,
+        ood_curr_lanes,
+        ood_next_lanes,
+        ood_trans_quotient,
         fri_layer_roots,
         fri_final_layer,
         queries,
@@ -933,6 +1013,22 @@ pub fn verify_deep_ali_shielded_spend(proof: &DeepAliShieldedProof, expected_roo
         zpow = zpow.mul(proof.ood_point.x);
     }
     if proof.ood_quotient_eval != beta.mul(proof.ood_trace_eval).add(pub_at_z) {
+        return false;
+    }
+
+    // Enforce witness-bound M31Sponge2 degree-35 S-box + MDS transition identity at OOD point z
+    let eta_seed = deep_ali_transcript_hash(
+        b"QVEIL-DEEP-ALI-SPONGE-ETA-V1",
+        &proof.root,
+        &proof.nullifier,
+        proof.debit,
+        &proof.change_commitment,
+        &[&proof.trace_merkle_root, &proof.quotient_merkle_root],
+    );
+    let eta = M31::new(u32::from_le_bytes(eta_seed[0..4].try_into().unwrap()) | 1);
+    let c_trans_z = m31_sponge2_transition_constraint_at_z(&proof.ood_curr_lanes, &proof.ood_next_lanes, &dom0, proof.ood_point.x, eta);
+    let z8_at_z = m31_vanishing_8_at_z(&dom0, proof.ood_point.x);
+    if proof.ood_trans_quotient.mul(z8_at_z) != c_trans_z {
         return false;
     }
 

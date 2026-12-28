@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha3"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -46,11 +47,12 @@ type CometPQCCommitResponse struct {
 
 // CometPQCNullifierStore implements NullifierStore over a multi-region CometPQC BFT cluster.
 type CometPQCNullifierStore struct {
-	Namespace  string
-	Endpoints  []string
-	Quorum     int
-	HTTPClient *http.Client
-	LocalWAL   NullifierStore // Optional local fsync WAL cache for instant repeat rejection
+	Namespace   string
+	Endpoints   []string
+	Quorum      int
+	BearerToken string // Optional shared secret sent as X-CometPQC-Token for validator auth
+	HTTPClient  *http.Client
+	LocalWAL    NullifierStore // Optional local fsync WAL cache for instant repeat rejection
 
 	mu        sync.Mutex
 	seenLocal map[string]struct{}
@@ -118,6 +120,9 @@ func (c *CometPQCNullifierStore) MarkSpent(hexKey string) (bool, error) {
 			return CometPQCCommitResponse{}, rErr
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if c.BearerToken != "" {
+			req.Header.Set("X-CometPQC-Token", c.BearerToken)
+		}
 		resp, hErr := c.HTTPClient.Do(req)
 		if hErr != nil {
 			return CometPQCCommitResponse{}, hErr
@@ -227,6 +232,7 @@ func (c *CometPQCNullifierStore) MarkSpent(hexKey string) (bool, error) {
 // for multi-region replication clusters and BFT chaos testing.
 type CometPQCValidatorNode struct {
 	ValidatorID string
+	BearerToken string // Optional required X-CometPQC-Token secret (fail-closed if set)
 
 	mu     sync.Mutex
 	height uint64
@@ -244,10 +250,24 @@ func NewCometPQCValidatorNode(validatorID string, wal NullifierStore) *CometPQCV
 
 func (v *CometPQCValidatorNode) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		v.mu.Lock()
+		h := v.height
+		v.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "validatorId": v.ValidatorID, "height": h})
+	})
 	mux.HandleFunc("/v1/cometpqc/nullifiers/commit", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST required", http.StatusMethodNotAllowed)
 			return
+		}
+		if v.BearerToken != "" {
+			got := r.Header.Get("X-CometPQC-Token")
+			if len(got) != len(v.BearerToken) || subtle.ConstantTimeCompare([]byte(got), []byte(v.BearerToken)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 		var req CometPQCCommitRequest
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {

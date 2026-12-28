@@ -249,10 +249,12 @@ func main() {
 		if err != nil {
 			log.Fatalf("init cometpqc voucher nullifier store: %v", err)
 		}
+		vBFT.BearerToken = os.Getenv("QVEIL_COMETPQC_TOKEN")
 		rBFT, err := qveil.NewCometPQCNullifierStore("qveil-receipts", endpoints, rLocal)
 		if err != nil {
 			log.Fatalf("init cometpqc receipt nullifier store: %v", err)
 		}
+		rBFT.BearerToken = os.Getenv("QVEIL_COMETPQC_TOKEN")
 		srv.AttachNullifierStores(vBFT, rBFT)
 		log.Printf("qveil-issuer attached CometPQC BFT multi-region nullifier consensus (%d validators, quorum=%d)", len(vBFT.Endpoints), vBFT.Quorum)
 	} else if *pgDSN != "" {
