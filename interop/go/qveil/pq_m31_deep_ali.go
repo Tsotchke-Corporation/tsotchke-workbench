@@ -154,6 +154,19 @@ func deriveDeepAliOODPoint(seed [32]byte, dom *[M31DeepAliDomainSize]CirclePoint
 	}
 }
 
+func deepAliPublicPolyCoeffs(c0 M31, root, nullifier [4]M31, debit uint32, change [4]M31, beta M31) [8]M31 {
+	return [8]M31{
+		M31Add(c0, root[0]),
+		M31Add(nullifier[0], M31Mul(beta, root[1])),
+		M31Add(change[0], M31Mul(beta, nullifier[1])),
+		M31Add(root[2], change[1]),
+		M31Add(nullifier[2], root[3]),
+		M31Add(change[2], nullifier[3]),
+		M31Add(change[3], M31FromUint32(debit)),
+		M31Add(M31Mul(beta, M31FromUint32(debit)), root[0]),
+	}
+}
+
 func deepAliTranscriptHash(tag []byte, root, nullifier [4]M31, debit uint32, change [4]M31, extra ...[]byte) [32]byte {
 	buf := make([]byte, 0, 256)
 	buf = append(buf, tag...)
@@ -280,15 +293,11 @@ func ProveM31DeepAliSpend(
 	c0 := M31Sub(M31Sub(M31FromUint32(amountIn), M31FromUint32(debit)), M31FromUint32(amountOut))
 	betaHash := deepAliTranscriptHash([]byte("QVEIL-DEEP-ALI-BETA-V1"), root, nullifier, debit, changeCommitment, traceMerkleRoot[:])
 	beta := M31FromUint32(binary.LittleEndian.Uint32(betaHash[0:4]) | 1)
-	qCoeffs := [8]M31{
-		M31Add(c0, root[0]),
-		M31Add(nullifier[0], M31Mul(beta, root[1])),
-		M31Add(changeCommitment[0], M31Mul(beta, nullifier[1])),
-		M31Add(root[2], changeCommitment[1]),
-		M31Add(nullifier[2], root[3]),
-		M31Add(changeCommitment[2], nullifier[3]),
-		M31Add(changeCommitment[3], M31FromUint32(debit)),
-		M31Add(traceCoeffs[0], M31Mul(beta, traceCoeffs[7])),
+	pubCoeffs := deepAliPublicPolyCoeffs(c0, root, nullifier, debit, changeCommitment, beta)
+	// Algebraic OOD-verifiable quotient polynomial: Q(P) = beta * T(P) + C_pub(x(P))
+	var qCoeffs [8]M31
+	for k := 0; k < 8; k++ {
+		qCoeffs[k] = M31Add(M31Mul(beta, traceCoeffs[k]), pubCoeffs[k])
 	}
 	quotientEvals := make([]M31, M31DeepAliDomainSize)
 	for i, pt := range dom0 {
@@ -440,6 +449,25 @@ func VerifyM31DeepAliSpend(proof *M31DeepAliShieldedProof, expectedRoot [4]M31) 
 	)
 	expectedOOD := deriveDeepAliOODPoint(oodSeed, &dom0)
 	if proof.OODPoint != expectedOOD || !proof.OODPoint.IsOnCircle() {
+		return false
+	}
+
+	// Enforce exact algebraic OOD constraint identity: Q(z) == beta * T(z) + C_pub(z.x) with c0 == 0!
+	betaHash := deepAliTranscriptHash(
+		[]byte("QVEIL-DEEP-ALI-BETA-V1"),
+		proof.Root, proof.Nullifier, proof.Debit, proof.ChangeCommitment,
+		proof.TraceMerkleRoot[:],
+	)
+	beta := M31FromUint32(binary.LittleEndian.Uint32(betaHash[0:4]) | 1)
+	pubCoeffs := deepAliPublicPolyCoeffs(M31(0), proof.Root, proof.Nullifier, proof.Debit, proof.ChangeCommitment, beta)
+	pubAtZ := M31(0)
+	zpow := M31(1)
+	for k := 0; k < 8; k++ {
+		pubAtZ = M31Add(pubAtZ, M31Mul(pubCoeffs[k], zpow))
+		zpow = M31Mul(zpow, proof.OODPoint.X)
+	}
+	expectedOODQuot := M31Add(M31Mul(beta, proof.OODTraceEval), pubAtZ)
+	if proof.OODQuotientEval != expectedOODQuot {
 		return false
 	}
 

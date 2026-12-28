@@ -29,10 +29,11 @@ import (
 // ============================================================================
 
 type ComputeHTTPServer struct {
-	Coord      *ComputeCoordinator
-	Market     *ComputeMarketplace
-	CreditKeys *DenominatedKeyDirectory
-	Credits    *BlindCreditLedger // Optional: if non-nil, enforces prepaid credit reservation on leases
+	Coord              *ComputeCoordinator
+	Market             *ComputeMarketplace
+	CreditKeys         *DenominatedKeyDirectory
+	Credits            *BlindCreditLedger // Optional: if non-nil, enforces prepaid credit reservation on leases
+	RequireTaskFunding bool               // Production anti-counterfeiting gate: paid tasks require prepaid fundingNotes
 
 	resMu             sync.Mutex
 	leaseReservations map[string]string // leaseID -> reservationID

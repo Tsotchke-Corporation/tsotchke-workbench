@@ -589,6 +589,26 @@ pub struct DeepAliShieldedProof {
     pub queries: Vec<DeepAliQueryOpening>,
 }
 
+fn deep_ali_public_poly_coeffs(
+    c0: M31,
+    root: &[M31; 4],
+    nullifier: &[M31; 4],
+    debit: u32,
+    change: &[M31; 4],
+    beta: M31,
+) -> [M31; 8] {
+    [
+        c0.add(root[0]),
+        nullifier[0].add(beta.mul(root[1])),
+        change[0].add(beta.mul(nullifier[1])),
+        root[2].add(change[1]),
+        nullifier[2].add(root[3]),
+        change[2].add(nullifier[3]),
+        change[3].add(M31::new(debit)),
+        beta.mul(M31::new(debit)).add(root[0]),
+    ]
+}
+
 fn deep_ali_transcript_hash(
     tag: &[u8],
     root: &[M31; 4],
@@ -705,16 +725,11 @@ pub fn prove_deep_ali_shielded_spend(
         &[&trace_merkle_root],
     );
     let beta = M31::new(u32::from_le_bytes(beta_hash[0..4].try_into().unwrap()) | 1);
-    let q_coeffs: [M31; 8] = [
-        c0.add(root[0]),
-        nullifier[0].add(beta.mul(root[1])),
-        change_commitment[0].add(beta.mul(nullifier[1])),
-        root[2].add(change_commitment[1]),
-        nullifier[2].add(root[3]),
-        change_commitment[2].add(nullifier[3]),
-        change_commitment[3].add(M31::new(debit)),
-        trace_coeffs[0].add(beta.mul(trace_coeffs[7])),
-    ];
+    let pub_coeffs = deep_ali_public_poly_coeffs(c0, &root, &nullifier, debit, &change_commitment, beta);
+    let mut q_coeffs = [M31(0); 8];
+    for k in 0..8 {
+        q_coeffs[k] = beta.mul(trace_coeffs[k]).add(pub_coeffs[k]);
+    }
     let mut quotient_evals = Vec::with_capacity(DOMAIN_SIZE);
     for pt in &dom0 {
         let mut acc = M31(0);
@@ -900,6 +915,27 @@ pub fn verify_deep_ali_shielded_spend(proof: &DeepAliShieldedProof, expected_roo
         return false;
     }
 
+    // Enforce exact algebraic OOD constraint identity: Q(z) == beta * T(z) + C_pub(z.x) with c0 == 0!
+    let beta_hash = deep_ali_transcript_hash(
+        b"QVEIL-DEEP-ALI-BETA-V1",
+        &proof.root,
+        &proof.nullifier,
+        proof.debit,
+        &proof.change_commitment,
+        &[&proof.trace_merkle_root],
+    );
+    let beta = M31::new(u32::from_le_bytes(beta_hash[0..4].try_into().unwrap()) | 1);
+    let pub_coeffs = deep_ali_public_poly_coeffs(M31(0), &proof.root, &proof.nullifier, proof.debit, &proof.change_commitment, beta);
+    let mut pub_at_z = M31(0);
+    let mut zpow = M31(1);
+    for k in 0..8 {
+        pub_at_z = pub_at_z.add(pub_coeffs[k].mul(zpow));
+        zpow = zpow.mul(proof.ood_point.x);
+    }
+    if proof.ood_quotient_eval != beta.mul(proof.ood_trace_eval).add(pub_at_z) {
+        return false;
+    }
+
     let gamma_seed = deep_ali_transcript_hash(
         b"QVEIL-DEEP-ALI-GAMMA-V1",
         &proof.root,
@@ -1058,9 +1094,9 @@ mod tests {
         // (matches Go TestWave60DeepAliCircleStarkAndLiveHTTPSpend with amount_in=100, debit=5)
         let cross = prove_deep_ali_shielded_spend(100, sk, rho, &[sib0, sib1], &[false, true], 5, ck, cr).unwrap();
         assert_eq!(&cross.trace_merkle_root[0..8], &[0x1f, 0xb4, 0x96, 0xae, 0x40, 0x18, 0x62, 0xa3]);
-        assert_eq!(&cross.quotient_merkle_root[0..8], &[0x1f, 0xe1, 0x4c, 0x7f, 0x91, 0x6c, 0xe3, 0xa0]);
-        assert_eq!(cross.ood_point.x.0, 1587560438);
-        assert_eq!(cross.ood_point.y.0, 453804225);
+        assert_eq!(&cross.quotient_merkle_root[0..8], &[0x79, 0x03, 0xf2, 0x30, 0x57, 0xe8, 0x32, 0xea]);
+        assert_eq!(cross.ood_point.x.0, 1165318568);
+        assert_eq!(cross.ood_point.y.0, 281898552);
 
         // Tamper 1: mutate OOD trace evaluation -> MUST REJECT
         let mut t1 = proof.clone();

@@ -65,6 +65,7 @@ type MarketplaceTask struct {
 	TaskID            string           `json:"taskId"`
 	Kind              VerifiedTaskKind `json:"kind"`
 	RewardMicros      uint64           `json:"rewardMicrocredits"`
+	Demo              bool             `json:"demo,omitempty"`
 	ClaimedByWorkerID string           `json:"claimedByWorkerId,omitempty"`
 	Completed         bool             `json:"completed"`
 	// For freivalds_matmul (square N x N matrices A, B):
@@ -214,8 +215,11 @@ func (m *ComputeMarketplace) ListWorkers() []ComputeWorker {
 }
 
 func (m *ComputeMarketplace) EnqueueTask(t *MarketplaceTask) (*MarketplaceTask, error) {
-	if t == nil || t.Kind == "" || t.RewardMicros == 0 {
-		return nil, errors.New("kind and rewardMicrocredits > 0 required")
+	if t == nil || t.Kind == "" || (!t.Demo && t.RewardMicros == 0) {
+		return nil, errors.New("kind and rewardMicrocredits > 0 required (or demo=true for 0-reward self-test)")
+	}
+	if t.Demo {
+		t.RewardMicros = 0
 	}
 	if t.Kind == TaskFreivaldsMatMul {
 		if t.MatrixN <= 0 || len(t.MatrixA) != t.MatrixN*t.MatrixN || len(t.MatrixB) != t.MatrixN*t.MatrixN {
@@ -468,12 +472,35 @@ func (s *ComputeHTTPServer) handleTaskEnqueue(w http.ResponseWriter, r *http.Req
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	var req MarketplaceTask
+	var req struct {
+		MarketplaceTask
+		FundingNotes []*DenominatedNote `json:"fundingNotes,omitempty"`
+	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	out, err := s.Market.EnqueueTask(&req)
+	if req.Demo {
+		req.RewardMicros = 0
+	}
+	// Anti-counterfeiting conservation of money: in production (RequireTaskFunding=true),
+	// any paid compute task MUST be pre-funded by burning/escrowing real blind credits >= rewardMicrocredits!
+	if s.RequireTaskFunding && req.RewardMicros > 0 {
+		if s.Credits == nil || len(req.FundingNotes) == 0 {
+			http.Error(w, "paid compute tasks require prepaid fundingNotes blind credits", http.StatusPaymentRequired)
+			return
+		}
+		res, err := s.Credits.Reserve("compute_task_escrow", req.FundingNotes, req.RewardMicros)
+		if err != nil {
+			http.Error(w, "task escrow funding failed: "+err.Error(), http.StatusPaymentRequired)
+			return
+		}
+		if _, err := s.Credits.Settle(res.ID, req.RewardMicros, nil); err != nil {
+			http.Error(w, "task escrow settlement failed: "+err.Error(), http.StatusConflict)
+			return
+		}
+	}
+	out, err := s.Market.EnqueueTask(&req.MarketplaceTask)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -683,9 +710,9 @@ async function joinAndRun(seedDemo) {
     const B = Array.from({length: n*n}, (_, i) => ((i * 5 + 1) % 9) * 0.25);
     const enq = await (await fetch('/v1/compute/tasks/enqueue', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ kind: 'freivalds_matmul', rewardMicrocredits: 10000, matrixN: n, matrixA: A, matrixB: B })
+      body: JSON.stringify({ kind: 'freivalds_matmul', demo: true, rewardMicrocredits: 0, matrixN: n, matrixA: A, matrixB: B })
     })).json();
-    log('Seeded live Freivalds 16x16 MatMul taskId=' + (enq.taskId || 'ok'));
+    log('Seeded live Freivalds 16x16 WebGPU self-test taskId=' + (enq.taskId || 'ok') + ' (demo mode, 0 uC)');
   }
   const claimed = await (await fetch('/v1/compute/workers/claim', {
     method: 'POST', headers: {'Content-Type':'application/json'},

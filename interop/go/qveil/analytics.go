@@ -172,13 +172,13 @@ func (a *PrivacyAnalytics) Snapshot() map[string]any {
 }
 
 var downloadReleaseTargets = map[string]string{
-	"macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.2/Q-Veil-VPN-v1.5.2-macos-arm64.app.zip",
-	"darwin-arm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.2/Q-Veil-VPN-v1.5.2-macos-arm64.app.zip",
-	"darwin-amd64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.2/qveil-ui-darwin-amd64",
-	"android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.2/Q-Veil-VPN-v1.5.2-Android.apk",
-	"windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.2/qveil-ui-windows-amd64.exe",
-	"linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.2/qveil-ui-linux-amd64",
-	"linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.2/qveil-ui-linux-arm64",
+	"macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/Q-Veil-v1.5.7-darwin-arm64.dmg",
+	"darwin-arm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/Q-Veil-v1.5.7-darwin-arm64.dmg",
+	"darwin-amd64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/qveil-v1.5.7-darwin-amd64.tar.gz",
+	"android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/Q-Veil-v1.5.7-android-arm64.apk",
+	"windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/qveil-v1.5.7-windows-amd64.zip",
+	"linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/qveil-v1.5.7-linux-amd64.tar.gz",
+	"linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.5.7/qveil-v1.5.7-linux-arm64.tar.gz",
 }
 
 func (s *IssuerHTTPServer) handleDownloadRedirect(w http.ResponseWriter, r *http.Request) {

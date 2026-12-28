@@ -175,7 +175,7 @@ func main() {
 		}
 	}
 	srv.ShieldedPool = shieldedPool
-	if ck, cErr := qveil.NewDenominatedKeyDirectory(*epoch, 2048); cErr == nil {
+	if ck, cErr := qveil.LoadOrCreateDenominatedKeyDirectory(stateDir, *epoch, 2048); cErr == nil {
 		srv.CreditKeys = ck
 		srv.CreditLedger = qveil.NewBlindCreditLedger(ck)
 		if stateDir != "" {
@@ -183,18 +183,19 @@ func main() {
 				log.Printf("warn: blind-credits WAL init failed: %v", wErr)
 			}
 		}
-		log.Printf("qveil-issuer enabled /v1/credits/* Denominated Blind-Credit Ledger ($10/$1/$0.10/$0.01)")
+		log.Printf("qveil-issuer enabled /v1/credits/* Persistent Denominated Blind-Credit Ledger ($10/$1/$0.10/$0.01)")
 
 		coord := qveil.NewComputeCoordinator(100.0)
 		csrv := qveil.NewComputeHTTPServer(coord, srv.CreditLedger)
 		csrv.CreditKeys = srv.CreditKeys
+		csrv.RequireTaskFunding = true // Strict conservation of money: paid tasks require prepaid blind-credit escrow
 		if stateDir != "" {
 			if mErr := csrv.Market.AttachWAL(filepath.Join(stateDir, "compute-marketplace.wal")); mErr != nil {
 				log.Printf("warn: compute marketplace WAL init failed: %v", mErr)
 			}
 		}
 		srv.ComputeServer = csrv
-		log.Printf("qveil-issuer enabled /worker & /v1/compute/* Heterogeneous Compute Marketplace (WebGPU/Metal/Cluster + Blind-Credit Payouts)")
+		log.Printf("qveil-issuer enabled /worker & /v1/compute/* Heterogeneous Compute Marketplace (escrow-funded paid tasks + free WebGPU self-test)")
 	}
 	if zkUpstream := os.Getenv("QVEIL_ZK_UPSTREAM_URL"); zkUpstream != "" {
 		if zkp, zErr := qveil.NewZKInferenceProxy(zkUpstream, srv.VoucherVerifier); zErr == nil {

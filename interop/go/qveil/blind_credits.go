@@ -95,6 +95,36 @@ func NewDenominatedKeyDirectory(epoch string, bits int) (*DenominatedKeyDirector
 	return dir, nil
 }
 
+// LoadOrCreateDenominatedKeyDirectory persists each denomination's RSA-2048 blind-signing key
+// as 0600 PEM files inside stateDir so minted blind credits survive server restarts & redeploys!
+func LoadOrCreateDenominatedKeyDirectory(stateDir, epoch string, bits int) (*DenominatedKeyDirectory, error) {
+	if stateDir == "" {
+		return NewDenominatedKeyDirectory(epoch, bits)
+	}
+	if bits < 2048 {
+		bits = 2048
+	}
+	dir := &DenominatedKeyDirectory{
+		Epoch:     epoch,
+		Issuers:   make(map[uint64]*VoucherIssuer, len(StandardDenominations)),
+		Verifiers: make(map[uint64]*VoucherVerifier, len(StandardDenominations)),
+	}
+	for _, d := range StandardDenominations {
+		keyPath := fmt.Sprintf("%s/credit_rsa_%s_%d.pem", strings.TrimRight(stateDir, "/"), epoch, d)
+		iss, err := LoadOrCreateIssuerRSAKey(keyPath, fmt.Sprintf("%s:uc:%d", epoch, d), bits)
+		if err != nil {
+			return nil, fmt.Errorf("load/create denom %d issuer key: %w", d, err)
+		}
+		ver, err := NewVoucherVerifier(iss.Epoch, iss.PublicKey())
+		if err != nil {
+			return nil, fmt.Errorf("denom %d verifier: %w", d, err)
+		}
+		dir.Issuers[d] = iss
+		dir.Verifiers[d] = ver
+	}
+	return dir, nil
+}
+
 func (d *DenominatedKeyDirectory) PublicKey(denom uint64) (*rsa.PublicKey, bool) {
 	iss, ok := d.Issuers[denom]
 	if !ok {
