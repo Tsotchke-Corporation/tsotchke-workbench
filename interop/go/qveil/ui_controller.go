@@ -1262,7 +1262,7 @@ const desktopDashboardHTML = `<!doctype html>
   .power-btn { width:156px; height:156px; border-radius:999px; border:3px solid var(--accent); background:radial-gradient(circle at 35% 30%, #164e63, #082f49); color:#fff; font-size:17px; font-weight:700; cursor:pointer; box-shadow:0 0 42px rgba(34,211,238,.28); transition:transform .15s, box-shadow .15s; display:inline-flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; }
   .power-btn:hover { transform:scale(1.03); box-shadow:0 0 52px rgba(34,211,238,.42); }
   .power-btn.on { border-color:var(--ok); background:radial-gradient(circle at 35% 30%, #065f46, #022c22); box-shadow:0 0 44px rgba(16,185,129,.38); }
-  .profiles { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:18px; background:#0b1120; padding:6px; border-radius:14px; border:1px solid var(--border); }
+  .profiles { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; margin-top:18px; background:#0b1120; padding:6px; border-radius:14px; border:1px solid var(--border); }
   .prof-btn { background:transparent; border:1px solid transparent; color:var(--muted); padding:10px 6px; border-radius:10px; font-size:12px; font-weight:700; cursor:pointer; transition:all .15s; text-align:center; }
   .prof-btn small { display:block; font-size:10px; font-weight:500; opacity:.75; margin-top:2px; }
   .prof-btn.active { background:#0e2536; border-color:var(--accent); color:var(--fg); }
@@ -1298,15 +1298,15 @@ const desktopDashboardHTML = `<!doctype html>
     <div id="connect-msg" style="font-size:12px;margin-top:12px;min-height:18px;color:#38bdf8;">Post-Quantum · Zero Logs · Zero Account</div>
 
     <div class="profiles" id="profile-pills">
-      <button class="prof-btn" onclick="pickProfile('fast', this)">⚡ Fast<small>4K Video &amp; Max Speed</small></button>
-      <button class="prof-btn active" onclick="pickProfile('privacy', this)">🛡️ Privacy<small>Uniform Padded Cells</small></button>
-      <button class="prof-btn" onclick="pickProfile('stealth', this)">👻 Undetectable<small>DPI Stealth + Cover</small></button>
+      <button class="prof-btn active" onclick="pickProfile('privacy', this)">🛡️ Protected<small>Fast + Full PQ Padded</small></button>
+      <button class="prof-btn" onclick="pickProfile('stealth', this)">👻 Undetectable<small>DPI Stealth + Cover Traffic</small></button>
     </div>
 
     <div class="countries" id="country-pills">
       <button class="pill-btn active" onclick="pickRoute('', '', this)">🌍 Fastest Auto</button>
-      <button class="pill-btn" onclick="pickRoute('US', 'CH', this)">🇺🇸 US → 🇨🇭 CH</button>
-      <button class="pill-btn" onclick="pickRoute('DE', 'CH', this)">🇩🇪 DE → 🇨🇭 CH</button>
+      <button class="pill-btn" onclick="pickRoute('US', 'US-EAST', this)">🇺🇸 United States</button>
+      <button class="pill-btn" onclick="pickRoute('US', 'CH', this)">🇨🇭 Switzerland</button>
+      <button class="pill-btn" onclick="pickRoute('DE', 'CH', this)">🇩🇪 EU → 🇨🇭 CH</button>
     </div>
 
     <div class="stats-bar">
@@ -1487,7 +1487,7 @@ async function doConnect() {
     preferExit: selectedExit,
     receipt: document.getElementById('receipt').value,
     voucherJson: document.getElementById('voucherJson').value,
-    padCells: selectedProfile !== 'fast',
+    padCells: true,
     pureNonLattice: document.getElementById('pureNonLattice').value === 'true',
     daitaMs: parseInt(document.getElementById('daitaMs').value || '0', 10)
   };
