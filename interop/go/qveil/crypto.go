@@ -1083,13 +1083,19 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 		}
 		s.rkMu.Lock()
 		pending := s.pendingRekey
-		s.pendingRekey = nil
 		rootCopy := append([]byte(nil), s.rootKey...)
 		s.rkMu.Unlock()
 		if pending == nil {
 			return errors.New("unexpected SPQR rekey response")
 		}
-		defer zeroBytes(pending.ephHqc)
+		defer func() {
+			zeroBytes(pending.ephHqc)
+			s.rkMu.Lock()
+			if s.pendingRekey == pending {
+				s.pendingRekey = nil
+			}
+			s.rkMu.Unlock()
+		}()
 		hqcCt := pt[:HQC256CTBytes]
 		nonce2 := pt[HQC256CTBytes:]
 		hqcShared, err := HQC256Decaps(hqcCt, pending.ephHqc)
@@ -1139,13 +1145,19 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	}
 	s.rkMu.Lock()
 	pending := s.pendingRekey
-	s.pendingRekey = nil
 	rootCopy := append([]byte(nil), s.rootKey...)
 	s.rkMu.Unlock()
 	if pending == nil {
 		return errors.New("unexpected SPQR rekey response")
 	}
-	defer zeroBytes(pending.ephHqc)
+	defer func() {
+		zeroBytes(pending.ephHqc)
+		s.rkMu.Lock()
+		if s.pendingRekey == pending {
+			s.pendingRekey = nil
+		}
+		s.rkMu.Unlock()
+	}()
 
 	respXPub, err := ecdh.X25519().NewPublicKey(pt[:32])
 	if err != nil {
