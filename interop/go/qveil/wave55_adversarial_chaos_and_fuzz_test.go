@@ -119,7 +119,7 @@ func TestWave55SPQRRekeyUnderHeavyBidirectionalLoad(t *testing.T) {
 			select {
 			case <-stopRekey:
 				return
-			case <-time.After(60 * time.Millisecond):
+			case <-time.After(15 * time.Millisecond):
 				if err := vpn.TriggerRekey(); err == nil {
 					rekeyOK.Add(1)
 				}

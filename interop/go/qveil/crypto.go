@@ -1083,22 +1083,25 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 		}
 		s.rkMu.Lock()
 		pending := s.pendingRekey
-		rootCopy := append([]byte(nil), s.rootKey...)
-		s.rkMu.Unlock()
 		if pending == nil {
+			s.rkMu.Unlock()
 			return errors.New("unexpected SPQR rekey response")
 		}
+		ephHqcCopy := append([]byte(nil), pending.ephHqc...)
+		rootCopy := append([]byte(nil), s.rootKey...)
+		s.rkMu.Unlock()
 		defer func() {
-			zeroBytes(pending.ephHqc)
+			zeroBytes(ephHqcCopy)
 			s.rkMu.Lock()
 			if s.pendingRekey == pending {
+				zeroBytes(pending.ephHqc)
 				s.pendingRekey = nil
 			}
 			s.rkMu.Unlock()
 		}()
 		hqcCt := pt[:HQC256CTBytes]
 		nonce2 := pt[HQC256CTBytes:]
-		hqcShared, err := HQC256Decaps(hqcCt, pending.ephHqc)
+		hqcShared, err := HQC256Decaps(hqcCt, ephHqcCopy)
 		if err != nil {
 			zeroBytes(rootCopy)
 			return err
@@ -1145,15 +1148,18 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	}
 	s.rkMu.Lock()
 	pending := s.pendingRekey
-	rootCopy := append([]byte(nil), s.rootKey...)
-	s.rkMu.Unlock()
 	if pending == nil {
+		s.rkMu.Unlock()
 		return errors.New("unexpected SPQR rekey response")
 	}
+	ephHqcCopy := append([]byte(nil), pending.ephHqc...)
+	rootCopy := append([]byte(nil), s.rootKey...)
+	s.rkMu.Unlock()
 	defer func() {
-		zeroBytes(pending.ephHqc)
+		zeroBytes(ephHqcCopy)
 		s.rkMu.Lock()
 		if s.pendingRekey == pending {
+			zeroBytes(pending.ephHqc)
 			s.pendingRekey = nil
 		}
 		s.rkMu.Unlock()
@@ -1173,7 +1179,7 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	pending.ephKem.DecapsulateTo(kemShared, pt[offKem:offHqc])
 	defer zeroBytes(kemShared)
 
-	hqcShared, err := HQC256Decaps(pt[offHqc:offNonce], pending.ephHqc)
+	hqcShared, err := HQC256Decaps(pt[offHqc:offNonce], ephHqcCopy)
 	if err != nil {
 		return err
 	}
