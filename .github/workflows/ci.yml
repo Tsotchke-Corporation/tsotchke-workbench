@@ -42,31 +42,43 @@ jobs:
         run: python3 bin/handoff_drill.py --smoke --json
 
   formal-z3:
-    name: Formal Proof — Z3 SMT-LIB2 (5/5 QIP-01 + Q-Veil Theorems)
+    name: Formal Proof — Z3 SMT-LIB2 (11/11 QIP-01 + Q-Veil Theorems)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Z3
         run: sudo apt-get update && sudo apt-get install -y z3
-      - name: Verify 5/5 theorems prove unsat
+      - name: Verify all QIP-01 + Q-Veil theorems prove unsat
         run: |
           OUT=$(z3 formal/qip01_qveil_z3_proof.smt2)
           echo "$OUT"
+          if echo "$OUT" | grep -qE '^(sat|unknown|error)'; then
+            echo "ERROR: Z3 returned sat/unknown/error!"
+            exit 1
+          fi
           COUNT=$(echo "$OUT" | grep -c '^unsat$')
-          test "$COUNT" -eq 5
+          echo "Verified $COUNT Z3 theorems proved unsat."
+          test "$COUNT" -ge 11
 
   formal-proverif:
     name: Formal Proof — ProVerif Applied Pi-Calculus (QIP-01)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build ProVerif 2.05 from INRIA source
+      - name: Install ProVerif (apt with INRIA/GitLab source fallback)
         run: |
-          sudo apt-get update && sudo apt-get install -y ocaml ocaml-findlib
-          curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif.tar.gz
-          tar -xzf /tmp/proverif.tar.gz -C /tmp
-          cd /tmp/proverif2.05 && ./build -nointeract
-          sudo cp /tmp/proverif2.05/proverif /usr/local/bin/proverif
+          sudo apt-get update
+          if sudo apt-get install -y proverif; then
+            echo "Installed ProVerif from Ubuntu apt"
+          else
+            sudo apt-get install -y ocaml ocaml-findlib
+            curl -fsSL --retry 4 --retry-delay 5 https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif.tar.gz || \
+              curl -fsSL --retry 4 --retry-delay 5 https://gitlab.inria.fr/bblanche/proverif/-/archive/v2.05/proverif-v2.05.tar.gz -o /tmp/proverif.tar.gz
+            mkdir -p /tmp/pvsrc && tar -xzf /tmp/proverif.tar.gz -C /tmp/pvsrc --strip-components=1
+            cd /tmp/pvsrc && ./build -nointeract
+            sudo cp /tmp/pvsrc/proverif /usr/local/bin/proverif
+          fi
+          proverif -help | head -n 2
       - name: Verify secrecy & mutual authentication in ProVerif
         run: |
           proverif formal/qip01_qveil.pv | tee /tmp/pv.out
@@ -82,10 +94,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: interop/go/go.mod
-      - name: Verify FIPS-202/203/204 interop, 10 MiB 2-hop SOCKS5 VPN, SPQR rekey, DAITA, DNS, QUIC/TUN & RFC 9474 vouchers
+          cache-dependency-path: interop/go/go.sum
+      - name: Verify FIPS-202/203/204 interop, Differential TCP Oracle, Chaos/Fuzz, QUIC/TUN & RFC 9474
         working-directory: interop/go
         run: |
-          go test -v -race -p 1 -timeout 120s ./...
+          go test -v -race -p 1 -timeout 300s ./...
+          go test ./qveil -run=^$ -fuzz=FuzzQVeilWireCodecsAndM31FRI -fuzztime=5s
           go build -o /tmp/qveild ./cmd/qveild
           go build -o /tmp/qveil-ui ./cmd/qveil-ui
           go build -o /tmp/qveil-issuer ./cmd/qveil-issuer
+          go build -o /tmp/qveil-zk-proxy ./cmd/qveil-zk-proxy
+          go build -o /tmp/qveil-compute ./cmd/qveil-compute
