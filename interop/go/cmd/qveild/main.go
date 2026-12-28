@@ -51,6 +51,7 @@ func main() {
 	rekeyInterval := flag.Duration("rekey-interval", 5*time.Minute, "Automatic SPQR post-quantum epoch ratchet interval (0 disables)")
 	daitaInterval := flag.Duration("daita-interval", 0, "DAITA cover traffic decoy cell interval (e.g. 250ms; 0 disables)")
 	tunName := flag.String("tun", "", "Optional OS Layer-3 TUN interface name (e.g. utun on macOS, qveil0 on Linux; requires root)")
+	exitTun := flag.String("exit-tun", "", "Optional OS Linux kernel TUN interface on Exit (e.g. qveil0) for wire-speed kernel NAT MASQUERADE")
 	descriptorOut := flag.String("descriptor-out", "", "Optional path (e.g. /dev/shm/qveil/descriptor.json) to write RelayDescriptor JSON on start")
 	publicAddr := flag.String("public-addr", "", "Public host:port advertised in RelayDescriptor (defaults to -listen)")
 	jurisdiction := flag.String("jurisdiction", "US", "2-letter ISO jurisdiction code advertised in RelayDescriptor")
@@ -255,6 +256,19 @@ func main() {
 		// Also bind native QUIC/UDP on the same port with the SAME identity (dual TCP+QUIC!)
 		if qe, qErr := qveil.StartExitQuicWithIdentity(*listen, policy, *padCells, e.Identity); qErr == nil {
 			defer qe.Close()
+			if *exitTun != "" {
+				dev, tErr := qveil.OpenOSTunDevice(*exitTun, 1200)
+				if tErr != nil {
+					log.Fatalf("open exit kernel TUN %s: %v", *exitTun, tErr)
+				}
+				kr, kErr := qveil.StartExitKernelTUNRouter(dev)
+				if kErr != nil {
+					log.Fatalf("start exit kernel TUN router %s: %v", *exitTun, kErr)
+				}
+				defer kr.Close()
+				qe.KernelRouter = kr
+				fmt.Printf("qveild [exit/kernel-tun] attached OS TUN %s (MTU 1200, RFC 9221 QUIC DATAGRAM fast-path)\n", dev.Name())
+			}
 			fmt.Printf("qveild [exit/quic] also listening on udp://%s | id=%s\n", qe.Addr, e.Identity.IDHex[:16])
 		}
 		writeDescriptor("exit", e.Listener.Addr().String(), e.Identity.Public())

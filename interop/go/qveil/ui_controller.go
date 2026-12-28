@@ -1084,30 +1084,43 @@ func (d *DesktopController) Handler() http.Handler {
 		defer pktConn.Close()
 
 		// CRITICAL: NEVER call StartTUNPump(pktConn, sess) on a ClientVPN — ClientVPN.rxLoop()
-		// is ALREADY the sole RecvFrame() reader! Dispatch downlink MsgIPPacket safely via SetPacketHandler.
+		// and rxDatagramLoop() dispatch downlink L3 packets via SetPacketHandler into a bounded
+		// non-blocking channel so loopback writes NEVER stall rxLoop/control frames!
 		d.tunStreamActive.Store(true)
 		defer d.tunStreamActive.Store(false)
-		var writeMu sync.Mutex
+		rxCh := make(chan []byte, 512)
+		rxDone := make(chan struct{})
+		go func() {
+			defer close(rxDone)
+			for pkt := range rxCh {
+				if _, wErr := pktConn.Write(pkt); wErr != nil {
+					_ = pktConn.Close()
+					return
+				}
+			}
+		}()
 		vpn.SetPacketHandler(func(ipPkt []byte) {
 			if len(ipPkt) < 20 || (ipPkt[0]>>4) != 4 {
 				return
 			}
 			d.tunRxPkts.Add(1)
-			writeMu.Lock()
-			_, wErr := pktConn.Write(ipPkt)
-			writeMu.Unlock()
-			if wErr != nil {
-				_ = pktConn.Close()
+			select {
+			case rxCh <- ipPkt:
+			default: // Drop tail on saturated TUN queue — never stall rxLoop!
 			}
 		})
-		defer vpn.SetPacketHandler(nil)
+		defer func() {
+			vpn.SetPacketHandler(nil)
+			close(rxCh)
+			<-rxDone
+		}()
 
 		buf := make([]byte, 2048)
 		for vpn.alive.Load() {
 			n, rErr := pktConn.Read(buf)
 			if n >= 20 && (buf[0]>>4) == 4 {
 				d.tunTxPkts.Add(1)
-				if sErr := vpn.InnerSession().SendFrame(MsgIPPacket, 0, append([]byte(nil), buf[:n]...)); sErr != nil {
+				if sErr := vpn.SendIPPacket(buf[:n]); sErr != nil {
 					break
 				}
 			}

@@ -1001,13 +1001,50 @@ func (c *ClientVPN) sendStreamFrame(sid uint32, mt byte, payload []byte) bool {
 }
 
 // SetPacketHandler registers a unified L3 IPv4/IPv6 packet callback dispatched directly
-// from ClientVPN's single rxLoop() (eliminates dual-reader RecvFrame() contention with TUNPump).
+// from ClientVPN's single rxLoop() or QUIC DATAGRAM loop (eliminates dual-reader contention).
 func (c *ClientVPN) SetPacketHandler(fn func(ipPkt []byte)) {
 	if fn == nil {
 		c.packetHandler.Store(nil)
 		return
 	}
 	c.packetHandler.Store(&fn)
+}
+
+// SendIPPacket sends one raw L3 IPv4 packet over the fastest available E2E PQ channel:
+// RFC 9221 QUIC DATAGRAM (zero HoL blocking, zero txMu, zero padding amplification) when
+// running over QUIC, falling back seamlessly to MsgIPPacket on TCP circuits or jumbo frames.
+func (c *ClientVPN) SendIPPacket(pkt []byte) error {
+	if len(pkt) < 20 {
+		return nil
+	}
+	if c.mobileQuic != nil && len(pkt) <= 1220 {
+		if dg, err := c.innerSess.SealDatagram(pkt); err == nil {
+			if dErr := c.mobileQuic.SendDatagram(dg); dErr == nil {
+				return nil
+			}
+		}
+	}
+	return c.innerSess.SendFrame(MsgIPPacket, 0, pkt)
+}
+
+// rxDatagramLoop receives RFC 9221 E2E PQ-encrypted L3 datagrams on QUIC circuits with zero HoL blocking.
+func (c *ClientVPN) rxDatagramLoop() {
+	if c.mobileQuic == nil {
+		return
+	}
+	for c.alive.Load() {
+		dg, err := c.mobileQuic.ReceiveDatagram(context.Background())
+		if err != nil {
+			return
+		}
+		pkt, oErr := c.innerSess.OpenDatagram(dg)
+		if oErr != nil {
+			continue
+		}
+		if h := c.packetHandler.Load(); h != nil && *h != nil {
+			(*h)(pkt)
+		}
+	}
 }
 
 // ClientCircuitOptions configures cryptographic relay pinning and commercial voucher admission.

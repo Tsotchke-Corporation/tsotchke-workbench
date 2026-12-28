@@ -454,7 +454,7 @@ func (s *StealthGuardServer) handleTLSConn(conn net.Conn) {
 	go func() {
 		defer wg.Done()
 		defer sess.Close()
-		buf := make([]byte, 3072)
+		buf := make([]byte, CellSize-4)
 		for {
 			n, err := exitConn.Read(buf)
 			if n > 0 {

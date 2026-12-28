@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -86,10 +87,11 @@ func defaultQuicConfig() *quic.Config {
 	return &quic.Config{
 		MaxIdleTimeout:                 35 * time.Second,
 		KeepAlivePeriod:                10 * time.Second,
-		InitialStreamReceiveWindow:     4 * 1024 * 1024,
-		MaxStreamReceiveWindow:         16 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 8 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
+		EnableDatagrams:                true, // RFC 9221 unreliable datagrams for zero-HoL L3 VPN!
+		InitialStreamReceiveWindow:     2 * 1024 * 1024,
+		MaxStreamReceiveWindow:         8 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     16 * 1024 * 1024,
 	}
 }
 
@@ -193,6 +195,10 @@ func DialQuicMobileSession(ctx context.Context, addr string, localID *ScopedIden
 				return nil, fmt.Errorf("quic mobile udp bind :0: %w", err)
 			}
 		}
+	}
+	if uc, ok := udpConn.(*net.UDPConn); ok {
+		_ = uc.SetReadBuffer(8 * 1024 * 1024)
+		_ = uc.SetWriteBuffer(8 * 1024 * 1024)
 	}
 	tr := &quic.Transport{Conn: udpConn}
 	tlsCfg := &tls.Config{
@@ -299,6 +305,28 @@ func (m *QuicMobileSession) MigrateLocalSocket(ctx context.Context, localBind st
 	m.udpConns = append(m.udpConns, newUDP)
 	m.mu.Unlock()
 	return newUDP.LocalAddr(), nil
+}
+
+// SendDatagram sends one RFC 9221 QUIC DATAGRAM over the currently active mobile UDP connection.
+func (m *QuicMobileSession) SendDatagram(p []byte) error {
+	m.mu.Lock()
+	c := m.conn
+	m.mu.Unlock()
+	if c == nil {
+		return errors.New("quic mobile session closed")
+	}
+	return c.SendDatagram(p)
+}
+
+// ReceiveDatagram blocks until an RFC 9221 QUIC DATAGRAM arrives on the active mobile connection.
+func (m *QuicMobileSession) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	m.mu.Lock()
+	c := m.conn
+	m.mu.Unlock()
+	if c == nil {
+		return nil, errors.New("quic mobile session closed")
+	}
+	return c.ReceiveDatagram(ctx)
 }
 
 func (m *QuicMobileSession) Close() error {

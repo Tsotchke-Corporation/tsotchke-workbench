@@ -95,12 +95,12 @@ func (g *QuicGuardServer) serve(ctx context.Context) {
 			if g.PadCells && g.VoucherVerifier == nil {
 				sess.cellSize = 4050
 			}
-			g.handleSession(ctx, sess)
+			g.handleSession(ctx, sess, c)
 		}(conn)
 	}
 }
 
-func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
+func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session, clientConn *quic.Conn) {
 	defer sess.Close()
 
 	if g.VoucherVerifier != nil {
@@ -193,6 +193,31 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
 		return
 	}
 
+	// RFC 9221 QUIC DATAGRAM fast-path: forward opaque E2E PQ-encrypted L3 datagrams
+	// directly between Client and Exit with ZERO decryption, ZERO txMu lock, and ZERO HoL blocking!
+	dgCtx, dgCancel := context.WithCancel(ctx)
+	defer dgCancel()
+	if clientConn != nil && qConn != nil {
+		go func() {
+			for {
+				dg, dErr := clientConn.ReceiveDatagram(dgCtx)
+				if dErr != nil {
+					return
+				}
+				_ = qConn.SendDatagram(dg)
+			}
+		}()
+		go func() {
+			for {
+				dg, dErr := qConn.ReceiveDatagram(dgCtx)
+				if dErr != nil {
+					return
+				}
+				_ = clientConn.SendDatagram(dg)
+			}
+		}()
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -235,12 +260,13 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
 
 // QuicExitServer is a RAM-only Hop-2 Exit Node accepting inner E2E QIP-01 sessions over QUIC/UDP.
 type QuicExitServer struct {
-	Identity *ScopedIdentity
-	Addr     string
-	Policy   ExitPolicy
-	PadCells bool
-	ql       *QuicListener
-	cancel   context.CancelFunc
+	Identity     *ScopedIdentity
+	Addr         string
+	Policy       ExitPolicy
+	PadCells     bool
+	KernelRouter *ExitKernelTUNRouter // Optional Linux kernel qveil0 TUN + nftables MASQUERADE router!
+	ql           *QuicListener
+	cancel       context.CancelFunc
 }
 
 func StartExitQuic(listenUDPAddr string, policy ExitPolicy, padCells bool) (*QuicExitServer, error) {
@@ -301,12 +327,12 @@ func (e *QuicExitServer) serve(ctx context.Context) {
 			if e.PadCells {
 				sess.cellSize = 4008 // 22+4008+16=4046 <= 4046 (1 Middle 4050B cell -> 1 Guard 4096B cell, 1:1:1!)
 			}
-			e.handleSession(sess)
+			e.handleSession(ctx, sess, c)
 		}(conn)
 	}
 }
 
-func (e *QuicExitServer) handleSession(sess *Session) {
+func (e *QuicExitServer) handleSession(ctx context.Context, sess *Session, clientConn *quic.Conn) {
 	defer sess.Close()
 	helper := &ExitServer{Policy: e.Policy}
 
@@ -317,6 +343,60 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 	aborts := make(map[uint32]func())
 	drr := NewDRRScheduler(DefaultDRRQuantum, DefaultDRRCircuitBudget)
 	sessStop := make(chan struct{})
+	dgCtx, dgCancel := context.WithCancel(ctx)
+	var natMu sync.Mutex
+	var nat *L3NATRouter
+
+	// If real Linux kernel qveil0 TUN + nftables MASQUERADE is attached, register this session
+	// for multi-Gbps native kernel TCP/UDP/ICMP/QUIC/WebRTC routing over RFC 9221 QUIC DATAGRAMs!
+	var kernelSess *ExitKernelSession
+	if e.KernelRouter != nil {
+		replyFn := func(ipPkt []byte) error {
+			if clientConn != nil && len(ipPkt) <= 1220 {
+				if dg, err := sess.SealDatagram(ipPkt); err == nil {
+					if dErr := clientConn.SendDatagram(dg); dErr == nil {
+						return nil
+					}
+				}
+			}
+			return sess.SendFrame(MsgIPPacket, 0, ipPkt)
+		}
+		if ks, kErr := e.KernelRouter.RegisterSession(replyFn); kErr == nil {
+			kernelSess = ks
+		}
+	}
+
+	dispatchL3 := func(pkt []byte) {
+		if kernelSess != nil {
+			_ = kernelSess.InjectFromClient(pkt)
+			return
+		}
+		natMu.Lock()
+		if nat == nil {
+			nat = NewL3NATRouterInline(sess, "10.77.0.1", e.Policy)
+		}
+		nRef := nat
+		natMu.Unlock()
+		nRef.HandlePacket(pkt)
+	}
+
+	// RFC 9221 QUIC DATAGRAM receive loop: E2E PQ-authenticated L3 packets with ZERO HoL blocking!
+	if clientConn != nil {
+		go func() {
+			for {
+				dg, dErr := clientConn.ReceiveDatagram(dgCtx)
+				if dErr != nil {
+					return
+				}
+				pkt, oErr := sess.OpenDatagram(dg)
+				if oErr != nil {
+					continue
+				}
+				dispatchL3(pkt)
+			}
+		}()
+	}
+
 	go func() {
 		for {
 			sid, mt, payload, ok := drr.DequeueFrame(sessStop)
@@ -329,11 +409,16 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 			}
 		}
 	}()
-	var nat *L3NATRouter
 	defer func() {
+		dgCancel()
+		if kernelSess != nil {
+			kernelSess.Close()
+		}
+		natMu.Lock()
 		if nat != nil {
 			nat.CloseFlows()
 		}
+		natMu.Unlock()
 		close(sessStop)
 		drr.Close()
 		mu.Lock()
@@ -369,16 +454,10 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 			}
 
 		case MsgIPPacket:
-			if nat == nil {
-				nat = NewL3NATRouterInline(sess, "10.77.0.1", e.Policy)
-			}
-			nat.HandlePacket(payload)
+			dispatchL3(payload)
 
 		case MsgIPPacketBatch:
-			if nat == nil {
-				nat = NewL3NATRouterInline(sess, "10.77.0.1", e.Policy)
-			}
-			ForEachBatchedIPPacket(payload, nat.HandlePacket)
+			ForEachBatchedIPPacket(payload, dispatchL3)
 
 		case MsgStreamOpen:
 			if inFlightStreams.Add(1) > int32(maxStreamsPerSession) {
@@ -604,10 +683,18 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 	}
 
 	pipe := &sessionPipe{sess: outerSess}
-	innerSess, err := HandshakeInitiator(pipe, id, opts.PadCells)
+	var innerSess *Session
+	if opts.PureNonLattice {
+		innerSess, err = HandshakeInitiatorPureNonLattice(pipe, id, opts.PadCells)
+	} else {
+		innerSess, err = HandshakeInitiator(pipe, id, opts.PadCells)
+	}
 	if err != nil {
 		_ = mob.Close()
 		return nil, fmt.Errorf("quic exit E2E handshake: %w", err)
+	}
+	if opts.PadCells {
+		innerSess.cellSize = 4008 // Fix 2.0x uplink cell-splitting on open-access Guard (4046 <= 4046)!
 	}
 	if opts.PinnedExitIDHex != "" && innerSess.RemoteID.IDHex != opts.PinnedExitIDHex {
 		_ = innerSess.Close()
@@ -634,6 +721,7 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 	}
 	c.alive.Store(true)
 	go c.rxLoop()
+	go c.rxDatagramLoop()
 	go c.acceptSOCKS()
 	return c, nil
 }

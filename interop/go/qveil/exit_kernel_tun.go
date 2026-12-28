@@ -1,0 +1,191 @@
+package qveil
+
+import (
+	"encoding/binary"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+)
+
+// ExitKernelTUNRouter terminates Layer-3 client IPv4 packets directly into a real OS Linux
+// TUN interface (e.g. qveil0 with 10.77.0.1/16 + nftables MASQUERADE) so the Linux kernel
+// natively handles RFC 793/7323 TCP, SACK, BBR, UDP, QUIC/HTTP3, WebRTC, ICMP, and PMTUD
+// at multi-Gbps line rate with unlimited concurrent flows and zero userspace L4 termination!
+type ExitKernelTUNRouter struct {
+	dev      PacketDevice
+	mu       sync.RWMutex
+	sessions map[[4]byte]*ExitKernelSession
+	nextHost uint32
+	closed   atomic.Bool
+}
+
+// ExitKernelSession represents one client VPN session mapped to a unique 10.77.x.y kernel IP.
+type ExitKernelSession struct {
+	router     *ExitKernelTUNRouter
+	assignedIP [4]byte
+	clientIP   [4]byte
+	replyFn    func(ipPkt []byte) error
+	closed     atomic.Bool
+}
+
+func StartExitKernelTUNRouter(dev PacketDevice) (*ExitKernelTUNRouter, error) {
+	if dev == nil {
+		return nil, errors.New("nil PacketDevice")
+	}
+	r := &ExitKernelTUNRouter{
+		dev:      dev,
+		sessions: make(map[[4]byte]*ExitKernelSession),
+		nextHost: 0x0101, // 10.77.1.1 .. 10.77.254.254 (>64,000 simultaneous sessions!)
+	}
+	go r.readLoop()
+	return r, nil
+}
+
+func (r *ExitKernelTUNRouter) Close() error {
+	r.closed.Store(true)
+	return r.dev.Close()
+}
+
+func (r *ExitKernelTUNRouter) RegisterSession(replyFn func(ipPkt []byte) error) (*ExitKernelSession, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed.Load() {
+		return nil, errors.New("kernel TUN router closed")
+	}
+	var ip [4]byte
+	found := false
+	for tries := 0; tries < 65000; tries++ {
+		h := r.nextHost
+		r.nextHost++
+		if r.nextHost > 0xFEFE {
+			r.nextHost = 0x0101
+		}
+		hi := byte((h >> 8) & 0xFF)
+		lo := byte(h & 0xFF)
+		if hi == 0 || hi == 255 || lo == 0 || lo == 255 {
+			continue
+		}
+		cand := [4]byte{10, 77, hi, lo}
+		if _, used := r.sessions[cand]; !used {
+			ip = cand
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, errors.New("exit kernel TUN IP pool exhausted")
+	}
+	s := &ExitKernelSession{
+		router:     r,
+		assignedIP: ip,
+		clientIP:   [4]byte{10, 77, 0, 2},
+		replyFn:    replyFn,
+	}
+	r.sessions[ip] = s
+	return s, nil
+}
+
+func (s *ExitKernelSession) AssignedIP() net.IP {
+	return net.IPv4(s.assignedIP[0], s.assignedIP[1], s.assignedIP[2], s.assignedIP[3])
+}
+
+func (s *ExitKernelSession) Close() {
+	if s.closed.Swap(true) {
+		return
+	}
+	s.router.mu.Lock()
+	delete(s.router.sessions, s.assignedIP)
+	s.router.mu.Unlock()
+}
+
+// InjectFromClient rewrites the client's tunnel source IP (10.77.0.2 -> assigned 10.77.x.y)
+// with fast RFC 1624 incremental checksum update and writes the raw IPv4 packet straight to qveil0.
+func (s *ExitKernelSession) InjectFromClient(pkt []byte) error {
+	if s.closed.Load() || len(pkt) < 20 || (pkt[0]>>4) != 4 {
+		return nil
+	}
+	cp := make([]byte, len(pkt))
+	copy(cp, pkt)
+	if cp[12] != s.assignedIP[0] || cp[13] != s.assignedIP[1] || cp[14] != s.assignedIP[2] || cp[15] != s.assignedIP[3] {
+		s.clientIP = [4]byte{cp[12], cp[13], cp[14], cp[15]}
+		rewriteIPv4AddrAndChecksums(cp, 12, s.assignedIP)
+	}
+	_, err := s.router.dev.WritePacket(cp)
+	return err
+}
+
+func (r *ExitKernelTUNRouter) readLoop() {
+	buf := make([]byte, 2048)
+	for !r.closed.Load() {
+		n, err := r.dev.ReadPacket(buf)
+		if err != nil {
+			if r.closed.Load() {
+				return
+			}
+			continue
+		}
+		if n < 20 || (buf[0]>>4) != 4 {
+			continue
+		}
+		dst := [4]byte{buf[16], buf[17], buf[18], buf[19]}
+		r.mu.RLock()
+		s := r.sessions[dst]
+		r.mu.RUnlock()
+		if s == nil || s.closed.Load() {
+			continue
+		}
+		pkt := make([]byte, n)
+		copy(pkt, buf[:n])
+		rewriteIPv4AddrAndChecksums(pkt, 16, s.clientIP)
+		_ = s.replyFn(pkt)
+	}
+}
+
+// rewriteIPv4AddrAndChecksums replaces a 4-byte IPv4 address at offset (12=src, 16=dst)
+// and updates both the IPv4 header checksum and TCP/UDP pseudo-header checksum via RFC 1624.
+func rewriteIPv4AddrAndChecksums(pkt []byte, off int, newIP [4]byte) {
+	if len(pkt) < 20 || (off != 12 && off != 16) {
+		return
+	}
+	old0 := binary.BigEndian.Uint16(pkt[off : off+2])
+	old1 := binary.BigEndian.Uint16(pkt[off+2 : off+4])
+	new0 := binary.BigEndian.Uint16(newIP[0:2])
+	new1 := binary.BigEndian.Uint16(newIP[2:4])
+
+	copy(pkt[off:off+4], newIP[:])
+
+	// Incremental RFC 1624 IPv4 header checksum update
+	hdrCsum := binary.BigEndian.Uint16(pkt[10:12])
+	hdrCsum = csumUpdate16(hdrCsum, old0, new0)
+	hdrCsum = csumUpdate16(hdrCsum, old1, new1)
+	binary.BigEndian.PutUint16(pkt[10:12], hdrCsum)
+
+	// Incremental RFC 1624 TCP (proto 6) / UDP (proto 17) pseudo-header checksum update
+	ihl := int(pkt[0]&0x0f) * 4
+	proto := pkt[9]
+	if proto == 6 && len(pkt) >= ihl+18 {
+		c := binary.BigEndian.Uint16(pkt[ihl+16 : ihl+18])
+		c = csumUpdate16(c, old0, new0)
+		c = csumUpdate16(c, old1, new1)
+		binary.BigEndian.PutUint16(pkt[ihl+16:ihl+18], c)
+	} else if proto == 17 && len(pkt) >= ihl+8 {
+		c := binary.BigEndian.Uint16(pkt[ihl+6 : ihl+8])
+		if c != 0 { // UDP checksum 0 means disabled in IPv4
+			c = csumUpdate16(c, old0, new0)
+			c = csumUpdate16(c, old1, new1)
+			if c == 0 {
+				c = 0xffff
+			}
+			binary.BigEndian.PutUint16(pkt[ihl+6:ihl+8], c)
+		}
+	}
+}
+
+func csumUpdate16(oldCsum, oldVal, newVal uint16) uint16 {
+	sum := uint32(^oldCsum) + uint32(^oldVal) + uint32(newVal)
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}

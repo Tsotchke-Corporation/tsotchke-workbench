@@ -64,6 +64,13 @@ class QVeilVpnService : VpnService() {
         return START_STICKY
     }
 
+    override fun onRevoke() {
+        monitoring.set(false)
+        unregisterNetworkMigrationCallback()
+        stopVpnInterface()
+        super.onRevoke()
+    }
+
     private fun registerNetworkMigrationCallback() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         if (networkCallback != null) return
@@ -157,7 +164,7 @@ class QVeilVpnService : VpnService() {
                 .addAddress("fd77::2", 64)
                 .addRoute("::", 0)
                 .addDnsServer("1.1.1.1")
-                .setMtu(1380)
+                .setMtu(1200) // Fits 100% of IPv4 packets inside 1 RFC 9221 QUIC DATAGRAM (1200+25=1225B, zero fragmentation!)
             try {
                 // Exclude Q-Veil itself so libqveil_engine.so reaches relays directly without a routing loop
                 builder.addDisallowedApplication(packageName)
@@ -176,9 +183,6 @@ class QVeilVpnService : VpnService() {
                         builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefixLen))
                     } catch (_: Exception) {}
                 }
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", 1080))
             }
             val pfd = builder.establish() ?: return
             vpnInterface = pfd
@@ -251,13 +255,20 @@ class QVeilVpnService : VpnService() {
                 // IPv6 gets an instant RFC 4443 ICMPv6 Administratively Prohibited reply so
                 // Play Services / FIDO2 Passkey caBLE falls back to IPv4 in <1ms with zero leak.
                 val txFrame = ByteArray(2050)
+                var emptyReads = 0
                 while (pumping.get()) {
                     val n = tunIn.read(txFrame, 2, 2048)
                     if (n < 0) break
                     if (n == 0) {
-                        Thread.sleep(2)
+                        emptyReads++
+                        if (emptyReads < 32) {
+                            Thread.yield()
+                        } else {
+                            Thread.sleep(1)
+                        }
                         continue
                     }
+                    emptyReads = 0
                     val ver = (txFrame[2].toInt() ushr 4) and 0x0F
                     if (ver == 6 && n >= 40) {
                         val v6Slice = txFrame.copyOfRange(2, 2 + n)
