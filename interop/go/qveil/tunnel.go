@@ -121,7 +121,9 @@ func newAsyncStreamWriter(conn net.Conn) *asyncStreamWriter {
 func newAsyncStreamWriterPaused(conn net.Conn) *asyncStreamWriter {
 	return &asyncStreamWriter{
 		conn: conn,
-		ch:   make(chan []byte, 256), // ~1 MiB per-stream decouple buffer
+		// Must strictly exceed DefaultStreamInitialWindow (2 MiB / 3968B = 529 frames,
+		// and >= 2048 frames for smaller chunks) so legal SENDME bursts NEVER overflow ch!
+		ch:   make(chan []byte, 2048),
 		done: make(chan struct{}),
 	}
 }
