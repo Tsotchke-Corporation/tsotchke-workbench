@@ -1360,16 +1360,26 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 		// stream alive until the Exit finishes delivering the server's reply!
 		c.sendStreamFrame(sid, MsgStreamClose, nil)
 		<-sw.done
+		c.mu.Lock()
+		stillOpen := c.streams[sid] == sw
+		if stillOpen {
+			delete(c.streams, sid)
+		}
+		c.mu.Unlock()
+		if stillOpen {
+			// Local app died/closed before Exit finished streaming: propagate RST immediately!
+			c.sendStreamFrame(sid, MsgStreamReset, nil)
+		}
 	} else {
 		// Client crashed / TCP RST / read error: propagate MsgStreamReset so the server
 		// sees an explicit TCP RST instead of a false clean EOF on a truncated upload!
 		c.sendStreamFrame(sid, MsgStreamReset, nil)
+		c.mu.Lock()
+		if c.streams[sid] == sw {
+			delete(c.streams, sid)
+		}
+		c.mu.Unlock()
 	}
-	c.mu.Lock()
-	if c.streams[sid] == sw {
-		delete(c.streams, sid)
-	}
-	c.mu.Unlock()
 	sw.Close()
 }
 
@@ -1467,14 +1477,23 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 	if readErr == io.EOF {
 		c.sendStreamFrame(sid, MsgStreamClose, nil)
 		<-sw.done
+		c.mu.Lock()
+		stillOpen := c.streams[sid] == sw
+		if stillOpen {
+			delete(c.streams, sid)
+		}
+		c.mu.Unlock()
+		if stillOpen {
+			c.sendStreamFrame(sid, MsgStreamReset, nil)
+		}
 	} else {
 		c.sendStreamFrame(sid, MsgStreamReset, nil)
+		c.mu.Lock()
+		if c.streams[sid] == sw {
+			delete(c.streams, sid)
+		}
+		c.mu.Unlock()
 	}
-	c.mu.Lock()
-	if c.streams[sid] == sw {
-		delete(c.streams, sid)
-	}
-	c.mu.Unlock()
 	sw.Close()
 }
 

@@ -134,7 +134,7 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
 
 	// Dial Hop-2 Exit over QUIC/UDP (raw bidirectional stream carrying Client's inner E2E QIP-01 session)
 	tlsCfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{QuicALPN}, MinVersion: tls.VersionTLS13}
-	qCfg := &quic.Config{MaxIdleTimeout: 90 * time.Second, KeepAlivePeriod: 15 * time.Second}
+	qCfg := &quic.Config{MaxIdleTimeout: 35 * time.Second, KeepAlivePeriod: 10 * time.Second}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	qConn, err := quic.DialAddr(dialCtx, net.JoinHostPort(resolvedExitIP, ePortStr), tlsCfg, qCfg)
 	cancel()
