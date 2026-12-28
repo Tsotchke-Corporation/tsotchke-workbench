@@ -1,6 +1,7 @@
 package qveil
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -9,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
+	"sync"
 	"time"
 )
 
@@ -171,5 +174,159 @@ func SelectTwoHopCircuit(dir *DirectoryPayload, preferGuardJurisdiction, preferE
 		return guard, exit, err
 	}
 	chosen := bestPairs[idx.Int64()]
+	return chosen.g, chosen.e, nil
+}
+
+// SelectFastestTwoHopCircuit enforces the exact same privacy invariants as SelectTwoHopCircuit
+// (distinct NodeID, distinct Jurisdiction, distinct ASN, plus any explicit preferences),
+// then probes candidate relay TCP connect RTTs in parallel (450ms budget) so "Fastest Auto"
+// selects the lowest-latency Guard+Exit pair (e.g., US->US-EAST ~40ms instead of DE->CH ~112ms).
+func SelectFastestTwoHopCircuit(ctx context.Context, dir *DirectoryPayload, preferGuardJurisdiction, preferExitJurisdiction string) (guard RelayDescriptor, exit RelayDescriptor, err error) {
+	return selectFastestTwoHopWithProber(ctx, dir, preferGuardJurisdiction, preferExitJurisdiction, probeRelayTCPConnectRTT)
+}
+
+func probeRelayTCPConnectRTT(ctx context.Context, addr string) (time.Duration, bool) {
+	if addr == "" {
+		return 0, false
+	}
+	d := net.Dialer{Timeout: 450 * time.Millisecond}
+	pCtx, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	c, err := d.DialContext(pCtx, "tcp", addr)
+	if err != nil {
+		return 0, false
+	}
+	rtt := time.Since(start)
+	_ = c.Close()
+	return rtt, true
+}
+
+func selectFastestTwoHopWithProber(
+	ctx context.Context,
+	dir *DirectoryPayload,
+	preferGuardJurisdiction, preferExitJurisdiction string,
+	prober func(context.Context, string) (time.Duration, bool),
+) (guard RelayDescriptor, exit RelayDescriptor, err error) {
+	if dir == nil {
+		return guard, exit, errors.New("nil directory payload")
+	}
+	var guards, exits []RelayDescriptor
+	for _, r := range dir.Relays {
+		switch r.Role {
+		case "guard":
+			guards = append(guards, r)
+		case "exit":
+			exits = append(exits, r)
+		}
+	}
+	if len(guards) == 0 || len(exits) == 0 {
+		return guard, exit, errors.New("FAIL-CLOSED: directory must contain at least one guard and one exit")
+	}
+
+	type pair struct {
+		g, e RelayDescriptor
+	}
+	bestScore := -1
+	var bestPairs []pair
+	for _, g := range guards {
+		for _, e := range exits {
+			if g.Addr == e.Addr || g.Identity.IDHex == e.Identity.IDHex {
+				continue
+			}
+			if g.Jurisdiction == "" || e.Jurisdiction == "" || g.Jurisdiction == e.Jurisdiction {
+				continue
+			}
+			if g.ASN == 0 || e.ASN == 0 || g.ASN == e.ASN {
+				continue
+			}
+			score := 0
+			if preferGuardJurisdiction != "" && g.Jurisdiction == preferGuardJurisdiction {
+				score += 2
+			}
+			if preferExitJurisdiction != "" && e.Jurisdiction == preferExitJurisdiction {
+				score += 2
+			}
+			if score > bestScore {
+				bestScore = score
+				bestPairs = []pair{{g: g, e: e}}
+			} else if score == bestScore {
+				bestPairs = append(bestPairs, pair{g: g, e: e})
+			}
+		}
+	}
+	if bestScore < 0 || len(bestPairs) == 0 {
+		return guard, exit, errors.New("FAIL-CLOSED: no 2-hop circuit satisfies distinct Jurisdiction + distinct ASN + distinct NodeID")
+	}
+	if len(bestPairs) == 1 || prober == nil {
+		return bestPairs[0].g, bestPairs[0].e, nil
+	}
+
+	// Probe each unique candidate relay address in parallel.
+	uniqueAddrs := make(map[string]struct{}, len(bestPairs)*2)
+	for _, p := range bestPairs {
+		if p.g.Addr != "" {
+			uniqueAddrs[p.g.Addr] = struct{}{}
+		}
+		if p.e.Addr != "" {
+			uniqueAddrs[p.e.Addr] = struct{}{}
+		}
+	}
+	rtts := make(map[string]time.Duration, len(uniqueAddrs))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for addr := range uniqueAddrs {
+		wg.Add(1)
+		go func(a string) {
+			defer wg.Done()
+			if d, ok := prober(ctx, a); ok {
+				mu.Lock()
+				rtts[a] = d
+				mu.Unlock()
+			}
+		}(addr)
+	}
+	wg.Wait()
+
+	// If no probes succeeded (e.g. offline/mock addresses), fall back to uniform random choice.
+	if len(rtts) == 0 {
+		idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(bestPairs))))
+		if err != nil {
+			return guard, exit, err
+		}
+		return bestPairs[idx.Int64()].g, bestPairs[idx.Int64()].e, nil
+	}
+
+	const unreachablePenalty = 600 * time.Millisecond
+	pairRTT := func(p pair) time.Duration {
+		gr, gok := rtts[p.g.Addr]
+		if !gok {
+			gr = unreachablePenalty
+		}
+		er, eok := rtts[p.e.Addr]
+		if !eok {
+			er = unreachablePenalty
+		}
+		return gr + er
+	}
+
+	minRTT := pairRTT(bestPairs[0])
+	for _, p := range bestPairs[1:] {
+		if r := pairRTT(p); r < minRTT {
+			minRTT = r
+		}
+	}
+	// Tie-break randomly among pairs within 15ms of the fastest for natural load balancing.
+	var fastest []pair
+	for _, p := range bestPairs {
+		if pairRTT(p) <= minRTT+15*time.Millisecond {
+			fastest = append(fastest, p)
+		}
+	}
+	idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(fastest))))
+	if err != nil {
+		return guard, exit, err
+	}
+	chosen := fastest[idx.Int64()]
 	return chosen.g, chosen.e, nil
 }

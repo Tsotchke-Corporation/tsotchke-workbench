@@ -159,16 +159,34 @@ class QVeilVpnService : VpnService() {
         try {
             val builder = Builder()
                 .setSession("Q-Veil Post-Quantum VPN")
-                .addAddress("10.77.0.2", 24)
+                .addAddress("10.77.0.2", 32) // Host /32 address (Mullvad TalpidVpnService pattern)
                 .addRoute("0.0.0.0", 0)
                 // Do NOT add fd77::2 / ::/0 while the tunnel is IPv4-only:
                 // On Android VpnService, omitting IPv6 routes & allowFamily(AF_INET6) blocks IPv6
                 // fail-closed (ZERO IPv6 leak) while returning instant ENETUNREACH so dual-stack
                 // apps like Signal, WhatsApp, and browsers connect immediately over IPv4 without
                 // hanging on blackholed AAAA/IPv6 SYNs!
-                .addDnsServer("1.1.1.1")
-                .addDnsServer("1.0.0.1")
+                .setBlocking(false)
                 .setMtu(1280) // Fits 3x per 4008B Q-Veil cell + fits in RFC 9221 QUIC DATAGRAM
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // Prevent Android from falsely treating the VPN as a metered cellular network
+                // (which otherwise throttles background sync, Play Store, and media apps).
+                builder.setMetered(false)
+            }
+            // Google Issue #337961996: never establish a TUN with 0 valid DNS servers or apps
+            // may leak DNS to the underlying network; fall back to TEST-NET-1 dummy if needed.
+            var dnsAdded = 0
+            for (dns in listOf("1.1.1.1", "1.0.0.1")) {
+                try {
+                    builder.addDnsServer(dns)
+                    dnsAdded++
+                } catch (_: Exception) {}
+            }
+            if (dnsAdded == 0) {
+                try {
+                    builder.addDnsServer("192.0.2.1")
+                } catch (_: Exception) {}
+            }
             try {
                 // Exclude Q-Veil itself so libqveil_engine.so reaches relays directly without a routing loop
                 builder.addDisallowedApplication(packageName)

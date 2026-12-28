@@ -110,12 +110,12 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		}
 	}
 
-	// 2. Select jurisdiction- and ASN-separated 2-hop or 3-hop circuit
+	// 2. Select jurisdiction- and ASN-separated 2-hop or 3-hop circuit (with parallel RTT probing for Fastest Auto!)
 	var guard, middle, exit RelayDescriptor
 	if cfg.Hops == 3 {
 		guard, middle, exit, err = SelectThreeHopCircuit(&signedDir.Payload)
 	} else {
-		guard, exit, err = SelectTwoHopCircuit(&signedDir.Payload, cfg.PreferGuardJurisdiction, cfg.PreferExitJurisdiction)
+		guard, exit, err = SelectFastestTwoHopCircuit(ctx, &signedDir.Payload, cfg.PreferGuardJurisdiction, cfg.PreferExitJurisdiction)
 	}
 	if err != nil {
 		return nil, err
