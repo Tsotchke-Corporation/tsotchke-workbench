@@ -569,7 +569,8 @@ func (s *ComputeHTTPServer) handleWorkerWithdrawCredits(w http.ResponseWriter, r
 
 func (s *ComputeHTTPServer) handleBrowserWebGPUWorker(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(browserWebGPUWorkerHTML))
+	html := strings.Replace(browserWebGPUWorkerHTML, "__BROWSER_RFC9474_JS__", BrowserRFC9474JS, 1)
+	_, _ = w.Write([]byte(html))
 }
 
 const browserWebGPUWorkerHTML = `<!doctype html>
@@ -594,10 +595,13 @@ const browserWebGPUWorkerHTML = `<!doctype html>
   <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
     <button id="joinBtn" onclick="joinAndRun(false)">Join Compute Mesh (WebGPU)</button>
     <button id="demoBtn" style="background:#059669;" onclick="joinAndRun(true)">Run Live Self-Test Job (Freivalds Verified)</button>
+    <button id="withdrawBtn" style="background:#7c3aed;" onclick="withdrawBlindCredit()">Withdraw Blind Credit (10,000 uC)</button>
   </div>
-  <pre id="log">Ready. Click to register and execute verified MatMul tiles...</pre>
+  <pre id="log">Ready. Click to register, execute verified MatMul tiles, and withdraw real RFC 9474 blind credits...</pre>
 </div>
 <script>
+__BROWSER_RFC9474_JS__
+let activeWorkerId = null;
 const MATMUL_WGSL = ` + "`" + `
 struct Uniforms { n: u32 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -671,6 +675,7 @@ async function joinAndRun(seedDemo) {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ participantClass: 'browser_webgpu', accelerator: hasWebGPU ? 'WebGPU' : 'JS-Fallback', vramGb: 4, supportedTaskKinds: ['freivalds_matmul'] })
   })).json();
+  activeWorkerId = reg.workerId;
   log('Registered workerId=' + reg.workerId);
   if (seedDemo) {
     const n = 16;
@@ -678,7 +683,7 @@ async function joinAndRun(seedDemo) {
     const B = Array.from({length: n*n}, (_, i) => ((i * 5 + 1) % 9) * 0.25);
     const enq = await (await fetch('/v1/compute/tasks/enqueue', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ kind: 'freivalds_matmul', rewardMicroCredits: 10000, dim: n, matrixA: A, matrixB: B })
+      body: JSON.stringify({ kind: 'freivalds_matmul', rewardMicrocredits: 10000, matrixN: n, matrixA: A, matrixB: B })
     })).json();
     log('Seeded live Freivalds 16x16 MatMul taskId=' + (enq.taskId || 'ok'));
   }
@@ -705,6 +710,32 @@ async function joinAndRun(seedDemo) {
     body: JSON.stringify({ workerId: reg.workerId, taskId: t.taskId, matrixC: C })
   })).json();
   log('Result: ' + JSON.stringify(res));
+}
+async function withdrawBlindCredit() {
+  if (!activeWorkerId) { log('Run a verified compute job first to earn at least 10,000 uC.'); return; }
+  const dir = await (await fetch('/v1/compute/credits/directory')).json();
+  const pubDer = dir.denominationPubKeys && dir.denominationPubKeys['10000'];
+  if (!pubDer) { log('Blind-credit directory unavailable.'); return; }
+  log('Blinding 10,000 uC ($0.01) token locally via RFC 9474 RSABSSA-SHA384-PSS...');
+  const pending = await QVeilRFC9474.blindVoucher(pubDer);
+  const resp = await fetch('/v1/compute/workers/withdraw-credits', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ workerId: activeWorkerId, blindedByDenom: { '10000': [pending.blindedMessageB64] } })
+  });
+  if (!resp.ok) { log('Withdraw failed (' + resp.status + '): ' + await resp.text()); return; }
+  const out = await resp.json();
+  const blindSig = out.blindSignaturesByDenom['10000'][0];
+  const voucher = QVeilRFC9474.finalizeVoucher(out.epoch, pending, blindSig);
+  const creditToken = { denomination: 10000, voucher };
+  const wallet = JSON.parse(localStorage.getItem('qveil_blind_credits') || '[]');
+  wallet.push(creditToken);
+  localStorage.setItem('qveil_blind_credits', JSON.stringify(wallet));
+  log('WITHDRAWN & UNBLINDED 10,000 uC RFC 9474 Blind Credit! Remaining=' + out.remainingMicrocredits + ' uC | Wallet tokens=' + wallet.length);
+  const blob = new Blob([JSON.stringify(creditToken, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'qveil-credit-10000uC.json';
+  a.click();
 }
 </script>
 </body>
