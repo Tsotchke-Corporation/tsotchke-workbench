@@ -2,12 +2,17 @@ package qveil
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -76,6 +81,12 @@ type ComputeMarketplace struct {
 	workers map[string]*ComputeWorker
 	tasks   map[string]*MarketplaceTask
 	order   []string
+	walPath string
+}
+
+type marketplaceWALRecord struct {
+	Kind   string         `json:"kind"` // "worker_state"
+	Worker *ComputeWorker `json:"worker"`
 }
 
 func NewComputeMarketplace() *ComputeMarketplace {
@@ -83,6 +94,78 @@ func NewComputeMarketplace() *ComputeMarketplace {
 		workers: make(map[string]*ComputeWorker),
 		tasks:   make(map[string]*MarketplaceTask),
 	}
+}
+
+// AttachWAL enables crash-safe fsynced persistence for worker balances, verified counts,
+// and slash bans (with torn-tail recovery on SIGKILL).
+func (m *ComputeMarketplace) AttachWAL(path string) error {
+	if path == "" {
+		return errors.New("marketplace wal path required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var validEnd int64
+	pos := 0
+	for pos < len(raw) {
+		nl := strings.IndexByte(string(raw[pos:]), '\n')
+		var line []byte
+		isLast := false
+		if nl < 0 {
+			line = raw[pos:]
+			isLast = true
+		} else {
+			line = raw[pos : pos+nl]
+		}
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed != "" {
+			var rec marketplaceWALRecord
+			if uErr := json.Unmarshal([]byte(trimmed), &rec); uErr != nil {
+				if isLast {
+					break // Torn write on crash; truncate tail below
+				}
+				return fmt.Errorf("corrupted marketplace WAL: %w", uErr)
+			}
+			if rec.Worker != nil && rec.Worker.WorkerID != "" {
+				cp := *rec.Worker
+				m.workers[cp.WorkerID] = &cp
+			}
+		}
+		if isLast {
+			validEnd = int64(len(raw))
+			break
+		}
+		pos += nl + 1
+		validEnd = int64(pos)
+	}
+	if validEnd < int64(len(raw)) {
+		_ = os.Truncate(path, validEnd)
+	}
+	m.walPath = path
+	return nil
+}
+
+func (m *ComputeMarketplace) persistWorkerLocked(w *ComputeWorker) {
+	if m.walPath == "" || w == nil {
+		return
+	}
+	b, err := json.Marshal(marketplaceWALRecord{Kind: "worker_state", Worker: w})
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(m.walPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(append(b, '\n'))
+	_ = f.Sync()
+	_ = f.Close()
 }
 
 func randHexID(prefix string) string {
@@ -115,6 +198,7 @@ func (m *ComputeMarketplace) RegisterWorker(w *ComputeWorker) (*ComputeWorker, e
 	w.LastHeartbeatUnix = now
 	cp := *w
 	m.workers[w.WorkerID] = &cp
+	m.persistWorkerLocked(&cp)
 	out := cp
 	return &out, nil
 }
@@ -265,6 +349,7 @@ func (m *ComputeMarketplace) SubmitAndVerify(req VerifiedSubmissionReq) (*Verifi
 		t.Completed = true
 		w.VerifiedJobs++
 		w.EarnedMicrocredits += t.RewardMicros
+		m.persistWorkerLocked(w)
 		return &VerifiedSubmissionResp{
 			Verified:           true,
 			Slashed:            false,
@@ -281,6 +366,7 @@ func (m *ComputeMarketplace) SubmitAndVerify(req VerifiedSubmissionReq) (*Verifi
 	if w.SlashedCount >= 2 {
 		w.Banned = true
 	}
+	m.persistWorkerLocked(w)
 	return &VerifiedSubmissionResp{
 		Verified:           false,
 		Slashed:            true,
@@ -288,6 +374,63 @@ func (m *ComputeMarketplace) SubmitAndVerify(req VerifiedSubmissionReq) (*Verifi
 		Reason:             reason,
 		WorkerTotalEarned:  w.EarnedMicrocredits,
 	}, nil
+}
+
+// WithdrawBlindCredits converts a verified worker's earned microcredits into real
+// denominated RFC 9474 blind-credit notes (immediately spendable on Q-Veil VPN or Private Selene!).
+func (m *ComputeMarketplace) WithdrawBlindCredits(
+	workerID string,
+	blindedByDenom map[uint64][][]byte,
+	keys *DenominatedKeyDirectory,
+) (withdrawn uint64, remaining uint64, sigsByDenom map[string][]string, err error) {
+	if keys == nil {
+		return 0, 0, nil, errors.New("denominated blind-credit keys not enabled")
+	}
+	if len(blindedByDenom) == 0 {
+		return 0, 0, nil, errors.New("blindedByDenom required")
+	}
+	var totalReq uint64
+	for d, msgs := range blindedByDenom {
+		if _, ok := keys.Issuers[d]; !ok {
+			return 0, 0, nil, fmt.Errorf("unsupported denomination %d", d)
+		}
+		for range msgs {
+			totalReq += d
+		}
+	}
+	if totalReq == 0 {
+		return 0, 0, nil, errors.New("zero withdrawal requested")
+	}
+
+	// Pre-sign before debiting so malformed blinded payloads never lose worker balance.
+	sigsByDenom = make(map[string][]string, len(blindedByDenom))
+	for d, msgs := range blindedByDenom {
+		iss := keys.Issuers[d]
+		keyStr := strconv.FormatUint(d, 10)
+		for _, msg := range msgs {
+			sig, sErr := iss.BlindSign(msg)
+			if sErr != nil {
+				return 0, 0, nil, fmt.Errorf("blind sign failed: %w", sErr)
+			}
+			sigsByDenom[keyStr] = append(sigsByDenom[keyStr], base64.StdEncoding.EncodeToString(sig))
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w, ok := m.workers[workerID]
+	if !ok {
+		return 0, 0, nil, errors.New("unknown workerId")
+	}
+	if w.Banned {
+		return 0, 0, nil, errors.New("banned worker cannot withdraw")
+	}
+	if w.EarnedMicrocredits < totalReq {
+		return 0, w.EarnedMicrocredits, nil, fmt.Errorf("insufficient earned balance (%d < %d)", w.EarnedMicrocredits, totalReq)
+	}
+	w.EarnedMicrocredits -= totalReq
+	m.persistWorkerLocked(w)
+	return totalReq, w.EarnedMicrocredits, sigsByDenom, nil
 }
 
 func (s *ComputeHTTPServer) handleWorkerRegister(w http.ResponseWriter, r *http.Request) {
@@ -381,6 +524,49 @@ func (s *ComputeHTTPServer) handleWorkerSubmitVerified(w http.ResponseWriter, r 
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+func (s *ComputeHTTPServer) handleWorkerWithdrawCredits(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		WorkerID       string              `json:"workerId"`
+		BlindedByDenom map[string][]string `json:"blindedByDenom"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	decoded := make(map[uint64][][]byte, len(req.BlindedByDenom))
+	for k, list := range req.BlindedByDenom {
+		d, err := strconv.ParseUint(k, 10, 64)
+		if err != nil {
+			http.Error(w, "invalid denomination key", http.StatusBadRequest)
+			return
+		}
+		for _, b64 := range list {
+			raw, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				http.Error(w, "invalid base64 blinded message", http.StatusBadRequest)
+				return
+			}
+			decoded[d] = append(decoded[d], raw)
+		}
+	}
+	withdrawn, rem, sigs, err := s.Market.WithdrawBlindCredits(req.WorkerID, decoded, s.CreditKeys)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"epoch":                  s.CreditKeys.Epoch,
+		"withdrawnMicrocredits":  withdrawn,
+		"remainingMicrocredits":  rem,
+		"blindSignaturesByDenom": sigs,
+	})
+}
+
 func (s *ComputeHTTPServer) handleBrowserWebGPUWorker(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(browserWebGPUWorkerHTML))
@@ -436,9 +622,48 @@ function cpuMatMul(A, B, n) {
     }
   return C;
 }
+async function webgpuMatMul(A, B, n) {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('no WebGPU adapter');
+  const device = await adapter.requestDevice();
+  const aData = new Float32Array(A);
+  const bData = new Float32Array(B);
+  const byteLen = n * n * 4;
+  const uBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(uBuf, 0, new Uint32Array([n, 0, 0, 0]));
+  const aBuf = device.createBuffer({ size: byteLen, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(aBuf, 0, aData);
+  const bBuf = device.createBuffer({ size: byteLen, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(bBuf, 0, bData);
+  const cBuf = device.createBuffer({ size: byteLen, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  const readBuf = device.createBuffer({ size: byteLen, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const module = device.createShaderModule({ code: MATMUL_WGSL });
+  const pipeline = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main' } });
+  const bg = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: uBuf } },
+      { binding: 1, resource: { buffer: aBuf } },
+      { binding: 2, resource: { buffer: bBuf } },
+      { binding: 3, resource: { buffer: cBuf } }
+    ]
+  });
+  const enc = device.createCommandEncoder();
+  const pass = enc.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bg);
+  pass.dispatchWorkgroups(Math.ceil(n / 8), Math.ceil(n / 8));
+  pass.end();
+  enc.copyBufferToBuffer(cBuf, 0, readBuf, 0, byteLen);
+  device.queue.submit([enc.finish()]);
+  await readBuf.mapAsync(GPUMapMode.READ);
+  const out = Array.from(new Float32Array(readBuf.getMappedRange()));
+  readBuf.unmap();
+  return out;
+}
 async function joinAndRun() {
   const hasWebGPU = !!navigator.gpu;
-  log('WebGPU available: ' + hasWebGPU + ' (WGSL shader loaded)');
+  log('WebGPU available: ' + hasWebGPU + ' (WGSL compute pipeline ready)');
   const reg = await (await fetch('/v1/compute/workers/register', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ participantClass: 'browser_webgpu', accelerator: hasWebGPU ? 'WebGPU' : 'JS-Fallback', vramGb: 4, supportedTaskKinds: ['freivalds_matmul'] })
@@ -450,7 +675,18 @@ async function joinAndRun() {
   })).json();
   if (!claimed.task) { log('No open tasks in queue right now.'); return; }
   const t = claimed.task;
-  const C = cpuMatMul(t.matrixA, t.matrixB, t.matrixN);
+  let C;
+  if (hasWebGPU) {
+    try {
+      C = await webgpuMatMul(t.matrixA, t.matrixB, t.matrixN);
+      log('Executed on REAL WebGPU compute shader!');
+    } catch (e) {
+      log('WebGPU fallback (' + e.message + '): using CPU FP32');
+      C = cpuMatMul(t.matrixA, t.matrixB, t.matrixN);
+    }
+  } else {
+    C = cpuMatMul(t.matrixA, t.matrixB, t.matrixN);
+  }
   const res = await (await fetch('/v1/compute/workers/submit-verified', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ workerId: reg.workerId, taskId: t.taskId, matrixC: C })

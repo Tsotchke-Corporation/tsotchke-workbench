@@ -68,6 +68,7 @@ func (s *ComputeHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/compute/tasks/enqueue", s.handleTaskEnqueue)
 	mux.HandleFunc("/v1/compute/workers/claim", s.handleWorkerClaim)
 	mux.HandleFunc("/v1/compute/workers/submit-verified", s.handleWorkerSubmitVerified)
+	mux.HandleFunc("/v1/compute/workers/withdraw-credits", s.handleWorkerWithdrawCredits)
 	return mux
 }
 

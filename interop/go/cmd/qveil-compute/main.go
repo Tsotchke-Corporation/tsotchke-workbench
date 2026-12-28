@@ -14,6 +14,7 @@ func main() {
 	maxNorm := flag.Float64("max-delta-norm", 100.0, "Maximum accepted L2 norm per DiLoCo delta fragment")
 	enableCredits := flag.Bool("enable-blind-credits", false, "Enable denominated RFC 9474 BlindCreditLedger metering")
 	creditWAL := flag.String("credit-wal", "", "Path to crash-safe fsync WAL for BlindCreditLedger")
+	marketWAL := flag.String("market-wal", "", "Path to crash-safe fsync WAL for ComputeMarketplace worker payouts")
 	epoch := flag.String("epoch", time.Now().UTC().Format("2006-01"), "Blind-credit denomination epoch")
 	flag.Parse()
 
@@ -36,6 +37,11 @@ func main() {
 
 	srv := qveil.NewComputeHTTPServer(coord, credits)
 	srv.CreditKeys = creditKeys
+	if *marketWAL != "" {
+		if err := srv.Market.AttachWAL(*marketWAL); err != nil {
+			log.Fatalf("[qveil-compute] attach marketplace WAL failed: %v", err)
+		}
+	}
 
 	httpSrv := &http.Server{
 		Addr:              *listen,
