@@ -12,8 +12,8 @@ import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import java.io.BufferedInputStream
 import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -223,8 +223,7 @@ class QVeilVpnService : VpnService() {
                 val tunIn = FileInputStream(pfd.fileDescriptor)
                 val tunOut = FileOutputStream(pfd.fileDescriptor)
                 val tunOutLock = Any()
-                val sockIn = DataInputStream(rawIn)
-                val sockOut = DataOutputStream(rawOut)
+                val sockIn = DataInputStream(BufferedInputStream(rawIn, 65536))
 
                 // Downlink thread: /api/tun/stream -> Android TUN
                 val rxThread = Thread {
@@ -243,16 +242,17 @@ class QVeilVpnService : VpnService() {
                 rxThread.start()
 
                 // Uplink loop: Android TUN -> /api/tun/stream
-                // IPv4 is forwarded over Q-Veil; IPv6 gets an instant RFC 4443 ICMPv6
-                // Administratively Prohibited reply so Play Services / FIDO2 Passkey caBLE
-                // falls back to IPv4 in <1ms with ZERO IPv6 leak and ZERO 60s timeout hang!
-                val txBuf = ByteArray(2048)
+                // Coalesce 2-byte length prefix + IPv4 packet into ONE socket write() syscall.
+                // IPv6 gets an instant RFC 4443 ICMPv6 Administratively Prohibited reply so
+                // Play Services / FIDO2 Passkey caBLE falls back to IPv4 in <1ms with zero leak.
+                val txFrame = ByteArray(2050)
                 while (pumping.get()) {
-                    val n = tunIn.read(txBuf)
+                    val n = tunIn.read(txFrame, 2, 2048)
                     if (n <= 0) break
-                    val ver = (txBuf[0].toInt() ushr 4) and 0x0F
+                    val ver = (txFrame[2].toInt() ushr 4) and 0x0F
                     if (ver == 6 && n >= 40) {
-                        val reject = buildIcmpv6AdminProhibited(txBuf, n)
+                        val v6Slice = txFrame.copyOfRange(2, 2 + n)
+                        val reject = buildIcmpv6AdminProhibited(v6Slice, n)
                         if (reject != null) {
                             synchronized(tunOutLock) {
                                 try { tunOut.write(reject) } catch (_: Exception) {}
@@ -261,9 +261,9 @@ class QVeilVpnService : VpnService() {
                         continue
                     }
                     if (ver != 4 || n < 20) continue
-                    sockOut.writeShort(n)
-                    sockOut.write(txBuf, 0, n)
-                    sockOut.flush()
+                    txFrame[0] = ((n ushr 8) and 0xFF).toByte()
+                    txFrame[1] = (n and 0xFF).toByte()
+                    rawOut.write(txFrame, 0, n + 2)
                 }
                 rxThread.interrupt()
             } catch (_: Exception) {

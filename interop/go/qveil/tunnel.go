@@ -392,6 +392,9 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	if err != nil {
 		return
 	}
+	if g.PadCells && g.VoucherVerifier == nil {
+		sess.cellSize = 4050 // 1 Middle cell (4088B wire) fits 1:1 inside 1 Guard 4096B cell
+	}
 	_ = conn.SetDeadline(time.Time{})
 	defer sess.Close()
 
@@ -485,7 +488,11 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	go func() {
 		defer wg.Done()
 		defer sess.Close()
-		buf := make([]byte, CellSize-4) // 4092 B fits 1 full 4088 B inner cell into 1 outer 4096 B cell
+		readCap := CellSize - 4
+		if sess.cellSize > 4 && sess.cellSize-4 < readCap {
+			readCap = sess.cellSize - 4
+		}
+		buf := make([]byte, readCap)
 		for {
 			n, err := exitConn.Read(buf)
 			if n > 0 {
@@ -621,7 +628,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 		return
 	}
 	if e.PadCells {
-		sess.cellSize = 4050 // 22B hdr + 4050B pt + 16B tag = 4088B <= 4092B (1 outer cell!)
+		sess.cellSize = 4008 // 22B hdr + 4008B pt + 16B tag = 4046B <= 4046B (1 Middle 4050B cell -> 1 Guard 4096B cell!)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	defer sess.Close()

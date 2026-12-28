@@ -19,9 +19,9 @@ import (
 // ============================================================================
 
 const (
-	DefaultStreamInitialWindow      uint32 = 512 * 1024 // 512 KiB initial per-stream credit
-	DefaultWindowReplenishThreshold uint32 = 64 * 1024  // Emit MsgStreamWindow every 64 KiB written
-	MaxStreamWindowCredit           uint32 = 4 * 1024 * 1024
+	DefaultStreamInitialWindow      uint32 = 2 * 1024 * 1024 // 2 MiB initial per-stream credit (high-BDP 3-hop video)
+	DefaultWindowReplenishThreshold uint32 = 256 * 1024      // Emit MsgStreamWindow every 256 KiB written
+	MaxStreamWindowCredit           uint32 = 8 * 1024 * 1024
 )
 
 // EncodeStreamWindow encodes a uint32 byte credit increment for MsgStreamWindow (0x15).
@@ -146,8 +146,8 @@ func NewWindowReplenisher(sess *Session, streamID uint32, threshold uint32) func
 // ============================================================================
 
 const (
-	DefaultDRRQuantum       uint32 = 8 * 1024        // 8 KiB quantum (~2 Q-Veil cells) per round
-	DefaultDRRCircuitBudget int64  = 2 * 1024 * 1024 // 2 MiB max queued bytes across all streams
+	DefaultDRRQuantum       uint32 = 16 * 1024       // 16 KiB quantum (~4 Q-Veil cells) per round
+	DefaultDRRCircuitBudget int64  = 8 * 1024 * 1024 // 8 MiB max queued bytes across all streams
 )
 
 type drrFrame struct {

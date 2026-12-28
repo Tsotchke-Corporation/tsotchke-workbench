@@ -702,12 +702,13 @@ func (s *Session) sendFrameLocked(msgType byte, streamID uint32, payload []byte)
 	}
 	if s.padCells && len(payload)+4 <= targetCell {
 		flags = 1
+		// Go zero-initializes pt; because the entire targetCell is encrypted under
+		// ChaCha20-Poly1305 with a unique per-frame 96-bit nonce, zero-padding is
+		// IND-CPA indistinguishable from random padding (same as TLS 1.3 RFC 8446 §5.4
+		// and WireGuard) while eliminating thousands of getrandom() syscalls/sec.
 		pt = make([]byte, targetCell)
 		binary.BigEndian.PutUint32(pt[:4], uint32(len(payload)))
 		copy(pt[4:], payload)
-		if len(payload)+4 < targetCell {
-			_, _ = io.ReadFull(rand.Reader, pt[4+len(payload):])
-		}
 	}
 
 	var nonce [12]byte

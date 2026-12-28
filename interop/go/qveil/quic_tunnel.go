@@ -81,6 +81,11 @@ func (g *QuicGuardServer) serve(ctx context.Context) {
 				_ = rwc.Close()
 				return
 			}
+			// When acting as a Middle relay (no VoucherVerifier), size cells to 4050B
+			// so 1 Middle cell (4088B wire) fits 1:1 inside 1 Guard 4096B cell.
+			if g.PadCells && g.VoucherVerifier == nil {
+				sess.cellSize = 4050
+			}
 			g.handleSession(ctx, sess)
 		}(conn)
 	}
@@ -134,7 +139,7 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
 
 	// Dial Hop-2 Exit over QUIC/UDP (raw bidirectional stream carrying Client's inner E2E QIP-01 session)
 	tlsCfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{QuicALPN}, MinVersion: tls.VersionTLS13}
-	qCfg := &quic.Config{MaxIdleTimeout: 35 * time.Second, KeepAlivePeriod: 10 * time.Second}
+	qCfg := defaultQuicConfig()
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	qConn, err := quic.DialAddr(dialCtx, net.JoinHostPort(resolvedExitIP, ePortStr), tlsCfg, qCfg)
 	cancel()
@@ -171,7 +176,13 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session) {
 	go func() {
 		defer wg.Done()
 		defer sess.Close()
-		buf := make([]byte, 3072)
+		// Match exact inner cell capacity (4092B for Guard, 4046B for Middle) so 1 inner cell
+		// fits in 1 outer cell with ZERO 2x-4x cell splitting on 3-hop QUIC downloads!
+		readCap := CellSize - 4
+		if sess.cellSize > 4 && sess.cellSize-4 < readCap {
+			readCap = sess.cellSize - 4
+		}
+		buf := make([]byte, readCap)
 		for {
 			n, err := exitRWC.Read(buf)
 			if n > 0 {
@@ -246,7 +257,7 @@ func (e *QuicExitServer) serve(ctx context.Context) {
 				return
 			}
 			if e.PadCells {
-				sess.cellSize = 4050 // 1 outer 4096B cell parity with TCP exit
+				sess.cellSize = 4008 // 22+4008+16=4046 <= 4046 (1 Middle 4050B cell -> 1 Guard 4096B cell, 1:1:1!)
 			}
 			e.handleSession(sess)
 		}(conn)

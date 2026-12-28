@@ -64,6 +64,9 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 		_ = guardSess.Close()
 		return nil, fmt.Errorf("3-hop QUIC middle handshake: %w", err)
 	}
+	if opts.PadCells {
+		middleSess.cellSize = 4050 // 22+4050+16=4088 <= 4092 (1 outer 4096B Guard cell)
+	}
 	if opts.PinnedMiddleIDHex != "" && middleSess.RemoteID.IDHex != opts.PinnedMiddleIDHex {
 		_ = middleSess.Close()
 		_ = guardSess.Close()
@@ -88,6 +91,9 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 		_ = middleSess.Close()
 		_ = guardSess.Close()
 		return nil, fmt.Errorf("3-hop QUIC exit E2E handshake: %w", err)
+	}
+	if opts.PadCells {
+		exitSess.cellSize = 4008 // 22+4008+16=4046 <= 4046 (1 Middle 4050B cell -> 1 Guard 4096B cell, 1:1:1!)
 	}
 	if opts.PinnedExitIDHex != "" && exitSess.RemoteID.IDHex != opts.PinnedExitIDHex {
 		_ = exitSess.Close()

@@ -56,8 +56,17 @@ func BuildIPv4TCPPacketWithOptions(srcIP, dstIP net.IP, srcPort, dstPort uint16,
 	copy(tcp[20:], opts)
 	copy(tcp[tcpHdrLen:], payload)
 
-	// TCP checksum over IPv4 pseudo-header + TCP segment
-	pseudo := make([]byte, 12+tcpLen)
+	// TCP checksum over IPv4 pseudo-header + TCP segment (stack-allocated for normal MTU)
+	var pseudoStack [1600]byte
+	var pseudo []byte
+	if 12+tcpLen <= len(pseudoStack) {
+		pseudo = pseudoStack[:12+tcpLen]
+		for i := range pseudo[:12] {
+			pseudo[i] = 0
+		}
+	} else {
+		pseudo = make([]byte, 12+tcpLen)
+	}
 	copy(pseudo[0:4], s4)
 	copy(pseudo[4:8], d4)
 	pseudo[9] = 6
@@ -259,9 +268,13 @@ func (r *L3NATRouter) handleTCP(srcIP, dstIP net.IP, tcpSeg []byte) {
 			r.tcpFlows[flowKey] = flow
 			r.mu.Unlock()
 
-			// Advertise exact MSS=1360 option (RFC 793 Kind=2, Len=4) so clients never fragment over 1400B TUN
-			mssOpt := []byte{0x02, 0x04, byte(l3TCPMSS >> 8), byte(l3TCPMSS & 0xff)}
-			synAck := BuildIPv4TCPPacketWithOptions(dIP, sIP, dstPort, srcPort, isn, seq+1, tcpFlagSYN|tcpFlagACK, 65535, mssOpt, nil)
+			// Advertise MSS=1340 + RFC 7323 Window Scale (shift=4 -> 1 MiB window) for high-BDP video
+			synOpts := []byte{
+				0x02, 0x04, byte(l3TCPMSS >> 8), byte(l3TCPMSS & 0xff), // MSS
+				0x01,             // NOP
+				0x03, 0x03, 0x04, // Window Scale = 4 (16x)
+			}
+			synAck := BuildIPv4TCPPacketWithOptions(dIP, sIP, dstPort, srcPort, isn, seq+1, tcpFlagSYN|tcpFlagACK, 65535, synOpts, nil)
 			if err := r.Sess.SendFrame(MsgIPPacket, 0, synAck); err != nil {
 				r.closeTCPFlow(flowKey)
 				return
@@ -317,22 +330,33 @@ func (r *L3NATRouter) handleTCP(srcIP, dstIP net.IP, tcpSeg []byte) {
 
 func (r *L3NATRouter) readTCPReply(flow *l3TCPFlow) {
 	defer r.closeTCPFlow(flow.flowKey)
-	buf := make([]byte, l3TCPMSS)
+	// Batch up to 16 MSS segments per upstream Read() to cut syscalls & mutex contention 16x on video streams
+	buf := make([]byte, l3TCPMSS*16)
 	for {
 		_ = flow.upstream.SetReadDeadline(time.Now().Add(60 * time.Second))
 		n, err := flow.upstream.Read(buf)
 		if n > 0 {
 			flow.mu.Lock()
-			srvSeq := flow.serverSeq
+			baseSeq := flow.serverSeq
 			ackNum := flow.clientNextSeq
 			flow.serverSeq += uint32(n)
 			flow.mu.Unlock()
 
-			pkt := BuildIPv4TCPPacket(flow.targetIP, flow.clientIP, flow.targetPort, flow.clientPort, srvSeq, ackNum, tcpFlagPSH|tcpFlagACK, 65535, buf[:n])
-			if wErr := r.Sess.SendFrame(MsgIPPacket, 0, pkt); wErr != nil {
-				return
+			for off := 0; off < n; off += l3TCPMSS {
+				end := off + l3TCPMSS
+				if end > n {
+					end = n
+				}
+				flags := tcpFlagACK
+				if end == n {
+					flags |= tcpFlagPSH
+				}
+				pkt := BuildIPv4TCPPacket(flow.targetIP, flow.clientIP, flow.targetPort, flow.clientPort, baseSeq+uint32(off), ackNum, flags, 65535, buf[off:end])
+				if wErr := r.Sess.SendFrame(MsgIPPacket, 0, pkt); wErr != nil {
+					return
+				}
+				r.TCPPackets.Add(1)
 			}
-			r.TCPPackets.Add(1)
 		}
 		if err != nil {
 			flow.mu.Lock()

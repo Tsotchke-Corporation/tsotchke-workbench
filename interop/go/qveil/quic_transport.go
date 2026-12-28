@@ -79,16 +79,27 @@ type QuicListener struct {
 	padCells bool
 }
 
+// defaultQuicConfig returns high-BDP QUIC transport parameters tuned for 3-hop
+// transatlantic video/bulk streaming (4-16 MiB stream, 8-32 MiB conn windows)
+// with fast dead-peer detection (35s idle, 10s keepalive).
+func defaultQuicConfig() *quic.Config {
+	return &quic.Config{
+		MaxIdleTimeout:                 35 * time.Second,
+		KeepAlivePeriod:                10 * time.Second,
+		InitialStreamReceiveWindow:     4 * 1024 * 1024,
+		MaxStreamReceiveWindow:         16 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 8 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
+	}
+}
+
 // ListenQuic starts a QUIC/UDP listener (HTTP/3-like ALPN) for firewall traversal and zero TCP-over-TCP meltdown.
 func ListenQuic(listenUDPAddr string, id *ScopedIdentity, padCells bool) (*QuicListener, error) {
 	tlsCfg, err := generateEphemeralQuicTLS()
 	if err != nil {
 		return nil, err
 	}
-	qCfg := &quic.Config{
-		MaxIdleTimeout:  35 * time.Second,
-		KeepAlivePeriod: 10 * time.Second,
-	}
+	qCfg := defaultQuicConfig()
 	ln, err := quic.ListenAddr(listenUDPAddr, tlsCfg, qCfg)
 	if err != nil {
 		return nil, fmt.Errorf("quic listen %s: %w", listenUDPAddr, err)
@@ -132,10 +143,7 @@ func DialQuicSession(ctx context.Context, addr string, localID *ScopedIdentity, 
 		NextProtos:         []string{QuicALPN},
 		MinVersion:         tls.VersionTLS13,
 	}
-	qCfg := &quic.Config{
-		MaxIdleTimeout:  35 * time.Second,
-		KeepAlivePeriod: 10 * time.Second,
-	}
+	qCfg := defaultQuicConfig()
 	conn, err := quic.DialAddr(ctx, addr, tlsCfg, qCfg)
 	if err != nil {
 		return nil, fmt.Errorf("quic dial %s: %w", addr, err)
@@ -192,10 +200,7 @@ func DialQuicMobileSession(ctx context.Context, addr string, localID *ScopedIden
 		NextProtos:         []string{QuicALPN},
 		MinVersion:         tls.VersionTLS13,
 	}
-	qCfg := &quic.Config{
-		MaxIdleTimeout:  35 * time.Second,
-		KeepAlivePeriod: 10 * time.Second,
-	}
+	qCfg := defaultQuicConfig()
 	raddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		_ = tr.Close()
