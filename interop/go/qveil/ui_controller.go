@@ -1295,12 +1295,7 @@ const desktopDashboardHTML = `<!doctype html>
       <span id="power-label">CONNECT</span>
       <small id="power-sub" style="font-size:11px;opacity:.8;">Tap for 1-Click Protection</small>
     </button>
-    <div id="connect-msg" style="font-size:12px;margin-top:12px;min-height:18px;color:#38bdf8;">Post-Quantum · Zero Logs · Zero Account</div>
-
-    <div class="profiles" id="profile-pills">
-      <button class="prof-btn active" onclick="pickProfile('privacy', this)">🛡️ Protected<small>Fast + Full PQ Padded</small></button>
-      <button class="prof-btn" onclick="pickProfile('stealth', this)">👻 Undetectable<small>DPI Stealth + Cover Traffic</small></button>
-    </div>
+    <div id="connect-msg" style="font-size:12px;margin-top:12px;min-height:18px;color:#38bdf8;">Post-Quantum · Undetectable · Zero Logs</div>
 
     <div class="countries" id="country-pills">
       <button class="pill-btn active" onclick="pickRoute('', '', this)">🌍 Fastest Auto</button>
@@ -1311,7 +1306,7 @@ const desktopDashboardHTML = `<!doctype html>
 
     <div class="stats-bar">
       <div class="stat-tile"><div class="k">Route</div><div class="v" id="stat-route">Auto (QUIC)</div></div>
-      <div class="stat-tile"><div class="k">Encryption</div><div class="v">Post-Quantum</div></div>
+      <div class="stat-tile"><div class="k">Shield</div><div class="v">PQ + Stealth</div></div>
       <div class="stat-tile"><div class="k">Session</div><div class="v" id="stat-uptime">Standby</div></div>
     </div>
 
@@ -1355,7 +1350,7 @@ const desktopDashboardHTML = `<!doctype html>
       <div><label>uTLS Fingerprint</label><select id="stealthProfile"><option value="chrome">Chrome TLS 1.3</option><option value="firefox">Firefox TLS 1.3</option><option value="safari">Safari TLS 1.3</option><option value="ios">iOS Safari</option><option value="edge">Edge TLS 1.3</option></select></div>
       <div><label>Handshake Suite</label><select id="pureNonLattice"><option value="false">Triple-Hybrid (X25519 + HQC-256 + ML-KEM-1024)</option><option value="true">Pure Non-Lattice (HQC-256 + SLH-DSA only)</option></select></div>
       <div><label>Local SOCKS5 Bind</label><input id="socksListen" value="127.0.0.1:1080" /></div>
-      <div><label>DAITA Cover (ms)</label><input id="daitaMs" type="number" value="0" /></div>
+      <div><label>DAITA Cover (ms)</label><input id="daitaMs" type="number" value="500" /></div>
       <div><label>Guard Address</label><input id="guardAddr" value="127.0.0.1:9101" /></div>
       <div><label>Middle Relay (3-Hop)</label><input id="middleAddr" placeholder="Optional 3-hop middle" /></div>
       <div><label>Exit Address</label><input id="exitAddr" value="127.0.0.1:9102" /></div>
