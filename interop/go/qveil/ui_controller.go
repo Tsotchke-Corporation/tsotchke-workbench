@@ -1259,10 +1259,18 @@ const desktopDashboardHTML = `<!doctype html>
   .hero { text-align:center; padding:28px 22px; }
   .badge { display:inline-block; font-size:12px; padding:5px 12px; border-radius:999px; font-weight:700; background:#1a2438; color:var(--muted); margin-bottom:14px; }
   .badge.on { background:rgba(16,185,129,.16); color:var(--ok); border:1px solid rgba(16,185,129,.45); }
-  .power-btn { width:148px; height:148px; border-radius:999px; border:3px solid var(--accent); background:radial-gradient(circle at 35% 30%, #164e63, #082f49); color:#fff; font-size:16px; font-weight:700; cursor:pointer; box-shadow:0 0 36px rgba(34,211,238,.25); transition:transform .15s, box-shadow .15s; display:inline-flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; }
-  .power-btn:hover { transform:scale(1.03); box-shadow:0 0 46px rgba(34,211,238,.4); }
-  .power-btn.on { border-color:var(--ok); background:radial-gradient(circle at 35% 30%, #065f46, #022c22); box-shadow:0 0 38px rgba(16,185,129,.35); }
-  .countries { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:18px; }
+  .power-btn { width:156px; height:156px; border-radius:999px; border:3px solid var(--accent); background:radial-gradient(circle at 35% 30%, #164e63, #082f49); color:#fff; font-size:17px; font-weight:700; cursor:pointer; box-shadow:0 0 42px rgba(34,211,238,.28); transition:transform .15s, box-shadow .15s; display:inline-flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; }
+  .power-btn:hover { transform:scale(1.03); box-shadow:0 0 52px rgba(34,211,238,.42); }
+  .power-btn.on { border-color:var(--ok); background:radial-gradient(circle at 35% 30%, #065f46, #022c22); box-shadow:0 0 44px rgba(16,185,129,.38); }
+  .profiles { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:18px; background:#0b1120; padding:6px; border-radius:14px; border:1px solid var(--border); }
+  .prof-btn { background:transparent; border:1px solid transparent; color:var(--muted); padding:10px 6px; border-radius:10px; font-size:12px; font-weight:700; cursor:pointer; transition:all .15s; text-align:center; }
+  .prof-btn small { display:block; font-size:10px; font-weight:500; opacity:.75; margin-top:2px; }
+  .prof-btn.active { background:#0e2536; border-color:var(--accent); color:var(--fg); }
+  .stats-bar { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:16px; }
+  .stat-tile { background:#0b1120; border:1px solid var(--border); border-radius:12px; padding:10px 8px; text-align:center; }
+  .stat-tile .k { font-size:10px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .stat-tile .v { font-size:12px; font-weight:700; color:var(--fg); margin-top:3px; }
+  .countries { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:14px; }
   .pill-btn { background:#0b1120; border:1px solid var(--border); color:var(--muted); padding:7px 13px; border-radius:999px; font-size:12px; font-weight:600; cursor:pointer; }
   .pill-btn.active { border-color:var(--accent); color:var(--fg); background:#0e2536; }
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:12px; }
@@ -1279,56 +1287,66 @@ const desktopDashboardHTML = `<!doctype html>
 <body>
 <div class="wrap">
   <div class="card hero">
-    <div id="state-badge" class="badge">DISCONNECTED · OS KILL-SWITCH MANUAL</div><br/>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+      <span style="font-weight:800;font-size:16px;letter-spacing:-.02em;">Q-Veil</span>
+      <div id="state-badge" class="badge" style="margin:0;">UNPROTECTED</div>
+    </div>
     <button id="power-btn" class="power-btn" onclick="toggleConnect()">
       <span id="power-label">CONNECT</span>
-      <small style="font-size:11px;opacity:.8;">Q-Veil PQ</small>
+      <small id="power-sub" style="font-size:11px;opacity:.8;">Tap for 1-Click Protection</small>
     </button>
-    <div style="font-size:12px;color:var(--muted);margin-top:14px;">HQC-256 + SLH-DSA + ML-KEM-1024 + uTLS Stealth</div>
-    <div id="connect-msg" style="font-size:12px;margin-top:8px;min-height:18px;color:#38bdf8;"></div>
-    <div class="countries" id="country-pills">
-      <button class="pill-btn active" onclick="pickExit('', this)">Auto Best</button>
-      <button class="pill-btn" onclick="pickExit('CH', this)">Switzerland (CH · Live)</button>
+    <div id="connect-msg" style="font-size:12px;margin-top:12px;min-height:18px;color:#38bdf8;">Post-Quantum · Zero Logs · Zero Account</div>
+
+    <div class="profiles" id="profile-pills">
+      <button class="prof-btn" onclick="pickProfile('fast', this)">⚡ Fast<small>4K Video &amp; Max Speed</small></button>
+      <button class="prof-btn active" onclick="pickProfile('privacy', this)">🛡️ Privacy<small>Uniform Padded Cells</small></button>
+      <button class="prof-btn" onclick="pickProfile('stealth', this)">👻 Undetectable<small>DPI Stealth + Cover</small></button>
     </div>
-    <div class="row">
-      <button class="sm ghost" onclick="doRekey()">Rotate Quantum Keys</button>
-      <a class="sm ghost" href="https://vpn.tsotchke.net/" target="_blank" rel="noopener" style="text-decoration:none;">Get Blind Vouchers ↗</a>
-      <button class="sm ghost" id="ks-toggle-btn" onclick="toggleKillSwitch()">Arm OS Kill-Switch</button>
-      <button class="sm ghost" onclick="showKillSwitch()">View Rules</button>
+
+    <div class="countries" id="country-pills">
+      <button class="pill-btn active" onclick="pickRoute('', '', this)">🌍 Fastest Auto</button>
+      <button class="pill-btn" onclick="pickRoute('US', 'CH', this)">🇺🇸 US → 🇨🇭 CH</button>
+      <button class="pill-btn" onclick="pickRoute('DE', 'CH', this)">🇩🇪 DE → 🇨🇭 CH</button>
+    </div>
+
+    <div class="stats-bar">
+      <div class="stat-tile"><div class="k">Route</div><div class="v" id="stat-route">Auto (QUIC)</div></div>
+      <div class="stat-tile"><div class="k">Encryption</div><div class="v">Post-Quantum</div></div>
+      <div class="stat-tile"><div class="k">Session</div><div class="v" id="stat-uptime">Standby</div></div>
+    </div>
+
+    <div class="row" style="margin-top:14px;">
+      <a class="sm ghost" href="https://vpn.tsotchke.net/" target="_blank" rel="noopener" style="text-decoration:none;">Get Passes ↗</a>
+      <button class="sm ghost" onclick="doRekey()">Rotate Keys</button>
+      <button class="sm ghost" id="ks-toggle-btn" onclick="toggleKillSwitch()">Kill-Switch</button>
     </div>
   </div>
 
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <label style="margin:0;">Blind Voucher Wallet (<code>qveil-vouchers.json</code> — zero account required)</label>
-      <span id="wallet-count" class="badge" style="margin:0;font-size:11px;">Wallet: 0 passes</span>
-    </div>
-    <div class="row" style="margin-top:8px;justify-content:stretch;">
+  <details style="margin-bottom:12px;">
+    <summary>Pass Wallet &amp; Encrypted Vault (<span id="wallet-count">0 passes</span>)</summary>
+    <div class="row" style="margin-top:10px;justify-content:stretch;">
       <input id="voucherFile" type="file" accept=".json,application/json" onchange="loadVoucherFile(event)" style="flex:1;" />
-      <input id="receipt" placeholder="Or paste solclaim:<tx>:<sig> / Stripe receipt" style="flex:1.5;" />
+      <input id="receipt" placeholder="Or paste payment receipt" style="flex:1.5;" />
     </div>
     <div class="row" style="margin-top:8px;">
-      <button class="sm ghost" onclick="exportEncryptedVault()">Export All Passes (Encrypted)</button>
-      <button class="sm ghost" onclick="importEncryptedVault()">Restore Encrypted Vault</button>
+      <button class="sm ghost" onclick="exportEncryptedVault()">Export Encrypted Vault</button>
+      <button class="sm ghost" onclick="importEncryptedVault()">Restore Vault</button>
     </div>
     <input id="voucherJson" type="hidden" />
-  </div>
+  </details>
 
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <label style="margin:0;">Universal Blind-Credit Wallet &amp; Private Selene AI (Zero-Account Metered)</label>
-      <span id="credit-balance" class="badge" style="margin:0;font-size:11px;">Credits: $0.00</span>
-    </div>
+  <details style="margin-bottom:12px;">
+    <summary>Private Selene AI Chat (<span id="credit-balance">Credits: $0.00</span>)</summary>
     <div class="grid" style="margin-top:8px;">
       <div><label>ZK-Proxy Endpoint</label><input id="zkProxyUrl" value="http://127.0.0.1:8090" /></div>
       <div><label>Model</label><input id="zkModel" value="mothra-selene" /></div>
     </div>
     <div class="row" style="margin-top:8px;justify-content:stretch;">
-      <input id="zkPrompt" placeholder="Ask Private Selene anything (paid via unlinkable blind credits + auto change)..." style="flex:1;" />
-      <button class="sm ghost" style="border:1px solid var(--accent);color:var(--accent);" onclick="sendPrivateSelene()">Send ZK-Chat</button>
+      <input id="zkPrompt" placeholder="Ask Private Selene anything (zero login, blind credits)..." style="flex:1;" />
+      <button class="sm ghost" style="border:1px solid var(--accent);color:var(--accent);" onclick="sendPrivateSelene()">Send</button>
     </div>
     <pre id="zkReply" style="min-height:48px;color:#e2e8f0;white-space:pre-wrap;">Ready — zero login, zero IP/token linkage, automatic RFC 9474 blind-change return.</pre>
-  </div>
+  </details>
 
   <details>
     <summary>Advanced: 3-Hop uTLS Stealth, Custom Relays &amp; Live Telemetry</summary>
@@ -1337,7 +1355,7 @@ const desktopDashboardHTML = `<!doctype html>
       <div><label>uTLS Fingerprint</label><select id="stealthProfile"><option value="chrome">Chrome TLS 1.3</option><option value="firefox">Firefox TLS 1.3</option><option value="safari">Safari TLS 1.3</option><option value="ios">iOS Safari</option><option value="edge">Edge TLS 1.3</option></select></div>
       <div><label>Handshake Suite</label><select id="pureNonLattice"><option value="false">Triple-Hybrid (X25519 + HQC-256 + ML-KEM-1024)</option><option value="true">Pure Non-Lattice (HQC-256 + SLH-DSA only)</option></select></div>
       <div><label>Local SOCKS5 Bind</label><input id="socksListen" value="127.0.0.1:1080" /></div>
-      <div><label>DAITA Cover (ms)</label><input id="daitaMs" type="number" value="250" /></div>
+      <div><label>DAITA Cover (ms)</label><input id="daitaMs" type="number" value="0" /></div>
       <div><label>Guard Address</label><input id="guardAddr" value="127.0.0.1:9101" /></div>
       <div><label>Middle Relay (3-Hop)</label><input id="middleAddr" placeholder="Optional 3-hop middle" /></div>
       <div><label>Exit Address</label><input id="exitAddr" value="127.0.0.1:9102" /></div>
@@ -1353,6 +1371,8 @@ const desktopDashboardHTML = `<!doctype html>
 <script>
 const QVEIL_TOKEN = '__QVEIL_CSRF_TOKEN__';
 let selectedExit = '';
+let selectedGuard = '';
+let selectedProfile = 'privacy';
 let isConnected = false;
 let ksArmed = false;
 let lastGuardAddr = '';
@@ -1360,16 +1380,24 @@ let voucherWallet = [];
 function updateWalletBadge() {
   const el = document.getElementById('wallet-count');
   if (el) {
-    el.textContent = 'Wallet: ' + voucherWallet.length + (voucherWallet.length === 1 ? ' pass' : ' passes');
-    el.className = 'badge' + (voucherWallet.length > 0 ? ' on' : '');
+    el.textContent = voucherWallet.length + (voucherWallet.length === 1 ? ' pass' : ' passes');
   }
   document.getElementById('voucherJson').value = voucherWallet.length > 0 ? JSON.stringify(voucherWallet[0]) : '';
 }
-function pickExit(code, btn) {
-  selectedExit = code;
+function pickProfile(prof, btn) {
+  selectedProfile = prof;
+  document.querySelectorAll('#profile-pills .prof-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('daitaMs').value = prof === 'stealth' ? '250' : '0';
+}
+function pickRoute(guard, exit, btn) {
+  selectedGuard = guard;
+  selectedExit = exit;
+  document.getElementById('preferGuard').value = guard;
   document.querySelectorAll('#country-pills .pill-btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
 }
+function pickExit(code, btn) { pickRoute('', code, btn); }
 function loadVoucherFile(ev) {
   const f = ev.target.files && ev.target.files[0];
   if (!f) return;
@@ -1410,10 +1438,29 @@ async function refresh() {
   const b = document.getElementById('state-badge');
   const p = document.getElementById('power-btn');
   const lbl = document.getElementById('power-label');
-  b.textContent = isConnected ? 'PROTECTED · ZERO-LATTICE-SPOF PQ' : 'DISCONNECTED · OS KILL-SWITCH MANUAL';
+  const sub = document.getElementById('power-sub');
+  const stRoute = document.getElementById('stat-route');
+  const stUp = document.getElementById('stat-uptime');
+  b.textContent = isConnected ? 'PROTECTED' : (s.reconnecting ? 'RECONNECTING...' : 'UNPROTECTED');
   b.className = 'badge' + (isConnected ? ' on' : '');
   p.className = 'power-btn' + (isConnected ? ' on' : '');
   lbl.textContent = isConnected ? 'DISCONNECT' : 'CONNECT';
+  if (sub) sub.textContent = isConnected ? 'Post-Quantum Shield Active' : 'Tap for 1-Click Protection';
+  if (stRoute) {
+    if (isConnected && s.guard && s.exit) {
+      stRoute.textContent = (s.guard.jurisdiction || 'Guard') + ' → ' + (s.exit.jurisdiction || 'Exit');
+    } else {
+      stRoute.textContent = 'Auto (QUIC)';
+    }
+  }
+  if (stUp) {
+    if (isConnected && typeof s.uptimeSeconds === 'number') {
+      const m = Math.floor(s.uptimeSeconds / 60), sec = s.uptimeSeconds % 60;
+      stUp.textContent = String(m).padStart(2,'0') + ':' + String(sec).padStart(2,'0') + ' · Live';
+    } else {
+      stUp.textContent = s.reconnecting ? 'Auto-Recovering' : 'Standby';
+    }
+  }
   document.getElementById('telemetry').textContent = JSON.stringify(s, null, 2);
 }
 async function toggleConnect() {
@@ -1436,11 +1483,11 @@ async function doConnect() {
     stealthProfile: document.getElementById('stealthProfile').value,
     issuerUrl: document.getElementById('issuerUrl').value,
     authorityId: document.getElementById('authorityId').value,
-    preferGuard: document.getElementById('preferGuard').value,
+    preferGuard: selectedGuard || document.getElementById('preferGuard').value,
     preferExit: selectedExit,
     receipt: document.getElementById('receipt').value,
     voucherJson: document.getElementById('voucherJson').value,
-    padCells: true,
+    padCells: selectedProfile !== 'fast',
     pureNonLattice: document.getElementById('pureNonLattice').value === 'true',
     daitaMs: parseInt(document.getElementById('daitaMs').value || '0', 10)
   };

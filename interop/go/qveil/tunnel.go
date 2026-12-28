@@ -794,7 +794,11 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 					abortStream()
 					return
 				}
-				buf := make([]byte, 3968) // 3968 + 4 = 3972 <= 4050 inner cell -> 1 outer 4096B cell
+				chunkCap := 3968 // 3968 + 4 = 3972 <= 4008 inner cell -> 1:1:1 padded cell
+				if !e.PadCells {
+					chunkCap = 32768 // 32 KiB jumbo streaming frames in Fast Mode (8x fewer frames!)
+				}
+				buf := make([]byte, chunkCap)
 				var rErr error
 				for {
 					var n int

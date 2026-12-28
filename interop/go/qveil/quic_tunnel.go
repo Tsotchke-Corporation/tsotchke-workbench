@@ -440,7 +440,11 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 					abortStream()
 					return
 				}
-				buf := make([]byte, 3968)
+				chunkCap := 3968
+				if !e.PadCells {
+					chunkCap = 32768 // 32 KiB jumbo streaming frames in Fast Mode (8x fewer frames!)
+				}
+				buf := make([]byte, chunkCap)
 				var rErr error
 				for {
 					var n int
