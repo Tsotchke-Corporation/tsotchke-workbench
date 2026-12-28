@@ -1054,6 +1054,14 @@ mod tests {
         assert!(verify_deep_ali_shielded_spend(&proof, proof.root));
         assert_eq!(qveil_m31_deep_ali_self_test(), 1);
 
+        // Bit-exact Go <-> Rust cross-language DEEP-ALI golden vector assertion
+        // (matches Go TestWave60DeepAliCircleStarkAndLiveHTTPSpend with amount_in=100, debit=5)
+        let cross = prove_deep_ali_shielded_spend(100, sk, rho, &[sib0, sib1], &[false, true], 5, ck, cr).unwrap();
+        assert_eq!(&cross.trace_merkle_root[0..8], &[0x1f, 0xb4, 0x96, 0xae, 0x40, 0x18, 0x62, 0xa3]);
+        assert_eq!(&cross.quotient_merkle_root[0..8], &[0x1f, 0xe1, 0x4c, 0x7f, 0x91, 0x6c, 0xe3, 0xa0]);
+        assert_eq!(cross.ood_point.x.0, 1587560438);
+        assert_eq!(cross.ood_point.y.0, 453804225);
+
         // Tamper 1: mutate OOD trace evaluation -> MUST REJECT
         let mut t1 = proof.clone();
         t1.ood_trace_eval = t1.ood_trace_eval.add(M31(1));

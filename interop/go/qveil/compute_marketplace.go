@@ -591,7 +591,10 @@ const browserWebGPUWorkerHTML = `<!doctype html>
 <div class="card">
   <h1>Tsotchkeverse Browser WebGPU Compute Participant</h1>
   <p>Contribute GPU tiles over Q-Veil PQC, pass Freivalds O(n²) SHAKE256 verification, and earn denominated blind microcredits.</p>
-  <button id="joinBtn" onclick="joinAndRun()">Join Compute Mesh (WebGPU)</button>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+    <button id="joinBtn" onclick="joinAndRun(false)">Join Compute Mesh (WebGPU)</button>
+    <button id="demoBtn" style="background:#059669;" onclick="joinAndRun(true)">Run Live Self-Test Job (Freivalds Verified)</button>
+  </div>
   <pre id="log">Ready. Click to register and execute verified MatMul tiles...</pre>
 </div>
 <script>
@@ -661,7 +664,7 @@ async function webgpuMatMul(A, B, n) {
   readBuf.unmap();
   return out;
 }
-async function joinAndRun() {
+async function joinAndRun(seedDemo) {
   const hasWebGPU = !!navigator.gpu;
   log('WebGPU available: ' + hasWebGPU + ' (WGSL compute pipeline ready)');
   const reg = await (await fetch('/v1/compute/workers/register', {
@@ -669,11 +672,21 @@ async function joinAndRun() {
     body: JSON.stringify({ participantClass: 'browser_webgpu', accelerator: hasWebGPU ? 'WebGPU' : 'JS-Fallback', vramGb: 4, supportedTaskKinds: ['freivalds_matmul'] })
   })).json();
   log('Registered workerId=' + reg.workerId);
+  if (seedDemo) {
+    const n = 16;
+    const A = Array.from({length: n*n}, (_, i) => ((i * 7 + 3) % 11) * 0.25);
+    const B = Array.from({length: n*n}, (_, i) => ((i * 5 + 1) % 9) * 0.25);
+    const enq = await (await fetch('/v1/compute/tasks/enqueue', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ kind: 'freivalds_matmul', rewardMicroCredits: 10000, dim: n, matrixA: A, matrixB: B })
+    })).json();
+    log('Seeded live Freivalds 16x16 MatMul taskId=' + (enq.taskId || 'ok'));
+  }
   const claimed = await (await fetch('/v1/compute/workers/claim', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ workerId: reg.workerId })
   })).json();
-  if (!claimed.task) { log('No open tasks in queue right now.'); return; }
+  if (!claimed.task) { log('No open tasks in queue right now. Click "Run Live Self-Test Job" to verify your GPU immediately.'); return; }
   const t = claimed.task;
   let C;
   if (hasWebGPU) {

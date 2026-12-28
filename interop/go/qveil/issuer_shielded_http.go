@@ -267,7 +267,8 @@ func (s *IssuerHTTPServer) handleShieldedSpend(w http.ResponseWriter, r *http.Re
 	})
 }
 
-// handleShieldedSpendM31 verifies a post-quantum Circle-STARK M31 FRI spend proof
+// handleShieldedSpendM31 verifies a post-quantum Circle-STARK M31 spend proof
+// (either 3-round Circle-FRI `proof` or full DEEP-ALI Merkle+OOD `deepAliProof`)
 // WITHOUT ever receiving spendKey, rho, or amountIn in plaintext!
 func (s *IssuerHTTPServer) handleShieldedSpendM31(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -279,29 +280,56 @@ func (s *IssuerHTTPServer) handleShieldedSpendM31(w http.ResponseWriter, r *http
 		return
 	}
 	var req struct {
-		Proof           *M31CircleFRISpendProof `json:"proof"`
-		BlindedMessages []string                `json:"blindedMessages"`
+		Proof           *M31CircleFRISpendProof  `json:"proof"`
+		DeepAliProof    *M31DeepAliShieldedProof `json:"deepAliProof"`
+		BlindedMessages []string                 `json:"blindedMessages"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid json request", http.StatusBadRequest)
 		return
 	}
-	if req.Proof == nil || req.Proof.Spend == nil {
+
+	var root, nullifier [4]M31
+	var debit uint32
+	var tier string
+	var analyticsKind string
+
+	switch {
+	case req.DeepAliProof != nil:
+		root = req.DeepAliProof.Root
+		nullifier = req.DeepAliProof.Nullifier
+		debit = req.DeepAliProof.Debit
+		tier = "paid_shielded_m31_deep_ali"
+		analyticsKind = "puc_shielded_m31_deep_ali"
+	case req.Proof != nil && req.Proof.Spend != nil:
+		root = req.Proof.Spend.Root
+		nullifier = req.Proof.Spend.Nullifier
+		debit = req.Proof.Spend.Debit
+		tier = "paid_shielded_m31_fri"
+		analyticsKind = "puc_shielded_m31_fri"
+	default:
 		http.Error(w, "proof required", http.StatusBadRequest)
 		return
 	}
-	debit := req.Proof.Spend.Debit
+
 	if debit == 0 || debit > 365 || len(req.BlindedMessages) == 0 || uint32(len(req.BlindedMessages)) > debit {
 		http.Error(w, "invalid debit or blindedMessages count", http.StatusBadRequest)
 		return
 	}
-	if !s.ShieldedPool.HasM31Root(req.Proof.Spend.Root) {
+	if !s.ShieldedPool.HasM31Root(root) {
 		http.Error(w, "unknown M31 shielded Merkle root", http.StatusConflict)
 		return
 	}
-	if !VerifyM31CircleFRISpend(req.Proof, req.Proof.Spend.Root) {
-		http.Error(w, "invalid M31 Circle-STARK FRI spend proof", http.StatusForbidden)
-		return
+	if req.DeepAliProof != nil {
+		if !VerifyM31DeepAliSpend(req.DeepAliProof, root) {
+			http.Error(w, "invalid M31 DEEP-ALI Circle-STARK spend proof", http.StatusForbidden)
+			return
+		}
+	} else {
+		if !VerifyM31CircleFRISpend(req.Proof, root) {
+			http.Error(w, "invalid M31 Circle-STARK FRI spend proof", http.StatusForbidden)
+			return
+		}
 	}
 
 	decodedMsgs := make([][]byte, 0, len(req.BlindedMessages))
@@ -326,18 +354,18 @@ func (s *IssuerHTTPServer) handleShieldedSpendM31(w http.ResponseWriter, r *http
 		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
 	}
 
-	nfHex, err := s.ShieldedPool.SpendM31Nullifier(req.Proof.Spend.Nullifier)
+	nfHex, err := s.ShieldedPool.SpendM31Nullifier(nullifier)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 	if s.Analytics != nil {
-		s.Analytics.RecordBlindMint("puc_shielded_m31_fri", len(sigs))
+		s.Analytics.RecordBlindMint(analyticsKind, len(sigs))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(shieldedSpendResp{
 		Epoch:           activeIssuer.Epoch,
-		Tier:            "paid_shielded_m31_fri",
+		Tier:            tier,
 		NullifierHex:    nfHex,
 		BlindSignatures: sigs,
 	})
