@@ -34,16 +34,17 @@ func TestWave22AsyncStreamWriterNoSilentDropNoPanic(t *testing.T) {
 	defer sw.Close()
 
 	payload := bytes.Repeat([]byte("A"), 3968)
+	limit := cap(sw.ch) + 16
 	pushed := 0
-	for i := 0; i < 300; i++ {
+	for i := 0; i < limit; i++ {
 		if sw.TryPush(payload) {
 			pushed++
 		} else {
 			break
 		}
 	}
-	if pushed == 300 {
-		t.Fatalf("expected TryPush to return false when saturated, pushed all 300")
+	if pushed == limit {
+		t.Fatalf("expected TryPush to return false when saturated, pushed all %d", limit)
 	}
 
 	// 2. Concurrent TryPush + Close + CloseGraceful stress (zero send-on-closed-channel panic!)
