@@ -142,16 +142,32 @@ func (r *L3NATRouter) Close() error {
 	return r.Sess.Close()
 }
 
+// ForEachBatchedIPPacket unpacks a MsgIPPacketBatch payload ([uint16 BE len | pkt]...)
+// and invokes fn on each complete IPv4/IPv6 packet slice.
+func ForEachBatchedIPPacket(payload []byte, fn func([]byte)) {
+	for off := 0; off+2 <= len(payload); {
+		n := int(binary.BigEndian.Uint16(payload[off : off+2]))
+		off += 2
+		if n == 0 || off+n > len(payload) {
+			return
+		}
+		fn(payload[off : off+n])
+		off += n
+	}
+}
+
 func (r *L3NATRouter) rxLoop() {
 	for {
 		mt, _, pkt, _, err := r.Sess.RecvFrame()
 		if err != nil {
 			return
 		}
-		if mt != MsgIPPacket {
-			continue
+		switch mt {
+		case MsgIPPacket:
+			r.HandlePacket(pkt)
+		case MsgIPPacketBatch:
+			ForEachBatchedIPPacket(pkt, r.HandlePacket)
 		}
-		r.HandlePacket(pkt)
 	}
 }
 

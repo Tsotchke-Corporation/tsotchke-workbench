@@ -11,7 +11,10 @@ import (
 )
 
 // MsgIPPacket carries a raw Layer-3 IPv4 or IPv6 packet across a Q-Veil tunnel.
-const MsgIPPacket byte = 0x20
+const (
+	MsgIPPacket      byte = 0x20
+	MsgIPPacketBatch byte = 0x21 // Packed [uint16 len | IPv4 pkt]... (packs 3x 1280B MSS into 1 4008B padded cell!)
+)
 
 // PacketDevice abstracts an OS Layer-3 TUN device (utun/IFF_TUN/Wintun) or an in-memory test device.
 type PacketDevice interface {

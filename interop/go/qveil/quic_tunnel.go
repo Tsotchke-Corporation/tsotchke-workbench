@@ -332,6 +332,12 @@ func (e *QuicExitServer) handleSession(sess *Session) {
 			}
 			nat.HandlePacket(payload)
 
+		case MsgIPPacketBatch:
+			if nat == nil {
+				nat = NewL3NATRouterInline(sess, "10.77.0.1", e.Policy)
+			}
+			ForEachBatchedIPPacket(payload, nat.HandlePacket)
+
 		case MsgStreamOpen:
 			if inFlightStreams.Add(1) > int32(maxStreamsPerSession) {
 				inFlightStreams.Add(-1)

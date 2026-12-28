@@ -330,6 +330,7 @@ class QVeilVpnService : VpnService() {
         try {
             val pb = ProcessBuilder(bin.absolutePath, "-no-open", "-listen", "127.0.0.1:9099")
             pb.environment()["QVEIL_TUN_SECRET"] = tunSecret
+            pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
             pb.redirectErrorStream(true)
             engineProcess = pb.start()
         } catch (_: Exception) {}

@@ -702,6 +702,19 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				nat.HandlePacket(payload)
 			}
 
+		case MsgIPPacketBatch:
+			if h := e.packetHandler.Load(); h != nil && *h != nil {
+				cb := *h
+				ForEachBatchedIPPacket(payload, func(pkt []byte) {
+					cb(sess, append([]byte(nil), pkt...))
+				})
+			} else {
+				if nat == nil {
+					nat = NewL3NATRouterInline(sess, "10.77.0.1", e.Policy)
+				}
+				ForEachBatchedIPPacket(payload, nat.HandlePacket)
+			}
+
 		case MsgStreamOpen:
 			if inFlightStreams.Add(1) > int32(maxStreamsPerSession) {
 				inFlightStreams.Add(-1)
@@ -1181,6 +1194,13 @@ func (c *ClientVPN) rxLoop() {
 		case MsgIPPacket:
 			if h := c.packetHandler.Load(); h != nil && *h != nil {
 				(*h)(append([]byte(nil), payload...))
+			}
+		case MsgIPPacketBatch:
+			if h := c.packetHandler.Load(); h != nil && *h != nil {
+				cb := *h
+				ForEachBatchedIPPacket(payload, func(pkt []byte) {
+					cb(append([]byte(nil), pkt...))
+				})
 			}
 		case MsgStreamOpenOK:
 			c.mu.Lock()
