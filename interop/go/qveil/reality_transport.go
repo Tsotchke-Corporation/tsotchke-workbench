@@ -531,3 +531,51 @@ func DialRealityStealth(guardAddr, sni, exitAddr string, bridgeSecret []byte, fp
 	}
 	return outerSess, innerSess, nil
 }
+
+// StartClientSOCKS5Reality opens a full 2-hop ClientVPN over Chrome uTLS 1.3 REALITY
+// with strict Guard & Exit IDHex pinning (used as automatic UDP-blocked fallback in AutoConnect).
+func StartClientSOCKS5Reality(socksListen, guardAddr, sni, exitAddr string, bridgeSecret []byte, opts ClientCircuitOptions) (*ClientVPN, error) {
+	if sni == "" {
+		sni = "vpn.tsotchke.net"
+	}
+	outerSess, innerSess, err := DialRealityStealth(guardAddr, sni, exitAddr, bridgeSecret, FingerprintChrome, opts.Voucher, true)
+	if err != nil {
+		return nil, err
+	}
+	if opts.PinnedGuardIDHex != "" && outerSess.RemoteID.IDHex != opts.PinnedGuardIDHex {
+		_ = innerSess.Close()
+		_ = outerSess.Close()
+		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: REALITY guard IDHex %s != pinned %s", outerSess.RemoteID.IDHex, opts.PinnedGuardIDHex)
+	}
+	if opts.PinnedExitIDHex != "" && innerSess.RemoteID.IDHex != opts.PinnedExitIDHex {
+		_ = innerSess.Close()
+		_ = outerSess.Close()
+		return nil, fmt.Errorf("FAIL-CLOSED MITM DETECTED: REALITY exit IDHex %s != pinned %s", innerSess.RemoteID.IDHex, opts.PinnedExitIDHex)
+	}
+	ln, err := net.Listen("tcp", socksListen)
+	if err != nil {
+		_ = innerSess.Close()
+		_ = outerSess.Close()
+		return nil, err
+	}
+	id, err := GenerateScopedIdentity("vpn_client_reality")
+	if err != nil {
+		_ = ln.Close()
+		_ = innerSess.Close()
+		_ = outerSess.Close()
+		return nil, err
+	}
+	c := &ClientVPN{
+		Identity:  id,
+		SOCKSAddr: ln.Addr().String(),
+		Listener:  ln,
+		innerSess: innerSess,
+		outerSess: outerSess,
+		openWait:  make(map[uint32]chan error),
+		streams:   make(map[uint32]*asyncStreamWriter),
+	}
+	c.alive.Store(true)
+	go c.rxLoop()
+	go c.acceptSOCKS()
+	return c, nil
+}

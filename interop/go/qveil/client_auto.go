@@ -192,9 +192,12 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		quicCtx, quicCancel := context.WithTimeout(ctx, 6*time.Second)
 		vpn, err = StartClientSOCKS5Quic(quicCtx, cfg.SOCKSListen, guard.QuicAddr, exit.QuicAddr, opts)
 		quicCancel()
+		if err != nil && guard.RealityAddr != "" && len(guard.RealitySecret) >= 16 && exit.Addr != "" {
+			// Phase 3 Unblockable Anti-DPI Fallback #1: UDP blocked -> Chrome uTLS 1.3 REALITY on :443/tcp!
+			vpn, err = StartClientSOCKS5Reality(cfg.SOCKSListen, guard.RealityAddr, guard.RealitySNI, exit.Addr, []byte(guard.RealitySecret), opts)
+		}
 		if err != nil && guard.Addr != "" && exit.Addr != "" {
-			// Automatic unblockable UDP-blocked fallback (hotel/corporate/censored networks):
-			// seamlessly fall back to TCP with strict Guard & Exit IDHex pinning!
+			// Automatic unblockable UDP-blocked fallback #2: pinned TCP circuit!
 			vpn, err = StartClientSOCKS5WithOptions(cfg.SOCKSListen, guard.Addr, exit.Addr, opts)
 			if err != nil && opts.Voucher != nil && errors.Is(err, io.EOF) {
 				openOpts := opts

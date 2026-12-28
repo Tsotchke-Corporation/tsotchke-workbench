@@ -17,13 +17,16 @@ import (
 
 // RelayDescriptor describes a single RAM-only Q-Veil Guard or Exit relay in the signed directory.
 type RelayDescriptor struct {
-	Role         string         `json:"role"`         // "guard" or "exit"
-	Addr         string         `json:"addr"`         // host:port (TCP)
-	QuicAddr     string         `json:"quicAddr"`     // optional host:port (UDP QUIC)
-	Region       string         `json:"region"`       // e.g. "eu-zurich", "is-reykjavik", "us-va"
-	Jurisdiction string         `json:"jurisdiction"` // ISO-3166-1 alpha-2, e.g. "CH", "IS", "SE"
-	ASN          uint32         `json:"asn"`          // Autonomous System Number (enforces distinct network operators)
-	Identity     PublicIdentity `json:"identity"`
+	Role          string         `json:"role"`                    // "guard" or "exit"
+	Addr          string         `json:"addr"`                    // host:port (TCP)
+	QuicAddr      string         `json:"quicAddr"`                // optional host:port (UDP QUIC / HTTP/3)
+	RealityAddr   string         `json:"realityAddr,omitempty"`   // optional host:443 (TCP TLS 1.3 REALITY fallback)
+	RealitySNI    string         `json:"realitySni,omitempty"`    // optional same-ASN target SNI for REALITY
+	RealitySecret string         `json:"realitySecret,omitempty"` // optional bridge secret for REALITY SessionId auth
+	Region        string         `json:"region"`                  // e.g. "eu-zurich", "is-reykjavik", "us-va"
+	Jurisdiction  string         `json:"jurisdiction"`            // ISO-3166-1 alpha-2, e.g. "CH", "IS", "SE"
+	ASN           uint32         `json:"asn"`                     // Autonomous System Number (enforces distinct network operators)
+	Identity      PublicIdentity `json:"identity"`
 }
 
 // DirectoryPayload is the canonical body signed by the Directory Authority's Ed25519 + ML-DSA-87 keys.
