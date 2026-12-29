@@ -34,7 +34,7 @@ func TestWave22AsyncStreamWriterNoSilentDropNoPanic(t *testing.T) {
 	defer sw.Close()
 
 	payload := bytes.Repeat([]byte("A"), 3968)
-	limit := cap(sw.ch) + 16
+	limit := sw.maxBytes/len(payload) + 32
 	pushed := 0
 	for i := 0; i < limit; i++ {
 		if sw.TryPush(payload) {

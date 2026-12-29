@@ -19,8 +19,12 @@ import (
 // ============================================================================
 
 const (
-	DefaultStreamInitialWindow      uint32 = 2 * 1024 * 1024 // 2 MiB initial per-stream credit (high-BDP 3-hop video)
-	DefaultWindowReplenishThreshold uint32 = 256 * 1024      // Emit MsgStreamWindow every 256 KiB written
+	// Start every stream at 512 KiB so older v1.5.8 clients (256-frame buffer) NEVER overflow
+	// when talking to v1.6.0+ relays. Newer v1.6.0+ clients immediately grant ExpandedStreamWindowBoost
+	// (+1.5 MiB = 2 MiB active window) upon stream open for full high-BDP throughput.
+	DefaultStreamInitialWindow      uint32 = 512 * 1024
+	ExpandedStreamWindowBoost       uint32 = 1536 * 1024
+	DefaultWindowReplenishThreshold uint32 = 64 * 1024 // Emit MsgStreamWindow every 64 KiB written
 	MaxStreamWindowCredit           uint32 = 8 * 1024 * 1024
 )
 

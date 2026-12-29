@@ -493,6 +493,9 @@ func (e *QuicExitServer) handleSession(ctx context.Context, sess *Session, clien
 		case MsgIPPacketBatch:
 			ForEachBatchedIPPacket(payload, dispatchL3)
 
+		case MsgPing:
+			_ = sess.SendFrame(MsgPong, sid, nil)
+
 		case MsgStreamOpen:
 			if inFlightStreams.Add(1) > int32(maxStreamsPerSession) {
 				inFlightStreams.Add(-1)

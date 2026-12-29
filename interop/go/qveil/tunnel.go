@@ -103,13 +103,22 @@ const (
 	swAborted
 )
 
+// MsgPing / MsgPong provide lightweight liveness probes after OS sleep/SIGSTOP wakeups.
+const (
+	MsgPing byte = 0x24
+	MsgPong byte = 0x25
+)
+
 // asyncStreamWriter decouples multiplexed RecvFrame() dispatch from per-stream TCP socket writes
-// with mutex-serialized admission/close (zero send-on-closed-channel panics, zero silent drops).
+// with a byte-bounded coalescing buffer (matching byte-counted SENDME flow control so thousands
+// of tiny frames within the byte window NEVER overflow a fixed frame-count channel!).
 type asyncStreamWriter struct {
 	conn           net.Conn
-	ch             chan []byte
+	buf            []byte
+	maxBytes       int
 	done           chan struct{}
 	mu             sync.Mutex
+	cond           *sync.Cond
 	state          swState
 	started        bool
 	halfCloseWrite bool
@@ -126,13 +135,15 @@ func newAsyncStreamWriter(conn net.Conn) *asyncStreamWriter {
 // newAsyncStreamWriterPaused buffers early MsgStreamData until Start() is called after
 // the local proxy success reply (SOCKS5 / HTTP 200) is written, preventing banner-first races (SSH/SMTP).
 func newAsyncStreamWriterPaused(conn net.Conn) *asyncStreamWriter {
-	return &asyncStreamWriter{
+	w := &asyncStreamWriter{
 		conn: conn,
-		// Must strictly exceed DefaultStreamInitialWindow (2 MiB / 3968B = 529 frames,
-		// and >= 2048 frames for smaller chunks) so legal SENDME bursts NEVER overflow ch!
-		ch:   make(chan []byte, 2048),
-		done: make(chan struct{}),
+		// 4 MiB byte cap strictly exceeds the 2 MiB expanded byte window regardless of frame size
+		// (even 10,000 x 200-byte frames = 2 MiB fits with zero overflow!).
+		maxBytes: 4 * 1024 * 1024,
+		done:     make(chan struct{}),
 	}
+	w.cond = sync.NewCond(&w.mu)
+	return w
 }
 
 func (w *asyncStreamWriter) Start() {
@@ -148,45 +159,60 @@ func (w *asyncStreamWriter) Start() {
 
 func (w *asyncStreamWriter) loop() {
 	defer close(w.done)
-	for data := range w.ch {
-		// Do NOT impose an artificial short write deadline on local SOCKS5/HTTP
-		// clients: an application pausing reads for 45s+ (user pause, disk stall,
-		// background tab) is backpressured cleanly via byte-credit flow control
-		// and must resume without truncation. If the local app closes/crashes,
-		// the kernel returns EPIPE/ECONNRESET immediately; if vpn.Close() runs,
-		// w.Close() unblocks Write with TCP RST.
-		if _, err := w.conn.Write(data); err != nil {
+	chunk := make([]byte, 0, 64*1024)
+	for {
+		w.mu.Lock()
+		for len(w.buf) == 0 && w.state == swAccepting {
+			w.cond.Wait()
+		}
+		if w.state == swAborted {
+			w.buf = nil
+			w.mu.Unlock()
+			return
+		}
+		if len(w.buf) == 0 && w.state == swDraining {
+			hc := w.halfCloseWrite
+			w.mu.Unlock()
+			if hc {
+				if cw, ok := w.conn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+					return
+				}
+			}
+			_ = w.conn.Close()
+			return
+		}
+		take := len(w.buf)
+		if take > 64*1024 {
+			take = 64 * 1024
+		}
+		chunk = append(chunk[:0], w.buf[:take]...)
+		if take == len(w.buf) {
+			w.buf = w.buf[:0]
+		} else {
+			copy(w.buf, w.buf[take:])
+			w.buf = w.buf[:len(w.buf)-take]
+		}
+		w.mu.Unlock()
+
+		if _, err := w.conn.Write(chunk); err != nil {
 			w.abortReset()
 			if w.onAbort != nil {
 				w.onAbort()
 			}
-			// Drain remaining queued frames without writing
-			for range w.ch {
-			}
 			return
 		}
 		if w.onConsumed != nil {
-			w.onConsumed(uint32(len(data)))
+			w.onConsumed(uint32(len(chunk)))
 		}
 	}
-	w.mu.Lock()
-	hc := w.halfCloseWrite && w.state == swDraining
-	w.mu.Unlock()
-	if hc {
-		if cw, ok := w.conn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-			return
-		}
-	}
-	_ = w.conn.Close()
 }
 
 func (w *asyncStreamWriter) abortReset() {
 	w.mu.Lock()
-	if w.state == swAccepting {
-		close(w.ch)
-	}
 	w.state = swAborted
+	w.buf = nil
+	w.cond.Broadcast()
 	w.mu.Unlock()
 	if tc, ok := w.conn.(*net.TCPConn); ok {
 		_ = tc.SetLinger(0) // Send TCP RST so local client NEVER sees clean EOF on truncation
@@ -194,22 +220,20 @@ func (w *asyncStreamWriter) abortReset() {
 	_ = w.conn.Close()
 }
 
-// TryPush atomically enqueues payload if accepting and queue has capacity.
-// Never panics on concurrent Close/CloseGraceful and never blocks the session receive loop.
-// Returns false if the stream is closed or saturated (caller MUST abort the stream, never drop silently).
+// TryPush atomically enqueues payload if accepting and byte buffer has capacity.
+// Never blocks the session receive loop; returns false if closed or saturated.
 func (w *asyncStreamWriter) TryPush(payload []byte) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.state != swAccepting {
 		return false
 	}
-	cp := append([]byte(nil), payload...)
-	select {
-	case w.ch <- cp:
-		return true
-	default:
+	if len(w.buf)+len(payload) > w.maxBytes {
 		return false
 	}
+	w.buf = append(w.buf, payload...)
+	w.cond.Signal()
+	return true
 }
 
 // Enqueue is a compatibility alias for TryPush.
@@ -217,45 +241,40 @@ func (w *asyncStreamWriter) Enqueue(payload []byte) bool {
 	return w.TryPush(payload)
 }
 
-// CloseGraceful stops accepting new frames and lets loop() drain ALL queued frames
+// CloseGraceful stops accepting new frames and lets loop() drain ALL queued bytes
 // cleanly before closing conn. Never touches conn if Start() hasn't run yet!
 func (w *asyncStreamWriter) CloseGraceful() {
 	w.mu.Lock()
 	if w.state == swAccepting {
 		w.state = swDraining
-		close(w.ch)
+		w.cond.Broadcast()
 	}
 	w.mu.Unlock()
 }
 
-// CloseWriteGraceful drains all queued frames and then performs TCP half-close
+// CloseWriteGraceful drains all queued bytes and then performs TCP half-close
 // (CloseWrite) so the peer's response can still be read on the same connection.
-// Never touches conn if Start() hasn't run yet so SOCKS5/HTTP replies and early
-// server banners are never truncated!
 func (w *asyncStreamWriter) CloseWriteGraceful() {
 	w.mu.Lock()
 	if w.state == swAccepting {
 		w.state = swDraining
 		w.halfCloseWrite = true
-		close(w.ch)
+		w.cond.Broadcast()
 	}
 	w.mu.Unlock()
 }
 
-// Abort immediately tears down conn with TCP RST (SetLinger(0)) so the local app
-// receives an explicit connection-reset error instead of a false clean EOF on
-// server crashes, VPN link drops, or mid-stream saturation!
+// Abort immediately tears down conn with TCP RST (SetLinger(0)).
 func (w *asyncStreamWriter) Abort() {
 	w.abortReset()
 }
 
-// Close immediately closes conn and the channel safely under mu.
+// Close immediately closes conn and wakes loop() safely under mu.
 func (w *asyncStreamWriter) Close() {
 	w.mu.Lock()
-	if w.state == swAccepting {
-		close(w.ch)
-	}
 	w.state = swAborted
+	w.buf = nil
+	w.cond.Broadcast()
 	w.mu.Unlock()
 	_ = w.conn.Close()
 }
@@ -743,6 +762,9 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				ForEachBatchedIPPacket(payload, nat.HandlePacket)
 			}
 
+		case MsgPing:
+			_ = sess.SendFrame(MsgPong, sid, nil)
+
 		case MsgStreamOpen:
 			if inFlightStreams.Add(1) > int32(maxStreamsPerSession) {
 				inFlightStreams.Add(-1)
@@ -927,8 +949,9 @@ type ClientVPN struct {
 	outerSess    *Session
 	mobileQuic   *QuicMobileSession
 	daitaMachine *DAITACoverMachine
-	nextStreamID atomic.Uint32
-	alive        atomic.Bool
+	nextStreamID   atomic.Uint32
+	alive          atomic.Bool
+	lastRxUnixNano atomic.Int64
 
 	mu            sync.Mutex
 	openWait      map[uint32]chan error
@@ -1088,14 +1111,22 @@ type ClientCircuitOptions struct {
 }
 
 func StartClientSOCKS5(socksListen, guardAddr, exitAddr string, padCells bool) (*ClientVPN, error) {
-	return StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr, ClientCircuitOptions{PadCells: padCells})
+	return StartClientSOCKS5WithOptionsContext(context.Background(), socksListen, guardAddr, exitAddr, ClientCircuitOptions{PadCells: padCells})
+}
+
+func StartClientSOCKS5Context(ctx context.Context, socksListen, guardAddr, exitAddr string, padCells bool) (*ClientVPN, error) {
+	return StartClientSOCKS5WithOptionsContext(ctx, socksListen, guardAddr, exitAddr, ClientCircuitOptions{PadCells: padCells})
 }
 
 func StartClientSOCKS5WithVoucher(socksListen, guardAddr, exitAddr string, padCells bool, voucher *AccessVoucher) (*ClientVPN, error) {
-	return StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr, ClientCircuitOptions{PadCells: padCells, Voucher: voucher})
+	return StartClientSOCKS5WithOptionsContext(context.Background(), socksListen, guardAddr, exitAddr, ClientCircuitOptions{PadCells: padCells, Voucher: voucher})
 }
 
 func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts ClientCircuitOptions) (*ClientVPN, error) {
+	return StartClientSOCKS5WithOptionsContext(context.Background(), socksListen, guardAddr, exitAddr, opts)
+}
+
+func StartClientSOCKS5WithOptionsContext(ctx context.Context, socksListen, guardAddr, exitAddr string, opts ClientCircuitOptions) (*ClientVPN, error) {
 	if guardAddr == "" || exitAddr == "" || guardAddr == exitAddr {
 		return nil, errors.New("FAIL-CLOSED: Q-Veil 2-hop VPN requires distinct guardAddr and exitAddr")
 	}
@@ -1104,11 +1135,17 @@ func StartClientSOCKS5WithOptions(socksListen, guardAddr, exitAddr string, opts 
 		return nil, err
 	}
 
-	// Hop 1: Persistent QIP-01 outer session to Guard (enable OS TCP KeepAlive + NoDelay for NAT traversal)
-	rawGuard, err := net.DialTimeout("tcp", guardAddr, 10*time.Second)
+	// Hop 1: Persistent QIP-01 outer session to Guard (cancellable on ctx so Disconnect aborts silent TCP immediately!)
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	rawGuard, err := dialer.DialContext(ctx, "tcp", guardAddr)
 	if err != nil {
 		return nil, fmt.Errorf("dial guard: %w", err)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = rawGuard.SetDeadline(time.Now())
+		_ = rawGuard.Close()
+	})
+	defer stopCancel()
 	if tc, ok := rawGuard.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(15 * time.Second)
@@ -1252,6 +1289,56 @@ func (c *ClientVPN) startTCPKeepalive(interval time.Duration) {
 	}()
 }
 
+// startSleepWakeWatchdog detects OS laptop sleep, Android Doze, or SIGSTOP pauses (>= 6s wall
+// or monotonic jump) and immediately probes the relay with MsgPing instead of waiting for QUIC's
+// 35-second idle timer to count down from zero after waking. If the relay does not reply within
+// 2.5s, the stale circuit is closed immediately so the reconnect supervisor recovers in ~4s!
+func (c *ClientVPN) startSleepWakeWatchdog() {
+	const wakeJumpThreshold = 6 * time.Second
+	const probeTimeout = 2500 * time.Millisecond
+	tk := time.NewTicker(500 * time.Millisecond)
+	defer tk.Stop()
+	lastMono := time.Now()
+	lastWall := lastMono.Round(0)
+	for range tk.C {
+		if !c.alive.Load() {
+			return
+		}
+		now := time.Now()
+		nowWall := now.Round(0)
+		monoJump := now.Sub(lastMono)
+		wallJump := nowWall.Sub(lastWall)
+		lastMono = now
+		lastWall = nowWall
+
+		if monoJump < wakeJumpThreshold && wallJump < wakeJumpThreshold {
+			continue
+		}
+		// Woke up from OS sleep / SIGSTOP pause! Probe liveness immediately.
+		rxBefore := c.lastRxUnixNano.Load()
+		if err := c.innerSess.SendFrame(MsgPing, 0, nil); err != nil {
+			_ = c.Close()
+			return
+		}
+		deadline := time.Now().Add(probeTimeout)
+		aliveAfterWake := false
+		for time.Now().Before(deadline) {
+			if !c.alive.Load() {
+				return
+			}
+			if c.lastRxUnixNano.Load() != rxBefore {
+				aliveAfterWake = true
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !aliveAfterWake {
+			_ = c.Close()
+			return
+		}
+	}
+}
+
 func (c *ClientVPN) MigrateNetwork(ctx context.Context) (string, error) {
 	if c.mobileQuic == nil {
 		return "", errors.New("active circuit is not using mobile QUIC transport")
@@ -1302,12 +1389,17 @@ func (c *ClientVPN) rxLoop() {
 		c.mu.Unlock()
 	}()
 
+	c.lastRxUnixNano.Store(time.Now().UnixNano())
+	go c.startSleepWakeWatchdog()
 	for {
 		mt, sid, payload, _, err := c.innerSess.RecvFrame()
 		if err != nil {
 			return
 		}
+		c.lastRxUnixNano.Store(time.Now().UnixNano())
 		switch mt {
+		case MsgPong:
+			// Liveness probe acknowledged after OS sleep / SIGSTOP wake.
 		case MsgL3UDPReady:
 			// Exit advertised its raw-UDP L3 fast-path (exitUDPPort, exitRouteID);
 			// forward MsgL3UDPSetup to Guard over outerSess so Guard opens a zero-decrypt
@@ -1521,6 +1613,8 @@ func (c *ClientVPN) handleSOCKS5(conn net.Conn) {
 		return
 	}
 	sw.Start()
+	// Expand receive window from backward-compatible 512 KiB start -> 2 MiB active window in 0 RTT!
+	_ = c.innerSess.SendFrame(MsgStreamWindow, sid, EncodeStreamWindow(ExpandedStreamWindowBoost))
 
 	// Pump local app bytes -> SENDME flow-controlled, DRR-scheduled encrypted Q-Veil stream
 	buf := make([]byte, 3968)
@@ -1641,6 +1735,8 @@ func (c *ClientVPN) handleHTTPConnect(conn net.Conn, firstByte byte) {
 		return
 	}
 	sw.Start()
+	// Expand receive window from backward-compatible 512 KiB start -> 2 MiB active window in 0 RTT!
+	_ = c.innerSess.SendFrame(MsgStreamWindow, sid, EncodeStreamWindow(ExpandedStreamWindowBoost))
 
 	buf := make([]byte, 3968)
 	var readErr error

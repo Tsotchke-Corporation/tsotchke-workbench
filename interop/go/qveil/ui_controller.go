@@ -48,6 +48,8 @@ type DesktopController struct {
 	lastConnectReq   *uiConnectReq
 	lastResumeTicket string
 	reconnectStop    chan struct{}
+	cancelMu         sync.Mutex
+	activeCancel     context.CancelFunc
 	tunStreamActive  atomic.Bool
 	tunTxPkts        atomic.Uint64
 	tunRxPkts        atomic.Uint64
@@ -145,7 +147,26 @@ type uiConnectReq struct {
 	DAITAMs                 int    `json:"daitaMs"`
 }
 
+func (d *DesktopController) setActiveCancel(cancel context.CancelFunc) {
+	d.cancelMu.Lock()
+	d.activeCancel = cancel
+	d.cancelMu.Unlock()
+}
+
+func (d *DesktopController) abortActiveConnect() {
+	d.cancelMu.Lock()
+	c := d.activeCancel
+	d.activeCancel = nil
+	d.cancelMu.Unlock()
+	if c != nil {
+		c()
+	}
+}
+
 func (d *DesktopController) Close() error {
+	// Abort any in-flight Connect() dial/handshake IMMEDIATELY before waiting on d.mu
+	// so /api/disconnect returns in <50ms even on a silent blackhole TCP network!
+	d.abortActiveConnect()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.wantConnected = false
@@ -238,9 +259,19 @@ func (d *DesktopController) Status() map[string]any {
 }
 
 func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error {
+	cCtx, cCancel := context.WithCancel(ctx)
+	d.setActiveCancel(cCancel)
+	defer func() {
+		cCancel()
+		d.setActiveCancel(nil)
+	}()
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	_ = d.disconnectLocked()
+	if cCtx.Err() != nil {
+		return cCtx.Err()
+	}
 
 	if req.SOCKSListen == "" {
 		req.SOCKSListen = "127.0.0.1:1080"
@@ -268,7 +299,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 				req.PaymentReceipt = powReceipt
 			}
 		}
-		ac, err := AutoConnect(ctx, AutoConnectConfig{
+		ac, err := AutoConnect(cCtx, AutoConnectConfig{
 			IssuerURL:               req.IssuerURL,
 			PinnedAuthorityIDHex:    req.PinnedAuthorityIDHex,
 			Voucher:                 preMintedVoucher,
@@ -316,11 +347,11 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			vpn, err = StartStealthClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.StealthSNI, req.ExitAddr, []byte(req.StealthSecret), voucher, req.StealthInsecure)
 		}
 	} else if req.Mode == "quic3hop" {
-		vpn, err = StartClient3HopSOCKS5Quic(ctx, req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
+		vpn, err = StartClient3HopSOCKS5Quic(cCtx, req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
 	} else if req.Mode == "direct3hop" {
 		vpn, err = StartClient3HopSOCKS5(req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
 	} else {
-		vpn, err = StartClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.ExitAddr, req.PadCells)
+		vpn, err = StartClientSOCKS5Context(cCtx, req.SOCKSListen, req.GuardAddr, req.ExitAddr, req.PadCells)
 	}
 	if err != nil {
 		return err
