@@ -106,12 +106,14 @@ func (d *OSTunDevice) WritePacket(pkt []byte) (int, error) {
 
 // MemoryPacketDevice is an in-memory Layer-3 packet device for unprivileged CI and unit testing.
 type MemoryPacketDevice struct {
-	name   string
-	mtu    int
-	rx     chan []byte
-	tx     chan []byte
-	closed atomic.Bool
-	once   sync.Once
+	name     string
+	mtu      int
+	rx       chan []byte
+	tx       chan []byte
+	done     chan struct{}
+	peerDone chan struct{}
+	closed   atomic.Bool
+	once     sync.Once
 }
 
 // NewMemoryPacketDevicePair returns two interconnected in-memory Layer-3 packet devices (A <-> B).
@@ -121,8 +123,10 @@ func NewMemoryPacketDevicePair(mtu int) (*MemoryPacketDevice, *MemoryPacketDevic
 	}
 	chA2B := make(chan []byte, 256)
 	chB2A := make(chan []byte, 256)
-	a := &MemoryPacketDevice{name: "memtun0", mtu: mtu, rx: chB2A, tx: chA2B}
-	b := &MemoryPacketDevice{name: "memtun1", mtu: mtu, rx: chA2B, tx: chB2A}
+	doneA := make(chan struct{})
+	doneB := make(chan struct{})
+	a := &MemoryPacketDevice{name: "memtun0", mtu: mtu, rx: chB2A, tx: chA2B, done: doneA, peerDone: doneB}
+	b := &MemoryPacketDevice{name: "memtun1", mtu: mtu, rx: chA2B, tx: chB2A, done: doneB, peerDone: doneA}
 	return a, b
 }
 
@@ -130,11 +134,14 @@ func (m *MemoryPacketDevice) Name() string { return m.name }
 func (m *MemoryPacketDevice) MTU() int     { return m.mtu }
 
 func (m *MemoryPacketDevice) ReadPacket(dst []byte) (int, error) {
-	pkt, ok := <-m.rx
-	if !ok {
+	select {
+	case <-m.done:
 		return 0, io.EOF
+	case <-m.peerDone:
+		return 0, io.EOF
+	case pkt := <-m.rx:
+		return copy(dst, pkt), nil
 	}
-	return copy(dst, pkt), nil
 }
 
 func (m *MemoryPacketDevice) WritePacket(pkt []byte) (int, error) {
@@ -143,6 +150,10 @@ func (m *MemoryPacketDevice) WritePacket(pkt []byte) (int, error) {
 	}
 	cp := append([]byte(nil), pkt...)
 	select {
+	case <-m.done:
+		return 0, io.ErrClosedPipe
+	case <-m.peerDone:
+		return 0, io.ErrClosedPipe
 	case m.tx <- cp:
 		return len(pkt), nil
 	default:
@@ -153,7 +164,7 @@ func (m *MemoryPacketDevice) WritePacket(pkt []byte) (int, error) {
 func (m *MemoryPacketDevice) Close() error {
 	m.once.Do(func() {
 		m.closed.Store(true)
-		close(m.tx)
+		close(m.done)
 	})
 	return nil
 }
