@@ -243,6 +243,9 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		if req.IssuerURL == "" {
 			req.IssuerURL = "https://vpn.tsotchke.net"
 		}
+		if req.PinnedAuthorityIDHex == "" && req.IssuerURL == "https://vpn.tsotchke.net" {
+			req.PinnedAuthorityIDHex = "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
+		}
 		var preMintedVoucher *AccessVoucher
 		if req.VoucherJSON != "" {
 			var v AccessVoucher

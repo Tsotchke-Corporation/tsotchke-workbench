@@ -281,6 +281,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             let payload: [String: Any] = [
                 "mode": "auto",
                 "issuerUrl": "https://vpn.tsotchke.net",
+                "authorityId": "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c",
                 "padCells": true,
                 "daitaMs": 0
             ]

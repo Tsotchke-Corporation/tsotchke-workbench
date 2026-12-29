@@ -156,6 +156,7 @@ object QVeilEngineClient {
             val payload = JSONObject().apply {
                 put("mode", "auto")
                 put("issuerUrl", "https://vpn.tsotchke.net")
+                put("authorityId", "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c")
                 put("preferGuard", preset.preferGuard)
                 put("preferExit", preset.preferExit)
                 put("padCells", true)
