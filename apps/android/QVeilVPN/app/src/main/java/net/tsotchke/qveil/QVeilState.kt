@@ -26,10 +26,13 @@ enum class CircuitPreset(
     val guardCoord: Pair<Float, Float>,
     val exitCoord: Pair<Float, Float>
 ) {
-    FASTEST_AUTO("auto", "Fastest Auto", "Parallel RTT-probed 2-hop", "", "", 0.21f to 0.36f, 0.27f to 0.38f),
-    US_EAST("us_east", "US -> US-EAST", "Iowa Guard -> Virginia Exit", "US", "US-EAST", 0.21f to 0.36f, 0.27f to 0.38f),
-    SWISS_PRIVACY("de_ch", "DE -> CH", "Frankfurt Guard -> Zurich Exit", "DE", "CH", 0.51f to 0.30f, 0.50f to 0.34f),
-    CROSS_ATLANTIC("us_ch", "US -> CH", "US Guard -> Swiss Exit", "US", "CH", 0.21f to 0.36f, 0.50f to 0.34f);
+    FASTEST_AUTO("auto", "Fastest Auto", "Parallel RTT-probed 2-hop", "", "", 0.15f to 0.38f, 0.28f to 0.36f),
+    US_NY("us_ny", "New York (Rotating)", "Stockholm Guard -> NY Dual-IP Exit", "SE", "US-NY", 0.53f to 0.23f, 0.28f to 0.36f),
+    SWISS_PRIVACY("se_ch", "Zurich (Switzerland)", "Stockholm Guard -> Zurich EDIS Exit", "SE", "CH", 0.53f to 0.23f, 0.50f to 0.34f),
+    NETHERLANDS("nl_ams", "Amsterdam (NL)", "San Jose Guard -> Amsterdam Exit", "US-WEST", "NL", 0.15f to 0.38f, 0.49f to 0.30f),
+    CANADA_MONTREAL("ca_ymq", "Montreal (Canada)", "San Jose Guard -> Montreal EDIS Exit", "US-WEST", "CA", 0.15f to 0.38f, 0.28f to 0.33f),
+    JAPAN_TOKYO("jp_tyo", "Tokyo (Japan)", "San Jose Guard -> Tokyo EDIS Exit", "US-WEST", "JP", 0.15f to 0.38f, 0.85f to 0.38f),
+    US_EAST("us_east", "US East", "Iowa Guard -> Virginia Exit", "US", "US-EAST", 0.21f to 0.36f, 0.27f to 0.38f);
 
     companion object {
         fun fromId(id: String?): CircuitPreset =
@@ -362,6 +365,61 @@ object QVeilEngineClient {
 
     fun disconnect(): Boolean = postEmpty("$BASE/api/disconnect")
     fun rekey(): Boolean = postEmpty("$BASE/api/rekey")
+
+    fun startStripeCheckout(planId: String = "vpn_monthly"): Pair<String?, String?> {
+        return try {
+            val payload = JSONObject().put("issuerUrl", "https://vpn.tsotchke.net").put("planId", planId)
+            val conn = URL("$BASE/api/wallet/stripe-checkout").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = 5000
+            conn.readTimeout = 15000
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("X-QVeil-Token", QVeilStateBus.authToken)
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            conn.disconnect()
+            if (code in 200..299) {
+                val obj = JSONObject(body)
+                obj.optString("sessionId", "").takeIf { it.isNotBlank() } to
+                    obj.optString("url", "").takeIf { it.isNotBlank() }
+            } else {
+                null to null
+            }
+        } catch (_: Exception) {
+            null to null
+        }
+    }
+
+    fun mintStripeSession(sessionId: String): Pair<Boolean, Int> {
+        return try {
+            val payload = JSONObject()
+                .put("issuerUrl", "https://vpn.tsotchke.net")
+                .put("sessionId", sessionId)
+            val conn = URL("$BASE/api/wallet/mint-stripe").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = 5000
+            conn.readTimeout = 25000
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("X-QVeil-Token", QVeilStateBus.authToken)
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            conn.disconnect()
+            if (code in 200..299) {
+                val obj = JSONObject(body)
+                obj.optBoolean("paid", false) to obj.optInt("minted", 0)
+            } else {
+                false to 0
+            }
+        } catch (_: Exception) {
+            false to 0
+        }
+    }
 
     fun fetchPublicExitIp(): String? {
         // Query Go engine's in-tunnel /api/audit (uses vpn.DialStream) so the excluded

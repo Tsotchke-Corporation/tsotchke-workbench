@@ -11,9 +11,12 @@ struct MacCircuitPreset: Identifiable, Equatable {
 
     static let all: [MacCircuitPreset] = [
         MacCircuitPreset(id: "auto", label: "Fastest Auto", subtitle: "Parallel RTT-probed 2-hop", preferGuard: "", preferExit: ""),
-        MacCircuitPreset(id: "us_east", label: "US -> US-EAST", subtitle: "Iowa Guard -> Virginia Exit", preferGuard: "US", preferExit: "US-EAST"),
-        MacCircuitPreset(id: "de_ch", label: "DE -> CH", subtitle: "Frankfurt Guard -> Zurich Exit", preferGuard: "DE", preferExit: "CH"),
-        MacCircuitPreset(id: "us_ch", label: "US -> CH", subtitle: "US Guard -> Swiss Exit", preferGuard: "US", preferExit: "CH")
+        MacCircuitPreset(id: "us_ny", label: "New York (Rotating)", subtitle: "Stockholm Guard -> NY Dual-IP Exit", preferGuard: "SE", preferExit: "US-NY"),
+        MacCircuitPreset(id: "se_ch", label: "Zurich (Switzerland)", subtitle: "Stockholm Guard -> Zurich EDIS Exit", preferGuard: "SE", preferExit: "CH"),
+        MacCircuitPreset(id: "nl_ams", label: "Amsterdam (NL)", subtitle: "San Jose Guard -> Amsterdam Exit", preferGuard: "US-WEST", preferExit: "NL"),
+        MacCircuitPreset(id: "ca_ymq", label: "Montreal (Canada)", subtitle: "San Jose Guard -> Montreal EDIS Exit", preferGuard: "US-WEST", preferExit: "CA"),
+        MacCircuitPreset(id: "jp_tyo", label: "Tokyo (Japan)", subtitle: "San Jose Guard -> Tokyo EDIS Exit", preferGuard: "US-WEST", preferExit: "JP"),
+        MacCircuitPreset(id: "us_east", label: "US East", subtitle: "Iowa Guard -> Virginia Exit", preferGuard: "US", preferExit: "US-EAST")
     ]
 }
 
@@ -35,6 +38,7 @@ final class MacVpnModel: ObservableObject {
     var onDisconnect: (() -> Void)?
     var onRekey: (() -> Void)?
     var onAudit: (() -> Void)?
+    var onBuyPass: (() -> Void)?
     var onToggleAutoRoute: ((Bool) -> Void)?
 }
 
@@ -183,9 +187,10 @@ struct QVeilMacDashboardView: View {
                     .cornerRadius(14)
 
                     HStack(spacing: 10) {
+                        Button("Get 30-Day Pass ($5)") { model.onBuyPass?() }
                         Button("Force SPQR Rekey") { model.onRekey?() }
                             .disabled(!model.connected)
-                        Button("Verify In-Tunnel Exit IP") { model.onAudit?() }
+                        Button("Verify Exit IP") { model.onAudit?() }
                             .disabled(!model.connected)
                     }
 
@@ -254,6 +259,9 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         model.onDisconnect = { [weak self] in
             self?.postEngineAPI(path: "/api/disconnect", body: nil)
+        }
+        model.onBuyPass = { [weak self] in
+            self?.startStripeCheckout()
         }
         model.onRekey = { [weak self] in
             self?.postEngineAPI(path: "/api/rekey", body: nil)
@@ -594,6 +602,65 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         autoRouteMenuItem.state = model.autoRoute ? .on : .off
         if !model.autoRoute && proxyCurrentlyApplied {
             disableSystemProxy()
+        }
+    }
+
+    private func startStripeCheckout() {
+        DispatchQueue.main.async { self.model.statusMessage = "Opening Stripe Checkout..." }
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let url = URL(string: "http://\(self.listenAddr)/api/wallet/stripe-checkout") else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(self.authToken, forHTTPHeaderField: "X-QVeil-Token")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["issuerUrl": "https://vpn.tsotchke.net", "planId": "vpn_monthly"])
+            let sem = DispatchSemaphore(value: 0)
+            var sessionId: String?
+            var checkoutURL: String?
+            URLSession.shared.dataTask(with: req) { data, _, _ in
+                if let d = data,
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    sessionId = obj["sessionId"] as? String
+                    checkoutURL = obj["url"] as? String
+                }
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 15)
+            guard let sid = sessionId, let curlStr = checkoutURL, let openUrl = URL(string: curlStr) else {
+                DispatchQueue.main.async { self.model.statusMessage = "Could not start Stripe Checkout" }
+                return
+            }
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(openUrl)
+                self.model.statusMessage = "Complete checkout in browser — auto-minting 30 blind passes..."
+            }
+            guard let mintUrl = URL(string: "http://\(self.listenAddr)/api/wallet/mint-stripe") else { return }
+            for _ in 0..<100 {
+                Thread.sleep(forTimeInterval: 3.0)
+                var mReq = URLRequest(url: mintUrl)
+                mReq.httpMethod = "POST"
+                mReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                mReq.setValue(self.authToken, forHTTPHeaderField: "X-QVeil-Token")
+                mReq.httpBody = try? JSONSerialization.data(withJSONObject: ["issuerUrl": "https://vpn.tsotchke.net", "sessionId": sid])
+                let mSem = DispatchSemaphore(value: 0)
+                var paid = false
+                var minted = 0
+                URLSession.shared.dataTask(with: mReq) { data, _, _ in
+                    if let d = data,
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                        paid = obj["paid"] as? Bool ?? false
+                        minted = obj["minted"] as? Int ?? 0
+                    }
+                    mSem.signal()
+                }.resume()
+                _ = mSem.wait(timeout: .now() + 25)
+                if paid {
+                    DispatchQueue.main.async {
+                        self.model.statusMessage = "Minted \(minted) anonymous RFC 9474 passes into encrypted wallet!"
+                    }
+                    return
+                }
+            }
         }
     }
 

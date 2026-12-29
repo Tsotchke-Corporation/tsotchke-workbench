@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -930,6 +931,207 @@ func (d *DesktopController) Handler() http.Handler {
 			"available": wal.AvailableCount(),
 		})
 	})
+	mux.HandleFunc("/api/wallet/stripe-checkout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		var req struct {
+			IssuerURL string `json:"issuerUrl"`
+			PlanID    string `json:"planId"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		issuer := strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/")
+		if issuer == "" {
+			issuer = "https://vpn.tsotchke.net"
+		}
+		planID := strings.TrimSpace(req.PlanID)
+		if planID == "" {
+			planID = "vpn_monthly"
+		}
+		payload, _ := json.Marshal(map[string]string{"planId": planID})
+		hc := &http.Client{Timeout: 15 * time.Second}
+		hReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, issuer+"/v1/billing/stripe-checkout", bytes.NewReader(payload))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		hReq.Header.Set("Content-Type", "application/json")
+		hResp, err := hc.Do(hReq)
+		if err != nil {
+			http.Error(w, "issuer unreachable: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer hResp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(hResp.Body, 64*1024))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(hResp.StatusCode)
+		_, _ = w.Write(body)
+	})
+	mux.HandleFunc("/api/wallet/mint-stripe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.checkCSRF(w, r) {
+			return
+		}
+		d.mu.Lock()
+		wal := d.wallet
+		d.mu.Unlock()
+		if wal == nil {
+			http.Error(w, "durable wallet not attached", http.StatusServiceUnavailable)
+			return
+		}
+		var req struct {
+			IssuerURL   string `json:"issuerUrl"`
+			AuthorityID string `json:"authorityId"`
+			SessionID   string `json:"sessionId"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		issuer := strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/")
+		if issuer == "" {
+			issuer = "https://vpn.tsotchke.net"
+		}
+		authID := strings.TrimSpace(req.AuthorityID)
+		if authID == "" && issuer == "https://vpn.tsotchke.net" {
+			authID = "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
+		}
+		sessID := strings.TrimSpace(req.SessionID)
+		if sessID == "" {
+			http.Error(w, "sessionId required", http.StatusBadRequest)
+			return
+		}
+		hc := &http.Client{Timeout: 20 * time.Second}
+		sReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, issuer+"/v1/billing/stripe-session?session_id="+url.QueryEscape(sessID), nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		sResp, err := hc.Do(sReq)
+		if err != nil {
+			http.Error(w, "stripe session poll failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer sResp.Body.Close()
+		if sResp.StatusCode == http.StatusPaymentRequired {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"paid": false})
+			return
+		}
+		if sResp.StatusCode != http.StatusOK {
+			msg, _ := io.ReadAll(io.LimitReader(sResp.Body, 512))
+			http.Error(w, fmt.Sprintf("stripe session status %d: %s", sResp.StatusCode, strings.TrimSpace(string(msg))), sResp.StatusCode)
+			return
+		}
+		var sessOut struct {
+			VoucherQuota   int    `json:"voucherQuota"`
+			PaymentReceipt string `json:"paymentReceipt"`
+		}
+		if err := json.NewDecoder(io.LimitReader(sResp.Body, 64*1024)).Decode(&sessOut); err != nil || sessOut.PaymentReceipt == "" {
+			http.Error(w, "invalid stripe session response", http.StatusBadGateway)
+			return
+		}
+		quota := sessOut.VoucherQuota
+		if quota < 1 || quota > 365 {
+			quota = 30
+		}
+		// Fetch & cryptographically verify the signed directory to obtain the pinned RSA blind-signing key.
+		dReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, issuer+"/v1/directory", nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		dResp, err := hc.Do(dReq)
+		if err != nil {
+			http.Error(w, "directory fetch failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer dResp.Body.Close()
+		var signedDir SignedDirectory
+		if err := json.NewDecoder(io.LimitReader(dResp.Body, 4*1024*1024)).Decode(&signedDir); err != nil {
+			http.Error(w, "invalid directory json", http.StatusBadGateway)
+			return
+		}
+		issuerRSAPub, err := VerifyDirectory(&signedDir, authID, time.Now())
+		if err != nil || issuerRSAPub == nil {
+			http.Error(w, "directory signature verification failed", http.StatusBadGateway)
+			return
+		}
+		// Blind all `quota` random nullifiers locally (RFC 9474) so issuer never sees the final passes.
+		blindedB64 := make([]string, 0, quota)
+		pendings := make([]*PendingVoucher, 0, quota)
+		for i := 0; i < quota; i++ {
+			bMsg, pend, bErr := NewBlindedVoucherRequest(signedDir.Payload.Epoch, issuerRSAPub)
+			if bErr != nil {
+				http.Error(w, "blinding failed: "+bErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			blindedB64 = append(blindedB64, base64.StdEncoding.EncodeToString(bMsg))
+			pendings = append(pendings, pend)
+		}
+		mintBody, _ := json.Marshal(map[string]any{
+			"paymentReceipt":  sessOut.PaymentReceipt,
+			"blindedMessages": blindedB64,
+		})
+		mReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, issuer+"/v1/vouchers/blind-sign", bytes.NewReader(mintBody))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mReq.Header.Set("Content-Type", "application/json")
+		mResp, err := hc.Do(mReq)
+		if err != nil {
+			http.Error(w, "blind-sign request failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer mResp.Body.Close()
+		if mResp.StatusCode != http.StatusOK {
+			msg, _ := io.ReadAll(io.LimitReader(mResp.Body, 512))
+			http.Error(w, fmt.Sprintf("blind-sign rejected (%d): %s", mResp.StatusCode, strings.TrimSpace(string(msg))), mResp.StatusCode)
+			return
+		}
+		var signOut struct {
+			BlindSignatures []string `json:"blindSignatures"`
+		}
+		if err := json.NewDecoder(io.LimitReader(mResp.Body, 4*1024*1024)).Decode(&signOut); err != nil || len(signOut.BlindSignatures) == 0 {
+			http.Error(w, "invalid blind-sign response", http.StatusBadGateway)
+			return
+		}
+		vouchers := make([]*AccessVoucher, 0, len(signOut.BlindSignatures))
+		for i, sigB64 := range signOut.BlindSignatures {
+			if i >= len(pendings) {
+				break
+			}
+			sigBytes, decErr := base64.StdEncoding.DecodeString(sigB64)
+			if decErr != nil {
+				continue
+			}
+			if v, finErr := pendings[i].Finalize(sigBytes); finErr == nil {
+				vouchers = append(vouchers, v)
+			}
+		}
+		added, err := wal.Import(vouchers)
+		if err != nil {
+			http.Error(w, "wallet import failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"paid":      true,
+			"minted":    added,
+			"available": wal.AvailableCount(),
+		})
+	})
 	mux.HandleFunc("/api/captive-check", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(DetectCaptivePortal(r.Context(), ""))
@@ -1618,9 +1820,12 @@ const desktopDashboardHTML = `<!doctype html>
 
     <div class="countries" id="country-pills">
       <button class="pill-btn active" onclick="pickRoute('', '', this)">🌍 Fastest Auto</button>
-      <button class="pill-btn" onclick="pickRoute('US', 'US-EAST', this)">🇺🇸 United States</button>
-      <button class="pill-btn" onclick="pickRoute('US', 'CH', this)">🇨🇭 Switzerland</button>
-      <button class="pill-btn" onclick="pickRoute('DE', 'CH', this)">🇩🇪 EU → 🇨🇭 CH</button>
+      <button class="pill-btn" onclick="pickRoute('SE', 'US-NY', this)">🇺🇸 New York (Rotating)</button>
+      <button class="pill-btn" onclick="pickRoute('SE', 'CH', this)">🇨🇭 Zurich</button>
+      <button class="pill-btn" onclick="pickRoute('US-WEST', 'NL', this)">🇳🇱 Amsterdam</button>
+      <button class="pill-btn" onclick="pickRoute('US-WEST', 'CA', this)">🇨🇦 Montreal</button>
+      <button class="pill-btn" onclick="pickRoute('US-WEST', 'JP', this)">🇯🇵 Tokyo</button>
+      <button class="pill-btn" onclick="pickRoute('US', 'US-EAST', this)">🇺🇸 US East</button>
     </div>
 
     <div class="stats-bar">
