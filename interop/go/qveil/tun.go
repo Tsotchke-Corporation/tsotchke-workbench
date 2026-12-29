@@ -164,7 +164,9 @@ func (m *MemoryPacketDevice) WritePacket(pkt []byte) (int, error) {
 func (m *MemoryPacketDevice) Close() error {
 	m.once.Do(func() {
 		m.closed.Store(true)
-		close(m.done)
+		if m.done != nil {
+			close(m.done)
+		}
 	})
 	return nil
 }
