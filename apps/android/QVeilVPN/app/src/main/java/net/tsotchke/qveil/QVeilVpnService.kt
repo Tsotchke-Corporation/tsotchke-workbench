@@ -1,5 +1,6 @@
 package net.tsotchke.qveil
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,7 @@ import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.util.Log
 import org.json.JSONObject
@@ -108,8 +110,9 @@ class QVeilVpnService : VpnService() {
             ACTION_REBUILD_TUN -> {
                 if (lastConnected) {
                     Thread {
-                        stopVpnInterface()
-                        startVpnInterfaceIfConsented()
+                        // Atomic zero-leak TUN handover: establish() the new interface BEFORE
+                        // closing the old ParcelFileDescriptor so 0ms plaintext leak occurs!
+                        rebuildVpnInterfaceAtomically()
                     }.start()
                 }
             }
@@ -179,6 +182,18 @@ class QVeilVpnService : VpnService() {
             startForegroundNotification(false)
             requestTileRefresh()
         }.start()
+        // Doze-proof wakeup via AlarmManager.setAndAllowWhileIdle so locked-screen hotel/airport
+        // pauses ALWAYS auto-reconnect even when Android Doze freezes background executors!
+        try {
+            val am = getSystemService(AlarmManager::class.java)
+            val resumeIntent = Intent(this, QVeilVpnService::class.java).setAction(ACTION_RESUME_CAPTIVE)
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(this, 1409, resumeIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            } else {
+                PendingIntent.getService(this, 1409, resumeIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            }
+            am?.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + durationMs, pi)
+        } catch (_: Exception) {}
         captiveResumeTask = scheduler.schedule({
             QVeilStateBus.update { it.copy(captivePausedUntilMs = 0L) }
             triggerConnectAsync(
@@ -191,6 +206,16 @@ class QVeilVpnService : VpnService() {
     private fun cancelCaptivePause() {
         captiveResumeTask?.cancel(false)
         captiveResumeTask = null
+        try {
+            val am = getSystemService(AlarmManager::class.java)
+            val resumeIntent = Intent(this, QVeilVpnService::class.java).setAction(ACTION_RESUME_CAPTIVE)
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(this, 1409, resumeIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE)
+            } else {
+                PendingIntent.getService(this, 1409, resumeIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE)
+            }
+            if (pi != null) am?.cancel(pi)
+        } catch (_: Exception) {}
         QVeilStateBus.update { it.copy(captivePausedUntilMs = 0L) }
     }
 
@@ -361,10 +386,30 @@ class QVeilVpnService : VpnService() {
     }
 
     @Synchronized
+    private fun rebuildVpnInterfaceAtomically() {
+        if (VpnService.prepare(this) != null) return
+        val oldPfd = vpnInterface
+        val oldSock = tunSocket
+        val newPfd = establishVpnBuilder() ?: return
+        pumping.set(false)
+        vpnInterface = newPfd
+        tunSocket = null
+        try { oldSock?.close() } catch (_: Exception) {}
+        try { oldPfd?.close() } catch (_: Exception) {}
+        startL3TunPump(newPfd)
+    }
+
+    @Synchronized
     private fun startVpnInterfaceIfConsented() {
         if (vpnInterface != null) return
         if (VpnService.prepare(this) != null) return
-        try {
+        val pfd = establishVpnBuilder() ?: return
+        vpnInterface = pfd
+        startL3TunPump(pfd)
+    }
+
+    private fun establishVpnBuilder(): ParcelFileDescriptor? {
+        return try {
             val builder = Builder()
                 .setSession("Q-Veil Post-Quantum VPN")
                 .addAddress("10.77.0.2", 32)
@@ -401,10 +446,10 @@ class QVeilVpnService : VpnService() {
                     } catch (_: Exception) {}
                 }
             }
-            val pfd = builder.establish() ?: return
-            vpnInterface = pfd
-            startL3TunPump(pfd)
-        } catch (_: Exception) {}
+            builder.establish()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun startL3TunPump(pfd: ParcelFileDescriptor) {

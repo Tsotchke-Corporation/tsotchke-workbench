@@ -1,20 +1,218 @@
 import Cocoa
 import Security
-import WebKit
+import SwiftUI
 
-final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, NSWindowDelegate {
+struct MacCircuitPreset: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let subtitle: String
+    let preferGuard: String
+    let preferExit: String
+
+    static let all: [MacCircuitPreset] = [
+        MacCircuitPreset(id: "auto", label: "Fastest Auto", subtitle: "Parallel RTT-probed 2-hop", preferGuard: "", preferExit: ""),
+        MacCircuitPreset(id: "us_east", label: "US -> US-EAST", subtitle: "Iowa Guard -> Virginia Exit", preferGuard: "US", preferExit: "US-EAST"),
+        MacCircuitPreset(id: "de_ch", label: "DE -> CH", subtitle: "Frankfurt Guard -> Zurich Exit", preferGuard: "DE", preferExit: "CH"),
+        MacCircuitPreset(id: "us_ch", label: "US -> CH", subtitle: "US Guard -> Swiss Exit", preferGuard: "US", preferExit: "CH")
+    ]
+}
+
+final class MacVpnModel: ObservableObject {
+    @Published var connected = false
+    @Published var connecting = false
+    @Published var selectedPreset = MacCircuitPreset.all[0]
+    @Published var routeLabel = "Standby"
+    @Published var exitIp = ""
+    @Published var transportLabel = "QUIC-PQ + Raw-UDP L3"
+    @Published var spqrRekeys: Int = 0
+    @Published var uptimeSeconds: Int = 0
+    @Published var daitaStealth = false
+    @Published var autoRoute = true
+    @Published var statusMessage = ""
+    @Published var relayRttMs: [String: Int] = [:]
+
+    var onConnect: ((MacCircuitPreset, Bool) -> Void)?
+    var onDisconnect: (() -> Void)?
+    var onRekey: (() -> Void)?
+    var onAudit: (() -> Void)?
+    var onToggleAutoRoute: ((Bool) -> Void)?
+}
+
+struct QVeilMacDashboardView: View {
+    @ObservedObject var model: MacVpnModel
+
+    private let bg = Color(red: 0.027, green: 0.043, blue: 0.071)
+    private let card = Color(red: 0.059, green: 0.090, blue: 0.165)
+    private let cyan = Color(red: 0.0, green: 0.898, blue: 1.0)
+    private let emerald = Color(red: 0.063, green: 0.725, blue: 0.506)
+    private let amber = Color(red: 0.961, green: 0.620, blue: 0.043)
+
+    private var accent: Color {
+        if model.connected { return emerald }
+        if model.connecting { return amber }
+        return cyan
+    }
+
+    var body: some View {
+        ZStack {
+            bg.ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Header
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Q-VEIL VPN")
+                                .font(.system(size: 20, weight: .heavy, design: .monospaced))
+                                .foregroundColor(.white)
+                            Text("ML-KEM-1024 + HQC-256 • Zero-Account")
+                                .font(.system(size: 11))
+                                .foregroundColor(.gray)
+                        }
+                        Spacer()
+                        Text(model.connected ? "PROTECTED" : (model.connecting ? "CONNECTING" : "STANDBY"))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(accent.opacity(0.16))
+                            .clipShape(Capsule())
+                    }
+
+                    // Hero Power Card
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(model.connected ? "Protected" : (model.connecting ? "Handshaking..." : "Unprotected"))
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundColor(.white)
+                            Text(model.connected
+                                 ? (model.exitIp.isEmpty ? model.routeLabel : "Exit \(model.exitIp) • \(model.routeLabel)")
+                                 : "Click power to route Mac through 2-hop PQ tunnel")
+                                .font(.system(size: 12))
+                                .foregroundColor(.gray)
+                            if model.connected {
+                                Text("\(model.transportLabel) • SPQR Rekeys: \(model.spqrRekeys) • Uptime: \(model.uptimeSeconds)s")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(emerald.opacity(0.9))
+                            }
+                        }
+                        Spacer()
+                        Button(action: {
+                            if model.connected || model.connecting {
+                                model.onDisconnect?()
+                            } else {
+                                model.onConnect?(model.selectedPreset, model.daitaStealth)
+                            }
+                        }) {
+                            ZStack {
+                                Circle()
+                                    .fill(accent)
+                                    .frame(width: 58, height: 58)
+                                Image(systemName: model.connected ? "lock.fill" : "power")
+                                    .font(.system(size: 22, weight: .bold))
+                                    .foregroundColor(bg)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(16)
+                    .background(card)
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(accent.opacity(0.4), lineWidth: 1))
+                    .cornerRadius(16)
+
+                    // Circuit Route Picker with Live ms RTT badges
+                    Text("2-HOP CIRCUIT ROUTE")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.gray)
+
+                    ForEach(MacCircuitPreset.all) { preset in
+                        let selected = preset == model.selectedPreset
+                        Button(action: {
+                            model.selectedPreset = preset
+                            if model.connected {
+                                model.onConnect?(preset, model.daitaStealth)
+                            }
+                        }) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.label)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text(preset.subtitle)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.gray)
+                                }
+                                Spacer()
+                                if let ms = preset.preferExit.isEmpty ? model.relayRttMs.values.min() : model.relayRttMs[preset.preferExit] {
+                                    Text("\(ms) ms")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundColor(ms <= 70 ? emerald : amber)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background((ms <= 70 ? emerald : amber).opacity(0.14))
+                                        .clipShape(Capsule())
+                                }
+                                if selected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(cyan)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(selected ? cyan.opacity(0.12) : card)
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? cyan : Color.white.opacity(0.08), lineWidth: 1))
+                            .cornerRadius(12)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // Controls
+                    VStack(spacing: 10) {
+                        Toggle("Auto-Route All Mac Traffic (System Proxy)", isOn: Binding(
+                            get: { model.autoRoute },
+                            set: { val in
+                                model.autoRoute = val
+                                model.onToggleAutoRoute?(val)
+                            }
+                        ))
+                        .foregroundColor(.white)
+                        Toggle("Anti-DPI Stealth Padding (DAITA)", isOn: $model.daitaStealth)
+                            .foregroundColor(.white)
+                    }
+                    .padding(14)
+                    .background(card)
+                    .cornerRadius(14)
+
+                    HStack(spacing: 10) {
+                        Button("Force SPQR Rekey") { model.onRekey?() }
+                            .disabled(!model.connected)
+                        Button("Verify In-Tunnel Exit IP") { model.onAudit?() }
+                            .disabled(!model.connected)
+                    }
+
+                    if !model.statusMessage.isEmpty {
+                        Text(model.statusMessage)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(emerald)
+                    }
+                }
+                .padding(18)
+            }
+        }
+        .frame(minWidth: 460, minHeight: 620)
+    }
+}
+
+final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
-    private var webView: WKWebView!
     private var statusItem: NSStatusItem!
     private var daemonProcess: Process?
     private var statusTimer: Timer?
-    private var autoRouteSystemTraffic = true
     private var proxyCurrentlyApplied = false
-    private var currentlyConnected = false
     private var statusMenuItem: NSMenuItem!
     private var connectMenuItem: NSMenuItem!
     private var rekeyMenuItem: NSMenuItem!
     private var autoRouteMenuItem: NSMenuItem!
+    private let model = MacVpnModel()
 
     private let listenAddr = "127.0.0.1:9099"
     private let socksHost = "127.0.0.1"
@@ -40,21 +238,48 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             object: nil
         )
 
+        wireModelCallbacks()
         startEmbeddedDaemon()
         setupStatusBar()
         setupMainWindow()
         startStatusPolling()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.fetchRelayRtts()
+        }
+    }
+
+    private func wireModelCallbacks() {
+        model.onConnect = { [weak self] preset, daita in
+            self?.connectWithPreset(preset, daita: daita)
+        }
+        model.onDisconnect = { [weak self] in
+            self?.postEngineAPI(path: "/api/disconnect", body: nil)
+        }
+        model.onRekey = { [weak self] in
+            self?.postEngineAPI(path: "/api/rekey", body: nil)
+            DispatchQueue.main.async { self?.model.statusMessage = "SPQR post-quantum ratchet triggered" }
+        }
+        model.onAudit = { [weak self] in
+            self?.runInTunnelAudit()
+        }
+        model.onToggleAutoRoute = { [weak self] enabled in
+            guard let self = self else { return }
+            self.autoRouteMenuItem.state = enabled ? .on : .off
+            if !enabled && self.proxyCurrentlyApplied {
+                self.disableSystemProxy()
+            } else if enabled && self.model.connected && !self.proxyCurrentlyApplied {
+                self.enableSystemProxy()
+            }
+        }
     }
 
     @objc private func handleSystemWake() {
-        if currentlyConnected {
+        if model.connected {
             postEngineAPI(path: "/api/network/migrate", body: nil)
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        return false // Stay alive in menu bar when window is closed
-    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
@@ -68,9 +293,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     }
 
     private func startEmbeddedDaemon() {
-        guard let binPath = Bundle.main.path(forResource: "qveil-ui", ofType: nil) else {
-            return
-        }
+        guard let binPath = Bundle.main.path(forResource: "qveil-ui", ofType: nil) else { return }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binPath)
         proc.arguments = ["-no-open", "-listen", listenAddr]
@@ -100,46 +323,15 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         let img = NSImage(size: size, flipped: false) { _ in
             NSColor.black.setStroke()
             NSColor.black.setFill()
-
             let shield = NSBezierPath()
             shield.move(to: NSPoint(x: 9.0, y: 15.8))
             shield.line(to: NSPoint(x: 14.4, y: 13.4))
-            shield.curve(to: NSPoint(x: 9.0, y: 2.6),
-                         controlPoint1: NSPoint(x: 14.4, y: 7.4),
-                         controlPoint2: NSPoint(x: 12.2, y: 4.1))
-            shield.curve(to: NSPoint(x: 3.6, y: 13.4),
-                         controlPoint1: NSPoint(x: 5.8, y: 4.1),
-                         controlPoint2: NSPoint(x: 3.6, y: 7.4))
+            shield.curve(to: NSPoint(x: 9.0, y: 2.6), controlPoint1: NSPoint(x: 14.4, y: 7.4), controlPoint2: NSPoint(x: 12.2, y: 4.1))
+            shield.curve(to: NSPoint(x: 3.6, y: 13.4), controlPoint1: NSPoint(x: 5.8, y: 4.1), controlPoint2: NSPoint(x: 3.6, y: 7.4))
             shield.close()
             shield.lineWidth = 1.55
             shield.lineJoinStyle = .round
-            if connected {
-                shield.fill()
-            } else {
-                shield.stroke()
-            }
-
-            let slash = NSBezierPath()
-            slash.move(to: NSPoint(x: 2.2, y: 6.4))
-            slash.curve(to: NSPoint(x: 15.8, y: 11.8),
-                        controlPoint1: NSPoint(x: 6.0, y: 4.2),
-                        controlPoint2: NSPoint(x: 12.4, y: 8.6))
-            slash.lineWidth = 1.65
-            slash.lineCapStyle = .round
-            if connected {
-                NSGraphicsContext.current?.compositingOperation = .clear
-                slash.stroke()
-                NSGraphicsContext.current?.compositingOperation = .sourceOver
-            } else {
-                slash.stroke()
-            }
-
-            let tail = NSBezierPath()
-            tail.move(to: NSPoint(x: 11.8, y: 7.4))
-            tail.line(to: NSPoint(x: 15.0, y: 3.6))
-            tail.lineWidth = 1.75
-            tail.lineCapStyle = .round
-            tail.stroke()
+            if connected { shield.fill() } else { shield.stroke() }
             return true
         }
         img.isTemplate = true
@@ -152,7 +344,6 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         if let btn = statusItem.button {
             btn.image = makeMenuBarTemplateIcon(connected: false)
             btn.imagePosition = .imageOnly
-            btn.title = ""
             btn.toolTip = "Q-Veil Post-Quantum VPN (Disconnected)"
         }
         let menu = NSMenu()
@@ -170,12 +361,11 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         rekeyMenuItem.isEnabled = false
         menu.addItem(rekeyMenuItem)
 
-        let openItem = NSMenuItem(title: "Open Q-Veil Dashboard", action: #selector(showMainWindow), keyEquivalent: "o")
+        let openItem = NSMenuItem(title: "Open Q-Veil VPN", action: #selector(showMainWindow), keyEquivalent: "o")
         openItem.target = self
         menu.addItem(openItem)
 
         menu.addItem(NSMenuItem.separator())
-
         autoRouteMenuItem = NSMenuItem(title: "Auto-Route All Mac Traffic (System Proxy)", action: #selector(toggleAutoRoute), keyEquivalent: "")
         autoRouteMenuItem.target = self
         autoRouteMenuItem.state = .on
@@ -189,12 +379,11 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         let quitItem = NSMenuItem(title: "Quit Q-Veil VPN", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
-
         statusItem.menu = menu
     }
 
     private func setupMainWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 560, height: 740)
+        let rect = NSRect(x: 0, y: 0, width: 500, height: 660)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -203,55 +392,18 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         )
         window.title = "Q-Veil VPN — Zero-Lattice-SPOF Post-Quantum Privacy"
         window.titlebarAppearsTransparent = true
-        window.backgroundColor = NSColor(red: 0.031, green: 0.047, blue: 0.078, alpha: 1.0)
-        window.minSize = NSSize(width: 440, height: 580)
+        window.backgroundColor = NSColor(red: 0.027, green: 0.043, blue: 0.071, alpha: 1.0)
+        window.minSize = NSSize(width: 460, height: 600)
         window.isReleasedWhenClosed = false
         window.center()
         window.delegate = self
-
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent() // RAM-only WebView (zero disk cache/cookies)
-        webView = WKWebView(frame: window.contentView!.bounds, configuration: cfg)
-        webView.autoresizingMask = [.width, .height]
-        webView.navigationDelegate = self
-        webView.setValue(false, forKey: "drawsBackground")
-        window.contentView?.addSubview(webView)
-
-        loadDashboardWithRetry(attemptsLeft: 20)
+        window.contentView = NSHostingView(rootView: QVeilMacDashboardView(model: model))
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func loadDashboardWithRetry(attemptsLeft: Int) {
-        guard let url = URL(string: "http://\(listenAddr)/") else { return }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 1.5
-        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
-            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                DispatchQueue.main.async {
-                    self?.webView.load(URLRequest(url: url))
-                }
-            } else if attemptsLeft > 0 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    self?.loadDashboardWithRetry(attemptsLeft: attemptsLeft - 1)
-                }
-            }
-        }.resume()
-    }
-
-    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if let url = navigationAction.request.url,
-           let host = url.host,
-           host != "127.0.0.1" && host != "localhost" {
-            NSWorkspace.shared.open(url)
-            decisionHandler(.cancel)
-            return
-        }
-        decisionHandler(.allow)
-    }
-
     private func startStatusPolling() {
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.pollDaemonStatus()
         }
     }
@@ -264,21 +416,36 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             let connected = (json["connected"] as? Bool) ?? false
             let guardObj = json["guard"] as? [String: Any]
             let exitObj = json["exit"] as? [String: Any]
-            let g = (guardObj?["jurisdiction"] as? String) ?? (guardObj?["id"] as? String) ?? ""
-            let x = (exitObj?["jurisdiction"] as? String) ?? (exitObj?["id"] as? String) ?? ""
+            let g = (guardObj?["jurisdiction"] as? String) ?? ""
+            let x = (exitObj?["jurisdiction"] as? String) ?? ""
             let route = (!g.isEmpty && !x.isEmpty) ? "\(g) -> \(x)" : "PQ 2-Hop"
+            let rekeys = (json["spqrRekeys"] as? Int) ?? 0
+            let uptime = (json["uptimeSeconds"] as? Int) ?? 0
+            let udpFast = (json["udpFastPathActive"] as? Bool) ?? false
+
             DispatchQueue.main.async {
-                self.currentlyConnected = connected
+                let becameConnected = connected && !self.model.connected
+                self.model.connected = connected
+                if connected { self.model.connecting = false }
+                self.model.routeLabel = route
+                self.model.spqrRekeys = rekeys
+                self.model.uptimeSeconds = uptime
+                self.model.transportLabel = udpFast ? "Raw-UDP L3 :8444" : "QUIC-PQ :8443"
                 self.rekeyMenuItem.isEnabled = connected
+
                 if connected {
                     self.statusMenuItem.title = "Status: Protected (\(route))"
                     self.connectMenuItem.title = "Disconnect Q-Veil VPN"
                     self.statusItem.button?.image = self.makeMenuBarTemplateIcon(connected: true)
                     self.statusItem.button?.toolTip = "Q-Veil VPN — Protected (\(route))"
-                    if self.autoRouteSystemTraffic && !self.proxyCurrentlyApplied {
+                    if self.model.autoRoute && !self.proxyCurrentlyApplied {
                         self.enableSystemProxy()
                     }
+                    if becameConnected {
+                        self.runInTunnelAudit()
+                    }
                 } else {
+                    self.model.exitIp = ""
                     self.statusMenuItem.title = "Status: Disconnected"
                     self.connectMenuItem.title = "Connect (Fastest Auto · PQ)"
                     self.statusItem.button?.image = self.makeMenuBarTemplateIcon(connected: false)
@@ -291,18 +458,60 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         }.resume()
     }
 
+    private func fetchRelayRtts() {
+        guard let url = URL(string: "http://\(listenAddr)/api/directory/relays") else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let self = self, let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let arr = json["relays"] as? [[String: Any]] else { return }
+            var rtts: [String: Int] = [:]
+            for item in arr {
+                if let j = item["jurisdiction"] as? String, let ms = item["rttMs"] as? Int, ms > 0 {
+                    if let prev = rtts[j] { rtts[j] = min(prev, ms) } else { rtts[j] = ms }
+                }
+            }
+            DispatchQueue.main.async { self.model.relayRttMs = rtts }
+        }.resume()
+    }
+
+    private func runInTunnelAudit() {
+        guard let url = URL(string: "http://\(listenAddr)/api/audit") else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let self = self, let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let ip = (json["exitIp"] as? String) ?? ""
+            let sig = (json["signalOk"] as? Bool) ?? false
+            DispatchQueue.main.async {
+                if !ip.isEmpty {
+                    self.model.exitIp = ip
+                    self.model.statusMessage = "Verified in-tunnel Exit IP \(ip) • Signal \(sig ? "OK" : "check")"
+                }
+            }
+        }.resume()
+    }
+
+    private func connectWithPreset(_ preset: MacCircuitPreset, daita: Bool) {
+        DispatchQueue.main.async {
+            self.model.connecting = true
+            self.model.statusMessage = ""
+        }
+        let payload: [String: Any] = [
+            "mode": "auto",
+            "issuerUrl": "https://vpn.tsotchke.net",
+            "authorityId": "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c",
+            "preferGuard": preset.preferGuard,
+            "preferExit": preset.preferExit,
+            "padCells": true,
+            "daitaMs": daita ? 120 : 0
+        ]
+        postEngineAPI(path: "/api/connect", body: payload)
+    }
+
     @objc private func toggleConnection() {
-        if currentlyConnected {
+        if model.connected || model.connecting {
             postEngineAPI(path: "/api/disconnect", body: nil)
         } else {
-            let payload: [String: Any] = [
-                "mode": "auto",
-                "issuerUrl": "https://vpn.tsotchke.net",
-                "authorityId": "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c",
-                "padCells": true,
-                "daitaMs": 0
-            ]
-            postEngineAPI(path: "/api/connect", body: payload)
+            connectWithPreset(model.selectedPreset, daita: model.daitaStealth)
         }
     }
 
@@ -381,20 +590,15 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     }
 
     @objc private func toggleAutoRoute() {
-        autoRouteSystemTraffic.toggle()
-        autoRouteMenuItem.state = autoRouteSystemTraffic ? .on : .off
-        if !autoRouteSystemTraffic && proxyCurrentlyApplied {
+        model.autoRoute.toggle()
+        autoRouteMenuItem.state = model.autoRoute ? .on : .off
+        if !model.autoRoute && proxyCurrentlyApplied {
             disableSystemProxy()
         }
     }
 
-    @objc private func manualDisableProxy() {
-        disableSystemProxy()
-    }
-
-    @objc private func quitApp() {
-        NSApp.terminate(nil)
-    }
+    @objc private func manualDisableProxy() { disableSystemProxy() }
+    @objc private func quitApp() { NSApp.terminate(nil) }
 }
 
 let app = NSApplication.shared

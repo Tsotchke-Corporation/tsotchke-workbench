@@ -982,6 +982,72 @@ func (d *DesktopController) Handler() http.Handler {
 			"ipv6Leak":  false,
 		})
 	})
+	mux.HandleFunc("/api/directory/relays", func(w http.ResponseWriter, r *http.Request) {
+		// Fetches the Ed25519 + ML-DSA-87 signed mainnet directory, verifies it against the
+		// pinned authority ID, and probes live TCP connect RTT in parallel for native apps!
+		w.Header().Set("Content-Type", "application/json")
+		issuerURL := "https://vpn.tsotchke.net"
+		const pinnedAuth = "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
+		cli := &http.Client{Timeout: 5 * time.Second}
+		resp, err := cli.Get(issuerURL + "/v1/directory")
+		if err != nil {
+			http.Error(w, "directory fetch failed", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		var sd SignedDirectory
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&sd); err != nil {
+			http.Error(w, "directory decode failed", http.StatusBadGateway)
+			return
+		}
+		if _, err := VerifyDirectory(&sd, pinnedAuth, time.Now()); err != nil {
+			http.Error(w, "directory signature invalid", http.StatusBadGateway)
+			return
+		}
+		type relayProbe struct {
+			Role         string `json:"role"`
+			Jurisdiction string `json:"jurisdiction"`
+			Region       string `json:"region"`
+			ASN          uint32 `json:"asn"`
+			RttMs        int64  `json:"rttMs"`
+			Reachable    bool   `json:"reachable"`
+		}
+		results := make([]relayProbe, len(sd.Payload.Relays))
+		var wg sync.WaitGroup
+		for i, rel := range sd.Payload.Relays {
+			if rel.Draining {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int, rd RelayDescriptor) {
+				defer wg.Done()
+				rtt, ok := probeRelayTCPConnectRTT(r.Context(), rd.Addr)
+				ms := int64(-1)
+				if ok {
+					ms = rtt.Milliseconds()
+					if ms < 1 {
+						ms = 1
+					}
+				}
+				results[idx] = relayProbe{
+					Role:         rd.Role,
+					Jurisdiction: rd.Jurisdiction,
+					Region:       rd.Region,
+					ASN:          rd.ASN,
+					RttMs:        ms,
+					Reachable:    ok,
+				}
+			}(i, rel)
+		}
+		wg.Wait()
+		out := make([]relayProbe, 0, len(results))
+		for _, rp := range results {
+			if rp.Role != "" {
+				out = append(out, rp)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"relays": out})
+	})
 	mux.HandleFunc("/api/connect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

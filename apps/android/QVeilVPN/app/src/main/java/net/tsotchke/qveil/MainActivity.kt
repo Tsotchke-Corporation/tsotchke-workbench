@@ -1,10 +1,13 @@
 package net.tsotchke.qveil
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -107,10 +110,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
         dispatchServiceAction(QVeilVpnService.ACTION_START)
+        Thread {
+            try { Thread.sleep(800) } catch (_: InterruptedException) {}
+            val rtts = QVeilEngineClient.fetchRelayRttMs()
+            if (rtts.isNotEmpty()) {
+                QVeilStateBus.update { it.copy(relayRttMs = rtts) }
+            }
+        }.start()
 
         setContent {
             MaterialTheme(
@@ -461,9 +480,27 @@ private fun ShieldHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(preset.label, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         Text(preset.subtitle, color = MutedSlate, fontSize = 12.sp)
+                    }
+                    val exitMs = if (preset.preferExit.isNotBlank()) state.relayRttMs[preset.preferExit] else state.relayRttMs.values.minOrNull()
+                    if (exitMs != null && exitMs > 0L) {
+                        val msColor = if (exitMs <= 70L) ProtectedEmerald else ConnectingAmber
+                        Surface(
+                            color = msColor.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.padding(end = 8.dp)
+                        ) {
+                            Text(
+                                text = "${exitMs} ms",
+                                color = msColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                     if (selected) {
                         Icon(Icons.Default.CheckCircle, contentDescription = "Selected", tint = QuantumCyan)

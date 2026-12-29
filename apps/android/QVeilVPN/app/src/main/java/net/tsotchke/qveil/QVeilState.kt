@@ -100,6 +100,7 @@ data class QVeilUiState(
     val uptimeSeconds: Long = 0L,
     val lastError: String? = null,
     val excludedCount: Int = 0,
+    val relayRttMs: Map<String, Long> = emptyMap(),
     val audit: PrivacyAuditResult = PrivacyAuditResult(),
     val wallet: WalletSummary = WalletSummary()
 )
@@ -270,6 +271,22 @@ object QVeilEngineClient {
     const val MAINNET_AUTHORITY_ID = "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
 
     fun fetchStatus(): JSONObject? = getJson("$BASE/api/status", 900)
+
+    fun fetchRelayRttMs(): Map<String, Long> {
+        val json = getJson("$BASE/api/directory/relays", 6000) ?: return emptyMap()
+        val arr = json.optJSONArray("relays") ?: return emptyMap()
+        val out = HashMap<String, Long>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val j = item.optString("jurisdiction", "")
+            val ms = item.optLong("rttMs", -1L)
+            if (j.isNotBlank() && ms > 0L) {
+                val prev = out[j]
+                if (prev == null || ms < prev) out[j] = ms
+            }
+        }
+        return out
+    }
 
     fun fetchWalletStatus(): WalletSummary {
         val w = getJson("$BASE/api/wallet/status", 1500)
