@@ -64,12 +64,12 @@ run_pair_check() {
   pid=""
 }
 
-echo "==> [3/4] Testing live US -> US-EAST (auto) & DE -> CH (auto)..."
-run_pair_check "auto-us-east" 11091 -mode auto -issuer "$ISSUER_URL" -authority "$AUTHORITY_ID" -prefer-guard US -prefer-exit US-EAST
-run_pair_check "auto-de-ch"   11092 -mode auto -issuer "$ISSUER_URL" -authority "$AUTHORITY_ID" -prefer-guard DE -prefer-exit CH
+echo "==> [3/4] Testing live US-WEST -> US-NY (auto) & SE -> CH (auto)..."
+run_pair_check "auto-us-ny" 11091 -mode auto -issuer "$ISSUER_URL" -authority "$AUTHORITY_ID" -prefer-guard US-WEST -prefer-exit US-NY
+run_pair_check "auto-se-ch" 11092 -mode auto -issuer "$ISSUER_URL" -authority "$AUTHORITY_ID" -prefer-guard SE -prefer-exit CH
 
-echo "==> [4/4] Testing live Port 443/UDP HTTP/3 stealth (US:443 -> US-EAST:443)..."
-run_pair_check "port443-us"   11093 -mode client -quic -guard 35.232.96.100:443 -exit 34.48.40.171:443
+echo "==> [4/4] Testing live Port 443/UDP HTTP/3 stealth (US-WEST:443 -> US-NY:443)..."
+run_pair_check "port443-us" 11093 -mode client -quic -guard 209.151.146.28:443 -exit 209.151.149.249:443
 
 echo ""
 echo "PASS: All Q-Veil canary checks succeeded (HTTPS, Signal, 10MB throughput, :443 & :8443)."
