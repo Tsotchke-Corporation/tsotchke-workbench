@@ -1884,11 +1884,12 @@ const desktopDashboardHTML = `<!doctype html>
     <div class="countries" id="country-pills">
       <button class="pill-btn active" onclick="pickRoute('', '', this)">🌍 Fastest Auto</button>
       <button class="pill-btn" onclick="pickRoute('SE', 'US-NY', this)">🇺🇸 New York (Rotating)</button>
+      <button class="pill-btn" onclick="pickRoute('SE', 'US-WEST', this)">🇺🇸 San Jose</button>
+      <button class="pill-btn" onclick="pickRoute('US-WEST', 'SE', this)">🇸🇪 Stockholm</button>
       <button class="pill-btn" onclick="pickRoute('SE', 'CH', this)">🇨🇭 Zurich</button>
       <button class="pill-btn" onclick="pickRoute('US-WEST', 'NL', this)">🇳🇱 Amsterdam</button>
       <button class="pill-btn" onclick="pickRoute('US-WEST', 'CA', this)">🇨🇦 Montreal</button>
       <button class="pill-btn" onclick="pickRoute('US-WEST', 'JP', this)">🇯🇵 Tokyo</button>
-      <button class="pill-btn" onclick="pickRoute('US', 'US-EAST', this)">🇺🇸 US East</button>
     </div>
 
     <div class="stats-bar">

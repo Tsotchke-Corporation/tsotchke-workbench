@@ -28,11 +28,12 @@ enum class CircuitPreset(
 ) {
     FASTEST_AUTO("auto", "Fastest Auto", "Parallel RTT-probed 2-hop", "", "", 0.15f to 0.38f, 0.28f to 0.36f),
     US_NY("us_ny", "New York (Rotating)", "Stockholm Guard -> NY Dual-IP Exit", "SE", "US-NY", 0.53f to 0.23f, 0.28f to 0.36f),
+    US_WEST("us_west", "San Jose (US West)", "Stockholm Guard -> San Jose Exit", "SE", "US-WEST", 0.53f to 0.23f, 0.15f to 0.38f),
+    SWEDEN_STOCKHOLM("se_sto", "Stockholm (Sweden)", "San Jose Guard -> Stockholm Exit", "US-WEST", "SE", 0.15f to 0.38f, 0.53f to 0.23f),
     SWISS_PRIVACY("se_ch", "Zurich (Switzerland)", "Stockholm Guard -> Zurich EDIS Exit", "SE", "CH", 0.53f to 0.23f, 0.50f to 0.34f),
     NETHERLANDS("nl_ams", "Amsterdam (NL)", "San Jose Guard -> Amsterdam Exit", "US-WEST", "NL", 0.15f to 0.38f, 0.49f to 0.30f),
     CANADA_MONTREAL("ca_ymq", "Montreal (Canada)", "San Jose Guard -> Montreal EDIS Exit", "US-WEST", "CA", 0.15f to 0.38f, 0.28f to 0.33f),
-    JAPAN_TOKYO("jp_tyo", "Tokyo (Japan)", "San Jose Guard -> Tokyo EDIS Exit", "US-WEST", "JP", 0.15f to 0.38f, 0.85f to 0.38f),
-    US_EAST("us_east", "US East", "Iowa Guard -> Virginia Exit", "US", "US-EAST", 0.21f to 0.36f, 0.27f to 0.38f);
+    JAPAN_TOKYO("jp_tyo", "Tokyo (Japan)", "San Jose Guard -> Tokyo EDIS Exit", "US-WEST", "JP", 0.15f to 0.38f, 0.85f to 0.38f);
 
     companion object {
         fun fromId(id: String?): CircuitPreset =
