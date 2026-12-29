@@ -1169,6 +1169,7 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 			nextTxPref, nextRxPref = i2rPref, r2iPref
 		}
 		s.nextRx = &spqrNextRx{epoch: nextEpoch, aead: nextRxAEAD, prefix: nextRxPref, rootKey: nextRoot}
+		s.publishDgramRx(nextRxAEAD, nextRxPref)
 		s.rkMu.Unlock()
 
 		respPayload := make([]byte, 0, len(hqcCt)+32)
@@ -1249,6 +1250,7 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 		nextTxPref, nextRxPref = i2rPref, r2iPref
 	}
 	s.nextRx = &spqrNextRx{epoch: nextEpoch, aead: nextRxAEAD, prefix: nextRxPref, rootKey: nextRoot}
+	s.publishDgramRx(nextRxAEAD, nextRxPref)
 	s.rkMu.Unlock()
 
 	respPayload := make([]byte, 0, 32+len(ct)+len(hqcCt)+32)
@@ -1328,6 +1330,9 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 		s.txAEAD = nextTxAEAD
 		s.txPrefix = nextTxPref
 		s.publishDgramTx(nextTxAEAD, nextTxPref)
+		// Immediately commit nextEpoch on the control stream so Responder promotes s.rxEpoch
+		// and s.rootKey even when 100% of L3 data traffic travels over :8444/udp!
+		_ = s.sendFrameLocked(MsgPadding, 0, nil)
 		s.txMu.Unlock()
 
 		s.rkMu.Lock()
@@ -1404,13 +1409,14 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	s.rxPrefix = nextRxPref
 	s.publishDgramRx(nextRxAEAD, nextRxPref)
 
-	// Switch Initiator TX immediately to nextEpoch
+	// Switch Initiator TX immediately to nextEpoch and commit on control stream
 	s.txMu.Lock()
 	s.txEpoch = nextEpoch
 	s.txSeq = 0
 	s.txAEAD = nextTxAEAD
 	s.txPrefix = nextTxPref
 	s.publishDgramTx(nextTxAEAD, nextTxPref)
+	_ = s.sendFrameLocked(MsgPadding, 0, nil)
 	s.txMu.Unlock()
 
 	s.rkMu.Lock()

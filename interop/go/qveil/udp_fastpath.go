@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Phase 2B: Wire-Speed 2-Hop Raw-UDP L3 Fast-Path
@@ -335,10 +336,24 @@ func DialClientUDPFastPath(guardUDPAddr string, clientRouteID uint32, innerSess 
 		onPacket: onPacket,
 	}
 	c.conn.Store(conn)
-	// Send AEAD-authenticated 0-byte registration probe (zero unauthenticated 4-byte surface!)
+	// Send AEAD-authenticated 0-byte registration probe + 20s periodic NAT-pinhole keepalive!
 	_ = c.SendKeepalive()
 	go c.rxLoopConn(conn)
+	go c.keepaliveLoop()
 	return c, nil
+}
+
+// keepaliveLoop sends a 29-byte AEAD-authenticated 0-byte probe every 20 seconds so home
+// Wi-Fi routers and 5G carrier NATs NEVER expire the :8444/udp pinhole while the phone is idle.
+func (c *ClientUDPFastPath) keepaliveLoop() {
+	tk := time.NewTicker(20 * time.Second)
+	defer tk.Stop()
+	for range tk.C {
+		if c.closed.Load() {
+			return
+		}
+		_ = c.SendKeepalive()
+	}
 }
 
 // SendKeepalive sends an AEAD-authenticated 0-byte datagram so Guard and Exit authenticate
