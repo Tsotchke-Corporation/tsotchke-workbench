@@ -98,7 +98,13 @@ func TestWave85MultiRekeyUDPFastPathZeroDrop(t *testing.T) {
 		if err := vpn.TriggerRekey(); err != nil {
 			t.Fatalf("SPQR rekey #%d failed: %v", epoch, err)
 		}
-		time.Sleep(80 * time.Millisecond)
+		rkDeadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(rkDeadline) && vpn.InnerSession().RekeyCount() < uint64(epoch) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if vpn.InnerSession().RekeyCount() < uint64(epoch) {
+			t.Fatalf("SPQR rekey #%d did not complete within 4s (rekeyCount=%d)", epoch, vpn.InnerSession().RekeyCount())
+		}
 		for i := 0; i < 16; i++ {
 			if err := vpn.SendIPPacket(pkt); err != nil {
 				t.Fatalf("epoch %d SendIPPacket %d: %v", epoch, i, err)
