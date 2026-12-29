@@ -646,7 +646,15 @@ func (s *IssuerHTTPServer) handleStripeWebhook(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if evt.Type != "checkout.session.completed" || evt.Data.Object.PaymentStatus != "paid" || evt.Data.Object.ID == "" {
-		http.Error(w, "event ignored: requires paid checkout.session.completed", http.StatusBadRequest)
+		// Return 200 OK for valid, authenticated non-fulfillment Stripe events so Stripe marks
+		// them delivered instead of retrying for 72h and disabling the webhook endpoint.
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":        true,
+			"ignored":   true,
+			"eventId":   evt.ID,
+			"eventType": evt.Type,
+		})
 		return
 	}
 
