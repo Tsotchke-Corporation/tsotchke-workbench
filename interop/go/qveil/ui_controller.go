@@ -35,6 +35,8 @@ type DesktopController struct {
 	auto            *AutoClient
 	manual          *ClientVPN
 	tunPump         *TUNPump
+	l3Session       *DesktopL3Session
+	l3Error         string
 	dns             *DNSProxy
 	stopBg          chan struct{}
 	started         time.Time
@@ -188,6 +190,7 @@ type uiConnectReq struct {
 	PadCells                bool   `json:"padCells"`
 	PureNonLattice          bool   `json:"pureNonLattice"`
 	DAITAMs                 int    `json:"daitaMs"`
+	FullL3Tun               bool   `json:"fullL3Tun"`
 }
 
 func (d *DesktopController) setActiveCancel(cancel context.CancelFunc) {
@@ -221,6 +224,11 @@ func (d *DesktopController) Close() error {
 }
 
 func (d *DesktopController) disconnectLocked() error {
+	if d.l3Session != nil {
+		_ = d.l3Session.Close()
+		d.l3Session = nil
+	}
+	d.l3Error = ""
 	if d.tunPump != nil {
 		_ = d.tunPump.Close()
 		d.tunPump = nil
@@ -258,6 +266,13 @@ func (d *DesktopController) Status() map[string]any {
 		snap["tunTxPkts"] = d.tunTxPkts.Load()
 		snap["tunRxPkts"] = d.tunRxPkts.Load()
 		snap["tunTxBytes"] = d.tunTxBytes.Load()
+		snap["l3TunActive"] = d.l3Session != nil
+		if d.l3Session != nil {
+			snap["l3TunDevice"] = d.l3Session.DeviceName
+		}
+		if d.l3Error != "" {
+			snap["l3Error"] = d.l3Error
+		}
 		snap["tunRxBytes"] = d.tunRxBytes.Load()
 		snap["udpFastPathActive"] = d.auto.VPN != nil && d.auto.VPN.HasUDPFastPath()
 		return snap
@@ -364,6 +379,14 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		d.auto = ac
 		if ac.VPN != nil && ac.VPN.ResumeTicket != "" {
 			d.lastResumeTicket = ac.VPN.ResumeTicket
+		}
+		if req.FullL3Tun && ac.VPN != nil {
+			if l3, l3Err := StartDesktopL3TUN(ac.VPN, ac.Guard.Addr, DesktopL3DefaultMTU); l3Err == nil {
+				d.l3Session = l3
+				d.l3Error = ""
+			} else {
+				d.l3Error = l3Err.Error()
+			}
 		}
 		reqCopy := req
 		reqCopy.ResumeTicket = ""

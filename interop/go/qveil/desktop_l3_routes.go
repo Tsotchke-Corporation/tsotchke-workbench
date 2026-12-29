@@ -1,0 +1,284 @@
+package qveil
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os/exec"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+var validTunIfacePattern = regexp.MustCompile(`^[a-zA-Z0-9 _.-]{1,32}$`)
+
+const (
+	DesktopL3ClientIP   = "10.77.0.2"
+	DesktopL3PeerIP     = "10.77.0.1"
+	DesktopL3DefaultMTU = 1280
+)
+
+// DesktopL3RoutePlan holds exact, argument-vectorized OS commands (no shell interpolation)
+// to configure a full-device Layer-3 TUN interface (macOS utun, Linux IFF_TUN, Windows Wintun)
+// using split-default routes (0.0.0.0/1 + 128.0.0.0/1) plus a Guard host bypass route so
+// encrypted outer tunnel packets never loop back into the TUN.
+type DesktopL3RoutePlan struct {
+	GOOS         string
+	IfaceName    string
+	GuardIP      string
+	OrigGateway  string
+	MTU          int
+	SetupCmds    [][]string
+	TeardownCmds [][]string
+}
+
+// DefaultDesktopTUNName returns the conventional OS TUN name passed to OpenOSTunDevice.
+func DefaultDesktopTUNName(goos string) string {
+	switch goos {
+	case "darwin":
+		return "utun" // macOS kernel auto-assigns next free utunN
+	case "windows":
+		return "Q-Veil" // Wintun adapter name
+	default:
+		return "qveil0"
+	}
+}
+
+// BuildDesktopL3RoutePlan constructs validated, shell-free OS route commands for darwin, linux, or windows.
+func BuildDesktopL3RoutePlan(goos, ifaceName, guardHostOrAddr, origGateway string, mtu int) (*DesktopL3RoutePlan, error) {
+	ifaceName = strings.TrimSpace(ifaceName)
+	if !validTunIfacePattern.MatchString(ifaceName) {
+		return nil, fmt.Errorf("invalid TUN interface name %q", ifaceName)
+	}
+	guardHost := strings.TrimSpace(guardHostOrAddr)
+	if h, _, err := net.SplitHostPort(guardHost); err == nil {
+		guardHost = h
+	}
+	guardIP := net.ParseIP(guardHost)
+	if guardIP == nil || guardIP.To4() == nil {
+		return nil, fmt.Errorf("guard IP must be a valid IPv4 address, got %q", guardHostOrAddr)
+	}
+	gwIP := net.ParseIP(strings.TrimSpace(origGateway))
+	if gwIP == nil || gwIP.To4() == nil {
+		return nil, fmt.Errorf("original gateway must be a valid IPv4 address, got %q", origGateway)
+	}
+	if mtu < 576 || mtu > 9000 {
+		mtu = DesktopL3DefaultMTU
+	}
+	g4 := guardIP.To4().String()
+	gw4 := gwIP.To4().String()
+	mtuStr := strconv.Itoa(mtu)
+
+	plan := &DesktopL3RoutePlan{
+		GOOS:        goos,
+		IfaceName:   ifaceName,
+		GuardIP:     g4,
+		OrigGateway: gw4,
+		MTU:         mtu,
+	}
+
+	switch goos {
+	case "darwin":
+		plan.SetupCmds = [][]string{
+			{"ifconfig", ifaceName, "inet", DesktopL3ClientIP, DesktopL3PeerIP, "mtu", mtuStr, "up"},
+			{"route", "-n", "add", "-host", g4, gw4},
+			{"route", "-n", "add", "-net", "0.0.0.0/1", "-interface", ifaceName},
+			{"route", "-n", "add", "-net", "128.0.0.0/1", "-interface", ifaceName},
+		}
+		plan.TeardownCmds = [][]string{
+			{"route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", ifaceName},
+			{"route", "-n", "delete", "-net", "128.0.0.0/1", "-interface", ifaceName},
+			{"route", "-n", "delete", "-host", g4, gw4},
+			{"ifconfig", ifaceName, "down"},
+		}
+	case "linux":
+		plan.SetupCmds = [][]string{
+			{"ip", "addr", "replace", DesktopL3ClientIP + "/16", "dev", ifaceName},
+			{"ip", "link", "set", "dev", ifaceName, "mtu", mtuStr, "up"},
+			{"ip", "route", "replace", g4 + "/32", "via", gw4},
+			{"ip", "route", "replace", "0.0.0.0/1", "dev", ifaceName},
+			{"ip", "route", "replace", "128.0.0.0/1", "dev", ifaceName},
+		}
+		plan.TeardownCmds = [][]string{
+			{"ip", "route", "del", "0.0.0.0/1", "dev", ifaceName},
+			{"ip", "route", "del", "128.0.0.0/1", "dev", ifaceName},
+			{"ip", "route", "del", g4 + "/32", "via", gw4},
+			{"ip", "link", "set", "dev", ifaceName, "down"},
+		}
+	case "windows":
+		plan.SetupCmds = [][]string{
+			{"netsh", "interface", "ip", "set", "address", "name=" + ifaceName, "static", DesktopL3ClientIP, "255.255.0.0", "none"},
+			{"netsh", "interface", "ipv4", "set", "subinterface", ifaceName, "mtu=" + mtuStr, "store=active"},
+			{"route", "add", g4, "mask", "255.255.255.255", gw4, "metric", "5"},
+			{"route", "add", "0.0.0.0", "mask", "128.0.0.0", DesktopL3PeerIP, "metric", "5"},
+			{"route", "add", "128.0.0.0", "mask", "128.0.0.0", DesktopL3PeerIP, "metric", "5"},
+		}
+		plan.TeardownCmds = [][]string{
+			{"route", "delete", "0.0.0.0", "mask", "128.0.0.0", DesktopL3PeerIP},
+			{"route", "delete", "128.0.0.0", "mask", "128.0.0.0", DesktopL3PeerIP},
+			{"route", "delete", g4, "mask", "255.255.255.255", gw4},
+		}
+	default:
+		return nil, fmt.Errorf("unsupported desktop L3 OS %q", goos)
+	}
+	return plan, nil
+}
+
+// ParseDefaultGatewayOutput extracts the IPv4 default gateway from OS routing output.
+func ParseDefaultGatewayOutput(goos, output string) (string, error) {
+	switch goos {
+	case "darwin":
+		for _, line := range strings.Split(output, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "gateway:") {
+				gw := strings.TrimSpace(strings.TrimPrefix(line, "gateway:"))
+				if ip := net.ParseIP(gw); ip != nil && ip.To4() != nil {
+					return ip.To4().String(), nil
+				}
+			}
+		}
+	case "linux":
+		for _, line := range strings.Split(output, "\n") {
+			fields := strings.Fields(line)
+			for i := 0; i+1 < len(fields); i++ {
+				if fields[i] == "via" {
+					if ip := net.ParseIP(fields[i+1]); ip != nil && ip.To4() != nil {
+						return ip.To4().String(), nil
+					}
+				}
+			}
+		}
+	case "windows":
+		for _, line := range strings.Split(output, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 && fields[0] == "0.0.0.0" && fields[1] == "0.0.0.0" {
+				if ip := net.ParseIP(fields[2]); ip != nil && ip.To4() != nil {
+					return ip.To4().String(), nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("could not parse IPv4 default gateway for %s", goos)
+}
+
+// DetectDefaultGateway queries the host OS for the current default IPv4 gateway.
+func DetectDefaultGateway() (string, error) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("route", "-n", "get", "default")
+	case "linux":
+		cmd = exec.Command("ip", "route", "show", "default")
+	case "windows":
+		cmd = exec.Command("route", "print", "0.0.0.0")
+	default:
+		return "", fmt.Errorf("unsupported OS %s", runtime.GOOS)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("detect default gateway (%s): %w (%s)", runtime.GOOS, err, strings.TrimSpace(string(out)))
+	}
+	return ParseDefaultGatewayOutput(runtime.GOOS, string(out))
+}
+
+// ApplyDesktopL3Routes executes plan.SetupCmds, rolling back cleanly if any step fails.
+func ApplyDesktopL3Routes(plan *DesktopL3RoutePlan) error {
+	if plan == nil {
+		return errors.New("nil DesktopL3RoutePlan")
+	}
+	for _, argv := range plan.SetupCmds {
+		if len(argv) == 0 {
+			continue
+		}
+		out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
+		if err != nil {
+			_ = TeardownDesktopL3Routes(plan)
+			return fmt.Errorf("L3 route setup %v failed: %w (%s)", argv, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+// TeardownDesktopL3Routes best-effort reverses all routes installed by plan.
+func TeardownDesktopL3Routes(plan *DesktopL3RoutePlan) error {
+	if plan == nil {
+		return nil
+	}
+	var firstErr error
+	for _, argv := range plan.TeardownCmds {
+		if len(argv) == 0 {
+			continue
+		}
+		if out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("%v: %w (%s)", argv, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return firstErr
+}
+
+// DesktopL3Session manages an active full-device OS TUN interface (macOS utun, Linux qveil0,
+// or Windows Wintun), its split-default OS routes, and its ClientTUNBridge to ClientVPN.
+type DesktopL3Session struct {
+	DeviceName string
+	Plan       *DesktopL3RoutePlan
+	dev        *OSTunDevice
+	bridge     *ClientTUNBridge
+	closeOnce  sync.Once
+}
+
+// StartDesktopL3TUN opens a real OS TUN device, configures split-default routes with Guard bypass,
+// and bridges all device IPv4 traffic through vpn (including the 8 MiB raw-UDP L3 fast-path).
+// Requires root (macOS/Linux) or Administrator (Windows).
+func StartDesktopL3TUN(vpn *ClientVPN, guardAddr string, mtu int) (*DesktopL3Session, error) {
+	if vpn == nil {
+		return nil, errors.New("vpn is required")
+	}
+	if mtu <= 0 {
+		mtu = DesktopL3DefaultMTU
+	}
+	gw, err := DetectDefaultGateway()
+	if err != nil {
+		return nil, err
+	}
+	dev, err := OpenOSTunDevice(DefaultDesktopTUNName(runtime.GOOS), mtu)
+	if err != nil {
+		return nil, fmt.Errorf("open desktop L3 TUN (requires root/Administrator): %w", err)
+	}
+	plan, err := BuildDesktopL3RoutePlan(runtime.GOOS, dev.Name(), guardAddr, gw, mtu)
+	if err != nil {
+		_ = dev.Close()
+		return nil, err
+	}
+	if err := ApplyDesktopL3Routes(plan); err != nil {
+		_ = dev.Close()
+		return nil, err
+	}
+	bridge := StartClientTUNBridge(dev, vpn)
+	return &DesktopL3Session{
+		DeviceName: dev.Name(),
+		Plan:       plan,
+		dev:        dev,
+		bridge:     bridge,
+	}, nil
+}
+
+// Close tears down split-default routes first so host connectivity is restored immediately,
+// then closes the ClientTUNBridge and OS TUN interface.
+func (s *DesktopL3Session) Close() error {
+	if s == nil {
+		return nil
+	}
+	var err error
+	s.closeOnce.Do(func() {
+		err = TeardownDesktopL3Routes(s.Plan)
+		if s.bridge != nil {
+			_ = s.bridge.Close()
+		}
+		if s.dev != nil {
+			_ = s.dev.Close()
+		}
+	})
+	return err
+}

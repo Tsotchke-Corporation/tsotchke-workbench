@@ -30,6 +30,8 @@ final class MacVpnModel: ObservableObject {
     @Published var spqrRekeys: Int = 0
     @Published var uptimeSeconds: Int = 0
     @Published var daitaStealth = false
+    @Published var fullL3Tun = false
+    @Published var l3TunDevice = ""
     @Published var autoRoute = true
     @Published var statusMessage = ""
     @Published var relayRttMs: [String: Int] = [:]
@@ -181,6 +183,13 @@ struct QVeilMacDashboardView: View {
                         .foregroundColor(.white)
                         Toggle("Anti-DPI Stealth Padding (DAITA)", isOn: $model.daitaStealth)
                             .foregroundColor(.white)
+                        Toggle("Full-Device L3 Tunnel (utun, requires admin)", isOn: $model.fullL3Tun)
+                            .foregroundColor(.white)
+                        if !model.l3TunDevice.isEmpty {
+                            Text("Kernel L3 active on \(model.l3TunDevice) (all TCP + UDP apps)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(emerald)
+                        }
                     }
                     .padding(14)
                     .background(card)
@@ -430,6 +439,8 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             let rekeys = (json["spqrRekeys"] as? Int) ?? 0
             let uptime = (json["uptimeSeconds"] as? Int) ?? 0
             let udpFast = (json["udpFastPathActive"] as? Bool) ?? false
+            let l3Dev = (json["l3TunDevice"] as? String) ?? ""
+            let l3Err = (json["l3Error"] as? String) ?? ""
 
             DispatchQueue.main.async {
                 let becameConnected = connected && !self.model.connected
@@ -438,7 +449,15 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 self.model.routeLabel = route
                 self.model.spqrRekeys = rekeys
                 self.model.uptimeSeconds = uptime
-                self.model.transportLabel = udpFast ? "Raw-UDP L3 :8444" : "QUIC-PQ :8443"
+                self.model.l3TunDevice = connected ? l3Dev : ""
+                if !l3Dev.isEmpty {
+                    self.model.transportLabel = "Kernel L3 (\(l3Dev)) + Raw-UDP :8444"
+                } else {
+                    self.model.transportLabel = udpFast ? "Raw-UDP L3 :8444" : "QUIC-PQ :8443"
+                }
+                if connected && !l3Err.isEmpty && self.model.statusMessage.isEmpty {
+                    self.model.statusMessage = "L3 utun requires root; using system proxy"
+                }
                 self.rekeyMenuItem.isEnabled = connected
 
                 if connected {
@@ -446,7 +465,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     self.connectMenuItem.title = "Disconnect Q-Veil VPN"
                     self.statusItem.button?.image = self.makeMenuBarTemplateIcon(connected: true)
                     self.statusItem.button?.toolTip = "Q-Veil VPN — Protected (\(route))"
-                    if self.model.autoRoute && !self.proxyCurrentlyApplied {
+                    if l3Dev.isEmpty && self.model.autoRoute && !self.proxyCurrentlyApplied {
                         self.enableSystemProxy()
                     }
                     if becameConnected {
@@ -510,7 +529,8 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             "preferGuard": preset.preferGuard,
             "preferExit": preset.preferExit,
             "padCells": true,
-            "daitaMs": daita ? 120 : 0
+            "daitaMs": daita ? 120 : 0,
+            "fullL3Tun": model.fullL3Tun
         ]
         postEngineAPI(path: "/api/connect", body: payload)
     }
