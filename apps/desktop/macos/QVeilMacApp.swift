@@ -41,6 +41,7 @@ final class MacVpnModel: ObservableObject {
     var onRekey: (() -> Void)?
     var onAudit: (() -> Void)?
     var onBuyPass: (() -> Void)?
+    var onElevateL3: (() -> Void)?
     var onToggleAutoRoute: ((Bool) -> Void)?
 }
 
@@ -185,6 +186,12 @@ struct QVeilMacDashboardView: View {
                             .foregroundColor(.white)
                         Toggle("Full-Device L3 Tunnel (utun, requires admin)", isOn: $model.fullL3Tun)
                             .foregroundColor(.white)
+                        if model.fullL3Tun && geteuid() != 0 {
+                            Button("Enable Admin L3 Helper (Touch ID / Password)") {
+                                model.onElevateL3?()
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                        }
                         if !model.l3TunDevice.isEmpty {
                             Text("Kernel L3 active on \(model.l3TunDevice) (all TCP + UDP apps)")
                                 .font(.system(size: 11, design: .monospaced))
@@ -196,7 +203,7 @@ struct QVeilMacDashboardView: View {
                     .cornerRadius(14)
 
                     HStack(spacing: 10) {
-                        Button("Get 30-Day Pass ($5)") { model.onBuyPass?() }
+                        Button("Get 30-Day Pass ($9)") { model.onBuyPass?() }
                         Button("Force SPQR Rekey") { model.onRekey?() }
                             .disabled(!model.connected)
                         Button("Verify Exit IP") { model.onAudit?() }
@@ -226,6 +233,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var connectMenuItem: NSMenuItem!
     private var rekeyMenuItem: NSMenuItem!
     private var autoRouteMenuItem: NSMenuItem!
+    private var isCheckingOut = false
     private let model = MacVpnModel()
 
     private let listenAddr = "127.0.0.1:9099"
@@ -272,6 +280,9 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         model.onBuyPass = { [weak self] in
             self?.startStripeCheckout()
         }
+        model.onElevateL3 = { [weak self] in
+            self?.relaunchElevatedForL3()
+        }
         model.onRekey = { [weak self] in
             self?.postEngineAPI(path: "/api/rekey", body: nil)
             DispatchQueue.main.async { self?.model.statusMessage = "SPQR post-quantum ratchet triggered" }
@@ -305,6 +316,16 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationWillTerminate(_ notification: Notification) {
         statusTimer?.invalidate()
+        // Synchronously ask daemon to disconnect & tear down L3 utun routes/DNS before terminating.
+        if let url = URL(string: "http://\(listenAddr)/api/disconnect") {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 1.5
+            req.setValue(authToken, forHTTPHeaderField: "X-QVeil-Token")
+            let sem = DispatchSemaphore(value: 0)
+            URLSession.shared.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
+            _ = sem.wait(timeout: .now() + 1.5)
+        }
         disableSystemProxy()
         stopEmbeddedDaemon()
     }
@@ -626,8 +647,11 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func startStripeCheckout() {
+        if isCheckingOut { return }
+        isCheckingOut = true
         DispatchQueue.main.async { self.model.statusMessage = "Opening Stripe Checkout..." }
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { self.isCheckingOut = false }
             guard let url = URL(string: "http://\(self.listenAddr)/api/wallet/stripe-checkout") else { return }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
@@ -646,7 +670,9 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 sem.signal()
             }.resume()
             _ = sem.wait(timeout: .now() + 15)
-            guard let sid = sessionId, let curlStr = checkoutURL, let openUrl = URL(string: curlStr) else {
+            guard let sid = sessionId, let curlStr = checkoutURL,
+                  curlStr.hasPrefix("https://checkout.stripe.com/"),
+                  let openUrl = URL(string: curlStr) else {
                 DispatchQueue.main.async { self.model.statusMessage = "Could not start Stripe Checkout" }
                 return
             }
@@ -681,6 +707,26 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     return
                 }
             }
+        }
+    }
+
+    private func relaunchElevatedForL3() {
+        let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        // Single-quote shell escaping prevents $(), backticks, and backslash expansion as root.
+        let singleQuoted = "'" + exe.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let appleEscaped = singleQuoted.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "do shell script \"\(appleEscaped) >/dev/null 2>&1 &\" with administrator privileges"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script]
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0 {
+                NSApp.terminate(nil)
+            }
+        } catch {
+            DispatchQueue.main.async { self.model.statusMessage = "Admin elevation canceled" }
         }
     }
 

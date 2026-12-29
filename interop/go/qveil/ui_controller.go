@@ -974,12 +974,32 @@ func (d *DesktopController) Handler() http.Handler {
 		if issuer == "" {
 			issuer = "https://vpn.tsotchke.net"
 		}
+		if u, uErr := url.Parse(issuer); uErr != nil || u.Scheme != "https" || u.Host == "" {
+			http.Error(w, "issuerUrl must be a valid https:// origin", http.StatusBadRequest)
+			return
+		} else {
+			portInt := 443
+			if pStr := u.Port(); pStr != "" {
+				if p, err := strconv.Atoi(pStr); err == nil {
+					portInt = p
+				}
+			}
+			if _, pErr := ValidateExitTarget(u.Hostname(), portInt, ExitPolicy{AllowLoopback: false}); pErr != nil {
+				http.Error(w, "issuerUrl host blocked by SSRF policy", http.StatusForbidden)
+				return
+			}
+		}
 		planID := strings.TrimSpace(req.PlanID)
 		if planID == "" {
 			planID = "vpn_monthly"
 		}
 		payload, _ := json.Marshal(map[string]string{"planId": planID})
-		hc := &http.Client{Timeout: 15 * time.Second}
+		hc := &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		hReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, issuer+"/v1/billing/stripe-checkout", bytes.NewReader(payload))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1025,6 +1045,21 @@ func (d *DesktopController) Handler() http.Handler {
 		if issuer == "" {
 			issuer = "https://vpn.tsotchke.net"
 		}
+		if u, uErr := url.Parse(issuer); uErr != nil || u.Scheme != "https" || u.Host == "" {
+			http.Error(w, "issuerUrl must be a valid https:// origin", http.StatusBadRequest)
+			return
+		} else {
+			portInt := 443
+			if pStr := u.Port(); pStr != "" {
+				if p, err := strconv.Atoi(pStr); err == nil {
+					portInt = p
+				}
+			}
+			if _, pErr := ValidateExitTarget(u.Hostname(), portInt, ExitPolicy{AllowLoopback: false}); pErr != nil {
+				http.Error(w, "issuerUrl host blocked by SSRF policy", http.StatusForbidden)
+				return
+			}
+		}
 		authID := strings.TrimSpace(req.AuthorityID)
 		if authID == "" && issuer == "https://vpn.tsotchke.net" {
 			authID = "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
@@ -1034,7 +1069,12 @@ func (d *DesktopController) Handler() http.Handler {
 			http.Error(w, "sessionId required", http.StatusBadRequest)
 			return
 		}
-		hc := &http.Client{Timeout: 20 * time.Second}
+		hc := &http.Client{
+			Timeout: 20 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		sReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, issuer+"/v1/billing/stripe-session?session_id="+url.QueryEscape(sessID), nil)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

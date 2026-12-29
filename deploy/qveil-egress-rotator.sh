@@ -105,14 +105,20 @@ fi
 
 mkdir -p "$(dirname "${STATE_FILE}")"
 
-# Ensure dedicated QVEIL_EGRESS_SNAT chain exists and is hooked at top of POSTROUTING
+# Serialize concurrent invocations with flock and atomically replace rule 1 in place
+# (zero empty-chain race window; ESTABLISHED conntrack flows remain completely unaffected).
+exec 9>"/run/qveil/egress-rotator.lock"
+flock -x 9
+
 iptables -t nat -N QVEIL_EGRESS_SNAT 2>/dev/null || true
 iptables -t nat -C POSTROUTING -s 10.77.0.0/16 -o "${WAN_IF}" -j QVEIL_EGRESS_SNAT 2>/dev/null || \
   iptables -t nat -I POSTROUTING 1 -s 10.77.0.0/16 -o "${WAN_IF}" -j QVEIL_EGRESS_SNAT
 
-# Atomically swap SNAT target for NEW flows only (ESTABLISHED conntrack flows are unaffected)
-iptables -t nat -F QVEIL_EGRESS_SNAT
-iptables -t nat -A QVEIL_EGRESS_SNAT -s 10.77.0.0/16 -o "${WAN_IF}" -j SNAT --to-source "${SELECTED_IP}"
+if iptables -t nat -L QVEIL_EGRESS_SNAT --line-numbers -n 2>/dev/null | grep -q '^1 '; then
+  iptables -t nat -R QVEIL_EGRESS_SNAT 1 -s 10.77.0.0/16 -o "${WAN_IF}" -j SNAT --to-source "${SELECTED_IP}"
+else
+  iptables -t nat -I QVEIL_EGRESS_SNAT 1 -s 10.77.0.0/16 -o "${WAN_IF}" -j SNAT --to-source "${SELECTED_IP}"
+fi
 
 echo "${SELECTED_IDX}" > "${STATE_FILE}"
-echo "OK: Rotated new-flow egress SNAT on ${WAN_IF} -> ${SELECTED_IP} (pool ${SELECTED_IDX}/${COUNT}; active flows preserved)"
+echo "OK: Atomically rotated new-flow egress SNAT on ${WAN_IF} -> ${SELECTED_IP} (pool ${SELECTED_IDX}/${COUNT}; active flows preserved)"

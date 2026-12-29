@@ -236,11 +236,44 @@ func (s *ExitKernelSession) Close() {
 	s.router.mu.Unlock()
 }
 
+// isBlockedL3DestIPv4 enforces Exit SSRF & client-to-client isolation on raw L3 packets:
+// blocks RFC 1918 (including 10.77.0.0/16 VPN peer space), loopback, cloud metadata
+// (169.254.0.0/16), CGNAT (100.64.0.0/10), multicast, broadcast, and 0.0.0.0/8.
+func isBlockedL3DestIPv4(a, b, c, d byte) bool {
+	if a == 0 || a == 10 || a == 127 || a >= 224 {
+		return true
+	}
+	if a == 169 && b == 254 {
+		return true // Cloud metadata (GCP/AWS/UpCloud 169.254.169.254) & link-local
+	}
+	if a == 172 && b >= 16 && b <= 31 {
+		return true // RFC 1918
+	}
+	if a == 192 && b == 168 {
+		return true // RFC 1918
+	}
+	if a == 100 && b >= 64 && b <= 127 {
+		return true // RFC 6598 CGNAT / Tailscale
+	}
+	return false
+}
+
 // InjectFromClient rewrites the client's tunnel source IP (10.77.0.2 -> assigned 10.77.x.y)
 // with fast RFC 1624 incremental checksum update and writes the raw IPv4 packet straight to qveil0.
+// Strictly blocks private/metadata/peer destinations (SSRF & lateral-movement barrier) and TCP port 25.
 func (s *ExitKernelSession) InjectFromClient(pkt []byte) error {
 	if s.closed.Load() || len(pkt) < 20 || (pkt[0]>>4) != 4 {
 		return nil
+	}
+	if isBlockedL3DestIPv4(pkt[16], pkt[17], pkt[18], pkt[19]) {
+		return nil
+	}
+	ihl := int(pkt[0]&0x0f) * 4
+	if ihl >= 20 && pkt[9] == 6 && len(pkt) >= ihl+4 {
+		dstPort := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
+		if dstPort == 25 {
+			return nil // Anti-spam port-25 defense-in-depth
+		}
 	}
 	cp := make([]byte, len(pkt))
 	copy(cp, pkt)

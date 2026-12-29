@@ -13,6 +13,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -795,40 +797,58 @@ private fun AnonymousPassWalletScreen(state: QVeilUiState) {
         }
 
         val ctx = LocalContext.current
+        var checkingOut by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
         Button(
+            enabled = !checkingOut,
             onClick = {
+                checkingOut = true
                 statusMsg = "Opening Stripe Checkout..."
-                Thread {
-                    val (sessionId, checkoutUrl) = QVeilEngineClient.startStripeCheckout("vpn_monthly")
-                    if (sessionId == null || checkoutUrl == null) {
-                        statusMsg = "Could not start Stripe Checkout (check internet connection)"
-                        return@Thread
-                    }
+                scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                     try {
-                        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(checkoutUrl)).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        val (sessionId, checkoutUrl) = QVeilEngineClient.startStripeCheckout("vpn_monthly")
+                        if (sessionId == null || checkoutUrl == null || !checkoutUrl.startsWith("https://checkout.stripe.com/")) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                statusMsg = "Could not start Stripe Checkout (check internet connection)"
+                            }
+                            return@launch
                         }
-                        ctx.startActivity(intent)
-                    } catch (_: Exception) {}
-                    statusMsg = "Complete checkout in browser — auto-minting 30 blind passes..."
-                    for (attempt in 1..100) {
-                        Thread.sleep(3000)
-                        val (paid, minted) = QVeilEngineClient.mintStripeSession(sessionId)
-                        if (paid) {
-                            val w = QVeilEngineClient.fetchWalletStatus()
-                            QVeilStateBus.update { it.copy(wallet = w) }
-                            statusMsg = "Minted $minted anonymous RFC 9474 passes into encrypted wallet!"
-                            return@Thread
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(checkoutUrl)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                ctx.startActivity(intent)
+                            } catch (_: Exception) {}
+                            statusMsg = "Complete checkout in browser — auto-minting 30 blind passes..."
+                        }
+                        for (attempt in 1..100) {
+                            kotlinx.coroutines.delay(3000)
+                            val (paid, minted) = QVeilEngineClient.mintStripeSession(sessionId)
+                            if (paid) {
+                                val w = QVeilEngineClient.fetchWalletStatus()
+                                QVeilStateBus.update { it.copy(wallet = w) }
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    statusMsg = "Minted $minted anonymous RFC 9474 passes into encrypted wallet!"
+                                }
+                                return@launch
+                            }
+                        }
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            statusMsg = "Checkout timed out — if you paid, import your pass JSON below."
+                        }
+                    } finally {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            checkingOut = false
                         }
                     }
-                    statusMsg = "Checkout timed out — if you paid, re-import your pass JSON below."
-                }.start()
+                }
             },
             colors = ButtonDefaults.buttonColors(containerColor = ProtectedEmerald),
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp)
         ) {
-            Text("Get 30-Day Anonymous Pass ($5) • Auto-Mint", color = Color(0xFF070B12), fontWeight = FontWeight.Bold)
+            Text("Get 30-Day Anonymous Pass ($9) • Auto-Mint", color = Color(0xFF070B12), fontWeight = FontWeight.Bold)
         }
 
         OutlinedTextField(

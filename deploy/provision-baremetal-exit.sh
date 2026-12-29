@@ -53,15 +53,30 @@ iptables -t nat -C PREROUTING -i "\$WAN" -p udp --dport 443 -j REDIRECT --to-por
   iptables -t nat -A PREROUTING -i "\$WAN" -p udp --dport 443 -j REDIRECT --to-ports 8443
 iptables -t nat -C POSTROUTING -s 10.77.0.0/16 -o "\$WAN" -j MASQUERADE 2>/dev/null || \
   iptables -t nat -A POSTROUTING -s 10.77.0.0/16 -o "\$WAN" -j MASQUERADE
-# Block outbound SMTP port 25 from tunnel clients to protect exit IP reputation (anti-Spamhaus)
+# Hardened Exit SSRF, client-to-client isolation, and anti-spam firewall on qveil0
+iptables -C INPUT -i qveil0 -j DROP 2>/dev/null || \
+  iptables -I INPUT 1 -i qveil0 -j DROP
+iptables -C FORWARD -i qveil0 -o qveil0 -j DROP 2>/dev/null || \
+  iptables -I FORWARD 1 -i qveil0 -o qveil0 -j DROP
+for cidr in 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10; do
+  iptables -C FORWARD -i qveil0 -d "\$cidr" -j DROP 2>/dev/null || \
+    iptables -I FORWARD 1 -i qveil0 -d "\$cidr" -j DROP
+done
 iptables -C FORWARD -s 10.77.0.0/16 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset 2>/dev/null || \
   iptables -I FORWARD 1 -s 10.77.0.0/16 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset
-if ip -6 route show default >/dev/null 2>&1; then
-  ip6tables -t nat -C POSTROUTING -s fd77::/64 -o "\$WAN" -j MASQUERADE 2>/dev/null || \
-    ip6tables -t nat -A POSTROUTING -s fd77::/64 -o "\$WAN" -j MASQUERADE
-  ip6tables -C FORWARD -s fd77::/64 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset 2>/dev/null || \
-    ip6tables -I FORWARD 1 -s fd77::/64 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset
-fi
+# Unconditional IPv6 exit isolation & port-25 block (never skipped on early boot)
+ip6tables -C INPUT -i qveil0 -j DROP 2>/dev/null || \
+  ip6tables -I INPUT 1 -i qveil0 -j DROP
+ip6tables -C FORWARD -i qveil0 -o qveil0 -j DROP 2>/dev/null || \
+  ip6tables -I FORWARD 1 -i qveil0 -o qveil0 -j DROP
+for cidr6 in ::1/128 fc00::/7 fe80::/10; do
+  ip6tables -C FORWARD -i qveil0 -d "\$cidr6" -j DROP 2>/dev/null || \
+    ip6tables -I FORWARD 1 -i qveil0 -d "\$cidr6" -j DROP
+done
+ip6tables -C FORWARD -s fd77::/64 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset 2>/dev/null || \
+  ip6tables -I FORWARD 1 -s fd77::/64 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset
+ip6tables -t nat -C POSTROUTING -s fd77::/64 -o "\$WAN" -j MASQUERADE 2>/dev/null || \
+  ip6tables -t nat -A POSTROUTING -s fd77::/64 -o "\$WAN" -j MASQUERADE 2>/dev/null || true
 EOF
 chmod +x /usr/local/bin/qveil-443-redirect.sh
 /usr/local/bin/qveil-443-redirect.sh

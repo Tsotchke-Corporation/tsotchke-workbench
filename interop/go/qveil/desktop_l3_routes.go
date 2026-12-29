@@ -12,7 +12,7 @@ import (
 	"sync"
 )
 
-var validTunIfacePattern = regexp.MustCompile(`^[a-zA-Z0-9 _.-]{1,32}$`)
+var validTunIfacePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,31}$`)
 
 const (
 	DesktopL3ClientIP   = "10.77.0.2"
@@ -22,13 +22,14 @@ const (
 
 // DesktopL3RoutePlan holds exact, argument-vectorized OS commands (no shell interpolation)
 // to configure a full-device Layer-3 TUN interface (macOS utun, Linux IFF_TUN, Windows Wintun)
-// using split-default routes (0.0.0.0/1 + 128.0.0.0/1) plus a Guard host bypass route so
-// encrypted outer tunnel packets never loop back into the TUN.
+// using split-default routes (0.0.0.0/1 + 128.0.0.0/1), a Guard host bypass route so encrypted
+// outer tunnel packets never loop back into the TUN, and DNS leak pinning (1.1.1.1 / custom).
 type DesktopL3RoutePlan struct {
 	GOOS         string
 	IfaceName    string
 	GuardIP      string
 	OrigGateway  string
+	DNSServer    string
 	MTU          int
 	SetupCmds    [][]string
 	TeardownCmds [][]string
@@ -58,7 +59,18 @@ func BuildDesktopL3RoutePlan(goos, ifaceName, guardHostOrAddr, origGateway strin
 	}
 	guardIP := net.ParseIP(guardHost)
 	if guardIP == nil || guardIP.To4() == nil {
-		return nil, fmt.Errorf("guard IP must be a valid IPv4 address, got %q", guardHostOrAddr)
+		// Support DNS-named guards/bridges by resolving IPv4 before installing split-default routes.
+		if ips, lErr := net.LookupIP(guardHost); lErr == nil {
+			for _, candidate := range ips {
+				if v4 := candidate.To4(); v4 != nil {
+					guardIP = v4
+					break
+				}
+			}
+		}
+	}
+	if guardIP == nil || guardIP.To4() == nil {
+		return nil, fmt.Errorf("guard IP must be a valid IPv4 address or resolvable host, got %q", guardHostOrAddr)
 	}
 	gwIP := net.ParseIP(strings.TrimSpace(origGateway))
 	if gwIP == nil || gwIP.To4() == nil {
@@ -76,6 +88,7 @@ func BuildDesktopL3RoutePlan(goos, ifaceName, guardHostOrAddr, origGateway strin
 		IfaceName:   ifaceName,
 		GuardIP:     g4,
 		OrigGateway: gw4,
+		DNSServer:   "1.1.1.1",
 		MTU:         mtu,
 	}
 
@@ -86,8 +99,16 @@ func BuildDesktopL3RoutePlan(goos, ifaceName, guardHostOrAddr, origGateway strin
 			{"route", "-n", "add", "-host", g4, gw4},
 			{"route", "-n", "add", "-net", "0.0.0.0/1", "-interface", ifaceName},
 			{"route", "-n", "add", "-net", "128.0.0.0/1", "-interface", ifaceName},
+			// Fail-closed IPv6 blackhole so dual-stack ISP IPv6 traffic cannot leak outside utun.
+			{"route", "-n", "add", "-inet6", "::/1", "::1", "-blackhole"},
+			{"route", "-n", "add", "-inet6", "8000::/1", "::1", "-blackhole"},
+			// Pin macOS Wi-Fi DNS to 1.1.1.1 (routed inside utun) so LAN ISP DNS cannot leak.
+			{"networksetup", "-setdnsservers", "Wi-Fi", "1.1.1.1", "1.0.0.1"},
 		}
 		plan.TeardownCmds = [][]string{
+			{"networksetup", "-setdnsservers", "Wi-Fi", "Empty"},
+			{"route", "-n", "delete", "-inet6", "::/1"},
+			{"route", "-n", "delete", "-inet6", "8000::/1"},
 			{"route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", ifaceName},
 			{"route", "-n", "delete", "-net", "128.0.0.0/1", "-interface", ifaceName},
 			{"route", "-n", "delete", "-host", g4, gw4},
@@ -100,8 +121,16 @@ func BuildDesktopL3RoutePlan(goos, ifaceName, guardHostOrAddr, origGateway strin
 			{"ip", "route", "replace", g4 + "/32", "via", gw4},
 			{"ip", "route", "replace", "0.0.0.0/1", "dev", ifaceName},
 			{"ip", "route", "replace", "128.0.0.0/1", "dev", ifaceName},
+			// Fail-closed IPv6 blackhole so dual-stack IPv6 cannot leak in plaintext.
+			{"ip", "-6", "route", "replace", "blackhole", "::/1"},
+			{"ip", "-6", "route", "replace", "blackhole", "8000::/1"},
+			{"resolvectl", "dns", ifaceName, "1.1.1.1", "1.0.0.1"},
+			{"resolvectl", "domain", ifaceName, "~."},
 		}
 		plan.TeardownCmds = [][]string{
+			{"resolvectl", "revert", ifaceName},
+			{"ip", "-6", "route", "del", "blackhole", "::/1"},
+			{"ip", "-6", "route", "del", "blackhole", "8000::/1"},
 			{"ip", "route", "del", "0.0.0.0/1", "dev", ifaceName},
 			{"ip", "route", "del", "128.0.0.0/1", "dev", ifaceName},
 			{"ip", "route", "del", g4 + "/32", "via", gw4},
@@ -111,11 +140,18 @@ func BuildDesktopL3RoutePlan(goos, ifaceName, guardHostOrAddr, origGateway strin
 		plan.SetupCmds = [][]string{
 			{"netsh", "interface", "ip", "set", "address", "name=" + ifaceName, "static", DesktopL3ClientIP, "255.255.0.0", "none"},
 			{"netsh", "interface", "ipv4", "set", "subinterface", ifaceName, "mtu=" + mtuStr, "store=active"},
+			{"netsh", "interface", "ip", "set", "dns", "name=" + ifaceName, "static", "1.1.1.1"},
 			{"route", "add", g4, "mask", "255.255.255.255", gw4, "metric", "5"},
 			{"route", "add", "0.0.0.0", "mask", "128.0.0.0", DesktopL3PeerIP, "metric", "5"},
 			{"route", "add", "128.0.0.0", "mask", "128.0.0.0", DesktopL3PeerIP, "metric", "5"},
+			// Fail-closed IPv6 sinkhole into Wintun adapter (dropped by ClientTUNBridge).
+			{"netsh", "interface", "ipv6", "add", "route", "::/1", ifaceName, "metric=5"},
+			{"netsh", "interface", "ipv6", "add", "route", "8000::/1", ifaceName, "metric=5"},
 		}
 		plan.TeardownCmds = [][]string{
+			{"netsh", "interface", "ipv6", "delete", "route", "::/1", ifaceName},
+			{"netsh", "interface", "ipv6", "delete", "route", "8000::/1", ifaceName},
+			{"netsh", "interface", "ip", "set", "dns", "name=" + ifaceName, "dhcp"},
 			{"route", "delete", "0.0.0.0", "mask", "128.0.0.0", DesktopL3PeerIP},
 			{"route", "delete", "128.0.0.0", "mask", "128.0.0.0", DesktopL3PeerIP},
 			{"route", "delete", g4, "mask", "255.255.255.255", gw4},
@@ -194,6 +230,10 @@ func ApplyDesktopL3Routes(plan *DesktopL3RoutePlan) error {
 		}
 		out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
 		if err != nil {
+			// Best-effort DNS pinning (e.g. Ethernet-only Mac without Wi-Fi or Linux without systemd-resolved)
+			if argv[0] == "networksetup" || argv[0] == "resolvectl" {
+				continue
+			}
 			_ = TeardownDesktopL3Routes(plan)
 			return fmt.Errorf("L3 route setup %v failed: %w (%s)", argv, err, strings.TrimSpace(string(out)))
 		}

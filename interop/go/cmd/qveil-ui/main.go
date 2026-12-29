@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go/qveil"
@@ -92,5 +94,17 @@ func main() {
 	if !*noOpen {
 		openBrowser(url)
 	}
-	log.Fatal(http.ListenAndServe(*listen, ctrl.Handler()))
+	srv := &http.Server{Addr: *listen, Handler: ctrl.Handler()}
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-sigCtx.Done()
+		_ = ctrl.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }

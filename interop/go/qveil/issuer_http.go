@@ -300,7 +300,7 @@ type IssuerHTTPServer struct {
 	PublicURL           string                     // Optional canonical public origin (e.g. https://issuer.tsotchke.net)
 	StripeWebhookSecret []byte                     // Optional whsec_... for POST /v1/billing/stripe-webhook
 	StripeReceiptSecret []byte                     // Optional HMAC key for minting signed stripe:<id>:<quota>:<mac> receipts
-	DefaultStripeQuota  int                        // Default blind voucher quota per paid checkout session (default 10)
+	DefaultStripeQuota  int                        // Deprecated: paid checkouts use the verified plan quota only.
 
 	mu                sync.RWMutex
 	regMu             sync.Mutex
@@ -632,20 +632,15 @@ func (s *IssuerHTTPServer) handleStripeWebhook(w http.ResponseWriter, r *http.Re
 		ID   string `json:"id"`
 		Type string `json:"type"`
 		Data struct {
-			Object struct {
-				ID            string `json:"id"`
-				PaymentStatus string `json:"payment_status"`
-				Metadata      struct {
-					VoucherQuota string `json:"voucher_quota"`
-				} `json:"metadata"`
-			} `json:"object"`
+			Object stripeCheckoutSession `json:"object"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &evt); err != nil || evt.ID == "" {
 		http.Error(w, "invalid stripe event json", http.StatusBadRequest)
 		return
 	}
-	if evt.Type != "checkout.session.completed" || evt.Data.Object.PaymentStatus != "paid" || evt.Data.Object.ID == "" {
+	quota, eligible := evt.Data.Object.grantQuota()
+	if evt.Type != "checkout.session.completed" || !eligible {
 		// Return 200 OK for valid, authenticated non-fulfillment Stripe events so Stripe marks
 		// them delivered instead of retrying for 72h and disabling the webhook endpoint.
 		w.Header().Set("Content-Type", "application/json")
@@ -667,13 +662,6 @@ func (s *IssuerHTTPServer) handleStripeWebhook(w http.ResponseWriter, r *http.Re
 	s.webhookEvents[evt.ID] = struct{}{}
 	s.mu.Unlock()
 
-	quota := s.DefaultStripeQuota
-	if quota < 1 || quota > 365 {
-		quota = 30
-	}
-	if q, err := strconv.Atoi(evt.Data.Object.Metadata.VoucherQuota); err == nil && q >= 1 && q <= 365 {
-		quota = q
-	}
 	signedReceipt := SignStripeReceipt(s.StripeReceiptSecret, evt.Data.Object.ID, quota)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -717,9 +705,7 @@ func (s *IssuerHTTPServer) handleVoucherVerify(w http.ResponseWriter, r *http.Re
 
 func (s *IssuerHTTPServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
-	s.mu.RLock()
 	epoch := s.Issuer.Epoch
-	s.mu.RUnlock()
 	s.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{

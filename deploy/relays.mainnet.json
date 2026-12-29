@@ -36,6 +36,7 @@
     "region": "",
     "jurisdiction": "CH",
     "asn": 394089,
+    "draining": true,
     "identity": {
       "role": "exit_node",
       "idHex": "f33f20ee5843d9f874a4b199662fb303b1e25e878e11b11c052ab7d7e3b4b999",
@@ -51,6 +52,7 @@
     "region": "us-east4",
     "jurisdiction": "US-EAST",
     "asn": 396983,
+    "draining": true,
     "identity": {
       "role": "exit_node",
       "idHex": "2d11d09ccbe9b7da43b4676da0d08d9f0445201fcf1601a6b1940ddfd6a3584d",
