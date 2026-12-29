@@ -20,7 +20,8 @@ fi
 
 echo "[1/6] Installing RAM-only qveild binary & tmpfs runtime directory..."
 install -m 0755 "${QVEILD_SRC}" /usr/local/bin/qveild
-mkdir -p /run/qveil
+mkdir -p /run/qveil /etc/qveil
+chmod 0700 /etc/qveil
 mountpoint -q /run/qveil || mount -t tmpfs -o size=32M,mode=0700 tmpfs /run/qveil
 
 echo "[2/6] Tuning Linux kernel networking (BBR + UDP socket buffers + IPv4/IPv6 forwarding)..."
@@ -72,16 +73,16 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStartPre=/usr/local/bin/qveil-443-redirect.sh
-ExecStart=/usr/local/bin/qveild -role exit -listen :8443 -quic-listen :8443 -tun qveil0
+ExecStart=/usr/local/bin/qveild -mode exit -listen :8443 -tun qveil0 -identity-key /etc/qveil/exit-identity.json
 Environment=QVEIL_QUIC_SNI=${SNI_HOST}
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
-StandardOutput=null
+StandardOutput=journal
 StandardError=journal
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/run/qveil /dev/net/tun
+ReadWritePaths=/run/qveil /etc/qveil /dev/net/tun
 
 [Install]
 WantedBy=multi-user.target
