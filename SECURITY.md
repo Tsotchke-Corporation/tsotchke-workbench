@@ -15,7 +15,7 @@ Please **do not** open a public GitHub issue for unpatched security vulnerabilit
 
 Instead, report privately via either:
 1. **GitHub Private Vulnerability Reporting** (preferred): Use the **"Report a vulnerability"** button under the **Security** tab of `Tsotchke-Corporation/tsotchke-workbench`.
-2. **Email:** `security@tsotchke.net` (include reproduction steps, affected component/commit, and impact assessment).
+2. **Email:** `tsotchkele@gmail.com` (include reproduction steps, affected component/commit, and impact assessment).
 
 ### Response Commitments
 - **Acknowledgment:** Within **48 hours**.
