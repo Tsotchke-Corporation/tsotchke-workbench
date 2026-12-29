@@ -11,7 +11,10 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 QVEILD_SRC="${1:-/usr/local/bin/qveild}"
-SNI_HOST="${2:-ch1.vpn.tsotchke.net}"
+SNI_HOST="${2:-exit.vpn.tsotchke.net}"
+JURISDICTION="${3:-US}"
+ASN="${4:-53667}"
+PUBLIC_IP="${5:-$(curl -fsS -m 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')}"
 WAN_IF="$(ip route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
 if [[ -z "${WAN_IF}" ]]; then
   echo "ERROR: could not detect default WAN interface" >&2
@@ -73,7 +76,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStartPre=/usr/local/bin/qveil-443-redirect.sh
-ExecStart=/usr/local/bin/qveild -mode exit -listen :8443 -tun qveil0 -identity-key /etc/qveil/exit-identity.json
+ExecStart=/usr/local/bin/qveild -mode exit -listen :8443 -exit-tun qveil0 -identity-key /etc/qveil/exit-identity.json -descriptor-out /run/qveil/descriptor.json -public-addr ${PUBLIC_IP}:8443 -jurisdiction ${JURISDICTION} -asn ${ASN}
 Environment=QVEIL_QUIC_SNI=${SNI_HOST}
 Restart=always
 RestartSec=2
