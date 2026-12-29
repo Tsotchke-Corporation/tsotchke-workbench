@@ -10,11 +10,61 @@ struct QVeilVPNApp: App {
     }
 }
 
+final class QVeilTunnelObserver: ObservableObject {
+    @Published var vpnStatus: NEVPNStatus = .disconnected
+    @Published var statusText: String = "Disconnected · Zero-Lattice-SPOF PQC"
+    private var observer: NSObjectProtocol?
+
+    init() {
+        refreshFromManager()
+        observer = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            if let conn = note.object as? NEVPNConnection {
+                self?.applyStatus(conn.status)
+            }
+        }
+    }
+
+    deinit {
+        if let obs = observer {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    func refreshFromManager() {
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
+            guard let mgr = managers?.first else { return }
+            DispatchQueue.main.async {
+                self?.applyStatus(mgr.connection.status)
+            }
+        }
+    }
+
+    private func applyStatus(_ st: NEVPNStatus) {
+        vpnStatus = st
+        switch st {
+        case .connected:
+            statusText = "Protected · ML-KEM-1024 + HQC-256 L3"
+        case .connecting, .reasserting:
+            statusText = "Establishing Post-Quantum 2-Hop Circuit..."
+        case .disconnecting:
+            statusText = "Disconnecting..."
+        default:
+            statusText = "Disconnected · Zero-Lattice-SPOF PQC"
+        }
+    }
+}
+
 struct ContentView: View {
-    @State private var connected = false
-    @State private var statusText = "Disconnected · Zero-Lattice-SPOF PQC"
+    @StateObject private var observer = QVeilTunnelObserver()
     @State private var receipt = ""
-    @State private var pureNonLattice = false
+    @State private var daitaStealth = false
+
+    private var isConnected: Bool { observer.vpnStatus == .connected }
+    private var isBusy: Bool { observer.vpnStatus == .connecting || observer.vpnStatus == .reasserting }
 
     var body: some View {
         ZStack {
@@ -23,23 +73,23 @@ struct ContentView: View {
                 Text("Q-VEIL VPN")
                     .font(.system(size: 26, weight: .bold, design: .monospaced))
                     .foregroundColor(.cyan)
-                Text(statusText)
+                Text(observer.statusText)
                     .font(.footnote)
-                    .foregroundColor(connected ? .green : .gray)
+                    .foregroundColor(isConnected ? .green : (isBusy ? .orange : .gray))
                     .multilineTextAlignment(.center)
                 Button(action: toggleVPN) {
-                    Text(connected ? "DISCONNECT" : "CONNECT")
+                    Text(isConnected ? "DISCONNECT" : (isBusy ? "CONNECTING" : "CONNECT"))
                         .font(.headline)
-                        .frame(width: 150, height: 150)
-                        .background(connected ? Color.green.opacity(0.25) : Color.cyan.opacity(0.2))
+                        .frame(width: 156, height: 156)
+                        .background((isConnected ? Color.green : Color.cyan).opacity(0.22))
                         .foregroundColor(.white)
                         .clipShape(Circle())
-                        .overlay(Circle().stroke(connected ? Color.green : Color.cyan, lineWidth: 3))
+                        .overlay(Circle().stroke(isConnected ? Color.green : Color.cyan, lineWidth: 3))
                 }
-                Toggle("Pure Non-Lattice (HQC-256 + SLH-DSA)", isOn: $pureNonLattice)
+                Toggle("Anti-DPI Stealth Padding (DAITA)", isOn: $daitaStealth)
                     .foregroundColor(.white)
                     .padding(.horizontal, 28)
-                TextField("Optional Solana $TSOTCHKE tx or Stripe receipt", text: $receipt)
+                TextField("Optional Anonymous Pass / Receipt", text: $receipt)
                     .textFieldStyle(.roundedBorder)
                     .padding(.horizontal, 28)
             }
@@ -50,12 +100,8 @@ struct ContentView: View {
     private func toggleVPN() {
         NETunnelProviderManager.loadAllFromPreferences { managers, _ in
             let mgr = managers?.first ?? NETunnelProviderManager()
-            if connected {
+            if isConnected || isBusy {
                 mgr.connection.stopVPNTunnel()
-                DispatchQueue.main.async {
-                    connected = false
-                    statusText = "Disconnected"
-                }
                 return
             }
             let proto = NETunnelProviderProtocol()
@@ -63,25 +109,27 @@ struct ContentView: View {
             proto.serverAddress = "vpn.tsotchke.net"
             proto.providerConfiguration = [
                 "issuerUrl": "https://vpn.tsotchke.net",
+                "authorityId": "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c",
                 "receipt": receipt,
-                "pureNonLattice": pureNonLattice,
+                "hops": 2,
+                "daitaMs": daitaStealth ? 120 : 0,
             ]
             mgr.protocolConfiguration = proto
             mgr.localizedDescription = "Q-Veil Post-Quantum VPN"
             mgr.isEnabled = true
             mgr.saveToPreferences { saveErr in
                 if let saveErr = saveErr {
-                    DispatchQueue.main.async { statusText = "Save error: \(saveErr.localizedDescription)" }
+                    DispatchQueue.main.async {
+                        observer.statusText = "Save error: \(saveErr.localizedDescription)"
+                    }
                     return
                 }
                 do {
                     try mgr.connection.startVPNTunnel()
-                    DispatchQueue.main.async {
-                        connected = true
-                        statusText = "Protected · HQC-256 + SLH-DSA + ML-KEM-1024"
-                    }
                 } catch {
-                    DispatchQueue.main.async { statusText = "Start error: \(error.localizedDescription)" }
+                    DispatchQueue.main.async {
+                        observer.statusText = "Start error: \(error.localizedDescription)"
+                    }
                 }
             }
         }

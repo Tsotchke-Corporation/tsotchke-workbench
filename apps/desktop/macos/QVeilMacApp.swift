@@ -29,10 +29,27 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         NSApp.setActivationPolicy(.regular)
         NSApp.appearance = NSAppearance(named: .darkAqua)
 
+        // Crash-safe recovery: clear any stale SOCKS proxy left by a prior crash or power loss
+        disableSystemProxy()
+
+        // Automatically trigger QUIC + Raw-UDP network migration when Mac wakes from sleep
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemWake),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+
         startEmbeddedDaemon()
         setupStatusBar()
         setupMainWindow()
         startStatusPolling()
+    }
+
+    @objc private func handleSystemWake() {
+        if currentlyConnected {
+            postEngineAPI(path: "/api/network/migrate", body: nil)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -322,7 +339,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             return out.split(separator: "\n")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && !$0.hasPrefix("An asterisk") && !$0.hasPrefix("*") }
-                .filter { $0 == "Wi-Fi" || $0 == "Ethernet" || $0.contains("USB") }
+                .filter { !$0.contains("Bluetooth") && !$0.contains("FireWire") && !$0.contains("iPhone") }
         } catch {
             return ["Wi-Fi"]
         }

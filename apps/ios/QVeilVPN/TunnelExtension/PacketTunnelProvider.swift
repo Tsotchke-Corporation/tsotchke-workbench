@@ -1,29 +1,20 @@
 import NetworkExtension
 import QveilMobile
 
-/// NEPacketTunnelProvider embeds the zero-CGO Go Q-Veil engine (QveilMobile.xcframework)
-/// inside iOS/iPadOS with full Zero-Lattice-SPOF PQC + Anti-DPI TLS 1.3 Stealth transport.
+/// Unified Q-Veil Post-Quantum iOS NEPacketTunnelProvider.
+/// Pumps all-app IPv4 L3 packets bidirectionally over Apple's NetworkExtension `packetFlow`
+/// through the zero-CGO Go QIP-01 engine (X25519 + HQC-256 + ML-KEM-1024 / ChaCha20-Poly1305)
+/// with MTU 1280, dual in-tunnel DNS, LAN preservation, and instant IPv6 fail-closed fallback.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
+    private var running = false
+
     override func startTunnel(options: [String : NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let cfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
-        let guardAddr = (cfg["guardAddr"] as? String) ?? ""
-        let exitAddr = (cfg["exitAddr"] as? String) ?? ""
-        let stealthEnabled = (cfg["stealthEnabled"] as? Bool) ?? true
-        let stealthSNI = (cfg["stealthSNI"] as? String) ?? "vpn.tsotchke.net"
-        let bridgeSecret = (cfg["bridgeSecret"] as? String) ?? ""
-        let voucherJSON = (cfg["voucherJSON"] as? String) ?? ""
-
-        var err: NSError?
-        let socksAddr: String
-        if stealthEnabled {
-            socksAddr = MobileStartStealthVPN("127.0.0.1:0", guardAddr, stealthSNI, exitAddr, bridgeSecret, voucherJSON, false, &err)
-        } else {
-            socksAddr = MobileStartDirectVPN("127.0.0.1:0", guardAddr, exitAddr, true, &err)
-        }
-        if let err = err {
-            completionHandler(err)
-            return
-        }
+        let issuerURL = (cfg["issuerUrl"] as? String) ?? "https://vpn.tsotchke.net"
+        let authorityId = (cfg["authorityId"] as? String) ?? "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
+        let receipt = (cfg["receipt"] as? String) ?? ""
+        let hops = (cfg["hops"] as? Int) ?? 2
+        let daitaMs = (cfg["daitaMs"] as? Int) ?? 0
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.77.0.1")
         let ipv4 = NEIPv4Settings(addresses: ["10.77.0.2"], subnetMasks: ["255.255.255.255"])
@@ -32,27 +23,61 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // Omit IPv6 routes while tunnel is IPv4-only so dual-stack apps (Signal, FaceTime,
         // Safari) get instant ENETUNREACH on AAAA/IPv6 instead of blackholing, with zero leak.
         settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1", "1.0.0.1"])
-        settings.mtu = 1280 // Fits 3x per 4008B Q-Veil cell + RFC 9221 QUIC DATAGRAM
+        settings.mtu = 1280
         settings.includeAllNetworks = true
         if #available(iOS 14.2, macOS 11.0, *) {
-            settings.excludeLocalNetworks = true // Preserve AirDrop, HomeKit, and local LAN
+            settings.excludeLocalNetworks = true
         }
 
-        if let parts = socksAddr.split(separator: ":").last, let port = Int(parts) {
-            let proxy = NEProxySettings()
-            proxy.httpEnabled = false
-            proxy.httpsEnabled = false
-            proxy.matchDomains = [""]
-            proxy.proxyAutoConfigurationJavaScript = "function FindProxyForURL(url, host) { return 'SOCKS5 127.0.0.1:\(port)'; }"
-            settings.proxySettings = proxy
+        setTunnelNetworkSettings(settings) { [weak self] setErr in
+            guard let self = self else { return }
+            if let setErr = setErr {
+                completionHandler(setErr)
+                return
+            }
+            var startErr: NSError?
+            _ = MobileStartAutoVPN(issuerURL, authorityId, receipt, "127.0.0.1:1080", hops, daitaMs, &startErr)
+            if let startErr = startErr {
+                completionHandler(startErr)
+                return
+            }
+            self.running = true
+            self.pumpUplinkPackets()
+            self.pumpDownlinkPackets()
+            completionHandler(nil)
         }
+    }
 
-        setTunnelNetworkSettings(settings) { setErr in
-            completionHandler(setErr)
+    private func pumpDownlinkPackets() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            while let self = self, self.running {
+                var recvErr: NSError?
+                guard let pkt = MobileRecvIPPacket(&recvErr), recvErr == nil else {
+                    if !self.running { break }
+                    Thread.sleep(forTimeInterval: 0.01)
+                    continue
+                }
+                self.packetFlow.writePackets([pkt], withProtocols: [NSNumber(value: AF_INET)])
+            }
+        }
+    }
+
+    private func pumpUplinkPackets() {
+        packetFlow.readPackets { [weak self] packets, protocols in
+            guard let self = self, self.running else { return }
+            for (idx, pkt) in packets.enumerated() {
+                guard idx < protocols.count, protocols[idx].int32Value == AF_INET, pkt.count >= 20 else {
+                    continue
+                }
+                var sendErr: NSError?
+                MobileSendIPPacket(pkt, &sendErr)
+            }
+            self.pumpUplinkPackets()
         }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        running = false
         MobileStopVPN()
         completionHandler()
     }
