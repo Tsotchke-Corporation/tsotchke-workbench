@@ -51,6 +51,8 @@ type DesktopController struct {
 	tunStreamActive  atomic.Bool
 	tunTxPkts        atomic.Uint64
 	tunRxPkts        atomic.Uint64
+	tunTxBytes       atomic.Uint64
+	tunRxBytes       atomic.Uint64
 }
 
 // AttachWallet binds an encrypted on-disk DurableVoucherWallet to DesktopController.
@@ -191,6 +193,9 @@ func (d *DesktopController) Status() map[string]any {
 		snap["tunStreamActive"] = d.tunStreamActive.Load()
 		snap["tunTxPkts"] = d.tunTxPkts.Load()
 		snap["tunRxPkts"] = d.tunRxPkts.Load()
+		snap["tunTxBytes"] = d.tunTxBytes.Load()
+		snap["tunRxBytes"] = d.tunRxBytes.Load()
+		snap["udpFastPathActive"] = d.auto.VPN != nil && d.auto.VPN.HasUDPFastPath()
 		return snap
 	}
 	if d.manual != nil {
@@ -208,6 +213,9 @@ func (d *DesktopController) Status() map[string]any {
 			"tunStreamActive":     d.tunStreamActive.Load(),
 			"tunTxPkts":           d.tunTxPkts.Load(),
 			"tunRxPkts":           d.tunRxPkts.Load(),
+			"tunTxBytes":          d.tunTxBytes.Load(),
+			"tunRxBytes":          d.tunRxBytes.Load(),
+			"udpFastPathActive":   d.manual.HasUDPFastPath(),
 			"mode":                "direct",
 			"protocol":            ProtocolID,
 			"socks5":              d.manual.SOCKSAddr,
@@ -1112,6 +1120,7 @@ func (d *DesktopController) Handler() http.Handler {
 				return
 			}
 			d.tunRxPkts.Add(1)
+			d.tunRxBytes.Add(uint64(len(ipPkt)))
 			select {
 			case rxCh <- ipPkt:
 			default: // Drop tail on saturated TUN queue — never stall rxLoop!
@@ -1211,6 +1220,7 @@ func (d *DesktopController) Handler() http.Handler {
 			n, rErr := pktConn.Read(buf)
 			if n >= 20 && (buf[0]>>4) == 4 {
 				d.tunTxPkts.Add(1)
+				d.tunTxBytes.Add(uint64(n))
 				cp := make([]byte, n)
 				copy(cp, buf[:n])
 				select {

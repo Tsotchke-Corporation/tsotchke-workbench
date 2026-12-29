@@ -4,17 +4,14 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,18 +32,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -70,9 +72,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -82,8 +84,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-private val ObsidianBg = Color(0xFF080C14)
-private val CardBg = Color(0xFF101827)
+private val ObsidianBg = Color(0xFF070B12)
+private val CardBg = Color(0xFF0F172A)
+private val CardAltBg = Color(0xFF131F35)
 private val QuantumCyan = Color(0xFF00E5FF)
 private val ProtectedEmerald = Color(0xFF10B981)
 private val ConnectingAmber = Color(0xFFF59E0B)
@@ -100,15 +103,13 @@ class MainActivity : ComponentActivity() {
             pendingConnectPreset?.let { dispatchServiceAction(QVeilVpnService.ACTION_CONNECT, it.id) }
             pendingConnectPreset = null
         } else {
-            QVeilStateBus.update { it.copy(connecting = false, lastError = "VPN permission required") }
+            QVeilStateBus.update { it.copy(connecting = false, lastError = "OS VPN permission is required") }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = android.graphics.Color.parseColor("#080C14")
-        window.navigationBarColor = android.graphics.Color.parseColor("#080C14")
-
+        enableEdgeToEdge()
         dispatchServiceAction(QVeilVpnService.ACTION_START)
 
         setContent {
@@ -127,7 +128,12 @@ class MainActivity : ComponentActivity() {
                     onDisconnect = { dispatchServiceAction(QVeilVpnService.ACTION_DISCONNECT) },
                     onPauseCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_PAUSE_CAPTIVE) },
                     onResumeCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_RESUME_CAPTIVE) },
-                    onSplitTunnelChanged = { dispatchServiceAction(QVeilVpnService.ACTION_REBUILD_TUN) }
+                    onRebuildTun = { dispatchServiceAction(QVeilVpnService.ACTION_REBUILD_TUN) },
+                    onOpenSystemVpnSettings = {
+                        try {
+                            startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                        } catch (_: Exception) {}
+                    }
                 )
             }
         }
@@ -145,9 +151,7 @@ class MainActivity : ComponentActivity() {
 
     private fun dispatchServiceAction(action: String, presetId: String? = null) {
         val intent = Intent(this, QVeilVpnService::class.java).setAction(action)
-        if (presetId != null) {
-            intent.putExtra(QVeilVpnService.EXTRA_PRESET_ID, presetId)
-        }
+        if (presetId != null) intent.putExtra(QVeilVpnService.EXTRA_PRESET_ID, presetId)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
         } else {
@@ -162,7 +166,8 @@ private fun QVeilRootApp(
     onDisconnect: () -> Unit,
     onPauseCaptive: () -> Unit,
     onResumeCaptive: () -> Unit,
-    onSplitTunnelChanged: () -> Unit
+    onRebuildTun: () -> Unit,
+    onOpenSystemVpnSettings: () -> Unit
 ) {
     val state by QVeilStateBus.state.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -174,20 +179,26 @@ private fun QVeilRootApp(
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.Shield, contentDescription = "VPN") },
-                    label = { Text("Shield") }
+                    icon = { Icon(Icons.Default.Shield, contentDescription = "Shield") },
+                    label = { Text("Shield", fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.Apps, contentDescription = "Split Tunnel") },
-                    label = { Text("Apps (${state.excludedCount})") }
+                    icon = { Icon(Icons.Default.Security, contentDescription = "Privacy") },
+                    label = { Text("Privacy", fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.Security, contentDescription = "Security") },
-                    label = { Text("Security") }
+                    icon = { Icon(Icons.Default.Apps, contentDescription = "Apps") },
+                    label = { Text("Apps", fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Default.AccountBalanceWallet, contentDescription = "Passes") },
+                    label = { Text("Passes", fontSize = 11.sp) }
                 )
             }
         }
@@ -206,8 +217,14 @@ private fun QVeilRootApp(
                     onPauseCaptive = onPauseCaptive,
                     onResumeCaptive = onResumeCaptive
                 )
-                1 -> SplitTunnelScreen(onSplitTunnelChanged = onSplitTunnelChanged)
-                2 -> SecurityDiagnosticsScreen(state = state)
+                1 -> PrivacyAndDnsScreen(
+                    state = state,
+                    onRebuildTun = onRebuildTun,
+                    onReconnect = { onConnect(state.preset) },
+                    onOpenSystemVpnSettings = onOpenSystemVpnSettings
+                )
+                2 -> SplitTunnelScreen(onSplitTunnelChanged = onRebuildTun)
+                3 -> AnonymousPassWalletScreen(state = state)
             }
         }
     }
@@ -231,144 +248,178 @@ private fun ShieldHomeScreen(
     }
     val pausedSec = ((state.captivePausedUntilMs - nowMs) / 1000L).coerceAtLeast(0L)
 
-    val ringColor by animateColorAsState(
+    val accent by animateColorAsState(
         targetValue = when {
             state.connected -> ProtectedEmerald
             state.connecting || state.reconnecting -> ConnectingAmber
             else -> QuantumCyan
         },
-        label = "ringColor"
-    )
-    val pulse = rememberInfiniteTransition(label = "pulse")
-    val scale by pulse.animateFloat(
-        initialValue = 1f,
-        targetValue = if (state.connecting) 1.07f else 1.02f,
-        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse),
-        label = "scale"
+        label = "accent"
     )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Header Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("Q-VEIL VPN", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-                Text("ML-KEM-1024 + HQC-256 Post-Quantum", color = MutedSlate, fontSize = 12.sp)
+                Text("Q-VEIL VPN", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.6.sp)
+                Text("ML-KEM-1024 + HQC-256 • Zero-Account", color = MutedSlate, fontSize = 11.sp)
             }
             Surface(
-                color = if (state.connected) ProtectedEmerald.copy(alpha = 0.16f) else SubtleBorder,
-                shape = RoundedCornerShape(999.dp)
+                color = accent.copy(alpha = 0.16f),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.4f))
             ) {
                 Text(
-                    text = if (state.connected) "L3 ACTIVE" else "STANDBY",
-                    color = if (state.connected) ProtectedEmerald else MutedSlate,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = when {
+                        state.connected && state.udpFastPathActive -> "RAW-UDP L3"
+                        state.connected -> "QUIC-PQ L3"
+                        state.connecting -> "HANDSHAKE"
+                        else -> "STANDBY"
+                    },
+                    color = accent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
             }
         }
 
-        Spacer(Modifier.height(26.dp))
+        // Animated 2-Hop World Topology Map
+        QuantumTopologyMap(
+            connected = state.connected,
+            connecting = state.connecting,
+            guardCoord = state.preset.guardCoord,
+            exitCoord = state.preset.exitCoord,
+            guardLabel = state.guardLabel,
+            exitLabel = state.exitLabel,
+            guardAsn = state.guardAsn,
+            exitAsn = state.exitAsn
+        )
 
-        // 1-Tap Animated Quantum Shield Ring
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(188.dp)
-                .scale(if (state.connected || state.connecting) scale else 1f)
-                .clip(CircleShape)
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(ringColor.copy(alpha = 0.28f), CardBg)
-                    )
-                )
-                .clickable {
-                    if (state.connected || state.connecting) onDisconnect()
-                    else onConnect(state.preset)
-                }
+        // Hero Connect Control Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardBg),
+            border = BorderStroke(1.dp, if (state.connected) ProtectedEmerald.copy(alpha = 0.5f) else SubtleBorder),
+            shape = RoundedCornerShape(18.dp)
         ) {
-            Surface(
-                shape = CircleShape,
-                color = CardBg,
-                border = BorderStroke(3.dp, ringColor),
-                modifier = Modifier.size(152.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(
-                        imageVector = if (state.connected) Icons.Default.Lock else Icons.Default.PowerSettingsNew,
-                        contentDescription = "Toggle VPN",
-                        tint = ringColor,
-                        modifier = Modifier.size(44.dp)
-                    )
-                    Spacer(Modifier.height(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = when {
-                            pausedSec > 0 -> "PAUSED ${pausedSec / 60}:${"%02d".format(pausedSec % 60)}"
-                            state.connected -> "PROTECTED"
-                            state.connecting -> "CONNECTING"
-                            else -> "CONNECT"
+                            pausedSec > 0 -> "Paused (${pausedSec / 60}:${"%02d".format(pausedSec % 60)})"
+                            state.connected -> "Protected"
+                            state.connecting -> "Connecting..."
+                            else -> "Unprotected"
                         },
                         color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        letterSpacing = 1.sp
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold
                     )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = when {
+                            state.connected && state.exitIp.isNotBlank() -> "Exit IP ${state.exitIp} • IPv6 Zero-Leak"
+                            state.connected -> "2-Hop Post-Quantum L3 Active"
+                            !state.lastError.isNullOrBlank() -> state.lastError
+                            else -> "Tap power to shield all apps"
+                        },
+                        color = if (!state.lastError.isNullOrBlank() && !state.connected) Color(0xFFF87171) else MutedSlate,
+                        fontSize = 12.sp
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .background(Brush.radialGradient(listOf(accent.copy(alpha = 0.35f), CardAltBg)))
+                        .clickable {
+                            if (state.connected || state.connecting) onDisconnect()
+                            else onConnect(state.preset)
+                        }
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = accent,
+                        modifier = Modifier.size(52.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (state.connected) Icons.Default.Lock else Icons.Default.PowerSettingsNew,
+                                contentDescription = "Toggle VPN",
+                                tint = ObsidianBg,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        Spacer(Modifier.height(14.dp))
-
-        if (state.connected && state.guardLabel.isNotBlank() && state.exitLabel.isNotBlank()) {
-            Text(
-                text = "2-Hop Circuit: ${state.guardLabel} -> ${state.exitLabel}",
-                color = ProtectedEmerald,
-                fontWeight = FontWeight.Medium,
-                fontSize = 14.sp
-            )
-            Text(
-                text = "${state.transport} • TX ${state.tunTxPkts} / RX ${state.tunRxPkts} pkts",
-                color = MutedSlate,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        } else if (!state.lastError.isNullOrBlank()) {
-            Text(text = state.lastError, color = Color(0xFFF87171), fontSize = 13.sp)
-        } else {
-            Text(
-                text = "Zero-log 2-hop onion • IPv6 fail-closed • VoIP-safe",
-                color = MutedSlate,
-                fontSize = 12.sp
-            )
-        }
-
-        Spacer(Modifier.height(20.dp))
-
-        // Captive Portal 5-Minute Pause for Hotel / Airport Wi-Fi
+        // Live Throughput Sparkline & Session Telemetry Card
         if (state.connected) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CardBg),
+                border = BorderStroke(1.dp, SubtleBorder),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Speed, contentDescription = null, tint = ProtectedEmerald, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "DOWN ${"%.1f".format(state.downMbps)} Mbps  •  UP ${"%.1f".format(state.upMbps)} Mbps",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        val totalMb = (state.tunRxBytes + state.tunTxBytes) / (1024f * 1024f)
+                        Text(
+                            text = "${"%.1f".format(totalMb)} MB",
+                            color = MutedSlate,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    ThroughputSparkline(samples = state.speedHistory, accent = ProtectedEmerald)
+                }
+            }
+
             OutlinedButton(
                 onClick = onPauseCaptive,
                 modifier = Modifier.fillMaxWidth(),
                 border = BorderStroke(1.dp, SubtleBorder),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Icon(Icons.Default.Wifi, contentDescription = null, tint = ConnectingAmber, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.Wifi, contentDescription = null, tint = ConnectingAmber, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Pause 5 min for Hotel / Airport Wi-Fi", color = Color.White, fontSize = 13.sp)
             }
-            Spacer(Modifier.height(16.dp))
         } else if (pausedSec > 0) {
             Button(
                 onClick = onResumeCaptive,
@@ -378,31 +429,26 @@ private fun ShieldHomeScreen(
             ) {
                 Text("Resume Q-Veil Now (${pausedSec}s left)", color = ObsidianBg, fontWeight = FontWeight.Bold)
             }
-            Spacer(Modifier.height(16.dp))
         }
 
-        // Circuit / Location Picker
+        // Circuit Route Picker
         Text(
-            text = "CIRCUIT ROUTE",
+            text = "2-HOP CIRCUIT ROUTE",
             color = MutedSlate,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
-            letterSpacing = 1.2.sp,
-            modifier = Modifier.fillMaxWidth()
+            letterSpacing = 1.2.sp
         )
-        Spacer(Modifier.height(8.dp))
-
         CircuitPreset.entries.forEach { preset ->
             val selected = preset == state.preset
             Card(
                 colors = CardDefaults.cardColors(
-                    containerColor = if (selected) QuantumCyan.copy(alpha = 0.12f) else CardBg
+                    containerColor = if (selected) QuantumCyan.copy(alpha = 0.11f) else CardBg
                 ),
                 border = BorderStroke(1.dp, if (selected) QuantumCyan else SubtleBorder),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 4.dp)
                     .clickable {
                         SplitTunnelStore.setSelectedPreset(ctx, preset)
                         if (state.connected) onConnect(preset)
@@ -429,19 +475,179 @@ private fun ShieldHomeScreen(
 }
 
 @Composable
+private fun PrivacyAndDnsScreen(
+    state: QVeilUiState,
+    onRebuildTun: () -> Unit,
+    onReconnect: () -> Unit,
+    onOpenSystemVpnSettings: () -> Unit
+) {
+    val ctx = LocalContext.current
+    var customDnsText by remember(state.customDns) { mutableStateOf(state.customDns) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Privacy, DNS & Stealth", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+
+        // Live Privacy Audit Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardBg),
+            border = BorderStroke(1.dp, ProtectedEmerald.copy(alpha = 0.45f)),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = ProtectedEmerald)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Live Tunnel & Leak Audit", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                Text(state.audit.summary, color = MutedSlate, fontSize = 12.sp)
+                Button(
+                    onClick = {
+                        QVeilStateBus.update { it.copy(audit = it.audit.copy(running = true, summary = "Probing Exit IP, IPv6 block & Signal...")) }
+                        Thread {
+                            val res = QVeilEngineClient.runLivePrivacyAudit()
+                            QVeilStateBus.update { it.copy(audit = res, exitIp = res.exitIp ?: it.exitIp) }
+                        }.start()
+                    },
+                    enabled = !state.audit.running,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(if (state.audit.running) "Auditing..." else "Run Live Privacy & Leak Test")
+                }
+            }
+        }
+
+        // DNS Blocker Profiles
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Dns, contentDescription = null, tint = QuantumCyan, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("IN-TUNNEL DNS & AD BLOCKER", color = MutedSlate, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.2.sp)
+        }
+        DnsProfile.entries.forEach { profile ->
+            val selected = state.dnsProfile == profile
+            Card(
+                colors = CardDefaults.cardColors(containerColor = if (selected) QuantumCyan.copy(alpha = 0.11f) else CardBg),
+                border = BorderStroke(1.dp, if (selected) QuantumCyan else SubtleBorder),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        SplitTunnelStore.setDnsProfile(ctx, profile)
+                        onRebuildTun()
+                    }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(profile.label, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(profile.subtitle, color = MutedSlate, fontSize = 12.sp)
+                    }
+                    if (selected) Icon(Icons.Default.CheckCircle, contentDescription = null, tint = QuantumCyan)
+                }
+            }
+        }
+
+        if (state.dnsProfile == DnsProfile.CUSTOM) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = customDnsText,
+                    onValueChange = { customDnsText = it },
+                    placeholder = { Text("e.g. 9.9.9.9") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                Button(
+                    onClick = {
+                        SplitTunnelStore.setCustomDns(ctx, customDnsText)
+                        onRebuildTun()
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("Apply") }
+            }
+        }
+
+        // Stealth & System Hardening Toggles
+        ToggleSettingCard(
+            title = "Anti-DPI Stealth Padding (DAITA)",
+            subtitle = "Adds constant-rate traffic-analysis defense (VoIP-safe).",
+            checked = state.daitaStealth,
+            onCheckedChange = {
+                SplitTunnelStore.setDaitaStealth(ctx, it)
+                if (state.connected) onReconnect()
+            }
+        )
+        ToggleSettingCard(
+            title = "Auto-Connect on Device Boot",
+            subtitle = "Automatically shields your phone as soon as it restarts.",
+            checked = state.autoConnectOnBoot,
+            onCheckedChange = { SplitTunnelStore.setAutoConnectOnBoot(ctx, it) }
+        )
+
+        OutlinedButton(
+            onClick = onOpenSystemVpnSettings,
+            modifier = Modifier.fillMaxWidth(),
+            border = BorderStroke(1.dp, QuantumCyan.copy(alpha = 0.5f)),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text("Enable Android Hardware Always-On Kill-Switch", color = QuantumCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun ToggleSettingCard(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = CardBg),
+        border = BorderStroke(1.dp, SubtleBorder),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, color = MutedSlate, fontSize = 12.sp)
+            }
+            Switch(checked = checked, onCheckedChange = onCheckedChange)
+        }
+    }
+}
+
+@Composable
 private fun SplitTunnelScreen(onSplitTunnelChanged: () -> Unit) {
     val ctx = LocalContext.current
     var query by remember { mutableStateOf("") }
+    var bypassedOnly by remember { mutableStateOf(false) }
     var apps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
 
     LaunchedEffect(Unit) {
         apps = withContext(Dispatchers.IO) { SplitTunnelStore.loadLaunchableApps(ctx) }
     }
 
-    val filtered = remember(apps, query) {
-        if (query.isBlank()) apps
-        else apps.filter {
-            it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true)
+    val filtered = remember(apps, query, bypassedOnly) {
+        apps.filter { item ->
+            val matchFilter = !bypassedOnly || item.excluded
+            val matchQuery = query.isBlank() ||
+                item.label.contains(query, ignoreCase = true) ||
+                item.packageName.contains(query, ignoreCase = true)
+            matchFilter && matchQuery
         }
     }
 
@@ -450,12 +656,8 @@ private fun SplitTunnelScreen(onSplitTunnelChanged: () -> Unit) {
             .fillMaxSize()
             .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
-        Text("Per-App Split Tunneling", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-        Text(
-            "Toggle ON to bypass Q-Veil VPN for local banking, casting, or Android Auto.",
-            color = MutedSlate,
-            fontSize = 12.sp
-        )
+        Text("Per-App Split Tunneling", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("Bypass Q-Veil for banking, casting, or Android Auto.", color = MutedSlate, fontSize = 12.sp)
         Spacer(Modifier.height(10.dp))
         OutlinedTextField(
             value = query,
@@ -465,7 +667,16 @@ private fun SplitTunnelScreen(onSplitTunnelChanged: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp)
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = !bypassedOnly, onClick = { bypassedOnly = false }, label = { Text("All (${apps.size})") })
+            FilterChip(
+                selected = bypassedOnly,
+                onClick = { bypassedOnly = true },
+                label = { Text("Bypassed (${apps.count { it.excluded }})") }
+            )
+        }
+        Spacer(Modifier.height(8.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(filtered, key = { it.packageName }) { item ->
                 Card(
@@ -474,12 +685,18 @@ private fun SplitTunnelScreen(onSplitTunnelChanged: () -> Unit) {
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
+                        if (item.icon != null) {
+                            Image(
+                                bitmap = item.icon.asImageBitmap(),
+                                contentDescription = item.label,
+                                modifier = Modifier.size(36.dp).clip(RoundedCornerShape(8.dp))
+                            )
+                            Spacer(Modifier.width(12.dp))
+                        }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(item.label, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             Text(item.packageName, color = MutedSlate, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
@@ -502,73 +719,85 @@ private fun SplitTunnelScreen(onSplitTunnelChanged: () -> Unit) {
 }
 
 @Composable
-private fun SecurityDiagnosticsScreen(state: QVeilUiState) {
-    var rekeyMsg by remember { mutableStateOf<String?>(null) }
-    var captiveMsg by remember { mutableStateOf<String?>(null) }
+private fun AnonymousPassWalletScreen(state: QVeilUiState) {
+    var voucherInput by remember { mutableStateOf("") }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp),
+            .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Post-Quantum Security", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        Text("Anonymous Pass Wallet", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "Zero email. Zero account. RFC 9474 blind-signed passes mathematically unlink billing from your VPN traffic.",
+            color = MutedSlate,
+            fontSize = 12.sp
+        )
 
-        DiagRow("Protocol", state.protocol)
-        DiagRow("Key Exchange", "ML-KEM-1024 + HQC-256 + X25519")
-        DiagRow("L3 Data Plane", "ChaCha20-Poly1305 + Raw-UDP :8444")
-        DiagRow("Anti-DPI Fallback", "QUIC :443 -> Chrome uTLS REALITY -> TCP")
-        DiagRow("IPv6 Leak Protection", "Fail-Closed (Instant ENETUNREACH)")
-        DiagRow("DNS Protection", "1.1.1.1 / 1.0.0.1 in-tunnel (Zero Leak)")
-        DiagRow("SPQR Rekeys", state.spqrRekeys.toString())
-        DiagRow("TUN Packets", "TX ${state.tunTxPkts} / RX ${state.tunRxPkts}")
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardBg),
+            border = BorderStroke(1.dp, QuantumCyan.copy(alpha = 0.4f)),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text("UNUSED PASSES", color = MutedSlate, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    Text("${state.wallet.unusedVouchers}", color = QuantumCyan, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text("BLIND CREDITS", color = MutedSlate, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    Text("${state.wallet.creditsBalance}", color = ProtectedEmerald, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold)
+                }
+            }
+        }
 
-        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = voucherInput,
+            onValueChange = { voucherInput = it },
+            label = { Text("Import Anonymous Pass JSON") },
+            minLines = 3,
+            maxLines = 5,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        )
+        Button(
+            onClick = {
+                if (voucherInput.isBlank()) return@Button
+                Thread {
+                    val (_, msg) = QVeilEngineClient.importVoucherJson(voucherInput)
+                    val w = QVeilEngineClient.fetchWalletStatus()
+                    QVeilStateBus.update { it.copy(wallet = w) }
+                    statusMsg = msg
+                }.start()
+            },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text("Import Pass into Encrypted Wallet")
+        }
 
         Button(
             onClick = {
                 Thread {
                     val ok = QVeilEngineClient.rekey()
-                    rekeyMsg = if (ok) "SPQR post-quantum ratchet rotated!" else "Connect first to rotate SPQR keys"
+                    statusMsg = if (ok) "SPQR ML-KEM-1024 + HQC-256 epoch rotated!" else "Connect first to rotate SPQR keys"
                 }.start()
             },
+            colors = ButtonDefaults.buttonColors(containerColor = CardAltBg),
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp)
         ) {
-            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(Icons.Default.Refresh, contentDescription = null, tint = QuantumCyan, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Force SPQR Post-Quantum Rekey")
+            Text("Force SPQR Post-Quantum Ratchet (${state.spqrRekeys})", color = Color.White)
         }
-        rekeyMsg?.let { Text(it, color = ProtectedEmerald, fontSize = 12.sp) }
 
-        OutlinedButton(
-            onClick = {
-                Thread {
-                    val cap = QVeilEngineClient.captiveCheck()
-                    captiveMsg = if (cap) "Captive portal detected! Use 5-min Pause." else "Direct internet reachability OK."
-                }.start()
-            },
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        ) {
-            Text("Run Captive Portal Check", color = Color.White)
-        }
-        captiveMsg?.let { Text(it, color = QuantumCyan, fontSize = 12.sp) }
-    }
-}
-
-@Composable
-private fun DiagRow(label: String, value: String) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = CardBg),
-        border = BorderStroke(1.dp, SubtleBorder),
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Text(label, color = MutedSlate, fontSize = 11.sp)
-            Text(value, color = Color.White, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
-        }
+        statusMsg?.let { Text(it, color = ProtectedEmerald, fontSize = 12.sp) }
     }
 }
