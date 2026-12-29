@@ -49,9 +49,14 @@ iptables -t nat -C PREROUTING -i "\$WAN" -p udp --dport 443 -j REDIRECT --to-por
   iptables -t nat -A PREROUTING -i "\$WAN" -p udp --dport 443 -j REDIRECT --to-ports 8443
 iptables -t nat -C POSTROUTING -s 10.77.0.0/16 -o "\$WAN" -j MASQUERADE 2>/dev/null || \
   iptables -t nat -A POSTROUTING -s 10.77.0.0/16 -o "\$WAN" -j MASQUERADE
+# Block outbound SMTP port 25 from tunnel clients to protect exit IP reputation (anti-Spamhaus)
+iptables -C FORWARD -s 10.77.0.0/16 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset 2>/dev/null || \
+  iptables -I FORWARD 1 -s 10.77.0.0/16 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset
 if ip -6 route show default >/dev/null 2>&1; then
   ip6tables -t nat -C POSTROUTING -s fd77::/64 -o "\$WAN" -j MASQUERADE 2>/dev/null || \
     ip6tables -t nat -A POSTROUTING -s fd77::/64 -o "\$WAN" -j MASQUERADE
+  ip6tables -C FORWARD -s fd77::/64 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset 2>/dev/null || \
+    ip6tables -I FORWARD 1 -s fd77::/64 -o "\$WAN" -p tcp --dport 25 -j REJECT --reject-with tcp-reset
 fi
 EOF
 chmod +x /usr/local/bin/qveil-443-redirect.sh
@@ -82,9 +87,34 @@ ReadWritePaths=/run/qveil /dev/net/tun
 WantedBy=multi-user.target
 EOF
 
-echo "[5/6] Enabling and starting qveil-exit.service..."
+echo "[5/6] Enabling qveil-exit.service + optional hourly egress IP rotator timer..."
+if [[ -f "$(dirname "$0")/qveil-egress-rotator.sh" ]]; then
+  install -m 0755 "$(dirname "$0")/qveil-egress-rotator.sh" /usr/local/bin/qveil-egress-rotator.sh
+  cat >/etc/systemd/system/qveil-egress-rotator.service <<'EOF'
+[Unit]
+Description=Q-Veil Zero-Drop Egress IP Pool Rotator
+After=qveil-exit.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/qveil-egress-rotator.sh
+EOF
+  cat >/etc/systemd/system/qveil-egress-rotator.timer <<'EOF'
+[Unit]
+Description=Rotate Q-Veil Exit Egress IP every 60 minutes (zero-drop conntrack SNAT)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60min
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
+EOF
+fi
 systemctl daemon-reload
 systemctl enable --now qveil-exit.service
+systemctl enable --now qveil-egress-rotator.timer 2>/dev/null || true
 
 echo "[6/6] Verifying listening sockets (:8443 TCP/UDP + :8444 Raw-UDP L3 Fast-Path)..."
 sleep 1
