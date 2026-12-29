@@ -276,7 +276,7 @@ func TestWave77AutoNegotiatedQuicUDPFastPathE2E(t *testing.T) {
 				t.Fatalf("unexpected len %d", len(got))
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for auto-negotiated UDP fast-path packet %d/64", i)
+			t.Fatalf("timed out waiting for auto-negotiated UDP fast-path packet %d/64 (guardUp=%d guardDown=%d exitRx=%d exitTx=%d)", i, gFP.FwdUpPkts.Load(), gFP.FwdDownPkts.Load(), xFP.RxPkts.Load(), xFP.TxPkts.Load())
 		}
 	}
 	if gFP.FwdUpPkts.Load() < 64 || gFP.FwdDownPkts.Load() < 64 {

@@ -94,13 +94,14 @@ pub struct PqPskEpoch {
 impl Drop for PqPskEpoch {
     fn drop(&mut self) {
         for b in &mut self.psk {
-            *b = 0;
+            unsafe { std::ptr::write_volatile(b, 0) };
         }
         if let Some(ref mut prev) = self.previous_psk {
             for b in prev {
-                *b = 0;
+                unsafe { std::ptr::write_volatile(b, 0) };
             }
         }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -155,30 +156,42 @@ impl HeaderProtector {
         }
     }
 
-    fn keystream_byte(&self, nonce: &[u8; 8], idx: usize) -> u8 {
-        // Lightweight ARX mixer over 32-byte key + 8-byte nonce + index
-        let k = self.key[idx % 32];
-        let n = nonce[idx % 8];
-        let x = k.wrapping_add(n.rotate_left((idx % 7) as u32 + 1));
-        x ^ ((idx as u8).wrapping_mul(0x9E))
+    /// Generate RFC 8439 ChaCha20 keystream bytes keyed by `self.key` and domain-separated nonce.
+    /// Zero linear relation between key, nonce, pad_len, and masked header bytes!
+    fn keystream_bytes(&self, nonce: &[u8; 8], len: usize) -> Vec<u8> {
+        let mut n12 = [0u8; 12];
+        n12[0..4].copy_from_slice(b"QVHP"); // Domain separation tag
+        n12[4..12].copy_from_slice(nonce);
+        let mut out = Vec::with_capacity(len);
+        let mut ctr = 0u32;
+        while out.len() < len {
+            let blk = crate::chacha20poly1305::chacha20_block(&self.key, ctr, &n12);
+            let take = (len - out.len()).min(64);
+            out.extend_from_slice(&blk[..take]);
+            ctr = ctr.wrapping_add(1);
+        }
+        out
     }
 
     /// Wrap a transport header (16 bytes) + payload into `[nonce(8) | masked_padlen(1) | pad | masked_hdr(16) | payload]`.
     pub fn protect(&self, nonce: [u8; 8], header: &[u8; 16], payload: &[u8], out: &mut Vec<u8>) {
         out.clear();
+        // Derive pad_len from keyed ChaCha20 PRF (NOT cleartext nonce[0]!) so passive DPI cannot predict pad_len!
+        let prf_head = self.keystream_bytes(&nonce, 2);
         let span = self.max_pad - self.min_pad;
         let pad_len = if span == 0 {
             self.min_pad
         } else {
-            self.min_pad + ((nonce[0] as usize) % (span + 1))
+            self.min_pad + ((prf_head[1] as usize) % (span + 1))
         };
+        let ks = self.keystream_bytes(&nonce, 2 + pad_len + 16);
         out.extend_from_slice(&nonce);
-        out.push((pad_len as u8) ^ self.keystream_byte(&nonce, 0));
+        out.push((pad_len as u8) ^ ks[0]);
         for i in 0..pad_len {
-            out.push(self.keystream_byte(&nonce, 1 + i));
+            out.push(ks[2 + i]);
         }
         for (i, &b) in header.iter().enumerate() {
-            out.push(b ^ self.keystream_byte(&nonce, 1 + pad_len + i));
+            out.push(b ^ ks[2 + pad_len + i]);
         }
         out.extend_from_slice(payload);
     }
@@ -190,7 +203,8 @@ impl HeaderProtector {
         }
         let mut nonce = [0u8; 8];
         nonce.copy_from_slice(&wire[..8]);
-        let pad_len = (wire[8] ^ self.keystream_byte(&nonce, 0)) as usize;
+        let prf_head = self.keystream_bytes(&nonce, 1);
+        let pad_len = (wire[8] ^ prf_head[0]) as usize;
         if pad_len < self.min_pad || pad_len > self.max_pad {
             return None;
         }
@@ -198,9 +212,10 @@ impl HeaderProtector {
         if wire.len() < hdr_start + 16 {
             return None;
         }
+        let ks = self.keystream_bytes(&nonce, 2 + pad_len + 16);
         let mut hdr = [0u8; 16];
         for i in 0..16 {
-            hdr[i] = wire[hdr_start + i] ^ self.keystream_byte(&nonce, 1 + pad_len + i);
+            hdr[i] = wire[hdr_start + i] ^ ks[2 + pad_len + i];
         }
         Some((hdr, &wire[hdr_start + 16..]))
     }

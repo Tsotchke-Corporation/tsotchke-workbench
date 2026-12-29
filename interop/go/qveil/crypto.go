@@ -340,11 +340,35 @@ type Session struct {
 	rxEpoch   uint32
 	rxHighest int64
 
-	// RFC 9221 QUIC DATAGRAM E2E PQ fast-path (zero txMu contention, zero HoL blocking!)
-	dgramTxSeq atomic.Uint64
-	dgramRxMu  sync.Mutex
-	dgramRxMax uint64
-	dgramRxWin uint64
+	// RFC 9221 QUIC DATAGRAM & Raw-UDP L3 E2E PQ fast-path (lock-free atomic key swap,
+	// previous-epoch grace key for zero-drop 5-min SPQR rekey, and 2048-pkt RFC 6479 replay window!)
+	dgramTx     atomic.Pointer[dgramKeyState]
+	dgramRx     atomic.Pointer[dgramKeyState]
+	dgramPrevRx atomic.Pointer[dgramKeyState]
+	dgramTxSeq  atomic.Uint64
+	dgramRxMu   sync.Mutex
+	dgramRxMax  uint64
+	dgramRxWin  [32]uint64 // 32 * 64 = 2048-packet sliding replay window
+}
+
+type dgramKeyState struct {
+	aead   cipher.AEAD
+	prefix [4]byte
+}
+
+func (s *Session) publishDgramTx(aead cipher.AEAD, prefix [4]byte) {
+	if aead != nil {
+		s.dgramTx.Store(&dgramKeyState{aead: aead, prefix: prefix})
+	}
+}
+
+func (s *Session) publishDgramRx(aead cipher.AEAD, prefix [4]byte) {
+	if aead != nil {
+		if prev := s.dgramRx.Load(); prev != nil {
+			s.dgramPrevRx.Store(prev)
+		}
+		s.dgramRx.Store(&dgramKeyState{aead: aead, prefix: prefix})
+	}
 }
 
 func newSessionFromIKM(conn io.ReadWriteCloser, role string, remoteID PublicIdentity, ikm, salt []byte, padCells, pureNonLattice bool) (*Session, error) {
@@ -395,6 +419,8 @@ func newSessionFromIKM(conn io.ReadWriteCloser, role string, remoteID PublicIden
 	}
 	copy(s.txPrefix[:], txPref)
 	copy(s.rxPrefix[:], rxPref)
+	s.publishDgramTx(txAEAD, s.txPrefix)
+	s.publishDgramRx(rxAEAD, s.rxPrefix)
 	return s, nil
 }
 
@@ -752,32 +778,114 @@ func (s *Session) sendFrameLocked(msgType byte, streamID uint32, payload []byte)
 	return err
 }
 
-const dgramWireVersion byte = 0xD1
+const (
+	dgramWireVersion byte   = 0xD1
+	dgramReplaySize  uint64 = 2048 // 32 * 64 bits (~42ms reordering tolerance at 500 Mbps)
+)
 
-// SealDatagram encrypts one L3 IP packet with this session's Post-Quantum AES-256-GCM key
-// using a domain-separated nonce (txPrefix[0]^0x80) and lock-free atomic counter so L3
-// datagrams travel over RFC 9221 QUIC DATAGRAM frames with ZERO txMu lock and ZERO HoL blocking.
+func (s *Session) loadDgramTx() *dgramKeyState {
+	if ks := s.dgramTx.Load(); ks != nil {
+		return ks
+	}
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	if ks := s.dgramTx.Load(); ks != nil {
+		return ks
+	}
+	if s.txAEAD == nil {
+		return nil
+	}
+	ks := &dgramKeyState{aead: s.txAEAD, prefix: s.txPrefix}
+	s.dgramTx.Store(ks)
+	return ks
+}
+
+func (s *Session) loadDgramRx() (*dgramKeyState, *dgramKeyState) {
+	cur := s.dgramRx.Load()
+	if cur != nil {
+		return cur, s.dgramPrevRx.Load()
+	}
+	s.rxMu.Lock()
+	defer s.rxMu.Unlock()
+	if cur = s.dgramRx.Load(); cur != nil {
+		return cur, s.dgramPrevRx.Load()
+	}
+	if s.rxAEAD == nil {
+		return nil, nil
+	}
+	cur = &dgramKeyState{aead: s.rxAEAD, prefix: s.rxPrefix}
+	s.dgramRx.Store(cur)
+	return cur, nil
+}
+
+// SealDatagram encrypts one L3 IP packet (or a 0-byte AEAD keepalive/roaming probe) with this
+// session's Post-Quantum AEAD key via lock-free atomic key snapshot + atomic sequence counter.
 func (s *Session) SealDatagram(pkt []byte) ([]byte, error) {
-	if len(pkt) == 0 || s.txAEAD == nil {
-		return nil, errors.New("invalid datagram or uninitialized session")
+	ks := s.loadDgramTx()
+	if ks == nil {
+		return nil, errors.New("uninitialized session")
 	}
 	seq := s.dgramTxSeq.Add(1)
 	var nonce [12]byte
-	nonce[0] = s.txPrefix[0] ^ 0x80
-	copy(nonce[1:4], s.txPrefix[1:4])
+	nonce[0] = ks.prefix[0] ^ 0x80
+	copy(nonce[1:4], ks.prefix[1:4])
 	binary.BigEndian.PutUint64(nonce[4:], seq)
 
-	out := make([]byte, 9, 9+len(pkt)+s.txAEAD.Overhead())
+	out := make([]byte, 9, 9+len(pkt)+ks.aead.Overhead())
 	out[0] = dgramWireVersion
 	binary.BigEndian.PutUint64(out[1:9], seq)
-	out = s.txAEAD.Seal(out, nonce[:], pkt, out[:9])
+	out = ks.aead.Seal(out, nonce[:], pkt, out[:9])
 	return out, nil
 }
 
-// OpenDatagram authenticates and replay-checks (64-packet sliding window for out-of-order UDP)
-// an E2E Post-Quantum encrypted L3 datagram.
+func (s *Session) dgramReplayCheckLocked(seq uint64) bool {
+	if seq > s.dgramRxMax {
+		return true
+	}
+	diff := s.dgramRxMax - seq
+	if diff >= dgramReplaySize {
+		return false
+	}
+	word := diff / 64
+	bit := diff % 64
+	return (s.dgramRxWin[word] & (uint64(1) << bit)) == 0
+}
+
+func (s *Session) dgramReplayMarkLocked(seq uint64) {
+	if seq > s.dgramRxMax {
+		shift := seq - s.dgramRxMax
+		if shift >= dgramReplaySize {
+			s.dgramRxWin = [32]uint64{}
+		} else {
+			wordShift := shift / 64
+			bitShift := shift % 64
+			for i := 31; i >= 0; i-- {
+				var v uint64
+				src := int64(i) - int64(wordShift)
+				if src >= 0 {
+					v = s.dgramRxWin[src] << bitShift
+					if bitShift > 0 && src-1 >= 0 {
+						v |= s.dgramRxWin[src-1] >> (64 - bitShift)
+					}
+				}
+				s.dgramRxWin[i] = v
+			}
+		}
+		s.dgramRxWin[0] |= 1
+		s.dgramRxMax = seq
+		return
+	}
+	diff := s.dgramRxMax - seq
+	if diff < dgramReplaySize {
+		s.dgramRxWin[diff/64] |= uint64(1) << (diff % 64)
+	}
+}
+
+// OpenDatagram authenticates and replay-checks (2048-packet RFC 6479 sliding window,
+// zero-drop SPQR previous-epoch fallback) an E2E Post-Quantum encrypted L3 datagram.
 func (s *Session) OpenDatagram(dgram []byte) ([]byte, error) {
-	if len(dgram) < 9+16 || dgram[0] != dgramWireVersion || s.rxAEAD == nil {
+	cur, prev := s.loadDgramRx()
+	if len(dgram) < 9+16 || dgram[0] != dgramWireVersion || cur == nil {
 		return nil, errors.New("malformed PQ datagram")
 	}
 	seq := binary.BigEndian.Uint64(dgram[1:9])
@@ -785,40 +893,34 @@ func (s *Session) OpenDatagram(dgram []byte) ([]byte, error) {
 		return nil, errors.New("invalid zero datagram seq")
 	}
 	s.dgramRxMu.Lock()
-	if seq <= s.dgramRxMax {
-		diff := s.dgramRxMax - seq
-		if diff >= 64 || (s.dgramRxWin&(uint64(1)<<diff)) != 0 {
-			s.dgramRxMu.Unlock()
-			return nil, errors.New("replayed or too-old datagram")
-		}
+	if !s.dgramReplayCheckLocked(seq) {
+		s.dgramRxMu.Unlock()
+		return nil, errors.New("replayed or too-old datagram")
 	}
 	s.dgramRxMu.Unlock()
 
 	var nonce [12]byte
-	nonce[0] = s.rxPrefix[0] ^ 0x80
-	copy(nonce[1:4], s.rxPrefix[1:4])
+	nonce[0] = cur.prefix[0] ^ 0x80
+	copy(nonce[1:4], cur.prefix[1:4])
 	binary.BigEndian.PutUint64(nonce[4:], seq)
 
-	pt, err := s.rxAEAD.Open(nil, nonce[:], dgram[9:], dgram[:9])
+	pt, err := cur.aead.Open(nil, nonce[:], dgram[9:], dgram[:9])
+	if err != nil && prev != nil {
+		// In-flight UDP packet sealed under previous SPQR epoch during 5-min rekey!
+		nonce[0] = prev.prefix[0] ^ 0x80
+		copy(nonce[1:4], prev.prefix[1:4])
+		pt, err = prev.aead.Open(nil, nonce[:], dgram[9:], dgram[:9])
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	s.dgramRxMu.Lock()
-	if seq > s.dgramRxMax {
-		shift := seq - s.dgramRxMax
-		if shift >= 64 {
-			s.dgramRxWin = 1
-		} else {
-			s.dgramRxWin = (s.dgramRxWin << shift) | 1
-		}
-		s.dgramRxMax = seq
-	} else {
-		diff := s.dgramRxMax - seq
-		if diff < 64 {
-			s.dgramRxWin |= uint64(1) << diff
-		}
+	if !s.dgramReplayCheckLocked(seq) {
+		s.dgramRxMu.Unlock()
+		return nil, errors.New("replayed datagram")
 	}
+	s.dgramReplayMarkLocked(seq)
 	s.dgramRxMu.Unlock()
 	return pt, nil
 }
@@ -1079,6 +1181,7 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 			s.txSeq = 0
 			s.txAEAD = nextTxAEAD
 			s.txPrefix = nextTxPref
+			s.publishDgramTx(nextTxAEAD, nextTxPref)
 		}
 		s.txMu.Unlock()
 		return err
@@ -1162,6 +1265,7 @@ func (s *Session) handleRekeyInitLocked(pt []byte) error {
 		s.txSeq = 0
 		s.txAEAD = nextTxAEAD
 		s.txPrefix = nextTxPref
+		s.publishDgramTx(nextTxAEAD, nextTxPref)
 	}
 	s.txMu.Unlock()
 	return err
@@ -1216,12 +1320,14 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 		s.rxHighest = -1
 		s.rxAEAD = nextRxAEAD
 		s.rxPrefix = nextRxPref
+		s.publishDgramRx(nextRxAEAD, nextRxPref)
 
 		s.txMu.Lock()
 		s.txEpoch = nextEpoch
 		s.txSeq = 0
 		s.txAEAD = nextTxAEAD
 		s.txPrefix = nextTxPref
+		s.publishDgramTx(nextTxAEAD, nextTxPref)
 		s.txMu.Unlock()
 
 		s.rkMu.Lock()
@@ -1296,6 +1402,7 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	s.rxHighest = -1
 	s.rxAEAD = nextRxAEAD
 	s.rxPrefix = nextRxPref
+	s.publishDgramRx(nextRxAEAD, nextRxPref)
 
 	// Switch Initiator TX immediately to nextEpoch
 	s.txMu.Lock()
@@ -1303,6 +1410,7 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	s.txSeq = 0
 	s.txAEAD = nextTxAEAD
 	s.txPrefix = nextTxPref
+	s.publishDgramTx(nextTxAEAD, nextTxPref)
 	s.txMu.Unlock()
 
 	s.rkMu.Lock()
@@ -1391,6 +1499,7 @@ func (s *Session) RecvFrame() (msgType byte, streamID uint32, payload []byte, wi
 				s.rxEpoch = s.nextRx.epoch
 				s.rxAEAD = s.nextRx.aead
 				s.rxPrefix = s.nextRx.prefix
+				s.publishDgramRx(s.nextRx.aead, s.nextRx.prefix)
 				zeroBytes(s.rootKey)
 				s.rootKey = s.nextRx.rootKey
 				s.nextRx = nil

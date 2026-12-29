@@ -332,7 +332,8 @@ mod tests {
 
         // 3. Bit-flip tamper MUST be rejected before replay window
         let mut tampered = wire1.clone();
-        tampered[25] ^= 0x01;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
         assert!(!server.open_l3_packet(&tampered, &mut out));
         assert_eq!(server.auth_drops.load(Ordering::Relaxed), 1);
 

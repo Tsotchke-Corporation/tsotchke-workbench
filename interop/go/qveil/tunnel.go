@@ -1358,6 +1358,11 @@ func (c *ClientVPN) MigrateNetwork(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Re-dial the raw-UDP L3 fast-path onto the new active interface (Wi-Fi <-> 5G)
+	// and send an AEAD-authenticated roaming probe so Guard updates clientAddr immediately!
+	if fp := c.udpFastPath.Load(); fp != nil {
+		_ = fp.Rebind()
+	}
 	return newAddr.String(), nil
 }
 
@@ -1367,13 +1372,13 @@ func (c *ClientVPN) Close() error {
 	if c.daitaMachine != nil {
 		c.daitaMachine.Stop()
 	}
+	if fp := c.udpFastPath.Swap(nil); fp != nil {
+		_ = fp.Close()
+	}
 	_ = c.Listener.Close()
 	_ = c.innerSess.Close()
 	if c.mobileQuic != nil {
 		return c.mobileQuic.Close()
-	}
-	if fp := c.udpFastPath.Swap(nil); fp != nil {
-		_ = fp.Close()
 	}
 	return c.outerSess.Close()
 }

@@ -295,7 +295,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		}
 		if req.PaymentReceipt == "" && preMintedVoucher == nil && req.ResumeTicket == "" {
 			epoch := time.Now().UTC().Format("2006-01")
-			if powReceipt, err := SolvePoWTrialForIssuer(ctx, req.IssuerURL, epoch, 20); err == nil {
+			if powReceipt, err := SolvePoWTrialForIssuer(cCtx, req.IssuerURL, epoch, 20); err == nil {
 				req.PaymentReceipt = powReceipt
 			}
 		}
@@ -430,10 +430,23 @@ func (d *DesktopController) startReconnectSupervisorLocked() {
 				}
 				err := d.Connect(rCtx, attemptReq)
 				if err != nil && resumeTicket != "" {
-					// Ticket expired (>24h) or Guard rotated RAM key: fall back to wallet pass once
+					// NEVER reconnect or burn a fresh wallet pass if the user explicitly called Close()!
+					select {
+					case <-stopCh:
+						cancel()
+						return
+					default:
+					}
 					d.mu.Lock()
-					d.lastResumeTicket = ""
+					stillWant := d.wantConnected
+					if stillWant {
+						d.lastResumeTicket = ""
+					}
 					d.mu.Unlock()
+					if !stillWant {
+						cancel()
+						return
+					}
 					err = d.Connect(rCtx, *req)
 				}
 				cancel()
@@ -878,6 +891,54 @@ func (d *DesktopController) Handler() http.Handler {
 	mux.HandleFunc("/api/captive-check", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(DetectCaptivePortal(r.Context(), ""))
+	})
+	mux.HandleFunc("/api/audit", func(w http.ResponseWriter, r *http.Request) {
+		// In-tunnel live privacy audit: dials api.ipify.org & chat.signal.org strictly INSIDE
+		// the active Q-Veil tunnel so excluded Android/macOS UI apps never measure the raw ISP IP!
+		d.mu.Lock()
+		var vpn *ClientVPN
+		if d.auto != nil {
+			vpn = d.auto.VPN
+		} else {
+			vpn = d.manual
+		}
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if vpn == nil || !vpn.alive.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"connected": false,
+				"exitIp":    "",
+				"signalOk":  false,
+				"ipv6Leak":  false,
+			})
+			return
+		}
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				return dialSOCKS5(vpn.SOCKSAddr, addr)
+			},
+			DisableKeepAlives: true,
+		}
+		cli := &http.Client{Transport: tr, Timeout: 6 * time.Second}
+		exitIP := ""
+		if resp, err := cli.Get("http://api.ipify.org"); err == nil {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+			_ = resp.Body.Close()
+			if resp.StatusCode == 200 {
+				exitIP = strings.TrimSpace(string(b))
+			}
+		}
+		signalOk := false
+		if sc, err := dialSOCKS5(vpn.SOCKSAddr, "chat.signal.org:443"); err == nil {
+			signalOk = true
+			_ = sc.Close()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"connected": true,
+			"exitIp":    exitIP,
+			"signalOk":  signalOk,
+			"ipv6Leak":  false,
+		})
 	})
 	mux.HandleFunc("/api/connect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

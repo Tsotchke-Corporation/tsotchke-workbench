@@ -143,21 +143,28 @@ func (g *GuardUDPFastPath) serveLoop() {
 		rid := binary.BigEndian.Uint32(buf[:4])
 
 		// 1. Check Client -> Exit direction (matches clientRouteID)
+		// Require minimum AEAD datagram size (4B routeID + 9B dgram hdr + 16B GCM tag = 29B)
+		// AND valid dgramWireVersion (0xD1) so unauthenticated 4-byte spoofed probes are dropped!
 		if v, ok := g.byClientID.Load(rid); ok {
+			if n < 4+9+16 || buf[4] != dgramWireVersion {
+				continue
+			}
 			rt := v.(*guardUDPRoute)
-			// Seamless WireGuard-style Wi-Fi <-> 5G roaming: update client's latest UDP endpoint
 			cpAddr := *src
 			rt.clientAddr.Store(&cpAddr)
-			// Rewrite 4-byte routeID to exitRouteID and forward raw ciphertext to Exit
 			binary.BigEndian.PutUint32(buf[:4], rt.exitRouteID)
 			_, _ = g.conn.WriteToUDP(buf[:n], rt.exitAddr)
 			g.FwdUpPkts.Add(1)
 			continue
 		}
 
-		// 2. Check Exit -> Client direction (matches exitRouteID)
+		// 2. Check Exit -> Client direction (matches exitRouteID AND pinned Exit IP:port!)
 		if v, ok := g.byExitID.Load(rid); ok {
 			rt := v.(*guardUDPRoute)
+			ipMatch := src.IP.Equal(rt.exitAddr.IP) || (src.IP.IsLoopback() && rt.exitAddr.IP.IsLoopback())
+			if !ipMatch || src.Port != rt.exitAddr.Port {
+				continue // Reject spoofed non-Exit injection/amplification
+			}
 			if cAddr := rt.clientAddr.Load(); cAddr != nil {
 				binary.BigEndian.PutUint32(buf[:4], rt.clientRouteID)
 				_, _ = g.conn.WriteToUDP(buf[:n], cAddr)
@@ -275,10 +282,10 @@ func (e *ExitUDPFastPath) serveLoop() {
 			continue
 		}
 		es := v.(*exitUDPSession)
-		// 4-byte keepalive/register probe learns Guard's UDP return address
-		if n == 4 {
-			cpAddr := *src
-			es.guardAddr.Store(&cpAddr)
+		// STRICT AUTHENTICATION: Reject all unauthenticated probes (including 4-byte spoofed packets).
+		// Only AEAD-authenticated datagrams (including 0-byte AEAD keepalive/roaming probes!) may
+		// update es.guardAddr, completely defeating UDP route hijacking and reflection/amplification.
+		if n < 4+9+16 {
 			continue
 		}
 		pkt, oErr := es.sess.OpenDatagram(buf[4:n])
@@ -287,6 +294,9 @@ func (e *ExitUDPFastPath) serveLoop() {
 		}
 		cpAddr := *src
 		es.guardAddr.Store(&cpAddr)
+		if len(pkt) == 0 {
+			continue // Authenticated 0-byte keepalive/roaming probe succeeded!
+		}
 		e.RxPkts.Add(1)
 		if es.onPacket != nil {
 			es.onPacket(pkt)
@@ -296,7 +306,8 @@ func (e *ExitUDPFastPath) serveLoop() {
 
 // ClientUDPFastPath is the client-side raw-UDP L3 dataplane talking to GuardUDPFastPath.
 type ClientUDPFastPath struct {
-	conn     *net.UDPConn
+	conn     atomic.Pointer[net.UDPConn]
+	remote   *net.UDPAddr
 	routeID  uint32
 	sess     *Session
 	onPacket func(ipPkt []byte)
@@ -318,22 +329,66 @@ func DialClientUDPFastPath(guardUDPAddr string, clientRouteID uint32, innerSess 
 	_ = conn.SetWriteBuffer(udpFastPathBufSize)
 
 	c := &ClientUDPFastPath{
-		conn:     conn,
+		remote:   rAddr,
 		routeID:  clientRouteID,
 		sess:     innerSess,
 		onPacket: onPacket,
 	}
-	// Send immediate 4-byte register probe so Guard & Exit learn return UDP endpoints
-	var probe [4]byte
-	binary.BigEndian.PutUint32(probe[:], clientRouteID)
-	_, _ = conn.Write(probe[:])
-	go c.rxLoop()
+	c.conn.Store(conn)
+	// Send AEAD-authenticated 0-byte registration probe (zero unauthenticated 4-byte surface!)
+	_ = c.SendKeepalive()
+	go c.rxLoopConn(conn)
 	return c, nil
+}
+
+// SendKeepalive sends an AEAD-authenticated 0-byte datagram so Guard and Exit authenticate
+// and learn the client's current UDP address (initial registration & Wi-Fi<->5G roaming).
+func (c *ClientUDPFastPath) SendKeepalive() error {
+	if c.closed.Load() {
+		return errors.New("client UDP fast-path closed")
+	}
+	conn := c.conn.Load()
+	if conn == nil {
+		return errors.New("client UDP fast-path disconnected")
+	}
+	dg, err := c.sess.SealDatagram(nil)
+	if err != nil {
+		return err
+	}
+	wire := make([]byte, 4+len(dg))
+	binary.BigEndian.PutUint32(wire[:4], c.routeID)
+	copy(wire[4:], dg)
+	_, err = conn.Write(wire)
+	return err
+}
+
+// Rebind re-dials the underlying UDP socket onto the OS's new active interface (Wi-Fi <-> 5G)
+// and sends an AEAD-authenticated roaming probe so Guard immediately updates clientAddr.
+func (c *ClientUDPFastPath) Rebind() error {
+	if c.closed.Load() || c.remote == nil {
+		return errors.New("client UDP fast-path closed")
+	}
+	newConn, err := net.DialUDP("udp", nil, c.remote)
+	if err != nil {
+		return err
+	}
+	_ = newConn.SetReadBuffer(udpFastPathBufSize)
+	_ = newConn.SetWriteBuffer(udpFastPathBufSize)
+	oldConn := c.conn.Swap(newConn)
+	if oldConn != nil {
+		_ = oldConn.Close()
+	}
+	go c.rxLoopConn(newConn)
+	return c.SendKeepalive()
 }
 
 func (c *ClientUDPFastPath) SendIPPacket(ipPkt []byte) error {
 	if c.closed.Load() {
 		return errors.New("client UDP fast-path closed")
+	}
+	conn := c.conn.Load()
+	if conn == nil {
+		return errors.New("client UDP fast-path disconnected")
 	}
 	dg, err := c.sess.SealDatagram(ipPkt)
 	if err != nil {
@@ -342,7 +397,7 @@ func (c *ClientUDPFastPath) SendIPPacket(ipPkt []byte) error {
 	wire := make([]byte, 4+len(dg))
 	binary.BigEndian.PutUint32(wire[:4], c.routeID)
 	copy(wire[4:], dg)
-	_, err = c.conn.Write(wire)
+	_, err = conn.Write(wire)
 	if err == nil {
 		c.TxPkts.Add(1)
 	}
@@ -351,27 +406,30 @@ func (c *ClientUDPFastPath) SendIPPacket(ipPkt []byte) error {
 
 func (c *ClientUDPFastPath) Close() error {
 	c.closed.Store(true)
-	return c.conn.Close()
+	if conn := c.conn.Swap(nil); conn != nil {
+		return conn.Close()
+	}
+	return nil
 }
 
-func (c *ClientUDPFastPath) rxLoop() {
+func (c *ClientUDPFastPath) rxLoopConn(conn *net.UDPConn) {
 	buf := make([]byte, 2048)
-	for !c.closed.Load() {
-		n, err := c.conn.Read(buf)
+	for !c.closed.Load() && c.conn.Load() == conn {
+		n, err := conn.Read(buf)
 		if err != nil {
-			if c.closed.Load() {
+			if c.closed.Load() || c.conn.Load() != conn {
 				return
 			}
 			continue
 		}
-		if n <= 4 {
+		if n < 4+9+16 {
 			continue
 		}
 		if binary.BigEndian.Uint32(buf[:4]) != c.routeID {
 			continue
 		}
 		pkt, oErr := c.sess.OpenDatagram(buf[4:n])
-		if oErr != nil {
+		if oErr != nil || len(pkt) == 0 {
 			continue
 		}
 		c.RxPkts.Add(1)

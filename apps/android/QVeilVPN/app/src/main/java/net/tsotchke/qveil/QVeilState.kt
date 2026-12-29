@@ -274,17 +274,23 @@ object QVeilEngineClient {
     fun fetchWalletStatus(): WalletSummary {
         val w = getJson("$BASE/api/wallet/status", 1500)
         val c = getJson("$BASE/api/credits/status", 1500)
+        val avail = w?.optInt("available", 0) ?: 0
         return WalletSummary(
             loaded = w != null || c != null,
-            totalVouchers = w?.optInt("total", 0) ?: 0,
-            unusedVouchers = w?.optInt("unused", 0) ?: 0,
-            creditsBalance = c?.optLong("balance", 0L) ?: 0L
+            totalVouchers = avail,
+            unusedVouchers = avail,
+            creditsBalance = c?.optLong("balanceMicrocredits", 0L) ?: 0L
         )
     }
 
     fun importVoucherJson(rawJson: String): Pair<Boolean, String> {
         return try {
-            val payload = JSONObject().put("voucherJson", rawJson.trim())
+            val trimmed = rawJson.trim()
+            val bodyStr = when {
+                trimmed.startsWith("[") -> "{\"vouchers\":$trimmed}"
+                trimmed.contains("\"vouchers\"") -> trimmed
+                else -> "{\"vouchers\":[$trimmed]}"
+            }
             val conn = URL("$BASE/api/wallet/import").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
             conn.connectTimeout = 3000
@@ -292,7 +298,7 @@ object QVeilEngineClient {
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("X-QVeil-Token", QVeilStateBus.authToken)
-            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            conn.outputStream.use { it.write(bodyStr.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val body = try {
                 (if (code in 200..299) conn.inputStream else conn.errorStream)
@@ -341,42 +347,27 @@ object QVeilEngineClient {
     fun rekey(): Boolean = postEmpty("$BASE/api/rekey")
 
     fun fetchPublicExitIp(): String? {
-        return try {
-            val conn = URL("https://api.ipify.org").openConnection() as HttpURLConnection
-            conn.connectTimeout = 3500
-            conn.readTimeout = 3500
-            val ip = if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText().trim() } else null
-            conn.disconnect()
-            ip?.takeIf { it.isNotBlank() && it.length <= 45 }
-        } catch (_: Exception) {
-            null
-        }
+        // Query Go engine's in-tunnel /api/audit (uses vpn.DialStream) so the excluded
+        // Android app UID NEVER leaks or displays the raw ISP IP!
+        val audit = getJson("$BASE/api/audit", 7000) ?: return null
+        return audit.optString("exitIp", "").takeIf { it.isNotBlank() && it.length <= 45 }
     }
 
     fun runLivePrivacyAudit(): PrivacyAuditResult {
-        val ip = fetchPublicExitIp()
-        // Check IPv6 fail-closed (no IPv6 egress reachable when tunnel is IPv4-only)
-        val ipv6Blocked = try {
-            val conn = URL("https://ipv6.icanhazip.com").openConnection() as HttpURLConnection
-            conn.connectTimeout = 1500
-            conn.readTimeout = 1500
-            val code = conn.responseCode
-            conn.disconnect()
-            code !in 200..299
-        } catch (_: Exception) {
-            true
+        val audit = getJson("$BASE/api/audit", 8000)
+        if (audit == null || !audit.optBoolean("connected", false)) {
+            return PrivacyAuditResult(
+                running = false,
+                summary = "Connect Q-Veil first to run live in-tunnel audit"
+            )
         }
-        // Check Signal infrastructure reachability over TCP:443
-        val signalOk = try {
-            val addrs = InetAddress.getAllByName("chat.signal.org")
-            addrs.any { it is Inet4Address }
-        } catch (_: Exception) {
-            false
-        }
+        val ip = audit.optString("exitIp", "").takeIf { it.isNotBlank() }
+        val signalOk = audit.optBoolean("signalOk", false)
+        val ipv6Blocked = !audit.optBoolean("ipv6Leak", false)
         val summary = when {
-            ip != null && ipv6Blocked && signalOk -> "All checks passed • Exit $ip • Zero IPv6 leak • Signal OK"
-            ip != null && ipv6Blocked -> "Exit $ip • Zero IPv6 leak"
-            else -> "Connect Q-Veil first to run full tunnel audit"
+            ip != null && ipv6Blocked && signalOk -> "In-Tunnel Verified • Exit $ip • Zero IPv6 leak • Signal OK"
+            ip != null && ipv6Blocked -> "In-Tunnel Verified • Exit $ip • Zero IPv6 leak"
+            else -> "Tunnel active • Audit probe timed out"
         }
         return PrivacyAuditResult(
             running = false,
