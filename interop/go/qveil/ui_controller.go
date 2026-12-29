@@ -69,10 +69,14 @@ func (d *DesktopController) AttachCreditWallet(w *DurableBlindCreditWallet, pubK
 }
 
 func NewDesktopController() *DesktopController {
-	var tok [32]byte
-	_, _ = io.ReadFull(rand.Reader, tok[:])
+	tokHex := strings.TrimSpace(os.Getenv("QVEIL_AUTH_TOKEN"))
+	if len(tokHex) < 32 {
+		var tok [32]byte
+		_, _ = io.ReadFull(rand.Reader, tok[:])
+		tokHex = hex.EncodeToString(tok[:])
+	}
 	return &DesktopController{
-		authToken:       hex.EncodeToString(tok[:]),
+		authToken:       tokHex,
 		whisperSessions: make(map[string]*WhisperRatchetSession),
 	}
 }

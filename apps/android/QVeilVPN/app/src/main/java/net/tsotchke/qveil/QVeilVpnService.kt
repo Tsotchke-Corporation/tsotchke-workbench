@@ -4,15 +4,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.IpPrefix
 import android.net.Network
-import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
 import android.util.Log
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.File
@@ -22,15 +24,16 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.Socket
 import java.net.URL
-import java.security.SecureRandom
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * QVeilVpnService runs the bundled zero-CGO ARM64 Q-Veil Post-Quantum VPN engine
- * (libqveil_engine.so) natively in the foreground with RAM-only state. It monitors
- * http://127.0.0.1:9099/api/status and ONLY establishes the Android VpnService
- * interface (and OS VPN key icon) once an authenticated post-quantum circuit is live,
- * then pumps all-app IPv4 Layer-3 packets bidirectionally over /api/tun/stream.
+ * (libqveil_engine.so) natively in the foreground with RAM-only state, pushes live state
+ * to QVeilStateBus + QVeilTileService, applies per-app split tunneling, supports 5-minute
+ * Captive Portal Pause, and pumps all-app IPv4 Layer-3 packets over /api/tun/stream.
  */
 class QVeilVpnService : VpnService() {
     private var engineProcess: Process? = null
@@ -41,33 +44,134 @@ class QVeilVpnService : VpnService() {
     private val monitoring = AtomicBoolean(false)
     private val pumping = AtomicBoolean(false)
     private var lastConnected = false
-    private val tunSecret: String by lazy {
-        val bytes = ByteArray(32)
-        SecureRandom().nextBytes(bytes)
-        bytes.joinToString("") { "%02x".format(it) }
-    }
+    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private var captiveResumeTask: ScheduledFuture<*>? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action ?: ACTION_START
+        if (action == ACTION_STOP) {
+            cancelCaptivePause()
             monitoring.set(false)
             unregisterNetworkMigrationCallback()
             stopVpnInterface()
             stopEngine()
+            QVeilStateBus.update {
+                it.copy(connected = false, connecting = false, tunActive = false, captivePausedUntilMs = 0L)
+            }
+            requestTileRefresh()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundNotification(false)
+
+        // Hydrate saved preset & split-tunnel count into QVeilStateBus
+        val savedPreset = SplitTunnelStore.getSelectedPreset(this)
+        val excludedCount = SplitTunnelStore.getExcludedPackages(this).size
+        QVeilStateBus.update { it.copy(preset = savedPreset, excludedCount = excludedCount) }
+
+        startForegroundNotification(lastConnected)
         startEngineIfNeeded()
         startCircuitMonitor()
         registerNetworkMigrationCallback()
+
+        when (action) {
+            ACTION_CONNECT -> {
+                cancelCaptivePause()
+                val presetId = intent?.getStringExtra(EXTRA_PRESET_ID)
+                val preset = if (presetId != null) CircuitPreset.fromId(presetId) else savedPreset
+                SplitTunnelStore.setSelectedPreset(this, preset)
+                triggerConnectAsync(preset)
+            }
+            ACTION_DISCONNECT -> {
+                cancelCaptivePause()
+                triggerDisconnectAsync()
+            }
+            ACTION_PAUSE_CAPTIVE -> {
+                pauseForCaptivePortal(5 * 60 * 1000L)
+            }
+            ACTION_RESUME_CAPTIVE -> {
+                cancelCaptivePause()
+                triggerConnectAsync(SplitTunnelStore.getSelectedPreset(this))
+            }
+            ACTION_REBUILD_TUN -> {
+                if (lastConnected) {
+                    Thread {
+                        stopVpnInterface()
+                        startVpnInterfaceIfConsented()
+                    }.start()
+                }
+            }
+        }
         return START_STICKY
     }
 
+    private fun triggerConnectAsync(preset: CircuitPreset) {
+        QVeilStateBus.update {
+            it.copy(connecting = true, lastError = null, preset = preset, captivePausedUntilMs = 0L)
+        }
+        requestTileRefresh()
+        Thread {
+            waitForEngineReady(5000L)
+            val (ok, err) = QVeilEngineClient.connect(preset)
+            if (!ok) {
+                QVeilStateBus.update { it.copy(connecting = false, lastError = err ?: "Connect failed") }
+                requestTileRefresh()
+            } else {
+                refreshStatusOnce()
+            }
+        }.start()
+    }
+
+    private fun triggerDisconnectAsync() {
+        QVeilStateBus.update { it.copy(connecting = false, lastError = null) }
+        Thread {
+            QVeilEngineClient.disconnect()
+            stopVpnInterface()
+            QVeilStateBus.update { it.copy(connected = false, connecting = false, tunActive = false) }
+            lastConnected = false
+            startForegroundNotification(false)
+            requestTileRefresh()
+        }.start()
+    }
+
+    private fun pauseForCaptivePortal(durationMs: Long) {
+        cancelCaptivePause()
+        val until = System.currentTimeMillis() + durationMs
+        QVeilStateBus.update { it.copy(captivePausedUntilMs = until, connecting = false) }
+        Thread {
+            QVeilEngineClient.disconnect()
+            stopVpnInterface()
+            lastConnected = false
+            startForegroundNotification(false)
+            requestTileRefresh()
+        }.start()
+        captiveResumeTask = scheduler.schedule({
+            QVeilStateBus.update { it.copy(captivePausedUntilMs = 0L) }
+            triggerConnectAsync(SplitTunnelStore.getSelectedPreset(this))
+        }, durationMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun cancelCaptivePause() {
+        captiveResumeTask?.cancel(false)
+        captiveResumeTask = null
+        QVeilStateBus.update { it.copy(captivePausedUntilMs = 0L) }
+    }
+
+    private fun waitForEngineReady(timeoutMs: Long) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (QVeilEngineClient.fetchStatus() != null) return
+            try { Thread.sleep(150) } catch (_: InterruptedException) { return }
+        }
+    }
+
     override fun onRevoke() {
+        cancelCaptivePause()
         monitoring.set(false)
         unregisterNetworkMigrationCallback()
         stopVpnInterface()
+        QVeilStateBus.update { it.copy(connected = false, connecting = false, tunActive = false) }
+        requestTileRefresh()
         super.onRevoke()
     }
 
@@ -87,7 +191,7 @@ class QVeilVpnService : VpnService() {
                             conn.requestMethod = "POST"
                             conn.connectTimeout = 2000
                             conn.readTimeout = 4000
-                            conn.setRequestProperty("X-QVeil-Tun-Secret", tunSecret)
+                            conn.setRequestProperty("X-QVeil-Tun-Secret", QVeilStateBus.tunSecret)
                             conn.responseCode
                             conn.disconnect()
                         } catch (_: Exception) {}
@@ -110,41 +214,73 @@ class QVeilVpnService : VpnService() {
         } catch (_: Exception) {}
     }
 
+    private fun refreshStatusOnce() {
+        val json = QVeilEngineClient.fetchStatus() ?: return
+        val connected = json.optBoolean("connected", false)
+        val userDisconnected = json.optBoolean("userDisconnected", false)
+        val reconnecting = json.optBoolean("reconnecting", false)
+        val tunActive = json.optBoolean("tunStreamActive", false)
+        val txPkts = json.optLong("tunTxPkts", 0L)
+        val rxPkts = json.optLong("tunRxPkts", 0L)
+        val spqrRekeys = json.optLong("spqrRekeys", 0L)
+        val uptime = json.optLong("uptimeSeconds", 0L)
+        val protocol = json.optString("protocol", "qveil/v1.6.0")
+        val guardObj: JSONObject? = json.optJSONObject("guard")
+        val exitObj: JSONObject? = json.optJSONObject("exit")
+        val guardLabel = guardObj?.optString("jurisdiction", "")
+            ?.ifBlank { guardObj.optString("id", "") }
+            ?.ifBlank { guardObj.optString("addr", "") } ?: ""
+        val exitLabel = exitObj?.optString("jurisdiction", "")
+            ?.ifBlank { exitObj.optString("id", "") }
+            ?.ifBlank { exitObj.optString("addr", "") } ?: ""
+        val transport = json.optString("transport", "QUIC + Raw-UDP L3")
+            .ifBlank { "QUIC + Raw-UDP L3" }
+
+        if (connected) {
+            startVpnInterfaceIfConsented()
+            val pfd = vpnInterface
+            if (pfd != null && !pumping.get()) {
+                startL3TunPump(pfd)
+            }
+        } else if (userDisconnected) {
+            stopVpnInterface()
+        }
+
+        val stateChanged = connected != lastConnected
+        if (stateChanged) {
+            lastConnected = connected
+            startForegroundNotification(connected)
+        }
+
+        QVeilStateBus.update { prev ->
+            prev.copy(
+                engineReady = true,
+                connected = connected,
+                connecting = if (connected) false else prev.connecting,
+                reconnecting = reconnecting,
+                guardLabel = guardLabel,
+                exitLabel = exitLabel,
+                transport = transport,
+                protocol = protocol,
+                tunActive = tunActive || (vpnInterface != null && pumping.get()),
+                tunTxPkts = txPkts,
+                tunRxPkts = rxPkts,
+                spqrRekeys = spqrRekeys,
+                uptimeSeconds = uptime
+            )
+        }
+        if (stateChanged) {
+            requestTileRefresh()
+        }
+    }
+
     private fun startCircuitMonitor() {
         if (!monitoring.compareAndSet(false, true)) return
         Thread {
             while (monitoring.get()) {
-                var connected = false
-                var userDisconnected = false
+                refreshStatusOnce()
                 try {
-                    val conn = URL("http://127.0.0.1:9099/api/status").openConnection() as HttpURLConnection
-                    conn.connectTimeout = 800
-                    conn.readTimeout = 800
-                    if (conn.responseCode == 200) {
-                        val body = conn.inputStream.bufferedReader().use { it.readText() }
-                        connected = body.contains("\"connected\":true") || body.contains("\"connected\": true")
-                        userDisconnected = body.contains("\"userDisconnected\":true") || body.contains("\"userDisconnected\": true")
-                    }
-                    conn.disconnect()
-                } catch (_: Exception) {}
-
-                if (connected) {
-                    startVpnInterfaceIfConsented()
-                    val pfd = vpnInterface
-                    if (pfd != null && !pumping.get()) {
-                        startL3TunPump(pfd)
-                    }
-                } else if (userDisconnected) {
-                    // User explicitly tapped Disconnect: tear down tun0 immediately so normal
-                    // Wi-Fi/5G internet is restored while keeping fail-closed kill switch on drops.
-                    stopVpnInterface()
-                }
-                if (connected != lastConnected) {
-                    lastConnected = connected
-                    startForegroundNotification(connected)
-                }
-                try {
-                    Thread.sleep(1500)
+                    Thread.sleep(if (QVeilStateBus.current().connecting) 400 else 1500)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -152,29 +288,26 @@ class QVeilVpnService : VpnService() {
         }.start()
     }
 
+    private fun requestTileRefresh() {
+        try {
+            TileService.requestListeningState(this, ComponentName(this, QVeilTileService::class.java))
+        } catch (_: Exception) {}
+    }
+
     @Synchronized
     private fun startVpnInterfaceIfConsented() {
         if (vpnInterface != null) return
-        if (VpnService.prepare(this) != null) return // User has not granted OS VPN permission yet
+        if (VpnService.prepare(this) != null) return
         try {
             val builder = Builder()
                 .setSession("Q-Veil Post-Quantum VPN")
-                .addAddress("10.77.0.2", 32) // Host /32 address (Mullvad TalpidVpnService pattern)
+                .addAddress("10.77.0.2", 32)
                 .addRoute("0.0.0.0", 0)
-                // Do NOT add fd77::2 / ::/0 while the tunnel is IPv4-only:
-                // On Android VpnService, omitting IPv6 routes & allowFamily(AF_INET6) blocks IPv6
-                // fail-closed (ZERO IPv6 leak) while returning instant ENETUNREACH so dual-stack
-                // apps like Signal, WhatsApp, and browsers connect immediately over IPv4 without
-                // hanging on blackholed AAAA/IPv6 SYNs!
-                .setBlocking(true) // Blocking Java FileInputStream: 0 idle CPU wakeups + 0us packet latency!
-                .setMtu(1280) // Fits 3x per 4008B Q-Veil cell + fits in RFC 9221 QUIC DATAGRAM
+                .setBlocking(true)
+                .setMtu(1280)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Prevent Android from falsely treating the VPN as a metered cellular network
-                // (which otherwise throttles background sync, Play Store, and media apps).
                 builder.setMetered(false)
             }
-            // Google Issue #337961996: never establish a TUN with 0 valid DNS servers or apps
-            // may leak DNS to the underlying network; fall back to TEST-NET-1 dummy if needed.
             var dnsAdded = 0
             for (dns in listOf("1.1.1.1", "1.0.0.1")) {
                 try {
@@ -183,16 +316,15 @@ class QVeilVpnService : VpnService() {
                 } catch (_: Exception) {}
             }
             if (dnsAdded == 0) {
-                try {
-                    builder.addDnsServer("192.0.2.1")
-                } catch (_: Exception) {}
+                try { builder.addDnsServer("192.0.2.1") } catch (_: Exception) {}
             }
-            try {
-                // Exclude Q-Veil itself so libqveil_engine.so reaches relays directly without a routing loop
-                builder.addDisallowedApplication(packageName)
-            } catch (_: Exception) {}
+            // Always exclude Q-Veil itself so libqveil_engine.so reaches relays directly
+            try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+            // Apply user's per-app split-tunnel exclusions
+            for (pkg in SplitTunnelStore.getExcludedPackages(this)) {
+                try { builder.addDisallowedApplication(pkg) } catch (_: Exception) {}
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                // Preserve local LAN, Bluetooth PAN (192.168.44.0/24), Android Auto & mDNS
                 val localPrefixes = listOf(
                     "192.168.0.0" to 16,
                     "172.16.0.0" to 12,
@@ -222,14 +354,13 @@ class QVeilVpnService : VpnService() {
                 val rawOut = sock.getOutputStream()
                 val req = "GET /api/tun/stream HTTP/1.1\r\n" +
                     "Host: 127.0.0.1:9099\r\n" +
-                    "X-QVeil-Tun-Secret: $tunSecret\r\n" +
+                    "X-QVeil-Tun-Secret: ${QVeilStateBus.tunSecret}\r\n" +
                     "Connection: Upgrade\r\n" +
                     "Upgrade: qveil-l3-tun\r\n\r\n"
                 rawOut.write(req.toByteArray(Charsets.US_ASCII))
                 rawOut.flush()
 
                 val rawIn = sock.getInputStream()
-                // Read HTTP/1.1 101 response header up to \r\n\r\n
                 val hdrBuf = ByteArray(512)
                 var hdrLen = 0
                 while (hdrLen < hdrBuf.size) {
@@ -255,7 +386,6 @@ class QVeilVpnService : VpnService() {
                 val tunOutLock = Any()
                 val sockIn = DataInputStream(BufferedInputStream(rawIn, 65536))
 
-                // Downlink thread: /api/tun/stream -> Android TUN
                 val rxThread = Thread {
                     val rxBuf = ByteArray(2048)
                     try {
@@ -271,10 +401,6 @@ class QVeilVpnService : VpnService() {
                 }
                 rxThread.start()
 
-                // Uplink loop: Android TUN -> /api/tun/stream
-                // Coalesce 2-byte length prefix + IPv4 packet into ONE socket write() syscall.
-                // IPv6 gets an instant RFC 4443 ICMPv6 Administratively Prohibited reply so
-                // Play Services / FIDO2 Passkey caBLE falls back to IPv4 in <1ms with zero leak.
                 val txFrame = ByteArray(2050)
                 var emptyReads = 0
                 while (pumping.get()) {
@@ -282,11 +408,7 @@ class QVeilVpnService : VpnService() {
                     if (n < 0) break
                     if (n == 0) {
                         emptyReads++
-                        if (emptyReads < 32) {
-                            Thread.yield()
-                        } else {
-                            Thread.sleep(1)
-                        }
+                        if (emptyReads < 32) Thread.yield() else Thread.sleep(1)
                         continue
                     }
                     emptyReads = 0
@@ -340,8 +462,10 @@ class QVeilVpnService : VpnService() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val title = if (connected) "Q-Veil VPN Protected (All-App L3)" else "Q-Veil Engine Ready"
-        val text = if (connected) "Post-Quantum tunnel active (0.0.0.0/0 L3 + SOCKS5)" else "Disconnected — tap to connect Post-Quantum tunnel"
+        val s = QVeilStateBus.current()
+        val routeStr = if (s.guardLabel.isNotBlank() && s.exitLabel.isNotBlank()) " (${s.guardLabel} -> ${s.exitLabel})" else ""
+        val title = if (connected) "Q-Veil Protected$routeStr" else "Q-Veil Engine Ready"
+        val text = if (connected) "ML-KEM-1024 + HQC-256 Post-Quantum L3 active" else "Tap to connect Post-Quantum tunnel"
         val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
         } else {
@@ -364,14 +488,15 @@ class QVeilVpnService : VpnService() {
             try {
                 existing.exitValue()
             } catch (_: IllegalThreadStateException) {
-                return // Still running
+                return
             }
         }
         val bin = File(applicationInfo.nativeLibraryDir, "libqveil_engine.so")
         if (!bin.exists()) return
         try {
             val pb = ProcessBuilder(bin.absolutePath, "-no-open", "-listen", "127.0.0.1:9099")
-            pb.environment()["QVEIL_TUN_SECRET"] = tunSecret
+            pb.environment()["QVEIL_TUN_SECRET"] = QVeilStateBus.tunSecret
+            pb.environment()["QVEIL_AUTH_TOKEN"] = QVeilStateBus.authToken
             pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
             pb.redirectErrorStream(true)
             engineProcess = pb.start()
@@ -380,72 +505,47 @@ class QVeilVpnService : VpnService() {
 
     @Synchronized
     private fun stopEngine() {
-        try {
-            engineProcess?.destroy()
-        } catch (_: Exception) {}
+        try { engineProcess?.destroy() } catch (_: Exception) {}
         engineProcess = null
     }
 
-    /**
-     * Builds an RFC 4443 ICMPv6 Destination Unreachable (Type 1, Code 1: Administratively Prohibited)
-     * packet in response to an outbound IPv6 packet so Android apps (including Google Play Services
-     * FIDO2/Passkey caBLE) immediately fall back to IPv4 over Q-Veil with zero IPv6 leak.
-     */
     private fun buildIcmpv6AdminProhibited(orig: ByteArray, origLen: Int): ByteArray? {
         if (origLen < 40) return null
-        // Never reply to multicast destinations (ff00::/8) or ICMPv6 error messages (RFC 4443 §2.4)
         if ((orig[24].toInt() and 0xFF) == 0xFF) return null
         val nextHdr = orig[6].toInt() and 0xFF
         if (nextHdr == 58 && origLen >= 41 && (orig[40].toInt() and 0xFF) < 128) return null
 
-        val quotedLen = minOf(origLen, 1232) // 40 IPv6 + 8 ICMPv6 + 1232 = 1280 RFC 8200 min MTU
+        val quotedLen = minOf(origLen, 1232)
         val icmpLen = 8 + quotedLen
         val pkt = ByteArray(40 + icmpLen)
-
-        // IPv6 header
         pkt[0] = 0x60.toByte()
         pkt[4] = ((icmpLen ushr 8) and 0xFF).toByte()
         pkt[5] = (icmpLen and 0xFF).toByte()
-        pkt[6] = 58.toByte() // Next Header = ICMPv6
-        pkt[7] = 64.toByte() // Hop Limit
-
-        // Source = fd77::1 (local TUN gateway)
+        pkt[6] = 58.toByte()
+        pkt[7] = 64.toByte()
         pkt[8] = 0xFD.toByte()
         pkt[9] = 0x77.toByte()
         pkt[23] = 0x01.toByte()
-
-        // Destination = original packet's source IPv6 address (bytes 8..23)
         System.arraycopy(orig, 8, pkt, 24, 16)
-
-        // ICMPv6 header: Type 1 (Dest Unreachable), Code 1 (Admin Prohibited), checksum @ 42..43
         pkt[40] = 1.toByte()
         pkt[41] = 1.toByte()
         System.arraycopy(orig, 0, pkt, 48, quotedLen)
 
-        // Compute RFC 4443 ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 message
         var sum = 0L
-        // Pseudo-header: src (8..23) + dst (24..39)
         var i = 8
         while (i < 40) {
             sum += (((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)).toLong()
             i += 2
         }
-        // Pseudo-header: upper-layer packet length + next header (58)
-        sum += icmpLen.toLong()
-        sum += 58L
-        // ICMPv6 payload (40 .. 40+icmpLen-1)
+        sum += icmpLen.toLong() + 58L
         i = 40
         val end = 40 + icmpLen
         while (i + 1 < end) {
             sum += (((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)).toLong()
             i += 2
         }
-        if (i < end) {
-            sum += ((pkt[i].toInt() and 0xFF) shl 8).toLong()
-        }
-        while ((sum ushr 16) != 0L) {
-            sum = (sum and 0xFFFFL) + (sum ushr 16)
-        }
+        if (i < end) sum += ((pkt[i].toInt() and 0xFF) shl 8).toLong()
+        while ((sum ushr 16) != 0L) sum = (sum and 0xFFFFL) + (sum ushr 16)
         val csum = (sum.inv() and 0xFFFFL).toInt()
         pkt[42] = ((csum ushr 8) and 0xFF).toByte()
         pkt[43] = (csum and 0xFF).toByte()
@@ -453,15 +553,23 @@ class QVeilVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        cancelCaptivePause()
         monitoring.set(false)
         unregisterNetworkMigrationCallback()
         stopVpnInterface()
         stopEngine()
+        scheduler.shutdownNow()
         super.onDestroy()
     }
 
     companion object {
         const val ACTION_START = "net.tsotchke.qveil.START"
         const val ACTION_STOP = "net.tsotchke.qveil.STOP"
+        const val ACTION_CONNECT = "net.tsotchke.qveil.CONNECT"
+        const val ACTION_DISCONNECT = "net.tsotchke.qveil.DISCONNECT"
+        const val ACTION_PAUSE_CAPTIVE = "net.tsotchke.qveil.PAUSE_CAPTIVE"
+        const val ACTION_RESUME_CAPTIVE = "net.tsotchke.qveil.RESUME_CAPTIVE"
+        const val ACTION_REBUILD_TUN = "net.tsotchke.qveil.REBUILD_TUN"
+        const val EXTRA_PRESET_ID = "preset_id"
     }
 }

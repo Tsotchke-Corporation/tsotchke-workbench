@@ -172,7 +172,106 @@ impl QVeilUdpPeer {
 /// C ABI FFI version probe so Android JNI & iOS Swift can verify `libqveil_tun` linkage.
 #[no_mangle]
 pub extern "C" fn qveil_tun_abi_version() -> u32 {
-    0x0002_0001 // Phase 2 v2.1
+    0x0002_0002 // Phase 2 v2.2 (full C-ABI peer handle FFI)
+}
+
+/// Allocate an opaque `QVeilUdpPeer` handle for iOS Swift (`NEPacketTunnelProvider`) or Android JNI.
+/// Caller must release with `qveil_tun_peer_free`.
+#[no_mangle]
+pub unsafe extern "C" fn qveil_tun_peer_new(
+    local_index: u32,
+    remote_index: u32,
+    psk32: *const u8,
+    header_key32: *const u8,
+) -> *mut QVeilUdpPeer {
+    if psk32.is_null() || header_key32.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut psk = [0u8; 32];
+    let mut hkey = [0u8; 32];
+    std::ptr::copy_nonoverlapping(psk32, psk.as_mut_ptr(), 32);
+    std::ptr::copy_nonoverlapping(header_key32, hkey.as_mut_ptr(), 32);
+    let dummy: SocketAddr = "127.0.0.1:8444".parse().unwrap();
+    Box::into_raw(Box::new(QVeilUdpPeer::new(
+        local_index,
+        remote_index,
+        dummy,
+        psk,
+        hkey,
+    )))
+}
+
+/// Free a `QVeilUdpPeer` allocated by `qveil_tun_peer_new` (zeroizes PSK memory on Drop).
+#[no_mangle]
+pub unsafe extern "C" fn qveil_tun_peer_free(peer: *mut QVeilUdpPeer) {
+    if !peer.is_null() {
+        drop(Box::from_raw(peer));
+    }
+}
+
+/// Atomically install a rotated ML-KEM-1024 + HQC-256 32-byte PSK without dropping in-flight packets.
+#[no_mangle]
+pub unsafe extern "C" fn qveil_tun_peer_rotate_psk(
+    peer: *mut QVeilUdpPeer,
+    next_psk32: *const u8,
+) -> u64 {
+    if peer.is_null() || next_psk32.is_null() {
+        return 0;
+    }
+    let mut psk = [0u8; 32];
+    std::ptr::copy_nonoverlapping(next_psk32, psk.as_mut_ptr(), 32);
+    (*peer).psk.rotate(psk)
+}
+
+/// Seal one raw IPv4/IPv6 packet into `out_buf`. Returns wire byte length, or -1 on error/overflow.
+#[no_mangle]
+pub unsafe extern "C" fn qveil_tun_peer_seal(
+    peer: *const QVeilUdpPeer,
+    in_pkt: *const u8,
+    in_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> isize {
+    if peer.is_null() || in_pkt.is_null() || out_buf.is_null() || in_len == 0 {
+        return -1;
+    }
+    let pkt = std::slice::from_raw_parts(in_pkt, in_len);
+    let mut wire = (*peer).pool.get();
+    (*peer).seal_l3_packet(pkt, &mut wire);
+    let wlen = wire.len();
+    if wlen > out_cap {
+        (*peer).pool.put(wire);
+        return -1;
+    }
+    std::ptr::copy_nonoverlapping(wire.as_ptr(), out_buf, wlen);
+    (*peer).pool.put(wire);
+    wlen as isize
+}
+
+/// Authenticate, anti-replay check, and decrypt one wire datagram into `out_buf`.
+/// Returns plaintext IP packet length, or -1 if unauthenticated/replayed/overflow.
+#[no_mangle]
+pub unsafe extern "C" fn qveil_tun_peer_open(
+    peer: *const QVeilUdpPeer,
+    in_wire: *const u8,
+    in_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> isize {
+    if peer.is_null() || in_wire.is_null() || out_buf.is_null() || in_len == 0 {
+        return -1;
+    }
+    let wire = std::slice::from_raw_parts(in_wire, in_len);
+    let mut plain = (*peer).pool.get();
+    let ok = (*peer).open_l3_packet(wire, &mut plain);
+    if !ok || plain.len() > out_cap {
+        (*peer).pool.put(plain);
+        return -1;
+    }
+    let plen = plain.len();
+    std::ptr::copy_nonoverlapping(plain.as_ptr(), out_buf, plen);
+    (*peer).pool.put(plain);
+    plen as isize
 }
 
 #[cfg(test)]
@@ -270,5 +369,39 @@ mod tests {
             count, elapsed, mbps
         );
         assert_eq!(rx.rx_pkts.load(Ordering::Relaxed), count as u64);
+    }
+
+    #[test]
+    fn c_abi_peer_handle_roundtrip_and_zero_drop_rekey() {
+        let psk1 = [0x11u8; 32];
+        let psk2 = [0x22u8; 32];
+        let hkey = [0x33u8; 32];
+        let pkt = vec![0x45u8; 1280];
+        let mut wire = [0u8; 2048];
+        let mut plain = [0u8; 2048];
+        unsafe {
+            assert_eq!(qveil_tun_abi_version(), 0x0002_0002);
+            let tx = qveil_tun_peer_new(10, 20, psk1.as_ptr(), hkey.as_ptr());
+            let rx = qveil_tun_peer_new(20, 10, psk1.as_ptr(), hkey.as_ptr());
+            assert!(!tx.is_null() && !rx.is_null());
+
+            let wlen = qveil_tun_peer_seal(tx, pkt.as_ptr(), pkt.len(), wire.as_mut_ptr(), wire.len());
+            assert!(wlen > pkt.len() as isize);
+
+            // Rotate receiver PSK before opening in-flight epoch-1 packet (zero drop!)
+            assert_eq!(qveil_tun_peer_rotate_psk(rx, psk2.as_ptr()), 2);
+            let plen = qveil_tun_peer_open(rx, wire.as_ptr(), wlen as usize, plain.as_mut_ptr(), plain.len());
+            assert_eq!(plen as usize, pkt.len());
+            assert_eq!(&plain[..plen as usize], pkt.as_slice());
+
+            // Replay via C-ABI must fail (-1)
+            assert_eq!(
+                qveil_tun_peer_open(rx, wire.as_ptr(), wlen as usize, plain.as_mut_ptr(), plain.len()),
+                -1
+            );
+
+            qveil_tun_peer_free(tx);
+            qveil_tun_peer_free(rx);
+        }
     }
 }

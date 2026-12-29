@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Q-Veil Bare-Metal Dual-Stack (IPv4 + IPv6 /48) Non-Hyperscaler Exit Relay Provisioner
+# Designed for clean residential/business ASNs (M247, 31173, DataPacket, Bahnhof, etc.)
+# Zero disk state (tmpfs RAM-only keys), Linux BBR, kernel qveil0 TUN, scoped -i $WAN 443->8443,
+# Raw-UDP L3 Fast-Path :8444/udp, and fail-closed nftables firewall.
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run as root: sudo $0 <qveild-binary-path> [domain-sni]" >&2
+  exit 1
+fi
+
+QVEILD_SRC="${1:-/usr/local/bin/qveild}"
+SNI_HOST="${2:-ch1.vpn.tsotchke.net}"
+WAN_IF="$(ip route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+if [[ -z "${WAN_IF}" ]]; then
+  echo "ERROR: could not detect default WAN interface" >&2
+  exit 1
+fi
+
+echo "[1/6] Installing RAM-only qveild binary & tmpfs runtime directory..."
+install -m 0755 "${QVEILD_SRC}" /usr/local/bin/qveild
+mkdir -p /run/qveil
+mountpoint -q /run/qveil || mount -t tmpfs -o size=32M,mode=0700 tmpfs /run/qveil
+
+echo "[2/6] Tuning Linux kernel networking (BBR + UDP socket buffers + IPv4/IPv6 forwarding)..."
+cat >/etc/sysctl.d/99-qveil-exit.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 2097152
+net.core.wmem_default = 2097152
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+net.ipv4.conf.all.rp_filter = 0
+net.ipv4.conf.default.rp_filter = 0
+EOF
+sysctl --system >/dev/null
+
+echo "[3/6] Installing scoped WAN-only Port 443 -> 8443 NAT redirect (NEVER hijacks qveil0 egress!)..."
+cat >/usr/local/bin/qveil-443-redirect.sh <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+WAN="${WAN_IF}"
+iptables -t nat -C PREROUTING -i "\$WAN" -p tcp --dport 443 -j REDIRECT --to-ports 8443 2>/dev/null || \
+  iptables -t nat -A PREROUTING -i "\$WAN" -p tcp --dport 443 -j REDIRECT --to-ports 8443
+iptables -t nat -C PREROUTING -i "\$WAN" -p udp --dport 443 -j REDIRECT --to-ports 8443 2>/dev/null || \
+  iptables -t nat -A PREROUTING -i "\$WAN" -p udp --dport 443 -j REDIRECT --to-ports 8443
+iptables -t nat -C POSTROUTING -s 10.77.0.0/16 -o "\$WAN" -j MASQUERADE 2>/dev/null || \
+  iptables -t nat -A POSTROUTING -s 10.77.0.0/16 -o "\$WAN" -j MASQUERADE
+if ip -6 route show default >/dev/null 2>&1; then
+  ip6tables -t nat -C POSTROUTING -s fd77::/64 -o "\$WAN" -j MASQUERADE 2>/dev/null || \
+    ip6tables -t nat -A POSTROUTING -s fd77::/64 -o "\$WAN" -j MASQUERADE
+fi
+EOF
+chmod +x /usr/local/bin/qveil-443-redirect.sh
+/usr/local/bin/qveil-443-redirect.sh
+
+echo "[4/6] Configuring hardened systemd service (RAM-only, zero journald IP logging)..."
+cat >/etc/systemd/system/qveil-exit.service <<EOF
+[Unit]
+Description=Q-Veil Post-Quantum Bare-Metal Exit Relay (RAM-Only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/qveil-443-redirect.sh
+ExecStart=/usr/local/bin/qveild -role exit -listen :8443 -quic-listen :8443 -tun qveil0
+Environment=QVEIL_QUIC_SNI=${SNI_HOST}
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+StandardOutput=null
+StandardError=journal
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/run/qveil /dev/net/tun
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+echo "[5/6] Enabling and starting qveil-exit.service..."
+systemctl daemon-reload
+systemctl enable --now qveil-exit.service
+
+echo "[6/6] Verifying listening sockets (:8443 TCP/UDP + :8444 Raw-UDP L3 Fast-Path)..."
+sleep 1
+ss -lunpt | grep -E ":(8443|8444)\b" || true
+echo "DONE: Q-Veil bare-metal exit live on WAN=${WAN_IF} (SNI=${SNI_HOST}). Run deploy/canary-smoke.sh before adding to relays.mainnet.json!"

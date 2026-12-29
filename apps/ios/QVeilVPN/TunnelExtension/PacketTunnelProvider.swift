@@ -9,7 +9,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let guardAddr = (cfg["guardAddr"] as? String) ?? ""
         let exitAddr = (cfg["exitAddr"] as? String) ?? ""
         let stealthEnabled = (cfg["stealthEnabled"] as? Bool) ?? true
-        let stealthSNI = (cfg["stealthSNI"] as? String) ?? "cdn.tsotchke.net"
+        let stealthSNI = (cfg["stealthSNI"] as? String) ?? "vpn.tsotchke.net"
         let bridgeSecret = (cfg["bridgeSecret"] as? String) ?? ""
         let voucherJSON = (cfg["voucherJSON"] as? String) ?? ""
 
@@ -25,16 +25,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.99.0.1")
-        let ipv4 = NEIPv4Settings(addresses: ["10.99.0.2"], subnetMasks: ["255.255.255.0"])
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.77.0.1")
+        let ipv4 = NEIPv4Settings(addresses: ["10.77.0.2"], subnetMasks: ["255.255.255.255"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
         settings.ipv4Settings = ipv4
-        let ipv6 = NEIPv6Settings(addresses: ["fd99::2"], networkPrefixLengths: [64])
-        ipv6.includedRoutes = [NEIPv6Route.default()]
-        settings.ipv6Settings = ipv6
-        settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1"])
-        settings.mtu = 1380
+        // Omit IPv6 routes while tunnel is IPv4-only so dual-stack apps (Signal, FaceTime,
+        // Safari) get instant ENETUNREACH on AAAA/IPv6 instead of blackholing, with zero leak.
+        settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1", "1.0.0.1"])
+        settings.mtu = 1280 // Fits 3x per 4008B Q-Veil cell + RFC 9221 QUIC DATAGRAM
         settings.includeAllNetworks = true
+        if #available(iOS 14.2, macOS 11.0, *) {
+            settings.excludeLocalNetworks = true // Preserve AirDrop, HomeKit, and local LAN
+        }
 
         if let parts = socksAddr.split(separator: ":").last, let port = Int(parts) {
             let proxy = NEProxySettings()

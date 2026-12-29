@@ -23,6 +23,7 @@ type RelayDescriptor struct {
 	RealityAddr   string         `json:"realityAddr,omitempty"`   // optional host:443 (TCP TLS 1.3 REALITY fallback)
 	RealitySNI    string         `json:"realitySni,omitempty"`    // optional same-ASN target SNI for REALITY
 	RealitySecret string         `json:"realitySecret,omitempty"` // optional bridge secret for REALITY SessionId auth
+	Draining      bool           `json:"draining,omitempty"`      // true when relay is draining for zero-downtime maintenance
 	Region        string         `json:"region"`                  // e.g. "eu-zurich", "is-reykjavik", "us-va"
 	Jurisdiction  string         `json:"jurisdiction"`            // ISO-3166-1 alpha-2, e.g. "CH", "IS", "SE"
 	ASN           uint32         `json:"asn"`                     // Autonomous System Number (enforces distinct network operators)
@@ -125,6 +126,9 @@ func SelectTwoHopCircuit(dir *DirectoryPayload, preferGuardJurisdiction, preferE
 	}
 	var guards, exits []RelayDescriptor
 	for _, r := range dir.Relays {
+		if r.Draining {
+			continue
+		}
 		switch r.Role {
 		case "guard":
 			guards = append(guards, r)
@@ -216,6 +220,9 @@ func selectFastestTwoHopWithProber(
 	}
 	var guards, exits []RelayDescriptor
 	for _, r := range dir.Relays {
+		if r.Draining {
+			continue
+		}
 		switch r.Role {
 		case "guard":
 			guards = append(guards, r)

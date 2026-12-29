@@ -1,4 +1,5 @@
 import Cocoa
+import Security
 import WebKit
 
 final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, NSWindowDelegate {
@@ -9,12 +10,20 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     private var statusTimer: Timer?
     private var autoRouteSystemTraffic = true
     private var proxyCurrentlyApplied = false
+    private var currentlyConnected = false
     private var statusMenuItem: NSMenuItem!
+    private var connectMenuItem: NSMenuItem!
+    private var rekeyMenuItem: NSMenuItem!
     private var autoRouteMenuItem: NSMenuItem!
 
     private let listenAddr = "127.0.0.1:9099"
     private let socksHost = "127.0.0.1"
     private let socksPort = "1080"
+    private lazy var authToken: String = {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -48,6 +57,9 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binPath)
         proc.arguments = ["-no-open", "-listen", listenAddr]
+        var env = ProcessInfo.processInfo.environment
+        env["QVEIL_AUTH_TOKEN"] = authToken
+        proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         do {
@@ -72,7 +84,6 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             NSColor.black.setStroke()
             NSColor.black.setFill()
 
-            // Sleek geometric shield silhouette
             let shield = NSBezierPath()
             shield.move(to: NSPoint(x: 9.0, y: 15.8))
             shield.line(to: NSPoint(x: 14.4, y: 13.4))
@@ -91,7 +102,6 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
                 shield.stroke()
             }
 
-            // Diagonal Q-Veil orbital slash across the shield
             let slash = NSBezierPath()
             slash.move(to: NSPoint(x: 2.2, y: 6.4))
             slash.curve(to: NSPoint(x: 15.8, y: 11.8),
@@ -107,7 +117,6 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
                 slash.stroke()
             }
 
-            // Crisp Q tail accent at lower-right
             let tail = NSBezierPath()
             tail.move(to: NSPoint(x: 11.8, y: 7.4))
             tail.line(to: NSPoint(x: 15.0, y: 3.6))
@@ -116,7 +125,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             tail.stroke()
             return true
         }
-        img.isTemplate = true // Native Apple monochrome white/black menu bar rendering
+        img.isTemplate = true
         return img
     }
 
@@ -135,9 +144,20 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         menu.addItem(statusMenuItem)
         menu.addItem(NSMenuItem.separator())
 
-        let openItem = NSMenuItem(title: "Open Q-Veil VPN", action: #selector(showMainWindow), keyEquivalent: "o")
+        connectMenuItem = NSMenuItem(title: "Connect (Fastest Auto · PQ)", action: #selector(toggleConnection), keyEquivalent: "c")
+        connectMenuItem.target = self
+        menu.addItem(connectMenuItem)
+
+        rekeyMenuItem = NSMenuItem(title: "Force SPQR Post-Quantum Rekey", action: #selector(triggerRekey), keyEquivalent: "r")
+        rekeyMenuItem.target = self
+        rekeyMenuItem.isEnabled = false
+        menu.addItem(rekeyMenuItem)
+
+        let openItem = NSMenuItem(title: "Open Q-Veil Dashboard", action: #selector(showMainWindow), keyEquivalent: "o")
         openItem.target = self
         menu.addItem(openItem)
+
+        menu.addItem(NSMenuItem.separator())
 
         autoRouteMenuItem = NSMenuItem(title: "Auto-Route All Mac Traffic (System Proxy)", action: #selector(toggleAutoRoute), keyEquivalent: "")
         autoRouteMenuItem.target = self
@@ -225,16 +245,25 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             guard let self = self, let data = data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
             let connected = (json["connected"] as? Bool) ?? false
+            let guardObj = json["guard"] as? [String: Any]
+            let exitObj = json["exit"] as? [String: Any]
+            let g = (guardObj?["jurisdiction"] as? String) ?? (guardObj?["id"] as? String) ?? ""
+            let x = (exitObj?["jurisdiction"] as? String) ?? (exitObj?["id"] as? String) ?? ""
+            let route = (!g.isEmpty && !x.isEmpty) ? "\(g) -> \(x)" : "PQ 2-Hop"
             DispatchQueue.main.async {
+                self.currentlyConnected = connected
+                self.rekeyMenuItem.isEnabled = connected
                 if connected {
-                    self.statusMenuItem.title = "Status: Connected (Switzerland · PQ)"
+                    self.statusMenuItem.title = "Status: Protected (\(route))"
+                    self.connectMenuItem.title = "Disconnect Q-Veil VPN"
                     self.statusItem.button?.image = self.makeMenuBarTemplateIcon(connected: true)
-                    self.statusItem.button?.toolTip = "Q-Veil VPN — Connected (Switzerland)"
+                    self.statusItem.button?.toolTip = "Q-Veil VPN — Protected (\(route))"
                     if self.autoRouteSystemTraffic && !self.proxyCurrentlyApplied {
                         self.enableSystemProxy()
                     }
                 } else {
                     self.statusMenuItem.title = "Status: Disconnected"
+                    self.connectMenuItem.title = "Connect (Fastest Auto · PQ)"
                     self.statusItem.button?.image = self.makeMenuBarTemplateIcon(connected: false)
                     self.statusItem.button?.toolTip = "Q-Veil VPN — Disconnected"
                     if self.proxyCurrentlyApplied {
@@ -242,6 +271,39 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
                     }
                 }
             }
+        }.resume()
+    }
+
+    @objc private func toggleConnection() {
+        if currentlyConnected {
+            postEngineAPI(path: "/api/disconnect", body: nil)
+        } else {
+            let payload: [String: Any] = [
+                "mode": "auto",
+                "issuerUrl": "https://vpn.tsotchke.net",
+                "padCells": true,
+                "daitaMs": 0
+            ]
+            postEngineAPI(path: "/api/connect", body: payload)
+        }
+    }
+
+    @objc private func triggerRekey() {
+        postEngineAPI(path: "/api/rekey", body: nil)
+    }
+
+    private func postEngineAPI(path: String, body: [String: Any]?) {
+        guard let url = URL(string: "http://\(listenAddr)\(path)") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue(authToken, forHTTPHeaderField: "X-QVeil-Token")
+        if let body = body, let data = try? JSONSerialization.data(withJSONObject: body) {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = data
+        }
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            self?.pollDaemonStatus()
         }.resume()
     }
 
@@ -291,7 +353,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.orderOut(nil) // Hide cleanly to tray without releasing NSWindow
+        sender.orderOut(nil)
         return false
     }
 
