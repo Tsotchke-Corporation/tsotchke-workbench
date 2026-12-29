@@ -1,6 +1,7 @@
 package qveil
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -77,6 +78,10 @@ type ThreeHopOptions struct {
 // - Layer 2 (middle): Client <-> Middle (nested INSIDE Layer 1; Guard never sees Exit!)
 // - Layer 3 (inner):  Client <-> Exit   (nested INSIDE Layer 2; Middle never sees Client IP or Destination!)
 func StartClient3HopSOCKS5(socksListen, guardAddr, middleAddr, exitAddr string, opts ThreeHopOptions) (*ClientVPN, error) {
+	return StartClient3HopSOCKS5Context(context.Background(), socksListen, guardAddr, middleAddr, exitAddr, opts)
+}
+
+func StartClient3HopSOCKS5Context(ctx context.Context, socksListen, guardAddr, middleAddr, exitAddr string, opts ThreeHopOptions) (*ClientVPN, error) {
 	if guardAddr == "" || middleAddr == "" || exitAddr == "" ||
 		guardAddr == middleAddr || middleAddr == exitAddr || guardAddr == exitAddr {
 		return nil, errors.New("FAIL-CLOSED: 3-hop Q-Veil requires 3 distinct relay addresses")
@@ -86,11 +91,17 @@ func StartClient3HopSOCKS5(socksListen, guardAddr, middleAddr, exitAddr string, 
 		return nil, err
 	}
 
-	// Hop 1: Client <-> Guard
-	rawGuard, err := net.DialTimeout("tcp", guardAddr, 10*time.Second)
+	// Hop 1: Client <-> Guard (cancellable on ctx so Disconnect aborts silent TCP immediately)
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	rawGuard, err := dialer.DialContext(ctx, "tcp", guardAddr)
 	if err != nil {
 		return nil, fmt.Errorf("3-hop dial guard: %w", err)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = rawGuard.SetDeadline(time.Now())
+		_ = rawGuard.Close()
+	})
+	defer stopCancel()
 	guardSess, err := HandshakeInitiator(rawGuard, id, opts.PadCells)
 	if err != nil {
 		_ = rawGuard.Close()

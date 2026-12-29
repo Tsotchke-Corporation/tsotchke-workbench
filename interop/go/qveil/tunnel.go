@@ -949,9 +949,10 @@ type ClientVPN struct {
 	outerSess    *Session
 	mobileQuic   *QuicMobileSession
 	daitaMachine *DAITACoverMachine
-	nextStreamID   atomic.Uint32
-	alive          atomic.Bool
-	lastRxUnixNano atomic.Int64
+	nextStreamID     atomic.Uint32
+	alive            atomic.Bool
+	lastRxUnixNano   atomic.Int64
+	peerSupportsPong atomic.Bool
 
 	mu            sync.Mutex
 	openWait      map[uint32]chan error
@@ -1314,11 +1315,21 @@ func (c *ClientVPN) startSleepWakeWatchdog() {
 		if monoJump < wakeJumpThreshold && wallJump < wakeJumpThreshold {
 			continue
 		}
+		jump := monoJump
+		if wallJump > jump {
+			jump = wallJump
+		}
 		// Woke up from OS sleep / SIGSTOP pause! Probe liveness immediately.
 		rxBefore := c.lastRxUnixNano.Load()
 		if err := c.innerSess.SendFrame(MsgPing, 0, nil); err != nil {
 			_ = c.Close()
 			return
+		}
+		// Backward-compatibility guard: older v1.5.8/v1.5.9 relays ignore MsgPing and do not
+		// echo MsgPong. Never falsely kill a live <25s paused circuit against an older relay;
+		// only enforce the 2.5s pong deadline when the peer supports MsgPong OR jump >= 25s.
+		if !c.peerSupportsPong.Load() && jump < 25*time.Second {
+			continue
 		}
 		deadline := time.Now().Add(probeTimeout)
 		aliveAfterWake := false
@@ -1390,6 +1401,8 @@ func (c *ClientVPN) rxLoop() {
 	}()
 
 	c.lastRxUnixNano.Store(time.Now().UnixNano())
+	// Probe peer MsgPong capability asynchronously (0-RTT, ignored safely by older v1.5.8/v1.5.9 relays)
+	go func() { _ = c.innerSess.SendFrame(MsgPing, 0, nil) }()
 	go c.startSleepWakeWatchdog()
 	for {
 		mt, sid, payload, _, err := c.innerSess.RecvFrame()
@@ -1399,7 +1412,7 @@ func (c *ClientVPN) rxLoop() {
 		c.lastRxUnixNano.Store(time.Now().UnixNano())
 		switch mt {
 		case MsgPong:
-			// Liveness probe acknowledged after OS sleep / SIGSTOP wake.
+			c.peerSupportsPong.Store(true)
 		case MsgL3UDPReady:
 			// Exit advertised its raw-UDP L3 fast-path (exitUDPPort, exitRouteID);
 			// forward MsgL3UDPSetup to Guard over outerSess so Guard opens a zero-decrypt

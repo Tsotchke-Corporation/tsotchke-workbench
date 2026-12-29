@@ -349,7 +349,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 	} else if req.Mode == "quic3hop" {
 		vpn, err = StartClient3HopSOCKS5Quic(cCtx, req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
 	} else if req.Mode == "direct3hop" {
-		vpn, err = StartClient3HopSOCKS5(req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
+		vpn, err = StartClient3HopSOCKS5Context(cCtx, req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
 	} else {
 		vpn, err = StartClientSOCKS5Context(cCtx, req.SOCKSListen, req.GuardAddr, req.ExitAddr, req.PadCells)
 	}

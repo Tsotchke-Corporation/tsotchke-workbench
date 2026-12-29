@@ -30,6 +30,10 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 	if err != nil {
 		return nil, fmt.Errorf("3-hop QUIC dial guard: %w", err)
 	}
+	stopCancel := context.AfterFunc(dialCtx, func() {
+		_ = mob.Close()
+	})
+	defer stopCancel()
 	guardSess := mob.Session
 	if opts.PinnedGuardIDHex != "" && guardSess.RemoteID.IDHex != opts.PinnedGuardIDHex {
 		_ = guardSess.Close()
