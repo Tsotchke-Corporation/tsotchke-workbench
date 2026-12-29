@@ -310,7 +310,8 @@ type IssuerHTTPServer struct {
 	dirTTL            time.Duration
 	relays            []RelayDescriptor
 	prober            *DirectoryHealthProber
-	bridgeRateLimiter *IPRateLimiter
+	bridgeRateLimiter  *IPRateLimiter
+	billingRateLimiter *IPRateLimiter
 	usedReceipt       map[string]struct{}
 	entitlements      *EntitlementLedger
 	receiptStore      NullifierStore
@@ -480,6 +481,7 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 		dirTTL:             dirTTL,
 		relays:             relays,
 		bridgeRateLimiter:  NewIPRateLimiter(10, 20),
+		billingRateLimiter: NewIPRateLimiter(60, 120),
 		usedReceipt:        make(map[string]struct{}),
 		entitlements:       NewEntitlementLedger(),
 		webhookEvents:      make(map[string]struct{}),
@@ -658,6 +660,10 @@ func (s *IssuerHTTPServer) handleStripeWebhook(w http.ResponseWriter, r *http.Re
 		s.mu.Unlock()
 		http.Error(w, "stripe event already processed", http.StatusConflict)
 		return
+	}
+	if len(s.webhookEvents) >= 10000 {
+		// Bounded cap: prune stale webhook replay entries (Stripe signatures already expire in 5m).
+		s.webhookEvents = make(map[string]struct{}, 256)
 	}
 	s.webhookEvents[evt.ID] = struct{}{}
 	s.mu.Unlock()
@@ -841,6 +847,10 @@ func (s *IssuerHTTPServer) handlePoWChallenge(w http.ResponseWriter, r *http.Req
 func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.billingRateLimiter != nil && !s.billingRateLimiter.Allow(r.RemoteAddr) {
+		http.Error(w, "too many blind-sign requests — please wait a moment", http.StatusTooManyRequests)
 		return
 	}
 	var req blindSignReq

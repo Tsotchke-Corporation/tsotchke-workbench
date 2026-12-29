@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -61,6 +62,34 @@ var DefaultStripePlans = map[string]StripePlan{
 
 var stripeSessionIDPattern = regexp.MustCompile(`^cs_(live|test)_[a-zA-Z0-9_]{8,128}$`)
 
+const stripeCheckoutApplication = "qveil"
+
+type stripeCheckoutSession struct {
+	ID            string            `json:"id"`
+	Mode          string            `json:"mode"`
+	Status        string            `json:"status"`
+	PaymentStatus string            `json:"payment_status"`
+	Currency      string            `json:"currency"`
+	AmountTotal   int64             `json:"amount_total"`
+	Metadata      map[string]string `json:"metadata"`
+}
+
+// Both the browser return and the webhook use this exact catalog check. A
+// Stripe account can also contain paid sessions for unrelated products.
+func (s stripeCheckoutSession) grantQuota() (int, bool) {
+	if !stripeSessionIDPattern.MatchString(s.ID) || s.Mode != "payment" ||
+		s.Status != "complete" || s.PaymentStatus != "paid" ||
+		s.Metadata["application"] != stripeCheckoutApplication {
+		return 0, false
+	}
+	plan, ok := DefaultStripePlans[s.Metadata["plan_id"]]
+	if !ok || s.AmountTotal != plan.AmountCents || s.Currency != plan.Currency ||
+		s.Metadata["voucher_quota"] != strconv.Itoa(plan.VoucherQuota) {
+		return 0, false
+	}
+	return plan.VoucherQuota, true
+}
+
 func (s *IssuerHTTPServer) stripeBaseURL() string {
 	if s.StripeAPIBase != "" {
 		return strings.TrimRight(s.StripeAPIBase, "/")
@@ -72,14 +101,19 @@ func (s *IssuerHTTPServer) publicOrigin(r *http.Request) string {
 	if s.PublicURL != "" {
 		return strings.TrimRight(s.PublicURL, "/")
 	}
-	scheme := "https"
-	if r.TLS == nil && (strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost")) {
-		scheme = "http"
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
-	if xf := r.Header.Get("X-Forwarded-Proto"); xf == "https" || xf == "http" {
-		scheme = xf
+	hostLower := strings.Trim(strings.ToLower(host), "[]")
+	if hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "::1" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		return scheme + "://" + r.Host
 	}
-	return scheme + "://" + r.Host
+	return "https://vpn.tsotchke.net"
 }
 
 // handleStripeCheckout creates a real Stripe Checkout Session via Stripe REST API
@@ -121,6 +155,8 @@ func (s *IssuerHTTPServer) handleStripeCheckout(w http.ResponseWriter, r *http.R
 	form.Set("line_items[0][price_data][product_data][name]", plan.Name)
 	form.Set("line_items[0][price_data][product_data][description]", plan.Description)
 	form.Set("line_items[0][price_data][product_data][tax_code]", "txcd_10103001")
+	form.Set("metadata[application]", stripeCheckoutApplication)
+	form.Set("payment_intent_data[metadata][application]", stripeCheckoutApplication)
 	form.Set("metadata[plan_id]", plan.ID)
 	form.Set("metadata[voucher_quota]", strconv.Itoa(plan.VoucherQuota))
 
@@ -172,6 +208,10 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.billingRateLimiter != nil && !s.billingRateLimiter.Allow(r.RemoteAddr) {
+		http.Error(w, "too many verification requests — please wait a moment", http.StatusTooManyRequests)
+		return
+	}
 	if s.StripeAPIKey == "" || len(s.StripeReceiptSecret) < 16 {
 		http.Error(w, "Stripe not configured", http.StatusServiceUnavailable)
 		return
@@ -201,12 +241,7 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 		http.Error(w, "stripe session lookup failed", http.StatusBadGateway)
 		return
 	}
-	var session struct {
-		ID            string            `json:"id"`
-		Status        string            `json:"status"`
-		PaymentStatus string            `json:"payment_status"`
-		Metadata      map[string]string `json:"metadata"`
-	}
+	var session stripeCheckoutSession
 	if err := json.Unmarshal(raw, &session); err != nil || session.ID != sessionID {
 		http.Error(w, "invalid stripe session payload", http.StatusBadGateway)
 		return
@@ -215,12 +250,10 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 		http.Error(w, "checkout session is not paid yet", http.StatusPaymentRequired)
 		return
 	}
-	quota := s.DefaultStripeQuota
-	if quota < 1 || quota > 365 {
-		quota = 30
-	}
-	if q, err := strconv.Atoi(session.Metadata["voucher_quota"]); err == nil && q >= 1 && q <= 365 {
-		quota = q
+	quota, eligible := session.grantQuota()
+	if !eligible {
+		http.Error(w, "checkout does not match a Q-Veil plan", http.StatusForbidden)
+		return
 	}
 	signedReceipt := SignStripeReceipt(s.StripeReceiptSecret, session.ID, quota)
 	w.Header().Set("Content-Type", "application/json")

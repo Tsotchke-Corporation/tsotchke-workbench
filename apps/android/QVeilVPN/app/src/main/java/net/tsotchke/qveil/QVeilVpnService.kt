@@ -414,6 +414,10 @@ class QVeilVpnService : VpnService() {
                 .setSession("Q-Veil Post-Quantum VPN")
                 .addAddress("10.77.0.2", 32)
                 .addRoute("0.0.0.0", 0)
+                // Capture all IPv6 traffic so dual-stack 5G/LTE/Wi-Fi cannot leak IPv6 in plaintext
+                // (startL3TunPump drops ver != 4, cleanly sinkholing IPv6 and forcing Happy Eyeballs onto IPv4).
+                .addAddress("fd77::2", 128)
+                .addRoute("::", 0)
                 .setBlocking(true)
                 .setMtu(1280)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

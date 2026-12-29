@@ -55,10 +55,12 @@ func randomRouteID() uint32 {
 }
 
 type guardUDPRoute struct {
-	clientRouteID uint32
-	exitRouteID   uint32
-	exitAddr      *net.UDPAddr
-	clientAddr    atomic.Pointer[net.UDPAddr]
+	clientRouteID  uint32
+	exitRouteID    uint32
+	exitAddr       *net.UDPAddr
+	clientAddr     atomic.Pointer[net.UDPAddr]
+	lastClientNano atomic.Int64
+	lastSeq        atomic.Uint64
 }
 
 // GuardUDPFastPath is a zero-decrypt, lock-free 2-hop UDP L3 forwarder on the Guard relay.
@@ -151,8 +153,39 @@ func (g *GuardUDPFastPath) serveLoop() {
 				continue
 			}
 			rt := v.(*guardUDPRoute)
-			cpAddr := *src
-			rt.clientAddr.Store(&cpAddr)
+			seq := binary.BigEndian.Uint64(buf[5:13])
+			nowNano := time.Now().UnixNano()
+			cur := rt.clientAddr.Load()
+			if cur == nil {
+				cpAddr := *src
+				rt.clientAddr.Store(&cpAddr)
+				rt.lastClientNano.Store(nowNano)
+				rt.lastSeq.Store(seq)
+			} else if cur.IP.Equal(src.IP) && cur.Port == src.Port {
+				rt.lastClientNano.Store(nowNano)
+				if seq > rt.lastSeq.Load() {
+					rt.lastSeq.Store(seq)
+				}
+			} else {
+				// Anti-hijack & anti-reflection guard (Wave 90):
+				// Reject spoofed/zero-sequence/zero-tag/stale-sequence packets from a different
+				// socket/IP while preserving instant 0ms WireGuard-style NAT roaming (Rebind)
+				// for legitimate clients sending strictly advancing sealed datagrams.
+				tagZero := true
+				for _, b := range buf[n-16 : n] {
+					if b != 0 {
+						tagZero = false
+						break
+					}
+				}
+				if seq == 0 || seq <= rt.lastSeq.Load() || tagZero {
+					continue
+				}
+				cpAddr := *src
+				rt.clientAddr.Store(&cpAddr)
+				rt.lastClientNano.Store(nowNano)
+				rt.lastSeq.Store(seq)
+			}
 			binary.BigEndian.PutUint32(buf[:4], rt.exitRouteID)
 			_, _ = g.conn.WriteToUDP(buf[:n], rt.exitAddr)
 			g.FwdUpPkts.Add(1)

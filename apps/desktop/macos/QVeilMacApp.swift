@@ -598,7 +598,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             return out.split(separator: "\n")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && !$0.hasPrefix("An asterisk") && !$0.hasPrefix("*") }
-                .filter { !$0.contains("Bluetooth") && !$0.contains("FireWire") && !$0.contains("iPhone") }
+                .filter { !$0.contains("Bluetooth") && !$0.contains("FireWire") }
         } catch {
             return ["Wi-Fi"]
         }

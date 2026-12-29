@@ -69,7 +69,8 @@ func TestVaultExportImportHTTPAndPricingEndpoint(t *testing.T) {
 
 	vouchers := []*AccessVoucher{{Epoch: "2026-12", PreparedMessage: []byte("m1"), Signature: []byte("s1")}}
 	expBody, _ := json.Marshal(map[string]any{"vouchers": vouchers, "passphrase": "correct-horse-battery-staple"})
-	req := httptest.NewRequest(http.MethodPost, "/api/vault/export", bytes.NewReader(expBody))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9099/api/vault/export", bytes.NewReader(expBody))
+	req.Host = "127.0.0.1:9099"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-QVeil-Token", dc.AuthToken())
 	rec := httptest.NewRecorder()
@@ -86,7 +87,8 @@ func TestVaultExportImportHTTPAndPricingEndpoint(t *testing.T) {
 	}
 
 	impBody, _ := json.Marshal(map[string]any{"blob": expResp.Blob, "passphrase": "correct-horse-battery-staple"})
-	req2 := httptest.NewRequest(http.MethodPost, "/api/vault/import", bytes.NewReader(impBody))
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9099/api/vault/import", bytes.NewReader(impBody))
+	req2.Host = "127.0.0.1:9099"
 	req2.Header.Set("Content-Type", "application/json")
 	req2.Header.Set("X-QVeil-Token", dc.AuthToken())
 	rec2 := httptest.NewRecorder()

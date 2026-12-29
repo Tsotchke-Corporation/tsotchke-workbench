@@ -316,7 +316,9 @@ func TestStripeCheckoutAndAutoMintE2E(t *testing.T) {
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions" {
 			_ = r.ParseForm()
-			if r.FormValue("metadata[plan_id]") != "vpn_monthly" || r.FormValue("metadata[voucher_quota]") != "30" {
+			if r.FormValue("metadata[application]") != "qveil" ||
+				r.FormValue("payment_intent_data[metadata][application]") != "qveil" ||
+				r.FormValue("metadata[plan_id]") != "vpn_monthly" || r.FormValue("metadata[voucher_quota]") != "30" {
 				http.Error(w, "unexpected plan metadata", http.StatusBadRequest)
 				return
 			}
@@ -326,7 +328,7 @@ func TestStripeCheckoutAndAutoMintE2E(t *testing.T) {
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/checkout/sessions/cs_test_qveil_e2e_001" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"cs_test_qveil_e2e_001","status":"complete","payment_status":"paid","metadata":{"plan_id":"vpn_monthly","voucher_quota":"30"}}`))
+			_, _ = w.Write([]byte(`{"id":"cs_test_qveil_e2e_001","mode":"payment","status":"complete","payment_status":"paid","currency":"usd","amount_total":900,"metadata":{"application":"qveil","plan_id":"vpn_monthly","voucher_quota":"30"}}`))
 			return
 		}
 		http.NotFound(w, r)

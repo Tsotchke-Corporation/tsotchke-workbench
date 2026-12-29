@@ -265,11 +265,24 @@ func (s *ExitKernelSession) InjectFromClient(pkt []byte) error {
 	if s.closed.Load() || len(pkt) < 20 || (pkt[0]>>4) != 4 {
 		return nil
 	}
+	// Strictly require standard 20-byte IPv4 header (reject invalid IHL < 5 and IP options IHL > 5).
+	ihl := int(pkt[0]&0x0f) * 4
+	if ihl != 20 || len(pkt) < ihl {
+		return nil
+	}
+	totalLen := int(binary.BigEndian.Uint16(pkt[2:4]))
+	if totalLen < ihl || totalLen > len(pkt) {
+		return nil
+	}
+	pkt = pkt[:totalLen]
+	// Reject fragmented IPv4 packets (MF=1 or fragOff != 0) to prevent filter bypass & L4 checksum corruption.
+	if (binary.BigEndian.Uint16(pkt[6:8]) & 0x3fff) != 0 {
+		return nil
+	}
 	if isBlockedL3DestIPv4(pkt[16], pkt[17], pkt[18], pkt[19]) {
 		return nil
 	}
-	ihl := int(pkt[0]&0x0f) * 4
-	if ihl >= 20 && pkt[9] == 6 && len(pkt) >= ihl+4 {
+	if pkt[9] == 6 && len(pkt) >= ihl+4 {
 		dstPort := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
 		if dstPort == 25 {
 			return nil // Anti-spam port-25 defense-in-depth
@@ -337,6 +350,12 @@ func rewriteIPv4AddrAndChecksums(pkt []byte, off int, newIP [4]byte) {
 
 	// Incremental RFC 1624 TCP (proto 6) / UDP (proto 17) pseudo-header checksum update
 	ihl := int(pkt[0]&0x0f) * 4
+	if ihl < 20 || len(pkt) < ihl {
+		return
+	}
+	if (binary.BigEndian.Uint16(pkt[6:8]) & 0x1fff) != 0 {
+		return // Never corrupt non-first IPv4 fragment payload
+	}
 	proto := pkt[9]
 	if proto == 6 && len(pkt) >= ihl+18 {
 		c := binary.BigEndian.Uint16(pkt[ihl+16 : ihl+18])

@@ -160,7 +160,8 @@ func TestWave58DesktopMintCreditsFromReceiptEndToEnd(t *testing.T) {
 		"paymentReceipt": "stripe:cs_live_test_2usd",
 		"microcredits":   2 * Denom1Dollar,
 	})
-	req := httptest.NewRequest(http.MethodPost, "/api/credits/mint", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9099/api/credits/mint", bytes.NewReader(body))
+	req.Host = "127.0.0.1:9099"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-QVeil-Token", dc.AuthToken())
 	rw := httptest.NewRecorder()

@@ -38,7 +38,8 @@ func TestAuditRemediation_DesktopControllerCSRFAndSSRF(t *testing.T) {
 	}
 
 	// 4. Accept loopback POST with valid per-launch token
-	req3 := httptest.NewRequest(http.MethodPost, "/api/disconnect", nil)
+	req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9099/api/disconnect", nil)
+	req3.Host = "127.0.0.1:9099"
 	req3.Header.Set("Origin", "http://127.0.0.1:9099")
 	req3.Header.Set("X-QVeil-Token", ctrl.AuthToken())
 	rec3 := httptest.NewRecorder()
@@ -49,7 +50,8 @@ func TestAuditRemediation_DesktopControllerCSRFAndSSRF(t *testing.T) {
 
 	// 5. Block Whisper RelayURL SSRF targeting cloud metadata IP
 	ssrfBody := `{"message":"hi","relayUrl":"http://169.254.169.254/latest/meta-data"}`
-	req4 := httptest.NewRequest(http.MethodPost, "/api/whisper/send", bytes.NewBufferString(ssrfBody))
+	req4 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9099/api/whisper/send", bytes.NewBufferString(ssrfBody))
+	req4.Host = "127.0.0.1:9099"
 	req4.Header.Set("Content-Type", "application/json")
 	req4.Header.Set("X-QVeil-Token", ctrl.AuthToken())
 	rec4 := httptest.NewRecorder()

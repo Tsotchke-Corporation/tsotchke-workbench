@@ -643,6 +643,10 @@ func (d *DesktopController) Handler() http.Handler {
 		if req.IssuerURL == "" {
 			req.IssuerURL = "https://vpn.tsotchke.net"
 		}
+		if err := validateSafeRemoteURL(req.IssuerURL, true); err != nil {
+			http.Error(w, "invalid issuerUrl: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 		if strings.TrimSpace(req.PaymentReceipt) == "" {
 			http.Error(w, "paymentReceipt is required", http.StatusBadRequest)
 			return
@@ -650,7 +654,12 @@ func (d *DesktopController) Handler() http.Handler {
 		if req.Microcredits == 0 {
 			req.Microcredits = Denom1Dollar
 		}
-		httpCli := &http.Client{Timeout: 30 * time.Second}
+		httpCli := &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		dirResp, err := httpCli.Get(strings.TrimRight(req.IssuerURL, "/") + "/v1/credits/directory")
 		if err != nil {
 			http.Error(w, "fetch credit directory failed: "+err.Error(), http.StatusBadGateway)
@@ -792,6 +801,10 @@ func (d *DesktopController) Handler() http.Handler {
 			http.Error(w, "proxyUrl and body required", http.StatusBadRequest)
 			return
 		}
+		if err := validateSafeRemoteURL(req.ProxyURL, true); err != nil {
+			http.Error(w, "invalid proxyUrl: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 		if req.Epoch == "" {
 			req.Epoch = time.Now().UTC().Format("2006-01")
 		}
@@ -825,7 +838,12 @@ func (d *DesktopController) Handler() http.Handler {
 		if len(chMap) > 0 {
 			upReq.Header.Set("X-QVeil-Blinded-Change", base64.StdEncoding.EncodeToString(chJSON))
 		}
-		upResp, err := (&http.Client{Timeout: 120 * time.Second}).Do(upReq)
+		upResp, err := (&http.Client{
+			Timeout: 120 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}).Do(upReq)
 		if err != nil {
 			http.Error(w, "zk-proxy call failed: "+err.Error(), http.StatusBadGateway)
 			return
@@ -1817,7 +1835,7 @@ func (d *DesktopController) Handler() http.Handler {
 			host = h
 		}
 		host = strings.Trim(strings.ToLower(host), "[]")
-		if host != "" && host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "example.com" {
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 			http.Error(w, "forbidden host (DNS rebinding blocked)", http.StatusForbidden)
 			return
 		}
@@ -1826,6 +1844,36 @@ func (d *DesktopController) Handler() http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// validateSafeRemoteURL blocks local SSRF (RFC1918, cloud metadata 169.254.169.254, non-HTTPS schemes)
+// on DesktopController proxy endpoints. When allowLoopbackHTTP is true, explicit http://127.0.0.1 or
+// http://localhost is permitted for local daemon testing/zk-proxy bridges.
+func validateSafeRemoteURL(rawURL string, allowLoopbackHTTP bool) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("malformed URL")
+	}
+	hostLower := strings.ToLower(u.Hostname())
+	isLoopback := hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "::1"
+	if u.Scheme == "http" && allowLoopbackHTTP && isLoopback {
+		return nil
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("https scheme required")
+	}
+	port := 443
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 && n <= 65535 {
+			port = n
+		}
+	}
+	if !isLoopback {
+		if _, err := ValidateExitTarget(u.Hostname(), port, ExitPolicy{}); err != nil {
+			return fmt.Errorf("blocked target: %w", err)
+		}
+	}
+	return nil
 }
 
 const desktopDashboardHTML = `<!doctype html>

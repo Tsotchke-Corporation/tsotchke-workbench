@@ -667,7 +667,7 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 	whSecret := []byte("whsec_live_tsotchke_test_secret_2026")
 	issuerSrv.StripeWebhookSecret = whSecret
 	issuerSrv.StripeReceiptSecret = stripeSecret
-	evtPayload := []byte(`{"id":"evt_live_001","type":"checkout.session.completed","data":{"object":{"id":"cs_wh_001","payment_status":"paid","metadata":{"voucher_quota":"5"}}}}`)
+	evtPayload := []byte(`{"id":"evt_live_001","type":"checkout.session.completed","data":{"object":{"id":"cs_test_wh_000001","mode":"payment","status":"complete","payment_status":"paid","currency":"usd","amount_total":1000,"metadata":{"application":"qveil","plan_id":"zk_pack_10","voucher_quota":"20"}}}}`)
 
 	// Forged signature -> 401
 	reqForge, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/billing/stripe-webhook", bytes.NewReader(evtPayload))
@@ -700,7 +700,7 @@ func TestPathologicalCryptoAdversarySuite(t *testing.T) {
 	}
 	_ = json.NewDecoder(respOk.Body).Decode(&whResp)
 	_ = respOk.Body.Close()
-	if whResp.VoucherQuota != 5 || !strings.HasPrefix(whResp.PaymentReceipt, "stripe:cs_wh_001:5:") {
+	if whResp.VoucherQuota != 20 || !strings.HasPrefix(whResp.PaymentReceipt, "stripe:cs_test_wh_000001:20:") {
 		t.Fatalf("unexpected webhook receipt: %+v", whResp)
 	}
 	// Replay of exact same event.id -> 409 Conflict
