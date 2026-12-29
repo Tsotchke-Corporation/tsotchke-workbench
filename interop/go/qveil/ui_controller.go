@@ -58,6 +58,48 @@ type DesktopController struct {
 }
 
 // AttachWallet binds an encrypted on-disk DurableVoucherWallet to DesktopController.
+// dialLocalSOCKS5 performs an RFC 1928 SOCKS5 CONNECT through the local Q-Veil proxy
+// so /api/audit always probes Exit IP & reachability strictly inside the live tunnel.
+func dialLocalSOCKS5(ctx context.Context, socksAddr, target string) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 || len(host) > 255 {
+		return nil, errors.New("invalid SOCKS5 target")
+	}
+	c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", socksAddr)
+	if err != nil {
+		return nil, err
+	}
+	_ = c.SetDeadline(time.Now().Add(6 * time.Second))
+	if _, err := c.Write([]byte{5, 1, 0}); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(c, greet[:]); err != nil || greet[0] != 5 || greet[1] != 0 {
+		_ = c.Close()
+		return nil, errors.New("SOCKS5 greeting failed")
+	}
+	req := make([]byte, 0, 7+len(host))
+	req = append(req, 5, 1, 0, 3, byte(len(host)))
+	req = append(req, host...)
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := c.Write(req); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	var rep [10]byte
+	if _, err := io.ReadFull(c, rep[:]); err != nil || rep[1] != 0 {
+		_ = c.Close()
+		return nil, errors.New("SOCKS5 connect rejected")
+	}
+	_ = c.SetDeadline(time.Time{})
+	return c, nil
+}
+
 func (d *DesktopController) AttachWallet(w *DurableVoucherWallet) {
 	d.mu.Lock()
 	d.wallet = w
@@ -915,7 +957,7 @@ func (d *DesktopController) Handler() http.Handler {
 		}
 		tr := &http.Transport{
 			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-				return dialSOCKS5(vpn.SOCKSAddr, addr)
+				return dialLocalSOCKS5(ctx, vpn.SOCKSAddr, addr)
 			},
 			DisableKeepAlives: true,
 		}
@@ -929,7 +971,7 @@ func (d *DesktopController) Handler() http.Handler {
 			}
 		}
 		signalOk := false
-		if sc, err := dialSOCKS5(vpn.SOCKSAddr, "chat.signal.org:443"); err == nil {
+		if sc, err := dialLocalSOCKS5(r.Context(), vpn.SOCKSAddr, "chat.signal.org:443"); err == nil {
 			signalOk = true
 			_ = sc.Close()
 		}
