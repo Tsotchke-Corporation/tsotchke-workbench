@@ -1,9 +1,11 @@
 package qveil
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -258,11 +260,122 @@ func TeardownDesktopL3Routes(plan *DesktopL3RoutePlan) error {
 	return firstErr
 }
 
+// DesktopL3RecoveryState persists active L3 routes + prior macOS DNS servers across
+// unexpected crashes/SIGKILL so CleanupStaleDesktopL3Routes can always restore host networking.
+type DesktopL3RecoveryState struct {
+	Plan     *DesktopL3RoutePlan `json:"plan"`
+	PriorDNS map[string][]string `json:"priorDns,omitempty"`
+}
+
+const desktopL3RecoveryPath = "/tmp/qveil-l3-recovery.json"
+
+// ActiveDarwinNetworkServices enumerates all active macOS network services (Wi-Fi, Ethernet,
+// USB-C, Thunderbolt, iPhone USB) excluding disabled (*), Bluetooth, and FireWire entries.
+func ActiveDarwinNetworkServices() []string {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	out, err := exec.Command("/usr/sbin/networksetup", "-listallnetworkservices").CombinedOutput()
+	if err != nil {
+		return []string{"Wi-Fi"}
+	}
+	return ParseDarwinNetworkServices(string(out))
+}
+
+// ParseDarwinNetworkServices parses `networksetup -listallnetworkservices` output.
+func ParseDarwinNetworkServices(output string) []string {
+	var svcs []string
+	for _, line := range strings.Split(output, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "An asterisk") || strings.HasPrefix(s, "*") {
+			continue
+		}
+		if strings.Contains(s, "Bluetooth") || strings.Contains(s, "FireWire") {
+			continue
+		}
+		svcs = append(svcs, s)
+	}
+	if len(svcs) == 0 {
+		return []string{"Wi-Fi"}
+	}
+	return svcs
+}
+
+// SnapshotDarwinDNS captures current DNS servers for each macOS network service before pinning.
+func SnapshotDarwinDNS(services []string) map[string][]string {
+	snap := make(map[string][]string, len(services))
+	for _, svc := range services {
+		out, err := exec.Command("/usr/sbin/networksetup", "-getdnsservers", svc).CombinedOutput()
+		if err != nil {
+			continue
+		}
+		txt := strings.TrimSpace(string(out))
+		if txt == "" || strings.Contains(txt, "There aren't any DNS Servers") {
+			snap[svc] = nil
+			continue
+		}
+		var ips []string
+		for _, line := range strings.Split(txt, "\n") {
+			ip := strings.TrimSpace(line)
+			if net.ParseIP(ip) != nil {
+				ips = append(ips, ip)
+			}
+		}
+		snap[svc] = ips
+	}
+	return snap
+}
+
+// RestoreDarwinDNS restores previously snapshotted DNS servers (or DHCP "Empty") on each service.
+func RestoreDarwinDNS(snap map[string][]string) {
+	if runtime.GOOS != "darwin" || len(snap) == 0 {
+		return
+	}
+	for svc, ips := range snap {
+		if len(ips) == 0 {
+			_ = exec.Command("/usr/sbin/networksetup", "-setdnsservers", svc, "Empty").Run()
+		} else {
+			args := append([]string{"-setdnsservers", svc}, ips...)
+			_ = exec.Command("/usr/sbin/networksetup", args...).Run()
+		}
+	}
+}
+
+func saveDesktopL3RecoveryState(state *DesktopL3RecoveryState) {
+	if state == nil || state.Plan == nil {
+		return
+	}
+	if raw, err := json.Marshal(state); err == nil {
+		_ = os.WriteFile(desktopL3RecoveryPath, raw, 0o600)
+	}
+}
+
+// CleanupStaleDesktopL3Routes restores any routes and macOS DNS servers left behind
+// by a previously crashed elevated L3 TUN session. Safe no-op if no recovery file exists.
+func CleanupStaleDesktopL3Routes() bool {
+	raw, err := os.ReadFile(desktopL3RecoveryPath)
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	var st DesktopL3RecoveryState
+	if err := json.Unmarshal(raw, &st); err != nil || st.Plan == nil {
+		_ = os.Remove(desktopL3RecoveryPath)
+		return false
+	}
+	_ = TeardownDesktopL3Routes(st.Plan)
+	if len(st.PriorDNS) > 0 {
+		RestoreDarwinDNS(st.PriorDNS)
+	}
+	_ = os.Remove(desktopL3RecoveryPath)
+	return true
+}
+
 // DesktopL3Session manages an active full-device OS TUN interface (macOS utun, Linux qveil0,
 // or Windows Wintun), its split-default OS routes, and its ClientTUNBridge to ClientVPN.
 type DesktopL3Session struct {
 	DeviceName string
 	Plan       *DesktopL3RoutePlan
+	PriorDNS   map[string][]string
 	dev        *OSTunDevice
 	bridge     *ClientTUNBridge
 	closeOnce  sync.Once
@@ -291,7 +404,33 @@ func StartDesktopL3TUN(vpn *ClientVPN, guardAddr string, mtu int) (*DesktopL3Ses
 		_ = dev.Close()
 		return nil, err
 	}
+	var priorDNS map[string][]string
+	if runtime.GOOS == "darwin" {
+		svcs := ActiveDarwinNetworkServices()
+		priorDNS = SnapshotDarwinDNS(svcs)
+		var setup, teardown [][]string
+		for _, c := range plan.SetupCmds {
+			if len(c) > 0 && c[0] == "networksetup" {
+				continue
+			}
+			setup = append(setup, c)
+		}
+		for _, svc := range svcs {
+			setup = append(setup, []string{"/usr/sbin/networksetup", "-setdnsservers", svc, "1.1.1.1", "1.0.0.1"})
+		}
+		for _, c := range plan.TeardownCmds {
+			if len(c) > 0 && c[0] == "networksetup" {
+				continue
+			}
+			teardown = append(teardown, c)
+		}
+		plan.SetupCmds = setup
+		plan.TeardownCmds = teardown
+	}
+	saveDesktopL3RecoveryState(&DesktopL3RecoveryState{Plan: plan, PriorDNS: priorDNS})
 	if err := ApplyDesktopL3Routes(plan); err != nil {
+		RestoreDarwinDNS(priorDNS)
+		_ = os.Remove(desktopL3RecoveryPath)
 		_ = dev.Close()
 		return nil, err
 	}
@@ -299,6 +438,7 @@ func StartDesktopL3TUN(vpn *ClientVPN, guardAddr string, mtu int) (*DesktopL3Ses
 	return &DesktopL3Session{
 		DeviceName: dev.Name(),
 		Plan:       plan,
+		PriorDNS:   priorDNS,
 		dev:        dev,
 		bridge:     bridge,
 	}, nil
@@ -313,6 +453,10 @@ func (s *DesktopL3Session) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		err = TeardownDesktopL3Routes(s.Plan)
+		if len(s.PriorDNS) > 0 {
+			RestoreDarwinDNS(s.PriorDNS)
+		}
+		_ = os.Remove(desktopL3RecoveryPath)
 		if s.bridge != nil {
 			_ = s.bridge.Close()
 		}

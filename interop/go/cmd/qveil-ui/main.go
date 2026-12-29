@@ -55,6 +55,11 @@ func main() {
 	noOpen := flag.Bool("no-open", false, "Do not automatically open the browser window")
 	flag.Parse()
 
+	// Wave 91: If elevated after a prior crash/SIGKILL, clean up any stale L3 split-default routes & DNS immediately.
+	if os.Geteuid() == 0 && qveil.CleanupStaleDesktopL3Routes() {
+		log.Println("[qveil-ui] Recovered & cleaned up stale L3 TUN routes/DNS from previous session")
+	}
+
 	ctrl := qveil.NewDesktopController()
 	defer ctrl.Close()
 

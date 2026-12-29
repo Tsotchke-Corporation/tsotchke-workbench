@@ -24,11 +24,11 @@ for _ in $(seq 1 20); do
   sleep 0.25
 done
 
-echo "==> [2/3] Connecting to live production US -> US-EAST (5-min SPQR rekey active)..."
+echo "==> [2/3] Connecting to live production US-WEST -> US-NY (5-min SPQR rekey active)..."
 curl -sf -X POST "http://127.0.0.1:$PORT/api/connect" \
   -H "Content-Type: application/json" \
   -H "X-QVeil-Token: $AUTH_TOK" \
-  -d "{\"mode\":\"auto\",\"issuerUrl\":\"https://vpn.tsotchke.net\",\"authorityId\":\"c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c\",\"preferGuard\":\"US\",\"preferExit\":\"US-EAST\",\"socksListen\":\"127.0.0.1:$SOCKS_PORT\",\"padCells\":true,\"daitaMs\":0}" >/dev/null
+  -d "{\"mode\":\"auto\",\"issuerUrl\":\"https://vpn.tsotchke.net\",\"authorityId\":\"c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c\",\"preferGuard\":\"US-WEST\",\"preferExit\":\"US-NY\",\"socksListen\":\"127.0.0.1:$SOCKS_PORT\",\"padCells\":true,\"daitaMs\":0}" >/dev/null
 
 echo "==> [3/3] Running ${TOTAL_SEC}s live duration soak (75s idle intervals + crossing t=300s SPQR rekey)..."
 START_TS="$(date +%s)"

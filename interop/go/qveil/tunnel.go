@@ -1420,12 +1420,15 @@ func (c *ClientVPN) rxLoop() {
 			c.peerSupportsPong.Store(true)
 		case MsgL3UDPReady:
 			// Exit advertised its raw-UDP L3 fast-path (exitUDPPort, exitRouteID);
-			// forward MsgL3UDPSetup to Guard over outerSess so Guard opens a zero-decrypt
-			// 2-hop UDP route and replies with (guardUDPPort, clientRouteID)!
+			// forward MsgL3UDPSetup (with Wave 91 Guard-Client HMAC-SHA256 roaming MAC flag)
+			// to Guard over outerSess so Guard opens a cryptographically authenticated 2-hop UDP route!
 			if c.outerSess != nil && len(payload) >= 6 {
-				go func(p []byte) {
-					_ = c.outerSess.SendFrame(MsgL3UDPSetup, 0, p)
-				}(append([]byte(nil), payload...))
+				p := make([]byte, 7)
+				copy(p[:6], payload[:6])
+				p[6] = udpSetupFlagMAC
+				go func(buf []byte) {
+					_ = c.outerSess.SendFrame(MsgL3UDPSetup, 0, buf)
+				}(p)
 			}
 		case MsgIPPacket:
 			if h := c.packetHandler.Load(); h != nil && *h != nil {

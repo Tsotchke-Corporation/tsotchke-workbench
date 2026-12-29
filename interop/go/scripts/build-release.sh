@@ -22,15 +22,15 @@ for target in "${TARGETS[@]}"; do
     EXT=".exe"
   fi
   BIN="$OUT_DIR/qveild-${GOOS}-${GOARCH}${EXT}"
-  echo "Building $BIN ..."
-  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "$BIN" ./cmd/qveild
+  echo "Building $BIN (reproducible)..."
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$BIN" ./cmd/qveild
 
   UI_BIN="$OUT_DIR/qveil-ui-${GOOS}-${GOARCH}${EXT}"
-  echo "Building $UI_BIN ..."
-  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "$UI_BIN" ./cmd/qveil-ui
+  echo "Building $UI_BIN (reproducible)..."
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$UI_BIN" ./cmd/qveil-ui
 done
 
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/qveil-issuer-linux-amd64" ./cmd/qveil-issuer
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$OUT_DIR/qveil-issuer-linux-amd64" ./cmd/qveil-issuer
 
 (cd "$OUT_DIR" && shasum -a 256 qveild-* qveil-ui-* qveil-issuer-* > SHA256SUMS.txt)
 cat "$OUT_DIR/SHA256SUMS.txt"

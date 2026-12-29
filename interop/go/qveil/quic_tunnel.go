@@ -2,6 +2,7 @@ package qveil
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -239,12 +240,17 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session, clie
 			if mType == MsgL3UDPSetup && g.UDPFastPath != nil {
 				if exitUDPPort, exitRID, ok := decodeL3UDPInfo(data); ok && exitUDPPort > 0 {
 					exitUDPEndpoint := net.JoinHostPort(resolvedExitIP, strconv.Itoa(int(exitUDPPort)))
-					if cid, rErr := g.UDPFastPath.RegisterRoute(exitUDPEndpoint, exitRID); rErr == nil {
+					var roamingKey []byte
+					if len(data) >= 7 && (data[6]&udpSetupFlagMAC) != 0 {
+						roamingKey = make([]byte, 32)
+						_, _ = rand.Read(roamingKey)
+					}
+					if cid, rErr := g.UDPFastPath.RegisterRouteWithKey(exitUDPEndpoint, exitRID, roamingKey); rErr == nil {
 						if registeredClientRID != 0 {
 							g.UDPFastPath.UnregisterRoute(registeredClientRID)
 						}
 						registeredClientRID = cid
-						_ = sess.SendFrame(MsgL3UDPReady, 0, encodeL3UDPInfo(g.UDPFastPath.UDPPort(), cid))
+						_ = sess.SendFrame(MsgL3UDPReady, 0, encodeL3UDPInfoWithKey(g.UDPFastPath.UDPPort(), cid, roamingKey))
 					}
 				}
 				continue
@@ -758,12 +764,12 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 	}
 	if gHost, _, hErr := net.SplitHostPort(guardUDPAddr); hErr == nil && gHost != "" {
 		onGuardUDP := func(p []byte) {
-			gPort, clientRID, ok := decodeL3UDPInfo(p)
+			gPort, clientRID, roamingKey, ok := decodeL3UDPInfoWithKey(p)
 			if !ok || gPort == 0 || clientRID == 0 {
 				return
 			}
 			fpAddr := net.JoinHostPort(gHost, strconv.Itoa(int(gPort)))
-			fp, dErr := DialClientUDPFastPath(fpAddr, clientRID, innerSess, func(ipPkt []byte) {
+			fp, dErr := DialClientUDPFastPathWithKey(fpAddr, clientRID, roamingKey, innerSess, func(ipPkt []byte) {
 				if h := c.packetHandler.Load(); h != nil && *h != nil {
 					(*h)(append([]byte(nil), ipPkt...))
 				}

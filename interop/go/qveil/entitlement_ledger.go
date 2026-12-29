@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 )
 
 // ============================================================================
@@ -25,8 +27,9 @@ type entitlementEntry struct {
 	TotalQuota   int
 	Minted       int
 	InFlight     int
+	UpdatedAt    time.Time
 	InFlightIdem map[string]struct{} // prevents duplicate concurrent reservations for same idemKey
-	Idempotent   map[string][]string // idemKey -> blindSignatures
+	Idempotent   map[string][]string // idemKey -> blindSignatures (pruned after 24h to bound RAM)
 }
 
 type entitlementWALRecord struct {
@@ -274,14 +277,40 @@ func (l *EntitlementLedger) CommitCount(receiptKey, idemKey string, count int, s
 		delete(e.InFlightIdem, idemKey)
 	}
 	e.Minted += count
-	if idemKey != "" && len(sigs) > 0 {
+	e.UpdatedAt = time.Now().UTC()
+	// Wave 91 RAM hygiene: skip caching Idempotent sig slices for single-shot free PoW receipts,
+	// and periodically evict cached sig slices older than 24h while keeping Minted/TotalQuota intact.
+	if idemKey != "" && len(sigs) > 0 && !strings.HasPrefix(receiptKey, "pow:") {
 		e.Idempotent[idemKey] = append([]string(nil), sigs...)
+	}
+	if len(l.entries) > 512 {
+		l.pruneIdempotentCacheLocked(24 * time.Hour)
 	}
 	rem := e.TotalQuota - e.Minted
 	if rem < 0 {
 		rem = 0
 	}
 	return e.Minted >= e.TotalQuota, rem, nil
+}
+
+// PruneIdempotentCache evicts cached base64 RSA signature slices older than maxAge from RAM
+// while preserving Minted/TotalQuota counters so receipts can never be over-minted.
+func (l *EntitlementLedger) PruneIdempotentCache(maxAge time.Duration) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.pruneIdempotentCacheLocked(maxAge)
+}
+
+func (l *EntitlementLedger) pruneIdempotentCacheLocked(maxAge time.Duration) int {
+	cutoff := time.Now().UTC().Add(-maxAge)
+	evicted := 0
+	for _, e := range l.entries {
+		if e.InFlight == 0 && len(e.Idempotent) > 0 && !e.UpdatedAt.IsZero() && e.UpdatedAt.Before(cutoff) {
+			evicted += len(e.Idempotent)
+			e.Idempotent = make(map[string][]string)
+		}
+	}
+	return evicted
 }
 
 // Commit converts `len(sigs)` reserved `InFlight` slots into `Minted` and caches under `idemKey`.
