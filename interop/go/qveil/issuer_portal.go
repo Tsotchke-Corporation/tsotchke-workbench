@@ -7,6 +7,10 @@ import (
 )
 
 func (s *IssuerHTTPServer) handlePortal(w http.ResponseWriter, r *http.Request) {
+	if isWhisperHost(r.Host) {
+		s.handleWhisperPortal(w, r)
+		return
+	}
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
@@ -34,7 +38,7 @@ func (s *IssuerHTTPServer) handleLegalTerms(w http.ResponseWriter, _ *http.Reque
 <div class="card">
   <h2>1. Service Scope (v1.6.2)</h2>
   <p>Q-Veil VPN provides post-quantum encrypted multi-hop routing (<code>X25519 + HQC-256 + ML-KEM-1024</code> key exchange and <code>Ed25519 + SLH-DSA + ML-DSA-87</code> signatures) alongside zero-knowledge blind-voucher LLM inference (<code>api.tsotchke.ai/v1</code>).</p>
-  <p>Q-Veil operates 7 independent non-hyperscaler servers across 6 countries (New York dual-IP, San Jose, Stockholm, Zürich, Amsterdam, Montréal, and Tokyo across 3 independent ASNs: UpCloud &amp; EDIS) with full Layer-3 TUN support on Android, Linux, macOS, and Windows plus local <code>SOCKS5</code> routing.</p>
+  <p>Q-Veil operates 7 global cities across 6 countries (New York, San Jose, Stockholm, Zürich, Amsterdam, Montréal, and Tokyo across 3 independent networks) with RAM-only exits, full Layer-3 TUN support on Android, Linux, macOS, and Windows, plus local <code>SOCKS5</code> routing.</p>
 </div>
 <div class="card">
   <h2>2. Zero Accounts &amp; Bearer Access Passes</h2>

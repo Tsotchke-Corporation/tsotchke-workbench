@@ -554,6 +554,9 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handlePortal)
+	mux.HandleFunc("/whisper", s.handleWhisperPortal)
+	mux.HandleFunc("/whisper/", s.handleWhisperPortal)
+	mux.HandleFunc("/v1/whisper/info", s.handleWhisperInfo)
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/status", s.handleStatusPage)
 	mux.HandleFunc("/v1/status", s.handleStatusJSON)
@@ -620,11 +623,11 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(self)")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://vpn.tsotchke.net; frame-ancestors 'none'; base-uri 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://vpn.tsotchke.net https://whisper.tsotchke.net; frame-ancestors 'none'; base-uri 'self'")
 		origin := r.Header.Get("Origin")
 		// Do not expose wildcard CORS on relay directory, threshold directory, bridges, or health endpoints (anti-scraping defense).
 		if r.URL.Path != "/v1/directory" && r.URL.Path != "/v1/directory/threshold" && r.URL.Path != "/v1/bridges/claim" && r.URL.Path != "/v1/health/relays" {
-			allowedOrigin := origin == "https://pq.tsotchke.net" || origin == "https://vpn.tsotchke.net" || (s.PublicURL != "" && origin == s.PublicURL)
+			allowedOrigin := origin == "https://pq.tsotchke.net" || origin == "https://vpn.tsotchke.net" || origin == "https://whisper.tsotchke.net" || (s.PublicURL != "" && origin == s.PublicURL)
 			if !allowedOrigin && origin != "" {
 				if u, uErr := url.Parse(origin); uErr == nil && u.Scheme == "http" {
 					h := u.Hostname()
