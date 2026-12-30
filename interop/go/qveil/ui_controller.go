@@ -50,14 +50,23 @@ type DesktopController struct {
 	wantConnected    bool
 	lastConnectReq   *uiConnectReq
 	lastResumeTicket string
-	reconnectStop    chan struct{}
-	cancelMu         sync.Mutex
-	activeCancel     context.CancelFunc
-	tunStreamActive  atomic.Bool
-	tunTxPkts        atomic.Uint64
-	tunRxPkts        atomic.Uint64
-	tunTxBytes       atomic.Uint64
-	tunRxBytes       atomic.Uint64
+	reconnectStop     chan struct{}
+	cancelMu          sync.Mutex
+	activeCancel      context.CancelFunc
+	activeCancelGen   uint64
+	vpnAtomic         atomic.Pointer[ClientVPN]
+	tunSinkMu         sync.RWMutex
+	tunSink           func([]byte)
+	activeTunConn     net.Conn
+	prefetchMu        sync.Mutex
+	prefetchedVoucher *AccessVoucher
+	prefetchIssuer    string
+	prefetchRunning   bool
+	tunStreamActive   atomic.Bool
+	tunTxPkts         atomic.Uint64
+	tunRxPkts         atomic.Uint64
+	tunTxBytes        atomic.Uint64
+	tunRxBytes        atomic.Uint64
 }
 
 // AttachWallet binds an encrypted on-disk DurableVoucherWallet to DesktopController.
@@ -193,9 +202,20 @@ type uiConnectReq struct {
 	FullL3Tun               bool   `json:"fullL3Tun"`
 }
 
-func (d *DesktopController) setActiveCancel(cancel context.CancelFunc) {
+func (d *DesktopController) setActiveCancel(cancel context.CancelFunc) uint64 {
 	d.cancelMu.Lock()
+	d.activeCancelGen++
+	gen := d.activeCancelGen
 	d.activeCancel = cancel
+	d.cancelMu.Unlock()
+	return gen
+}
+
+func (d *DesktopController) clearActiveCancel(gen uint64) {
+	d.cancelMu.Lock()
+	if d.activeCancelGen == gen {
+		d.activeCancel = nil
+	}
 	d.cancelMu.Unlock()
 }
 
@@ -209,10 +229,162 @@ func (d *DesktopController) abortActiveConnect() {
 	}
 }
 
+func (d *DesktopController) currentVPN() *ClientVPN {
+	return d.vpnAtomic.Load()
+}
+
+func (d *DesktopController) setActiveVPNLocked(vpn *ClientVPN) {
+	d.vpnAtomic.Store(vpn)
+	if vpn != nil {
+		d.tunSinkMu.RLock()
+		sink := d.tunSink
+		d.tunSinkMu.RUnlock()
+		if sink != nil {
+			vpn.SetPacketHandler(sink)
+		}
+	}
+}
+
+func (d *DesktopController) setTunSink(fn func([]byte), conn net.Conn) {
+	d.tunSinkMu.Lock()
+	oldConn := d.activeTunConn
+	d.tunSink = fn
+	d.activeTunConn = conn
+	d.tunSinkMu.Unlock()
+	if oldConn != nil && oldConn != conn {
+		_ = oldConn.Close()
+	}
+	if vpn := d.vpnAtomic.Load(); vpn != nil {
+		vpn.SetPacketHandler(fn)
+	}
+}
+
+func (d *DesktopController) clearTunSinkIfMatch(conn net.Conn) {
+	d.tunSinkMu.Lock()
+	if d.activeTunConn != conn {
+		d.tunSinkMu.Unlock()
+		return
+	}
+	d.tunSink = nil
+	d.activeTunConn = nil
+	d.tunSinkMu.Unlock()
+	if vpn := d.vpnAtomic.Load(); vpn != nil {
+		vpn.SetPacketHandler(nil)
+	}
+}
+
+func (d *DesktopController) closeActiveTunConn() {
+	d.tunSinkMu.Lock()
+	c := d.activeTunConn
+	d.activeTunConn = nil
+	d.tunSinkMu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+func (d *DesktopController) popPrefetchedVoucher(issuerURL string) *AccessVoucher {
+	d.prefetchMu.Lock()
+	defer d.prefetchMu.Unlock()
+	if d.prefetchedVoucher == nil || d.prefetchIssuer != issuerURL {
+		return nil
+	}
+	v := d.prefetchedVoucher
+	d.prefetchedVoucher = nil
+	if v.Epoch != time.Now().UTC().Format("2006-01") {
+		return nil
+	}
+	return v
+}
+
+func (d *DesktopController) prewarmPoWVoucherAsync(issuerURL, pinnedAuthorityIDHex string) {
+	if issuerURL == "" || pinnedAuthorityIDHex == "" {
+		return
+	}
+	d.prefetchMu.Lock()
+	if d.prefetchRunning || (d.prefetchedVoucher != nil && d.prefetchIssuer == issuerURL) {
+		d.prefetchMu.Unlock()
+		return
+	}
+	d.prefetchRunning = true
+	d.prefetchMu.Unlock()
+
+	go func() {
+		defer func() {
+			d.prefetchMu.Lock()
+			d.prefetchRunning = false
+			d.prefetchMu.Unlock()
+		}()
+		// Brief delay so newly established tunnel traffic isn't competing with PoW hashing.
+		time.Sleep(400 * time.Millisecond)
+		pCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		hc := &http.Client{Timeout: 10 * time.Second}
+		sd, issuerRSAPub, err := FetchVerifiedDirectoryCached(pCtx, hc, issuerURL, pinnedAuthorityIDHex)
+		if err != nil || issuerRSAPub == nil || sd == nil {
+			return
+		}
+		epoch, chalHex, diff := fetchPoWChallengeFromIssuer(pCtx, issuerURL)
+		if diff <= 0 {
+			diff = 20
+		}
+		var powReceipt string
+		if chalHex != "" {
+			powReceipt, err = SolvePoWTrialWithChallenge(epoch, chalHex, diff)
+		} else {
+			powReceipt, err = SolvePoWTrialForIssuer(pCtx, issuerURL, epoch, diff)
+		}
+		if err != nil || powReceipt == "" {
+			return
+		}
+		blindedMsg, pending, err := NewBlindedVoucherRequest(sd.Payload.Epoch, issuerRSAPub)
+		if err != nil {
+			return
+		}
+		reqBody, _ := json.Marshal(map[string]any{
+			"paymentReceipt":  powReceipt,
+			"blindedMessages": []string{base64.StdEncoding.EncodeToString(blindedMsg)},
+		})
+		sReq, err := http.NewRequestWithContext(pCtx, http.MethodPost, strings.TrimRight(issuerURL, "/")+"/v1/vouchers/blind-sign", bytes.NewReader(reqBody))
+		if err != nil {
+			return
+		}
+		sReq.Header.Set("Content-Type", "application/json")
+		sResp, err := hc.Do(sReq)
+		if err != nil {
+			return
+		}
+		defer sResp.Body.Close()
+		if sResp.StatusCode != http.StatusOK {
+			return
+		}
+		var out struct {
+			BlindSignatures []string `json:"blindSignatures"`
+		}
+		if err := json.NewDecoder(io.LimitReader(sResp.Body, 256*1024)).Decode(&out); err != nil || len(out.BlindSignatures) == 0 {
+			return
+		}
+		blindSig, err := base64.StdEncoding.DecodeString(out.BlindSignatures[0])
+		if err != nil {
+			return
+		}
+		voucher, err := pending.Finalize(blindSig)
+		if err != nil {
+			return
+		}
+		d.prefetchMu.Lock()
+		d.prefetchedVoucher = voucher
+		d.prefetchIssuer = issuerURL
+		d.prefetchMu.Unlock()
+	}()
+}
+
 func (d *DesktopController) Close() error {
 	// Abort any in-flight Connect() dial/handshake IMMEDIATELY before waiting on d.mu
 	// so /api/disconnect returns in <50ms even on a silent blackhole TCP network!
 	d.abortActiveConnect()
+	d.closeActiveTunConn()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.wantConnected = false
@@ -224,6 +396,7 @@ func (d *DesktopController) Close() error {
 }
 
 func (d *DesktopController) disconnectLocked() error {
+	d.vpnAtomic.Store(nil)
 	if d.l3Session != nil {
 		_ = d.l3Session.Close()
 		d.l3Session = nil
@@ -317,11 +490,14 @@ func (d *DesktopController) Status() map[string]any {
 }
 
 func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error {
+	// Cancel any previous in-flight Connect() immediately so rapid city switches
+	// never queue behind an older dial/PoW!
+	d.abortActiveConnect()
 	cCtx, cCancel := context.WithCancel(ctx)
-	d.setActiveCancel(cCancel)
+	cancelGen := d.setActiveCancel(cCancel)
 	defer func() {
 		cCancel()
-		d.setActiveCancel(nil)
+		d.clearActiveCancel(cancelGen)
 	}()
 
 	d.mu.Lock()
@@ -352,20 +528,24 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			preMintedVoucher = &v
 		}
 		if req.PaymentReceipt == "" && preMintedVoucher == nil && req.ResumeTicket == "" {
-			// Prefer the server's epoch from /v1/pow/challenge over local clock to avoid month-boundary skew.
-			epoch, chalHex, diff := fetchPoWChallengeFromIssuer(cCtx, req.IssuerURL)
-			if diff <= 0 {
-				diff = 20
-			}
-			var powReceipt string
-			var err error
-			if chalHex != "" {
-				powReceipt, err = SolvePoWTrialWithChallenge(epoch, chalHex, diff)
+			if cached := d.popPrefetchedVoucher(req.IssuerURL); cached != nil {
+				preMintedVoucher = cached
 			} else {
-				powReceipt, err = SolvePoWTrialForIssuer(cCtx, req.IssuerURL, epoch, diff)
-			}
-			if err == nil {
-				req.PaymentReceipt = powReceipt
+				// Prefer the server's epoch from /v1/pow/challenge over local clock to avoid month-boundary skew.
+				epoch, chalHex, diff := fetchPoWChallengeFromIssuer(cCtx, req.IssuerURL)
+				if diff <= 0 {
+					diff = 20
+				}
+				var powReceipt string
+				var err error
+				if chalHex != "" {
+					powReceipt, err = SolvePoWTrialWithChallenge(epoch, chalHex, diff)
+				} else {
+					powReceipt, err = SolvePoWTrialForIssuer(cCtx, req.IssuerURL, epoch, diff)
+				}
+				if err == nil {
+					req.PaymentReceipt = powReceipt
+				}
 			}
 		}
 		ac, err := AutoConnect(cCtx, AutoConnectConfig{
@@ -388,6 +568,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			return err
 		}
 		d.auto = ac
+		d.setActiveVPNLocked(ac.VPN)
 		if ac.VPN != nil && ac.VPN.ResumeTicket != "" {
 			d.lastResumeTicket = ac.VPN.ResumeTicket
 		}
@@ -404,6 +585,8 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		d.lastConnectReq = &reqCopy
 		d.wantConnected = true
 		d.startReconnectSupervisorLocked()
+		// Pre-warm one background PoW blind voucher so the next city switch skips PoW completely!
+		d.prewarmPoWVoucherAsync(req.IssuerURL, req.PinnedAuthorityIDHex)
 		return nil
 	}
 
@@ -434,6 +617,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 		return err
 	}
 	d.manual = vpn
+	d.setActiveVPNLocked(vpn)
 	d.guard = req.GuardAddr
 	d.exit = req.ExitAddr
 	d.started = time.Now().UTC()
@@ -1605,6 +1789,8 @@ func (d *DesktopController) Handler() http.Handler {
 		// CRITICAL: NEVER call StartTUNPump(pktConn, sess) on a ClientVPN — ClientVPN.rxLoop()
 		// and rxDatagramLoop() dispatch downlink L3 packets via SetPacketHandler into a bounded
 		// non-blocking channel so loopback writes NEVER stall rxLoop/control frames!
+		// Wave 95 Hot-Switch: register our downlink sink on DesktopController so switching cities
+		// while connected seamlessly rebinds the new ClientVPN with 0ms TUN teardown/reconnect!
 		d.tunStreamActive.Store(true)
 		defer d.tunStreamActive.Store(false)
 		rxCh := make(chan []byte, 512)
@@ -1618,7 +1804,7 @@ func (d *DesktopController) Handler() http.Handler {
 				}
 			}
 		}()
-		vpn.SetPacketHandler(func(ipPkt []byte) {
+		rxSink := func(ipPkt []byte) {
 			if len(ipPkt) < 20 || (ipPkt[0]>>4) != 4 {
 				return
 			}
@@ -1628,9 +1814,10 @@ func (d *DesktopController) Handler() http.Handler {
 			case rxCh <- ipPkt:
 			default: // Drop tail on saturated TUN queue — never stall rxLoop!
 			}
-		})
+		}
+		d.setTunSink(rxSink, conn)
 		defer func() {
-			vpn.SetPacketHandler(nil)
+			d.clearTunSinkIfMatch(conn)
 			close(rxCh)
 			<-rxDone
 		}()
@@ -1638,6 +1825,7 @@ func (d *DesktopController) Handler() http.Handler {
 		// Uplink coalescer: packs bursts of TCP ACKs/segments into 4004B MsgIPPacketBatch cells
 		// (eliminating 102x TCP ACK padding amplification) while sending UDP/ICMP immediately
 		// over RFC 9221 QUIC DATAGRAM for zero HoL blocking!
+		// Dynamically reads d.currentVPN() so city hot-switches keep /api/tun/stream alive!
 		txCh := make(chan []byte, 512)
 		txDone := make(chan struct{})
 		go func() {
@@ -1645,14 +1833,13 @@ func (d *DesktopController) Handler() http.Handler {
 			batch := make([]byte, 0, 4004)
 			var hdr [2]byte
 			for pkt := range txCh {
-				if !vpn.alive.Load() {
-					return
+				curVPN := d.currentVPN()
+				if curVPN == nil || !curVPN.alive.Load() {
+					// Briefly switching cities; drop in-flight packet cleanly without killing TUN stream.
+					continue
 				}
-				if vpn.HasUDPFastPath() || pkt[9] != 6 {
-					if sErr := vpn.SendIPPacket(pkt); sErr != nil {
-						_ = pktConn.Close()
-						return
-					}
+				if curVPN.HasUDPFastPath() || pkt[9] != 6 {
+					_ = curVPN.SendIPPacket(pkt)
 					continue
 				}
 				batch = batch[:0]
@@ -1669,22 +1856,19 @@ func (d *DesktopController) Handler() http.Handler {
 						}
 						if next[9] != 6 {
 							if count == 1 {
-								_ = vpn.SendIPPacket(first)
+								_ = curVPN.SendIPPacket(first)
 							} else {
-								_ = vpn.SendIPPacketBatch(batch)
+								_ = curVPN.SendIPPacketBatch(batch)
 							}
-							if sErr := vpn.SendIPPacket(next); sErr != nil {
-								_ = pktConn.Close()
-								return
-							}
+							_ = curVPN.SendIPPacket(next)
 							count = 0
 							goto nextTx
 						}
 						if len(batch)+2+len(next) > 4004 {
 							if count == 1 {
-								_ = vpn.SendIPPacket(first)
+								_ = curVPN.SendIPPacket(first)
 							} else {
-								_ = vpn.SendIPPacketBatch(batch)
+								_ = curVPN.SendIPPacketBatch(batch)
 							}
 							batch = batch[:0]
 							binary.BigEndian.PutUint16(hdr[:], uint16(len(next)))
@@ -1704,22 +1888,16 @@ func (d *DesktopController) Handler() http.Handler {
 				}
 			flushTx:
 				if count == 1 {
-					if sErr := vpn.SendIPPacket(first); sErr != nil {
-						_ = pktConn.Close()
-						return
-					}
+					_ = curVPN.SendIPPacket(first)
 				} else if count > 1 {
-					if sErr := vpn.SendIPPacketBatch(batch); sErr != nil {
-						_ = pktConn.Close()
-						return
-					}
+					_ = curVPN.SendIPPacketBatch(batch)
 				}
 			nextTx:
 			}
 		}()
 
 		buf := make([]byte, 2048)
-		for vpn.alive.Load() {
+		for {
 			n, rErr := pktConn.Read(buf)
 			if n >= 20 && (buf[0]>>4) == 4 {
 				d.tunTxPkts.Add(1)

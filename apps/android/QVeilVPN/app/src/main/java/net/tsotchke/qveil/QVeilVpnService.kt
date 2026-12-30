@@ -31,6 +31,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class QVeilVpnService : VpnService() {
     private var engineProcess: Process? = null
@@ -41,9 +42,11 @@ class QVeilVpnService : VpnService() {
     private val monitoring = AtomicBoolean(false)
     private val pumping = AtomicBoolean(false)
     private val engineRunning = AtomicBoolean(false)
+    private val connectGen = AtomicLong(0L)
     private var engineCrashCount = 0
     private val maxEngineCrashRetries = 3
     private var lastConnected = false
+    private var lastRouteKey = ""
     private var lastRxBytes = 0L
     private var lastTxBytes = 0L
     private var lastSampleMs = 0L
@@ -126,23 +129,31 @@ class QVeilVpnService : VpnService() {
     }
 
     private fun triggerConnectAsync(preset: CircuitPreset, daitaStealth: Boolean) {
+        val myGen = connectGen.incrementAndGet()
         QVeilStateBus.update {
-            it.copy(connecting = true, lastError = null, preset = preset, captivePausedUntilMs = 0L)
+            it.copy(
+                connecting = true,
+                lastError = null,
+                preset = preset,
+                exitIp = "",
+                captivePausedUntilMs = 0L
+            )
         }
         requestTileRefresh()
         Thread {
             waitForEngineReady(5000L)
+            if (connectGen.get() != myGen) return@Thread
             val (ok, err) = QVeilEngineClient.connect(preset, daitaStealth)
+            if (connectGen.get() != myGen) return@Thread
             if (!ok) {
                 QVeilStateBus.update { it.copy(connecting = false, lastError = friendlyError(err)) }
                 requestTileRefresh()
             } else {
                 refreshStatusOnce()
-                // Fetch public exit IP once TUN is established
+                // Fetch public exit IP immediately via in-tunnel /api/audit (no artificial delay)
                 Thread {
-                    try { Thread.sleep(900) } catch (_: InterruptedException) {}
                     val ip = QVeilEngineClient.fetchPublicExitIp()
-                    if (!ip.isNullOrBlank()) {
+                    if (connectGen.get() == myGen && !ip.isNullOrBlank()) {
                         QVeilStateBus.update { it.copy(exitIp = ip) }
                     }
                 }.start()
@@ -156,6 +167,7 @@ class QVeilVpnService : VpnService() {
     }
 
     private fun triggerDisconnectAsync() {
+        connectGen.incrementAndGet()
         QVeilStateBus.update { it.copy(connecting = false, lastError = null) }
         Thread {
             QVeilEngineClient.disconnect()
@@ -332,9 +344,12 @@ class QVeilVpnService : VpnService() {
             engineCrashCount = 0
         }
 
+        val routeKey = "$guardLabel->$exitLabel"
         val stateChanged = connected != lastConnected
-        if (stateChanged) {
+        val routeChanged = connected && routeKey != lastRouteKey
+        if (stateChanged || routeChanged) {
             lastConnected = connected
+            lastRouteKey = if (connected) routeKey else ""
             startForegroundNotification(connected)
         }
 

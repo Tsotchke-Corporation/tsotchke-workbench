@@ -92,6 +92,7 @@ Wants=network-online.target
 Type=simple
 ExecStartPre=/usr/local/bin/qveil-443-redirect.sh
 ExecStart=/usr/local/bin/qveild -mode exit -listen :8443 -exit-tun qveil0 -identity-key /etc/qveil/exit-identity.json -descriptor-out /run/qveil/descriptor.json -public-addr ${PUBLIC_IP}:8443 -jurisdiction ${JURISDICTION} -asn ${ASN}
+ExecStartPost=/bin/bash -c 'for i in 1 2 3 4 5 6 7 8 9 10; do ip link show qveil0 >/dev/null 2>&1 && break; sleep 0.5; done; ip addr replace 10.77.0.1/16 dev qveil0 && ip link set dev qveil0 mtu 1280 up'
 Environment=QVEIL_QUIC_SNI=${SNI_HOST}
 Restart=always
 RestartSec=2

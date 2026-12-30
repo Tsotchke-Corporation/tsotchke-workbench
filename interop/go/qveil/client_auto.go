@@ -12,8 +12,100 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
+
+type memCachedDirEntry struct {
+	dir       SignedDirectory
+	rsaPub    *rsa.PublicKey
+	fetchedAt time.Time
+}
+
+var (
+	memDirCacheMu sync.RWMutex
+	memDirCache   = make(map[string]memCachedDirEntry)
+)
+
+const memDirCacheTTL = 5 * time.Minute
+
+func getMemCachedDirectory(issuerURL, pinnedAuthorityIDHex string) (*SignedDirectory, *rsa.PublicKey, bool) {
+	key := issuerURL + "|" + pinnedAuthorityIDHex
+	memDirCacheMu.RLock()
+	ent, ok := memDirCache[key]
+	memDirCacheMu.RUnlock()
+	if !ok {
+		return nil, nil, false
+	}
+	now := time.Now()
+	if now.Sub(ent.fetchedAt) > memDirCacheTTL || now.Unix() > ent.dir.Payload.ExpiresAtUnix-30 {
+		return nil, nil, false
+	}
+	cp := ent.dir
+	return &cp, ent.rsaPub, true
+}
+
+func putMemCachedDirectory(issuerURL, pinnedAuthorityIDHex string, sd *SignedDirectory, rsaPub *rsa.PublicKey) {
+	if sd == nil {
+		return
+	}
+	key := issuerURL + "|" + pinnedAuthorityIDHex
+	memDirCacheMu.Lock()
+	memDirCache[key] = memCachedDirEntry{
+		dir:       *sd,
+		rsaPub:    rsaPub,
+		fetchedAt: time.Now(),
+	}
+	memDirCacheMu.Unlock()
+}
+
+// FetchVerifiedDirectoryCached fetches and cryptographically verifies the signed relay directory,
+// serving from a 5-minute in-memory cache for instant city hot-switching and falling back
+// to the verified on-disk cache during brief issuer outages.
+func FetchVerifiedDirectoryCached(ctx context.Context, hc *http.Client, issuerURL, pinnedAuthorityIDHex string) (*SignedDirectory, *rsa.PublicKey, error) {
+	if sd, pub, ok := getMemCachedDirectory(issuerURL, pinnedAuthorityIDHex); ok {
+		return sd, pub, nil
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	dirReq, err := http.NewRequestWithContext(ctx, http.MethodGet, issuerURL+"/v1/directory", nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var signedDir SignedDirectory
+	var issuerRSAPub *rsa.PublicKey
+	dirResp, fetchErr := hc.Do(dirReq)
+	if fetchErr == nil && dirResp.StatusCode == http.StatusOK {
+		decErr := json.NewDecoder(io.LimitReader(dirResp.Body, 4*1024*1024)).Decode(&signedDir)
+		_ = dirResp.Body.Close()
+		if decErr != nil {
+			fetchErr = fmt.Errorf("decode signed directory: %w", decErr)
+		} else {
+			issuerRSAPub, fetchErr = VerifyDirectory(&signedDir, pinnedAuthorityIDHex, time.Now())
+			if fetchErr == nil {
+				putMemCachedDirectory(issuerURL, pinnedAuthorityIDHex, &signedDir, issuerRSAPub)
+				saveCachedSignedDirectory(&signedDir)
+			}
+		}
+	} else {
+		if dirResp != nil {
+			_ = dirResp.Body.Close()
+			fetchErr = fmt.Errorf("directory HTTP status %d", dirResp.StatusCode)
+		} else {
+			fetchErr = fmt.Errorf("fetch directory: %w", fetchErr)
+		}
+	}
+	if fetchErr != nil {
+		cachedDir, cachedPub, cacheErr := loadCachedSignedDirectory(pinnedAuthorityIDHex)
+		if cacheErr != nil {
+			return nil, nil, fetchErr
+		}
+		putMemCachedDirectory(issuerURL, pinnedAuthorityIDHex, cachedDir, cachedPub)
+		return cachedDir, cachedPub, nil
+	}
+	return &signedDir, issuerRSAPub, nil
+}
 
 // AutoConnectConfig configures a zero-manual-config commercial Q-Veil VPN client session.
 type AutoConnectConfig struct {
@@ -91,40 +183,12 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		}
 		signedDir.Payload = tsd.Payload
 	} else {
-		dirReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.IssuerURL+"/v1/directory", nil)
-		if err != nil {
-			return nil, err
-		}
-		dirResp, fetchErr := hc.Do(dirReq)
-		if fetchErr == nil && dirResp.StatusCode == http.StatusOK {
-			decErr := json.NewDecoder(io.LimitReader(dirResp.Body, 4*1024*1024)).Decode(&signedDir)
-			_ = dirResp.Body.Close()
-			if decErr != nil {
-				fetchErr = fmt.Errorf("decode signed directory: %w", decErr)
-			} else {
-				issuerRSAPub, fetchErr = VerifyDirectory(&signedDir, cfg.PinnedAuthorityIDHex, time.Now())
-				if fetchErr == nil {
-					saveCachedSignedDirectory(&signedDir)
-				}
-			}
-		} else {
-			if dirResp != nil {
-				_ = dirResp.Body.Close()
-				fetchErr = fmt.Errorf("directory HTTP status %d", dirResp.StatusCode)
-			} else {
-				fetchErr = fmt.Errorf("fetch directory: %w", fetchErr)
-			}
-		}
+		sd, pub, fetchErr := FetchVerifiedDirectoryCached(ctx, hc, cfg.IssuerURL, cfg.PinnedAuthorityIDHex)
 		if fetchErr != nil {
-			// Wave 92 Resilience: Fall back to last cryptographically verified cached directory
-			// (still signature-verified against PinnedAuthorityIDHex!) if issuer is briefly unreachable.
-			cachedDir, cachedPub, cacheErr := loadCachedSignedDirectory(cfg.PinnedAuthorityIDHex)
-			if cacheErr != nil {
-				return nil, fetchErr
-			}
-			signedDir = *cachedDir
-			issuerRSAPub = cachedPub
+			return nil, fetchErr
 		}
+		signedDir = *sd
+		issuerRSAPub = pub
 	}
 
 	// 2. Select jurisdiction- and ASN-separated 2-hop or 3-hop circuit (with parallel RTT probing for Fastest Auto!)

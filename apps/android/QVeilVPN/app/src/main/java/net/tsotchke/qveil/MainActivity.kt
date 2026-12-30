@@ -336,6 +336,7 @@ private fun ShieldHomeScreen(
             ) {
                 Text(
                     text = when {
+                        state.connecting && state.connected -> "SWITCHING"
                         state.connected && state.udpFastPathActive -> "RAW-UDP L3"
                         state.connected -> "QUIC-PQ L3"
                         state.connecting -> "HANDSHAKE"
@@ -424,6 +425,7 @@ private fun ShieldHomeScreen(
                     Text(
                         text = when {
                             pausedSec > 0 -> "Paused (${pausedSec / 60}:${"%02d".format(pausedSec % 60)})"
+                            state.connecting && state.connected -> "Switching..."
                             state.connected -> "Protected"
                             state.connecting -> "Connecting..."
                             else -> "Unprotected"
@@ -552,7 +554,7 @@ private fun ShieldHomeScreen(
                     .fillMaxWidth()
                     .clickable {
                         SplitTunnelStore.setSelectedPreset(ctx, preset)
-                        if (state.connected) onConnect(preset)
+                        if (state.connected || state.connecting) onConnect(preset)
                     }
             ) {
                 Row(
