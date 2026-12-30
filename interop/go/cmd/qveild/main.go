@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rsa"
 	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -378,6 +380,9 @@ func main() {
 		*uftWebTransportIP = os.Getenv("QVEIL_UFT_WEBTRANSPORT_IP")
 	}
 	*uftWebTransportIP = strings.TrimSpace(*uftWebTransportIP)
+	if *issuerURL == "" {
+		*issuerURL = strings.TrimSpace(os.Getenv("QVEIL_ISSUER_URL"))
+	}
 	if *uftWebTransportCertHTTP == "" {
 		*uftWebTransportCertHTTP = os.Getenv("QVEIL_UFT_WEBTRANSPORT_CERT_HTTP")
 	}
@@ -421,28 +426,78 @@ func main() {
 				addr,
 			)
 		}
+		pushSignedDescriptor := func(signed *qveil.RelayDescriptor) {
+			if strings.TrimSpace(*issuerURL) == "" || signed == nil || signed.UFTWebTransportAddr == "" {
+				return
+			}
+			endpoint := strings.TrimRight(strings.TrimSpace(*issuerURL), "/") + "/v1/relays/descriptor-refresh"
+			payload, mErr := json.Marshal(signed)
+			if mErr != nil {
+				return
+			}
+			ctxPush, cancelPush := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelPush()
+			req, rErr := http.NewRequestWithContext(ctxPush, http.MethodPost, endpoint, bytes.NewReader(payload))
+			if rErr != nil {
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, hErr := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+			if hErr != nil {
+				log.Printf("qveild [uft-webtransport] descriptor refresh push to %s failed: %v", endpoint, hErr)
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				log.Printf("qveild [uft-webtransport] pushed PQ-signed descriptor to %s (%d active hashes)", endpoint, len(signed.UFTWebTransportCertHashes))
+			} else {
+				log.Printf("qveild [uft-webtransport] descriptor refresh push to %s returned HTTP %d", endpoint, resp.StatusCode)
+			}
+		}
+
 		descMu.Lock()
 		err := qveil.WriteSignedRelayDescriptorAtomic(*descriptorOut, &desc, id)
+		initialSigned := desc
 		descMu.Unlock()
 		if err != nil {
 			log.Printf("qveild: failed to write signed descriptor %s: %v", *descriptorOut, err)
 			return
 		}
 		if wtSrv != nil {
+			go pushSignedDescriptor(&initialSigned)
 			baseDesc := desc
 			outPath := *descriptorOut
+			latestSigned := initialSigned
 			wtSrv.CertManager().SetOnRotate(func(activeHashes []string) {
 				descMu.Lock()
-				defer descMu.Unlock()
 				rotated := baseDesc
 				rotated.UFTWebTransportCertHashes = append([]string(nil), activeHashes...)
 				rotated.DescriptorSig = nil
-				if rErr := qveil.WriteSignedRelayDescriptorAtomic(outPath, &rotated, id); rErr != nil {
+				rErr := qveil.WriteSignedRelayDescriptorAtomic(outPath, &rotated, id)
+				if rErr == nil {
+					latestSigned = rotated
+				}
+				descMu.Unlock()
+				if rErr != nil {
 					log.Printf("qveild [uft-webtransport] failed to re-sign/write rotated descriptor %s: %v", outPath, rErr)
 				} else {
 					log.Printf("qveild [uft-webtransport] rotated cert -> re-signed & atomically updated %s (%d active hashes)", outPath, len(activeHashes))
+					go pushSignedDescriptor(&rotated)
 				}
 			})
+			if strings.TrimSpace(*issuerURL) != "" {
+				go func() {
+					ticker := time.NewTicker(10 * time.Minute)
+					defer ticker.Stop()
+					for range ticker.C {
+						descMu.Lock()
+						snap := latestSigned
+						descMu.Unlock()
+						pushSignedDescriptor(&snap)
+					}
+				}()
+			}
 		}
 	}
 

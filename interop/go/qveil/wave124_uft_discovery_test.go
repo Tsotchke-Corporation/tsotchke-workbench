@@ -587,3 +587,125 @@ func TestWave124UFT_IssuerDiscoveryEndpointCORSAndValidation(t *testing.T) {
 		t.Fatalf("tampered directory MUST fail closed with 503, got %d (body=%s)", wTamper.Code, wTamper.Body.String())
 	}
 }
+
+func TestWave124UFT_PQSignedRelayDescriptorRefreshHeartbeat(t *testing.T) {
+	issuer, err := NewVoucherIssuer("2026-12", 2048)
+	if err != nil {
+		t.Fatalf("NewVoucherIssuer: %v", err)
+	}
+	authority, err := GenerateScopedIdentity("directory_authority")
+	if err != nil {
+		t.Fatalf("GenerateScopedIdentity(authority): %v", err)
+	}
+	guardID, err := GenerateScopedIdentity("guard")
+	if err != nil {
+		t.Fatalf("GenerateScopedIdentity(guard): %v", err)
+	}
+	rogueID, err := GenerateScopedIdentity("guard")
+	if err != nil {
+		t.Fatalf("GenerateScopedIdentity(rogue): %v", err)
+	}
+
+	// Start issuer with static pinned guard (ZERO UFT hashes initially, just like relays.mainnet.json).
+	staticGuard := RelayDescriptor{
+		Role:         "guard",
+		Addr:         "145.225.90.111:8443",
+		QuicAddr:     "145.225.90.111:8443",
+		Jurisdiction: "SE",
+		ASN:          202053,
+		Identity:     guardID.Public(),
+	}
+	srv, err := NewIssuerHTTPServer(issuer, authority, []RelayDescriptor{staticGuard}, noopPaymentVerifier{}, time.Hour)
+	if err != nil {
+		t.Fatalf("NewIssuerHTTPServer: %v", err)
+	}
+	prober := NewDirectoryHealthProber(srv, []RelayDescriptor{staticGuard}, time.Hour, time.Second)
+	prober.quicDial = func(ctx context.Context, addr string) error { return nil }
+	prober.ProbeOnce(context.Background())
+	srv.AttachHealthProber(prober)
+	handler := srv.Handler()
+
+	// 1. Before refresh: /v1/uft/relays returns empty list.
+	req0 := httptest.NewRequest(http.MethodGet, "/v1/uft/relays", nil)
+	w0 := httptest.NewRecorder()
+	handler.ServeHTTP(w0, req0)
+	var before UFTRelaysDiscoveryResponse
+	if err := json.NewDecoder(w0.Body).Decode(&before); err != nil || len(before.Relays) != 0 {
+		t.Fatalf("expected 0 UFT relays before heartbeat, got %+v (err=%v)", before, err)
+	}
+
+	// 2. Rogue unregistered relay MUST be rejected (HTTP 403).
+	rogueDesc := RelayDescriptor{
+		Role:                      "guard",
+		Addr:                      "145.225.90.111:8443",
+		Jurisdiction:              "SE",
+		ASN:                       202053,
+		Identity:                  rogueID.Public(),
+		UFTWebTransportAddr:       "145.225.90.111:8448",
+		UFTWebTransportCertHashes: []string{testSHA256Hex("rogue-hash")},
+	}
+	if err := SignRelayDescriptor(&rogueDesc, rogueID); err != nil {
+		t.Fatalf("SignRelayDescriptor(rogue): %v", err)
+	}
+	rawRogue, _ := json.Marshal(rogueDesc)
+	wRogue := httptest.NewRecorder()
+	handler.ServeHTTP(wRogue, httptest.NewRequest(http.MethodPost, "/v1/relays/descriptor-refresh", strings.NewReader(string(rawRogue))))
+	if wRogue.Code != http.StatusForbidden {
+		t.Fatalf("rogue relay heartbeat MUST be 403, got %d (%s)", wRogue.Code, wRogue.Body.String())
+	}
+
+	// 3. Pinned guard trying to hijack another IP MUST be rejected (HTTP 403).
+	badIPDesc := staticGuard
+	badIPDesc.UFTWebTransportAddr = "198.51.100.99:8448"
+	badIPDesc.UFTWebTransportCertHashes = []string{testSHA256Hex("hijack-ip")}
+	if err := SignRelayDescriptor(&badIPDesc, guardID); err != nil {
+		t.Fatalf("SignRelayDescriptor(badIP): %v", err)
+	}
+	rawBadIP, _ := json.Marshal(badIPDesc)
+	wBadIP := httptest.NewRecorder()
+	handler.ServeHTTP(wBadIP, httptest.NewRequest(http.MethodPost, "/v1/relays/descriptor-refresh", strings.NewReader(string(rawBadIP))))
+	if wBadIP.Code != http.StatusForbidden {
+		t.Fatalf("host IP mismatch heartbeat MUST be 403, got %d (%s)", wBadIP.Code, wBadIP.Body.String())
+	}
+
+	// 4. Legitimate pinned guard pushes PQ-signed rotating UFT hashes -> HTTP 200 & live /v1/uft/relays immediately populated!
+	h1 := testSHA256Hex("se-live-hash-1")
+	h2 := testSHA256Hex("se-live-hash-2")
+	goodDesc := staticGuard
+	goodDesc.UFTWebTransportAddr = "145.225.90.111:8448"
+	goodDesc.UFTQUICAddr = "145.225.90.111:8449"
+	goodDesc.UFTWebTransportCertHashes = []string{h1, h2}
+	if err := SignRelayDescriptor(&goodDesc, guardID); err != nil {
+		t.Fatalf("SignRelayDescriptor(good): %v", err)
+	}
+	rawGood, _ := json.Marshal(goodDesc)
+	wGood := httptest.NewRecorder()
+	handler.ServeHTTP(wGood, httptest.NewRequest(http.MethodPost, "/v1/relays/descriptor-refresh", strings.NewReader(string(rawGood))))
+	if wGood.Code != http.StatusOK {
+		t.Fatalf("valid guard heartbeat failed: %d (%s)", wGood.Code, wGood.Body.String())
+	}
+
+	// 5. GET /v1/uft/relays now immediately serves the live verified Stockholm WebTransport relay!
+	wAfter := httptest.NewRecorder()
+	handler.ServeHTTP(wAfter, httptest.NewRequest(http.MethodGet, "/v1/uft/relays", nil))
+	if wAfter.Code != http.StatusOK {
+		t.Fatalf("GET /v1/uft/relays after heartbeat failed: %d", wAfter.Code)
+	}
+	var after UFTRelaysDiscoveryResponse
+	if err := json.NewDecoder(wAfter.Body).Decode(&after); err != nil {
+		t.Fatalf("decode after: %v", err)
+	}
+	if len(after.Relays) != 1 || after.Relays[0].WebTransportURL != "https://145.225.90.111:8448/uft/v2" || len(after.Relays[0].ServerCertificateHashes) != 2 || after.Relays[0].ServerCertificateHashes[0] != h1 {
+		t.Fatalf("unexpected /v1/uft/relays after heartbeat: %+v", after)
+	}
+
+	// 6. Prober re-run preserves updated UFT hashes (does not clobber them back to empty!).
+	prober.ProbeOnce(context.Background())
+	wPostProbe := httptest.NewRecorder()
+	handler.ServeHTTP(wPostProbe, httptest.NewRequest(http.MethodGet, "/v1/uft/relays", nil))
+	var postProbe UFTRelaysDiscoveryResponse
+	_ = json.NewDecoder(wPostProbe.Body).Decode(&postProbe)
+	if len(postProbe.Relays) != 1 || postProbe.Relays[0].ServerCertificateHashes[0] != h1 {
+		t.Fatalf("ProbeOnce clobbered refreshed UFT hashes: %+v", postProbe)
+	}
+}

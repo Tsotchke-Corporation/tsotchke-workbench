@@ -2,7 +2,10 @@ package qveil
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -82,12 +85,16 @@ func NewDirectoryHealthProber(srv *IssuerHTTPServer, relays []RelayDescriptor, i
 
 // ProbeOnce probes all configured relays concurrently and updates the signed directory if needed.
 func (p *DirectoryHealthProber) ProbeOnce(ctx context.Context) []RelayHealthStatus {
-	n := len(p.allRelays)
+	p.mu.RLock()
+	relaysSnap := append([]RelayDescriptor(nil), p.allRelays...)
+	p.mu.RUnlock()
+
+	n := len(relaysSnap)
 	statuses := make([]RelayHealthStatus, n)
 	var wg sync.WaitGroup
 	wg.Add(n)
 
-	for i, r := range p.allRelays {
+	for i, r := range relaysSnap {
 		go func(idx int, desc RelayDescriptor) {
 			defer wg.Done()
 			pCtx, cancel := context.WithTimeout(ctx, p.timeout)
@@ -117,16 +124,16 @@ func (p *DirectoryHealthProber) ProbeOnce(ctx context.Context) []RelayHealthStat
 	}
 	wg.Wait()
 
+	p.mu.Lock()
 	var live []RelayDescriptor
 	sigKey := ""
 	for i, st := range statuses {
-		if st.Alive {
+		if st.Alive && i < len(p.allRelays) {
 			live = append(live, p.allRelays[i])
 			sigKey += st.Addr + "|"
 		}
 	}
 
-	p.mu.Lock()
 	p.statuses = statuses
 	needResign := sigKey != p.lastLiveSet || (p.server != nil && time.Since(p.lastResignAt) >= p.server.dirTTL/2)
 	if needResign && p.server != nil {
@@ -138,6 +145,106 @@ func (p *DirectoryHealthProber) ProbeOnce(ctx context.Context) []RelayHealthStat
 	}
 	p.mu.Unlock()
 	return statuses
+}
+
+func samePinnedRelayIdentity(a, b PublicIdentity) bool {
+	return a.IDHex != "" &&
+		subtle.ConstantTimeCompare([]byte(a.IDHex), []byte(b.IDHex)) == 1 &&
+		len(a.EdPub) > 0 && subtle.ConstantTimeCompare(a.EdPub, b.EdPub) == 1 &&
+		len(a.SlhPub) > 0 && subtle.ConstantTimeCompare(a.SlhPub, b.SlhPub) == 1 &&
+		len(a.DsaPub) > 0 && subtle.ConstantTimeCompare(a.DsaPub, b.DsaPub) == 1
+}
+
+func verifyUFTHostMatchesRelay(relayAddr, uftAddr string) error {
+	if uftAddr == "" {
+		return nil
+	}
+	rh, _, err := net.SplitHostPort(relayAddr)
+	if err != nil {
+		return fmt.Errorf("invalid pinned relay addr %q: %w", relayAddr, err)
+	}
+	uh, _, err := net.SplitHostPort(uftAddr)
+	if err != nil {
+		return fmt.Errorf("invalid UFT addr %q: %w", uftAddr, err)
+	}
+	if rh != uh {
+		return fmt.Errorf("UFT host %q does not match pinned relay host %q", uh, rh)
+	}
+	return nil
+}
+
+// UpdateRelayUFTMetadata verifies a Triple-Family PQ self-signed RelayDescriptor from an already-pinned
+// relay in p.allRelays, updates its rotating UFT v2 WebTransport/QUIC metadata & cert hashes atomically,
+// and immediately re-signs the live SignedDirectory so GET /v1/uft/relays serves fresh hashes with zero downtime.
+func (p *DirectoryHealthProber) UpdateRelayUFTMetadata(desc RelayDescriptor) error {
+	if desc.DescriptorSig == nil {
+		return errors.New("missing PQ descriptorSig")
+	}
+	if err := VerifyRelayDescriptor(&desc); err != nil {
+		return fmt.Errorf("invalid relay descriptor PQ signature: %w", err)
+	}
+	if err := ValidateRelayUFTFields(desc); err != nil {
+		return fmt.Errorf("invalid UFT fields: %w", err)
+	}
+	if desc.UFTWebTransportAddr == "" || len(desc.UFTWebTransportCertHashes) == 0 {
+		return errors.New("uftWebTransportAddr and non-empty uftWebTransportCertHashes are required")
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	matchedIdx := -1
+	for i := range p.allRelays {
+		if samePinnedRelayIdentity(p.allRelays[i].Identity, desc.Identity) {
+			matchedIdx = i
+			break
+		}
+	}
+	if matchedIdx < 0 {
+		return errors.New("relay identity not found in pinned directory")
+	}
+
+	pinned := p.allRelays[matchedIdx]
+	if err := verifyUFTHostMatchesRelay(pinned.Addr, desc.UFTWebTransportAddr); err != nil {
+		return err
+	}
+	if err := verifyUFTHostMatchesRelay(pinned.Addr, desc.UFTQUICAddr); err != nil {
+		return err
+	}
+
+	updated := pinned
+	updated.UFTWebTransportAddr = desc.UFTWebTransportAddr
+	updated.UFTQUICAddr = desc.UFTQUICAddr
+	updated.UFTWebTransportCertHashes = append([]string(nil), desc.UFTWebTransportCertHashes...)
+	// Clear self-signature if pinned Addr/Role/QuicAddr differed from self-signed descriptor so
+	// VerifyDirectory (authority-signed) stays authoritative without self-sig field mismatch.
+	if pinned.Addr == desc.Addr && pinned.QuicAddr == desc.QuicAddr &&
+		pinned.Role == desc.Role && pinned.Jurisdiction == desc.Jurisdiction && pinned.ASN == desc.ASN {
+		sigCopy := *desc.DescriptorSig
+		updated.DescriptorSig = &sigCopy
+	} else {
+		updated.DescriptorSig = nil
+	}
+	p.allRelays[matchedIdx] = updated
+
+	if p.server != nil {
+		var live []RelayDescriptor
+		if len(p.statuses) == len(p.allRelays) {
+			for i, st := range p.statuses {
+				if st.Alive {
+					live = append(live, p.allRelays[i])
+				}
+			}
+		} else {
+			live = append([]RelayDescriptor(nil), p.allRelays...)
+		}
+		if err := p.server.UpdateLiveRelays(live); err != nil {
+			return err
+		}
+		p.lastResignAt = time.Now().UTC()
+		p.resignCount++
+	}
+	return nil
 }
 
 // Start runs the periodic probe loop until ctx is canceled.

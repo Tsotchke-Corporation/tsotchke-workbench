@@ -573,6 +573,7 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/directory/threshold", s.handleThresholdDirectory)
 	mux.HandleFunc("/v1/uft/relays", s.handleUFTRelays)
+	mux.HandleFunc("/v1/relays/descriptor-refresh", s.handleRelayDescriptorRefresh)
 	mux.HandleFunc("/v1/pow/challenge", s.handlePoWChallenge)
 	mux.HandleFunc("/v1/pricing/tsotchke", s.handleTSOTCHKEPricing)
 	mux.HandleFunc("/v1/security/posture", s.handleSecurityPosture)
@@ -848,6 +849,95 @@ func (s *IssuerHTTPServer) handleThresholdDirectory(w http.ResponseWriter, r *ht
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(tsd)
+}
+
+// handleRelayDescriptorRefresh accepts a Triple-Family PQ self-signed RelayDescriptor from a pinned
+// fleet relay to atomically refresh its rotating UFT v2 WebTransport/QUIC cert hashes without restart.
+func (s *IssuerHTTPServer) handleRelayDescriptorRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(clientIPFromRequest(r)) {
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	var desc RelayDescriptor
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&desc); err != nil {
+		http.Error(w, "invalid descriptor json", http.StatusBadRequest)
+		return
+	}
+	if desc.DescriptorSig == nil {
+		http.Error(w, "missing PQ descriptorSig", http.StatusForbidden)
+		return
+	}
+	if err := VerifyRelayDescriptor(&desc); err != nil {
+		http.Error(w, "invalid PQ relay descriptor signature", http.StatusForbidden)
+		return
+	}
+	if err := ValidateRelayUFTFields(desc); err != nil || desc.UFTWebTransportAddr == "" || len(desc.UFTWebTransportCertHashes) == 0 {
+		http.Error(w, "invalid UFT WebTransport metadata", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.RLock()
+	prober := s.prober
+	s.mu.RUnlock()
+
+	if prober != nil {
+		if err := prober.UpdateRelayUFTMetadata(desc); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+	} else {
+		s.mu.Lock()
+		matchedIdx := -1
+		for i := range s.relays {
+			if samePinnedRelayIdentity(s.relays[i].Identity, desc.Identity) {
+				matchedIdx = i
+				break
+			}
+		}
+		if matchedIdx < 0 {
+			s.mu.Unlock()
+			http.Error(w, "relay identity not found in pinned directory", http.StatusForbidden)
+			return
+		}
+		pinned := s.relays[matchedIdx]
+		if err := verifyUFTHostMatchesRelay(pinned.Addr, desc.UFTWebTransportAddr); err != nil {
+			s.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		if err := verifyUFTHostMatchesRelay(pinned.Addr, desc.UFTQUICAddr); err != nil {
+			s.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		updated := append([]RelayDescriptor(nil), s.relays...)
+		updated[matchedIdx].UFTWebTransportAddr = desc.UFTWebTransportAddr
+		updated[matchedIdx].UFTQUICAddr = desc.UFTQUICAddr
+		updated[matchedIdx].UFTWebTransportCertHashes = append([]string(nil), desc.UFTWebTransportCertHashes...)
+		if pinned.Addr == desc.Addr && pinned.QuicAddr == desc.QuicAddr &&
+			pinned.Role == desc.Role && pinned.Jurisdiction == desc.Jurisdiction && pinned.ASN == desc.ASN {
+			sigCopy := *desc.DescriptorSig
+			updated[matchedIdx].DescriptorSig = &sigCopy
+		} else {
+			updated[matchedIdx].DescriptorSig = nil
+		}
+		s.mu.Unlock()
+		if err := s.UpdateLiveRelays(updated); err != nil {
+			http.Error(w, "directory resign failed", http.StatusInternalServerError)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":         true,
+		"idHex":      desc.Identity.IDHex,
+		"certHashes": desc.UFTWebTransportCertHashes,
+	})
 }
 
 // isAllowedUFTRelaysCORSOrigin enforces the strict CORS allowlist for GET /v1/uft/relays.
