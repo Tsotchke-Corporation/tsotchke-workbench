@@ -41,8 +41,9 @@ const (
 	DefaultWhisperSOCKSListen = "127.0.0.1:0"
 
 	// WhisperUIContentSecurityPolicy is the strict CSP applied to the Whisper web UI,
-	// including media-src 'self' blob: data:; for cross-OS WebKit/Chromium voice playback.
-	WhisperUIContentSecurityPolicy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	// including media-src 'self' blob: data:; for cross-OS WebKit/Chromium voice playback
+	// and worker-src 'self' blob:; for local PQ-SFrame WebRTC Encoded Transform workers.
+	WhisperUIContentSecurityPolicy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 	whisperWireKindText        = "text"
 	whisperWireKindChunk       = "chunk"
@@ -54,6 +55,7 @@ const (
 	whisperWireKindReceipt     = "receipt"
 	whisperWireKindFileMeta    = "file_meta"
 	whisperWireKindFileChunk   = "file_chunk"
+	whisperWireKindCallSignal  = "call_signal"
 
 	// Raw bytes per relay chunk (base64 expands 4/3x, leaving safe headroom inside 4092-byte cells).
 	whisperRelayWireChunkBytes = 2700
@@ -66,9 +68,34 @@ const (
 	whisperSyncChunkMaxData    = (WhisperCellSize + chacha20poly1305.Overhead) - whisperSyncChunkHeaderLen
 )
 
+// WhisperCallSignal represents an end-to-end PQ-ratchet-encrypted 1:1 voice/video call signaling payload.
+type WhisperCallSignal struct {
+	Kind          string `json:"kind"` // "call_offer" | "call_answer" | "call_ice" | "call_hangup" | "call_reject"
+	CallID        string `json:"callId"`
+	PeerIDHex     string `json:"peerIdHex,omitempty"`
+	MediaMode     string `json:"mediaMode,omitempty"` // "audio" | "video"
+	SDP           string `json:"sdp,omitempty"`
+	Candidate     string `json:"candidate,omitempty"`
+	PQCallKeyB64  string `json:"pqCallKeyB64,omitempty"`
+	SASCode       string `json:"sasCode,omitempty"`
+	TimestampUnix int64  `json:"timestampUnix,omitempty"`
+}
+
+// WhisperUpdateCheckResponse is returned by GET /api/whisper/update-check.
+type WhisperUpdateCheckResponse struct {
+	CurrentVersion  string `json:"currentVersion"`
+	LatestVersion   string `json:"latestVersion"`
+	UpdateAvailable bool   `json:"updateAvailable"`
+	ReleaseURL      string `json:"releaseUrl"`
+	SHA256SumsURL   string `json:"sha256SumsUrl"`
+	ChecksumsURL    string `json:"checksumsUrl,omitempty"`
+	CheckedAtUnix   int64  `json:"checkedAtUnix"`
+	Offline         bool   `json:"offline,omitempty"`
+}
+
 // WhisperEvent is streamed over GET /api/whisper/events (text/event-stream) and SubscribeEvents().
 type WhisperEvent struct {
-	Type          string                `json:"type"` // "message" | "contact" | "contact_verified" | "vpn_status" | "pruned" | "typing" | "receipt" | "reaction" | "edit" | "delete" | "group" | "devices"
+	Type          string                `json:"type"` // "message" | "contact" | "contact_verified" | "vpn_status" | "pruned" | "typing" | "receipt" | "reaction" | "edit" | "delete" | "group" | "devices" | "call_signal" | "notification"
 	PeerIDHex     string                `json:"peerIdHex,omitempty"`
 	GroupID       string                `json:"groupId,omitempty"`
 	MsgID         string                `json:"msgId,omitempty"`
@@ -77,6 +104,12 @@ type WhisperEvent struct {
 	Message       *WhisperMessageRecord `json:"message,omitempty"`
 	Contact       *WhisperContact       `json:"contact,omitempty"`
 	Group         *WhisperGroupRecord   `json:"group,omitempty"`
+	CallSignal    *WhisperCallSignal    `json:"callSignal,omitempty"`
+	SenderID      string                `json:"senderId,omitempty"`
+	SenderName    string                `json:"senderName,omitempty"`
+	Preview       string                `json:"preview,omitempty"`
+	IsCall        bool                  `json:"isCall,omitempty"`
+	Timestamp     int64                 `json:"timestamp,omitempty"`
 	VPNConnected  *bool                 `json:"vpnConnected,omitempty"`
 	PrunedCount   int                   `json:"prunedCount,omitempty"`
 	TimestampUnix int64                 `json:"timestampUnix"`
@@ -110,6 +143,9 @@ type WhisperServiceConfig struct {
 	MeshListener     net.Listener
 	DeviceName       string
 	DevicePlatform   string
+
+	// Wave 124C: Optional release-check API override (defaults to GitHub Releases via updater.go).
+	UpdateCheckURL string
 }
 
 type syncPushJob struct {
@@ -175,6 +211,12 @@ type WhisperAppService struct {
 	subMu sync.Mutex
 	subs  map[chan WhisperEvent]struct{}
 
+	showMessagePreviews atomic.Bool
+	updateCheckURL      string
+	updateMu            sync.Mutex
+	updateCache         *WhisperUpdateCheckResponse
+	updateCacheAt       time.Time
+
 	stopCh    chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -217,6 +259,7 @@ type whisperWirePayload struct {
 	ChunkIndex        int                        `json:"chunkIndex,omitempty"`
 	ChunkCount        int                        `json:"chunkCount,omitempty"`
 	ChunkDataB64      string                     `json:"chunkDataB64,omitempty"`
+	CallSignal        *WhisperCallSignal         `json:"callSignal,omitempty"`
 }
 
 type whisperGroupInvitePayload struct {
@@ -453,6 +496,7 @@ func NewWhisperAppService(cfg WhisperServiceConfig) (*WhisperAppService, error) 
 		syncEngine:         syncEng,
 		syncPushCh:         make(chan syncPushJob, 128),
 		subs:               make(map[chan WhisperEvent]struct{}),
+		updateCheckURL:     strings.TrimSpace(cfg.UpdateCheckURL),
 		stopCh:             make(chan struct{}),
 	}
 
@@ -720,7 +764,11 @@ func (s *WhisperAppService) resolveRelayURL(override string) (string, error) {
 	if err := validateSafeRemoteURL(raw, s.allowLoopbackHTTP); err != nil {
 		return "", err
 	}
-	return strings.TrimRight(raw, "/"), nil
+	cleaned := strings.TrimRight(raw, "/")
+	if strings.HasSuffix(strings.ToLower(cleaned), "/v1/whisper") {
+		cleaned = strings.TrimRight(cleaned[:len(cleaned)-len("/v1/whisper")], "/")
+	}
+	return cleaned, nil
 }
 
 // SubscribeEvents registers a buffered subscriber channel for live WhisperEvent pushes.
@@ -1542,6 +1590,7 @@ func (s *WhisperAppService) tryAssembleRelayFile(peerID, fileID string, nowUnix 
 		Message:       &recCopy,
 		TimestampUnix: nowUnix,
 	})
+	s.emitIncomingNotification(threadID, peerID, rec.Body, false, "", nowUnix)
 	return &rec, true
 }
 
@@ -1580,6 +1629,7 @@ func (s *WhisperAppService) applyIncomingWirePayload(peerID string, pt []byte, e
 			Message:       &recCopy,
 			TimestampUnix: nowUnix,
 		})
+		s.emitIncomingNotification(peerID, peerID, rec.Body, false, "", nowUnix)
 		return &rec, true
 	}
 
@@ -1681,6 +1731,7 @@ func (s *WhisperAppService) applyIncomingWirePayload(peerID string, pt []byte, e
 			Message:       &recCopy,
 			TimestampUnix: nowUnix,
 		})
+		s.emitIncomingNotification(rec.PeerIDHex, peerID, rec.Body, false, "", nowUnix)
 		return &rec, true
 
 	case whisperWireKindFileMeta:
@@ -1838,6 +1889,27 @@ func (s *WhisperAppService) applyIncomingWirePayload(peerID string, pt []byte, e
 			}
 		}
 		return nil, false
+
+	case whisperWireKindCallSignal:
+		if wire.CallSignal == nil || !isValidCallSignalKind(wire.CallSignal.Kind) || strings.TrimSpace(wire.CallSignal.CallID) == "" {
+			return nil, false
+		}
+		sigCopy := *wire.CallSignal
+		sigCopy.Kind = strings.ToLower(strings.TrimSpace(sigCopy.Kind))
+		sigCopy.PeerIDHex = peerID
+		if sigCopy.TimestampUnix == 0 {
+			sigCopy.TimestampUnix = nowUnix
+		}
+		s.publishEvent(WhisperEvent{
+			Type:          "call_signal",
+			PeerIDHex:     peerID,
+			CallSignal:    &sigCopy,
+			TimestampUnix: nowUnix,
+		})
+		if sigCopy.Kind == "call_offer" {
+			s.emitIncomingNotification(peerID, peerID, "", true, sigCopy.MediaMode, nowUnix)
+		}
+		return nil, true
 	}
 	return nil, false
 }
@@ -2663,6 +2735,11 @@ func (s *WhisperAppService) HandlerWithOptions(allowLAN bool) http.Handler {
 	mux.HandleFunc("/api/whisper/devices/redeem", authed(s.handleDevicesRedeem))
 	mux.HandleFunc("/api/whisper/devices/revoke", authed(s.handleDevicesRevoke))
 
+	// Wave 124C: 1:1 PQ-Encrypted Voice/Video Calling, Preferences & In-App Update Check
+	mux.HandleFunc("/api/whisper/call/signal", authed(s.handleCallSignal))
+	mux.HandleFunc("/api/whisper/update-check", authed(s.handleUpdateCheck))
+	mux.HandleFunc("/api/whisper/preferences", authed(s.handlePreferences))
+
 	// Strict loopback Host-header & anti-framing guard matching DesktopController.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !allowLAN {
@@ -2691,13 +2768,15 @@ func (s *WhisperAppService) handleProfile(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "application/json")
 	// Deliberately never includes csrfToken / authToken in the profile response.
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"idHex":        s.profile.Identity.IDHex,
-		"displayName":  s.displayName,
-		"p2pAddr":      s.P2PAddr(),
-		"bundle":       s.profile.Bundle,
-		"mailboxTag":   WhisperMailboxTag(s.profile.Identity.IDHex, time.Now().UTC().Format("2006-01-02")),
-		"vpnConnected": s.vpnConnected(),
-		"requireVpn":   s.requireVPN,
+		"idHex":               s.profile.Identity.IDHex,
+		"displayName":         s.displayName,
+		"p2pAddr":             s.P2PAddr(),
+		"relayUrl":            s.relayURL,
+		"bundle":              s.profile.Bundle,
+		"mailboxTag":          WhisperMailboxTag(s.profile.Identity.IDHex, time.Now().UTC().Format("2006-01-02")),
+		"vpnConnected":        s.vpnConnected(),
+		"requireVpn":          s.requireVPN,
+		"showMessagePreviews": s.showMessagePreviews.Load(),
 	})
 }
 
@@ -3457,6 +3536,14 @@ func (s *WhisperAppService) handleIncomingP2PFrame(peerID string, frame WhisperP
 		if fallbackID == "" {
 			fallbackID = newWhisperMsgID()
 		}
+		var probeWire whisperWirePayload
+		if json.Unmarshal(pt, &probeWire) == nil && probeWire.V == 2 &&
+			(probeWire.Kind == whisperWireKindCallSignal || probeWire.Kind == whisperWireKindChunk) {
+			if _, changed := s.applyIncomingWirePayload(peerID, pt, frame.Envelope.Epoch, frame.Envelope.MsgNum, fallbackID, transport, nowUnix); changed {
+				_ = s.store.Save()
+			}
+			return
+		}
 		msgID, body, replyToID, attRoot, attName, ts, expiresAt := decodeWhisperPayload(pt, fallbackID, nowUnix)
 		if replyToID == "" {
 			replyToID = strings.TrimSpace(frame.ReplyToID)
@@ -3493,6 +3580,7 @@ func (s *WhisperAppService) handleIncomingP2PFrame(peerID string, frame WhisperP
 			Message:       &recCopy,
 			TimestampUnix: nowUnix,
 		})
+		s.emitIncomingNotification(peerID, peerID, rec.Body, false, "", nowUnix)
 		// Auto-acknowledge delivery over P2P.
 		if s.p2p != nil {
 			go func(target, id string) {
@@ -3568,6 +3656,7 @@ func (s *WhisperAppService) handleIncomingP2PFrame(peerID string, frame WhisperP
 			Message:       &recCopy,
 			TimestampUnix: nowUnix,
 		})
+		s.emitIncomingNotification(rec.PeerIDHex, peerID, rec.Body, false, "", nowUnix)
 
 	case WhisperFrameTyping:
 		threadID := peerID
@@ -3781,6 +3870,7 @@ func (s *WhisperAppService) handleIncomingP2PFile(peerID string, meta WhisperP2P
 		Message:       &recCopy,
 		TimestampUnix: nowUnix,
 	})
+	s.emitIncomingNotification(threadID, peerID, rec.Body, false, "", nowUnix)
 }
 
 func (s *WhisperAppService) handleP2PStatus(w http.ResponseWriter, r *http.Request) {
@@ -5007,11 +5097,19 @@ func (s *WhisperAppService) handleDevicesLink(w http.ResponseWriter, r *http.Req
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	qrToken := token
+	if len(qrToken) > 1400 {
+		if compact, cErr := eng.CreateLinkBundle(req.Passcode, WhisperSyncSnapshot{}, ttl); cErr == nil && len(compact) < len(qrToken) {
+			qrToken = compact
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"linkBundle":       token,
+		"qrLinkBundle":     qrToken,
 		"accountId":        eng.AccountID(),
 		"syncEpoch":        eng.SyncEpoch(),
+		"syncMailboxId":    eng.SyncMailboxID(),
 		"expiresInSeconds": int64(ttl.Seconds()),
 	})
 }
@@ -5140,4 +5238,389 @@ func (s *WhisperAppService) handleDevicesRevoke(w http.ResponseWriter, r *http.R
 		"syncMailboxId": mailboxID,
 		"devices":       devices,
 	})
+}
+
+// ============================================================================
+// WAVE 124C: 1:1 PQ-ENCRYPTED CALL SIGNALING, NOTIFICATIONS & AUTO-UPDATE
+// ============================================================================
+
+func isValidCallSignalKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "call_offer", "call_answer", "call_ice", "call_hangup", "call_reject":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *WhisperAppService) resolveContactDisplayName(peerID string) string {
+	pid := strings.ToLower(strings.TrimSpace(peerID))
+	if pid == "" {
+		return "Whisper Contact"
+	}
+	if s.store != nil {
+		if c, ok := s.store.GetContact(pid); ok && strings.TrimSpace(c.DisplayName) != "" {
+			return strings.TrimSpace(c.DisplayName)
+		}
+	}
+	if len(pid) > 8 {
+		return "peer-" + pid[:8]
+	}
+	return "peer-" + pid
+}
+
+func sanitizeNotificationPreview(raw string) string {
+	clean := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if clean == "" {
+		return "New encrypted Whisper message"
+	}
+	runes := []rune(clean)
+	if len(runes) > 80 {
+		return string(runes[:79]) + "…"
+	}
+	return clean
+}
+
+func (s *WhisperAppService) emitIncomingNotification(threadID, senderID, rawBody string, isCall bool, callMediaMode string, nowUnix int64) {
+	if nowUnix == 0 {
+		nowUnix = time.Now().UTC().Unix()
+	}
+	senderName := s.resolveContactDisplayName(senderID)
+	preview := "New encrypted Whisper message"
+	if isCall {
+		mode := "voice"
+		if strings.EqualFold(strings.TrimSpace(callMediaMode), "video") {
+			mode = "video"
+		}
+		preview = "Incoming encrypted Whisper " + mode + " call"
+	} else if s.showMessagePreviews.Load() {
+		preview = sanitizeNotificationPreview(rawBody)
+	}
+	s.publishEvent(WhisperEvent{
+		Type:          "notification",
+		PeerIDHex:     threadID,
+		SenderID:      strings.ToLower(strings.TrimSpace(senderID)),
+		SenderName:    senderName,
+		Preview:       preview,
+		IsCall:        isCall,
+		Timestamp:     nowUnix,
+		TimestampUnix: nowUnix,
+	})
+}
+
+func (s *WhisperAppService) handlePreferences(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"showMessagePreviews": s.showMessagePreviews.Load(),
+		})
+	case http.MethodPost:
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		var req struct {
+			ShowMessagePreviews *bool `json:"showMessagePreviews"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if req.ShowMessagePreviews != nil {
+			s.showMessagePreviews.Store(*req.ShowMessagePreviews)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"showMessagePreviews": s.showMessagePreviews.Load(),
+		})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *WhisperAppService) handleCallSignal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+	var req struct {
+		PeerIDHex    string `json:"peerIdHex"`
+		Kind         string `json:"kind"`
+		CallID       string `json:"callId"`
+		MediaMode    string `json:"mediaMode,omitempty"`
+		SDP          string `json:"sdp,omitempty"`
+		Candidate    string `json:"candidate,omitempty"`
+		PQCallKeyB64 string `json:"pqCallKeyB64,omitempty"`
+		SASCode      string `json:"sasCode,omitempty"`
+		RelayURL     string `json:"relayUrl,omitempty"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	peerID := strings.ToLower(strings.TrimSpace(req.PeerIDHex))
+	if peerID == "" {
+		http.Error(w, "peerIdHex is required", http.StatusBadRequest)
+		return
+	}
+	if peerID == strings.ToLower(strings.TrimSpace(s.profile.Identity.IDHex)) {
+		http.Error(w, "cannot place call to local identity", http.StatusBadRequest)
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if !isValidCallSignalKind(kind) {
+		http.Error(w, "invalid call signal kind", http.StatusBadRequest)
+		return
+	}
+	callID := strings.TrimSpace(req.CallID)
+	if callID == "" || len(callID) > 128 {
+		http.Error(w, "valid callId is required", http.StatusBadRequest)
+		return
+	}
+	mediaMode := strings.ToLower(strings.TrimSpace(req.MediaMode))
+	if mediaMode != "" && mediaMode != "audio" && mediaMode != "video" {
+		http.Error(w, "mediaMode must be audio or video", http.StatusBadRequest)
+		return
+	}
+	if kind == "call_offer" && mediaMode == "" {
+		mediaMode = "audio"
+	}
+	if (kind == "call_offer" || kind == "call_answer") && strings.TrimSpace(req.SDP) == "" {
+		http.Error(w, "sdp is required for call_offer/call_answer", http.StatusBadRequest)
+		return
+	}
+	if len(req.SDP) > 65536 || len(req.Candidate) > 8192 {
+		http.Error(w, "call signaling payload exceeds safety limit", http.StatusBadRequest)
+		return
+	}
+	if kind == "call_ice" && strings.TrimSpace(req.Candidate) == "" {
+		http.Error(w, "candidate is required for call_ice", http.StatusBadRequest)
+		return
+	}
+
+	now := time.Now().UTC().Unix()
+	sig := WhisperCallSignal{
+		Kind:          kind,
+		CallID:        callID,
+		PeerIDHex:     strings.ToLower(strings.TrimSpace(s.profile.Identity.IDHex)),
+		MediaMode:     mediaMode,
+		SDP:           req.SDP,
+		Candidate:     req.Candidate,
+		PQCallKeyB64:  strings.TrimSpace(req.PQCallKeyB64),
+		SASCode:       strings.TrimSpace(req.SASCode),
+		TimestampUnix: now,
+	}
+	wire := whisperWirePayload{
+		V:             2,
+		Kind:          whisperWireKindCallSignal,
+		ID:            callID,
+		CallSignal:    &sig,
+		TimestampUnix: now,
+	}
+
+	// Encrypt once under the peer's Triple-Family PQ Ratchet Session (fresh SPQR ratchet on call_offer).
+	envs, firstEnv, err := s.encryptWireEnvelopesForPeer(peerID, wire, kind == "call_offer")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	transport := WhisperP2PStatusRelay
+	var tag string
+	var viaVPN bool
+	sentViaP2P := false
+
+	if s.p2p != nil {
+		if contact, ok := s.store.GetContact(peerID); ok && strings.TrimSpace(contact.P2PAddr) != "" {
+			s.p2p.RegisterPeer(peerID, contact.P2PAddr)
+			p2pOK := true
+			for i, rawEnv := range envs {
+				var env WhisperEnvelope
+				if uErr := json.Unmarshal(rawEnv, &env); uErr != nil {
+					p2pOK = false
+					break
+				}
+				p2pErr := s.p2p.SendFrame(r.Context(), peerID, WhisperP2PFrame{
+					Type:      WhisperFrameMsg,
+					TargetID:  peerID,
+					MsgID:     callID,
+					Envelope:  &env,
+					Timestamp: now * 1000,
+				})
+				if p2pErr != nil {
+					if !errors.Is(p2pErr, ErrWhisperP2PFallback) {
+						_ = s.store.Save()
+						http.Error(w, p2pErr.Error(), http.StatusBadGateway)
+						return
+					}
+					if i > 0 {
+						// Partial chunk sent over P2P before disconnect: fall back to relay for full re-delivery.
+						p2pOK = false
+						break
+					}
+					p2pOK = false
+					break
+				}
+			}
+			if p2pOK {
+				sentViaP2P = true
+				transport = s.p2p.PeerStatus(peerID)
+				if transport == WhisperP2PStatusRelay {
+					transport = WhisperP2PStatusDirect
+				}
+			}
+		}
+	}
+
+	if !sentViaP2P {
+		relayURL, rErr := s.resolveRelayURL(req.RelayURL)
+		if rErr != nil {
+			_ = s.store.Save()
+			http.Error(w, rErr.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		var dropErr error
+		tag, viaVPN, _, dropErr = s.dropEnvelopesToRelay(r.Context(), relayURL, peerID, envs)
+		if dropErr != nil {
+			_ = s.store.Save()
+			http.Error(w, dropErr.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		transport = WhisperP2PStatusRelay
+	}
+
+	_ = s.store.Save()
+
+	var epoch, msgNum uint64
+	if firstEnv != nil {
+		epoch = firstEnv.Epoch
+		msgNum = firstEnv.MsgNum
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"delivered":  true,
+		"kind":       kind,
+		"callId":     callID,
+		"peerIdHex":  peerID,
+		"transport":  transport,
+		"mailboxTag": tag,
+		"viaVpn":     viaVPN,
+		"chunks":     len(envs),
+		"epoch":      epoch,
+		"msgNum":     msgNum,
+	})
+}
+
+func (s *WhisperAppService) fetchUpdateCheckFromURL(ctx context.Context, cli *http.Client, endpoint string) (*WhisperUpdateCheckResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "Q-Veil-Whisper/"+QVeilCurrentVersion)
+
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("release endpoint HTTP %d", resp.StatusCode)
+	}
+	var rel struct {
+		TagName string `json:"tag_name"`
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&rel); err != nil {
+		return nil, err
+	}
+	tag := strings.TrimSpace(rel.TagName)
+	if tag == "" {
+		return nil, errors.New("empty release tag")
+	}
+	sumsURL := "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/" + tag + "/SHA256SUMS.txt"
+	return &WhisperUpdateCheckResponse{
+		CurrentVersion:  QVeilCurrentVersion,
+		LatestVersion:   tag,
+		UpdateAvailable: CompareSemver(tag, QVeilCurrentVersion) > 0,
+		ReleaseURL:      strings.TrimSpace(rel.HTMLURL),
+		SHA256SumsURL:   sumsURL,
+		ChecksumsURL:    sumsURL,
+		CheckedAtUnix:   time.Now().UTC().Unix(),
+	}, nil
+}
+
+func (s *WhisperAppService) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+
+	s.updateMu.Lock()
+	if s.updateCache != nil && time.Since(s.updateCacheAt) < 10*time.Minute {
+		cached := *s.updateCache
+		s.updateMu.Unlock()
+		_ = json.NewEncoder(w).Encode(cached)
+		return
+	}
+	s.updateMu.Unlock()
+
+	offlineResp := WhisperUpdateCheckResponse{
+		CurrentVersion:  QVeilCurrentVersion,
+		LatestVersion:   QVeilCurrentVersion,
+		UpdateAvailable: false,
+		ReleaseURL:      "",
+		SHA256SumsURL:   "",
+		ChecksumsURL:    "",
+		CheckedAtUnix:   time.Now().UTC().Unix(),
+		Offline:         true,
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+
+	cli, _, err := s.httpClient()
+	if err != nil {
+		// Fail-closed VPN mode when disconnected or client unavailable: graceful offline response.
+		_ = json.NewEncoder(w).Encode(offlineResp)
+		return
+	}
+
+	var result *WhisperUpdateCheckResponse
+	if s.updateCheckURL != "" {
+		result, err = s.fetchUpdateCheckFromURL(ctx, cli, s.updateCheckURL)
+	} else {
+		var upd *UpdateCheckResult
+		upd, err = CheckForClientUpdate(ctx, cli)
+		if err == nil && upd != nil {
+			result = &WhisperUpdateCheckResponse{
+				CurrentVersion:  upd.CurrentVersion,
+				LatestVersion:   upd.LatestVersion,
+				UpdateAvailable: upd.UpdateAvailable,
+				ReleaseURL:      upd.ReleaseURL,
+				SHA256SumsURL:   upd.ChecksumsURL,
+				ChecksumsURL:    upd.ChecksumsURL,
+				CheckedAtUnix:   upd.CheckedAtUnix,
+			}
+		}
+	}
+	if err != nil || result == nil {
+		_ = json.NewEncoder(w).Encode(offlineResp)
+		return
+	}
+
+	s.updateMu.Lock()
+	cp := *result
+	s.updateCache = &cp
+	s.updateCacheAt = time.Now().UTC()
+	s.updateMu.Unlock()
+
+	_ = json.NewEncoder(w).Encode(result)
 }

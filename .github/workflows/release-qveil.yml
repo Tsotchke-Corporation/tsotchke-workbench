@@ -29,7 +29,7 @@ jobs:
       - name: Build Debian/Ubuntu .deb packages (Q-Veil VPN + Q-Veil Whisper)
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.7"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.8"
           bash apps/desktop/linux/build-deb.sh "$VER" amd64 "" interop/go/dist
           bash apps/desktop/linux/build-deb.sh "$VER" arm64 "" interop/go/dist
           bash apps/desktop/linux/build-whisper-deb.sh "$VER" amd64 "" interop/go/dist
@@ -57,7 +57,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = $env:GITHUB_REF_NAME -replace '^v', ''
-          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "1.6.7" }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "1.6.8" }
           $stage = "dist\qveil-release\qveil-v$ver-windows-amd64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Push-Location interop/go
@@ -149,7 +149,7 @@ jobs:
           QVEIL_ANDROID_KEY_PASS: ${{ secrets.QVEIL_ANDROID_KEY_PASS }}
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.7"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.8"
           IFS='.' read -r MAJ MIN PAT <<< "$VER"
           VER_CODE=$((MAJ * 100 + MIN * 10 + PAT))
           export QVEIL_VERSION_NAME="$VER"
@@ -188,7 +188,7 @@ jobs:
       - name: Build Q-Veil & Q-Veil Whisper macOS .app.zip
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.7"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.8"
           bash apps/desktop/macos/build-macos-app.sh "$VER" interop/go/dist
           bash apps/desktop/macos/build-whisper-macos-app.sh "$VER" interop/go/dist arm64
       - name: Upload macOS app bundle artifact
@@ -201,3 +201,23 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: interop/go/dist/*.app.zip
+
+  finalize-checksums:
+    name: Finalize Complete SHA256SUMS.txt (All 5 Platforms)
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-and-release, build-windows-installer, build-android-apk, build-macos-app]
+    steps:
+      - name: Download all release assets and publish complete SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release-sums
+          cd /tmp/release-sums
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --pattern '*'
+          rm -f -- SHA256SUMS.txt /tmp/SHA256SUMS.txt
+          LC_ALL=C sh -c 'sha256sum -- * | sort -k2' > /tmp/SHA256SUMS.txt
+          mv /tmp/SHA256SUMS.txt SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${GITHUB_REF_NAME}" SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber

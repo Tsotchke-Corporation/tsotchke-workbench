@@ -353,15 +353,124 @@ static gboolean on_permission_request(
         const gchar *uri = webkit_web_view_get_uri(web_view);
         WebKitUserMediaPermissionRequest *um = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
         bool local_origin = is_local_whisper_uri(uri);
-        bool audio_only = webkit_user_media_permission_is_for_audio_device(um) &&
-                          !webkit_user_media_permission_is_for_video_device(um);
-        if (local_origin && audio_only) {
+        bool media_capture = webkit_user_media_permission_is_for_audio_device(um) ||
+                             webkit_user_media_permission_is_for_video_device(um);
+        if (local_origin && media_capture) {
             webkit_permission_request_allow(request);
             return TRUE;
         }
     }
     webkit_permission_request_deny(request);
     return TRUE;
+}
+
+static void sanitize_notify_text(const char *src, char *dst, size_t dst_size, const char *fallback) {
+    if (dst == NULL || dst_size == 0) {
+        return;
+    }
+    const char *in = (src != NULL && src[0] != '\0') ? src : fallback;
+    if (in == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t out_idx = 0;
+    for (size_t i = 0; in[i] != '\0' && out_idx + 1 < dst_size; i++) {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch < 0x20 || ch == 0x7f) {
+            dst[out_idx++] = ' ';
+        } else {
+            dst[out_idx++] = (char)ch;
+        }
+    }
+    dst[out_idx] = '\0';
+    if (out_idx == 0 && fallback != NULL) {
+        snprintf(dst, dst_size, "%s", fallback);
+    }
+}
+
+static void dispatch_linux_notification(const char *title, const char *body, bool is_call) {
+    char safe_title[129];
+    char safe_body[257];
+    sanitize_notify_text(title, safe_title, sizeof(safe_title), "Q-Veil Whisper");
+    sanitize_notify_text(
+        body,
+        safe_body,
+        sizeof(safe_body),
+        is_call ? "Incoming encrypted Whisper call" : "New encrypted Whisper message"
+    );
+
+    gchar *argv[] = {
+        (gchar *)"notify-send",
+        (gchar *)"--app-name=Q-Veil Whisper",
+        (gchar *)"--urgency",
+        (gchar *)(is_call ? "critical" : "normal"),
+        (gchar *)"--",
+        (gchar *)safe_title,
+        (gchar *)safe_body,
+        NULL
+    };
+    g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+}
+
+static void on_whisper_notify_message(
+    WebKitUserContentManager *manager,
+    WebKitJavascriptResult *js_result,
+    gpointer user_data
+) {
+    (void)manager;
+    (void)user_data;
+    if (js_result == NULL) {
+        return;
+    }
+
+    gchar *title_str = NULL;
+    gchar *body_str = NULL;
+    bool is_call = false;
+
+    JSCValue *val = webkit_javascript_result_get_js_value(js_result);
+    if (val != NULL && jsc_value_is_object(val)) {
+        JSCValue *v_title = jsc_value_object_get_property(val, "title");
+        if (v_title != NULL) {
+            if (jsc_value_is_string(v_title)) {
+                title_str = jsc_value_to_string(v_title);
+            }
+            g_object_unref(v_title);
+        }
+        JSCValue *v_body = jsc_value_object_get_property(val, "body");
+        if (v_body != NULL) {
+            if (jsc_value_is_string(v_body)) {
+                body_str = jsc_value_to_string(v_body);
+            }
+            g_object_unref(v_body);
+        }
+        JSCValue *v_call = jsc_value_object_get_property(val, "isCall");
+        if (v_call != NULL) {
+            if (jsc_value_is_boolean(v_call)) {
+                is_call = jsc_value_to_boolean(v_call) ? true : false;
+            }
+            g_object_unref(v_call);
+        }
+    }
+
+    bool window_inactive = (g_window == NULL) || !gtk_window_is_active(GTK_WINDOW(g_window));
+    if (window_inactive || is_call) {
+        if (g_window != NULL && window_inactive) {
+            gtk_window_set_urgency_hint(GTK_WINDOW(g_window), TRUE);
+        }
+        dispatch_linux_notification(title_str, body_str, is_call);
+    }
+
+    g_free(title_str);
+    g_free(body_str);
+}
+
+static gboolean on_window_focus_in(GtkWidget *widget, GdkEventFocus *event, gpointer user_data) {
+    (void)event;
+    (void)user_data;
+    if (widget != NULL) {
+        gtk_window_set_urgency_hint(GTK_WINDOW(widget), FALSE);
+    }
+    return FALSE;
 }
 
 static gchar *sanitize_filename(const gchar *suggested) {
@@ -604,12 +713,19 @@ int main(int argc, char **argv) {
                       (devtools_env != NULL && strcmp(devtools_env, "1") == 0);
     webkit_settings_set_enable_developer_extras(settings, enable_dev ? TRUE : FALSE);
 
+    WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(web_view);
+    if (ucm != NULL) {
+        webkit_user_content_manager_register_script_message_handler(ucm, "qveilNotify");
+        g_signal_connect(ucm, "script-message-received::qveilNotify", G_CALLBACK(on_whisper_notify_message), NULL);
+    }
+
     WebKitWebContext *ctx = webkit_web_view_get_context(web_view);
     g_signal_connect(ctx, "download-started", G_CALLBACK(on_download_started), NULL);
     g_signal_connect(web_view, "permission-request", G_CALLBACK(on_permission_request), NULL);
     g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
 
     gtk_container_add(GTK_CONTAINER(g_window), web_view_widget);
+    g_signal_connect(g_window, "focus-in-event", G_CALLBACK(on_window_focus_in), NULL);
     g_signal_connect(g_window, "destroy", G_CALLBACK(on_window_destroy), NULL);
 
     if (!token_ok) {

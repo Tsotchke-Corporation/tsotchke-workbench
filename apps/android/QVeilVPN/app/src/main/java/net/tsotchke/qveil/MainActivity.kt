@@ -117,9 +117,15 @@ private val MutedSlate = Color(0xFF94A3B8)
 private val SubtleBorder = Color(0xFF1E293B)
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
+        const val TAB_WHISPER = "whisper"
+    }
+
     private var pendingConnectPreset: CircuitPreset? = null
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
-    private var pendingAudioPermissionRequest: Pair<PermissionRequest, Array<String>>? = null
+    private var pendingMediaPermissionRequest: Pair<PermissionRequest, Array<String>>? = null
+    private val selectedTabState = mutableIntStateOf(0)
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -152,16 +158,35 @@ class MainActivity : ComponentActivity() {
         cb?.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
     }
 
-    private val recordAudioPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        val pending = pendingAudioPermissionRequest
-        pendingAudioPermissionRequest = null
+    private val mediaPermsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val pending = pendingMediaPermissionRequest
+        pendingMediaPermissionRequest = null
         if (pending != null) {
             val (req, resources) = pending
+            val grantedResources = ArrayList<String>(resources.size)
+            for (res in resources) {
+                when (res) {
+                    PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
+                        val ok = grants[Manifest.permission.RECORD_AUDIO] == true ||
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        if (ok) grantedResources.add(res)
+                    }
+                    PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                        val ok = grants[Manifest.permission.CAMERA] == true ||
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                        if (ok) grantedResources.add(res)
+                    }
+                }
+            }
             runOnUiThread {
                 try {
-                    if (granted) req.grant(resources) else req.deny()
+                    if (grantedResources.isNotEmpty()) {
+                        req.grant(grantedResources.toTypedArray())
+                    } else {
+                        req.deny()
+                    }
                 } catch (_: Exception) {}
             }
         }
@@ -170,6 +195,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        applyLaunchIntent(intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -196,6 +222,8 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 QVeilRootApp(
+                    selectedTab = selectedTabState.intValue,
+                    onSelectTab = { selectedTabState.intValue = it },
                     onConnect = { preset -> requestConnect(preset) },
                     onDisconnect = { dispatchServiceAction(QVeilVpnService.ACTION_DISCONNECT) },
                     onPauseCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_PAUSE_CAPTIVE) },
@@ -204,7 +232,7 @@ class MainActivity : ComponentActivity() {
                     onEnsureWhisperRunning = { dispatchServiceAction(QVeilVpnService.ACTION_START) },
                     onRestartWhisper = { dispatchServiceAction(QVeilVpnService.ACTION_RESTART_WHISPER) },
                     onShowFileChooser = { cb, params -> handleWebFileChooser(cb, params) },
-                    onRequestAudioPermission = { req, resources -> handleWebAudioPermissionRequest(req, resources) },
+                    onRequestMediaPermission = { req, resources -> handleWebMediaPermissionRequest(req, resources) },
                     onCancelPermissionRequest = { req -> handleWebPermissionCanceled(req) },
                     onOpenSystemVpnSettings = {
                         try {
@@ -216,13 +244,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        applyLaunchIntent(intent)
+    }
+
+    private fun applyLaunchIntent(intent: Intent?) {
+        if (intent?.getStringExtra(EXTRA_OPEN_TAB) == TAB_WHISPER) {
+            selectedTabState.intValue = 1
+        }
+    }
+
     override fun onDestroy() {
         pendingFilePathCallback?.onReceiveValue(null)
         pendingFilePathCallback = null
         try {
-            pendingAudioPermissionRequest?.first?.deny()
+            pendingMediaPermissionRequest?.first?.deny()
         } catch (_: Exception) {}
-        pendingAudioPermissionRequest = null
+        pendingMediaPermissionRequest = null
         super.onDestroy()
     }
 
@@ -252,32 +292,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleWebAudioPermissionRequest(
+    private fun handleWebMediaPermissionRequest(
         request: PermissionRequest,
         resources: Array<String>
     ) {
         runOnUiThread {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            if (granted) {
+            val missingPerms = ArrayList<String>(2)
+            if (resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE) &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+            ) {
+                missingPerms.add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE) &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+            ) {
+                missingPerms.add(Manifest.permission.CAMERA)
+            }
+            if (missingPerms.isEmpty()) {
                 try {
                     request.grant(resources)
                 } catch (_: Exception) {}
             } else {
                 try {
-                    pendingAudioPermissionRequest?.first?.deny()
+                    pendingMediaPermissionRequest?.first?.deny()
                 } catch (_: Exception) {}
-                pendingAudioPermissionRequest = request to resources
-                recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                pendingMediaPermissionRequest = request to resources
+                mediaPermsLauncher.launch(missingPerms.toTypedArray())
             }
         }
     }
 
     private fun handleWebPermissionCanceled(request: PermissionRequest?) {
-        if (request != null && pendingAudioPermissionRequest?.first === request) {
-            pendingAudioPermissionRequest = null
+        if (request != null && pendingMediaPermissionRequest?.first === request) {
+            pendingMediaPermissionRequest = null
         }
     }
 
@@ -304,6 +351,8 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun QVeilRootApp(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
     onConnect: (CircuitPreset) -> Unit,
     onDisconnect: () -> Unit,
     onPauseCaptive: () -> Unit,
@@ -312,12 +361,11 @@ private fun QVeilRootApp(
     onEnsureWhisperRunning: () -> Unit,
     onRestartWhisper: () -> Unit,
     onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean,
-    onRequestAudioPermission: (PermissionRequest, Array<String>) -> Unit,
+    onRequestMediaPermission: (PermissionRequest, Array<String>) -> Unit,
     onCancelPermissionRequest: (PermissionRequest?) -> Unit,
     onOpenSystemVpnSettings: () -> Unit
 ) {
     val state by QVeilStateBus.state.collectAsState()
-    var selectedTab by remember { mutableIntStateOf(0) }
     var updateVersion by remember { mutableStateOf("") }
     var updateReleaseUrl by remember { mutableStateOf("") }
 
@@ -355,31 +403,31 @@ private fun QVeilRootApp(
             NavigationBar(containerColor = CardBg) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
+                    onClick = { onSelectTab(0) },
                     icon = { Icon(Icons.Default.Shield, contentDescription = "Shield") },
                     label = { Text("Shield", fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
+                    onClick = { onSelectTab(1) },
                     icon = { Icon(Icons.Default.Chat, contentDescription = "Whisper") },
                     label = { Text("Whisper", fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
+                    onClick = { onSelectTab(2) },
                     icon = { Icon(Icons.Default.Security, contentDescription = "Privacy") },
                     label = { Text("Privacy", fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
-                    onClick = { selectedTab = 3 },
+                    onClick = { onSelectTab(3) },
                     icon = { Icon(Icons.Default.Apps, contentDescription = "Apps") },
                     label = { Text("Apps", fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 4,
-                    onClick = { selectedTab = 4 },
+                    onClick = { onSelectTab(4) },
                     icon = { Icon(Icons.Default.AccountBalanceWallet, contentDescription = "Passes") },
                     label = { Text("Passes", fontSize = 11.sp) }
                 )
@@ -407,7 +455,7 @@ private fun QVeilRootApp(
                     onEnsureWhisperRunning = onEnsureWhisperRunning,
                     onRestartWhisper = onRestartWhisper,
                     onShowFileChooser = onShowFileChooser,
-                    onRequestAudioPermission = onRequestAudioPermission,
+                    onRequestMediaPermission = onRequestMediaPermission,
                     onCancelPermissionRequest = onCancelPermissionRequest
                 )
                 2 -> PrivacyAndDnsScreen(
@@ -430,7 +478,7 @@ private fun WhisperWebViewScreen(
     onEnsureWhisperRunning: () -> Unit,
     onRestartWhisper: () -> Unit,
     onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean,
-    onRequestAudioPermission: (PermissionRequest, Array<String>) -> Unit,
+    onRequestMediaPermission: (PermissionRequest, Array<String>) -> Unit,
     onCancelPermissionRequest: (PermissionRequest?) -> Unit
 ) {
     var ready by remember { mutableStateOf(state.whisperReady) }
@@ -595,14 +643,15 @@ private fun WhisperWebViewScreen(
                                     return
                                 }
                                 val requested = request.resources ?: emptyArray()
-                                if (!requested.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                                val allowed = requested.filter {
+                                    it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
+                                        it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
+                                }.toTypedArray()
+                                if (allowed.isEmpty()) {
                                     request.deny()
                                     return
                                 }
-                                onRequestAudioPermission(
-                                    request,
-                                    arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                                )
+                                onRequestMediaPermission(request, allowed)
                             }
 
                             override fun onPermissionRequestCanceled(request: PermissionRequest?) {

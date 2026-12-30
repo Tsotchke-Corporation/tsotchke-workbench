@@ -111,15 +111,100 @@ function Resolve-AppBrowser {
 }
 
 $ListenHost   = '127.0.0.1'
-$ListenPort   = Get-FreeLoopbackPort
-$ListenAddr   = "${ListenHost}:${ListenPort}"
-$WhisperToken = New-WhisperAuthToken
-$AppUrl       = "http://${ListenAddr}/?token=${WhisperToken}"
+$StateRoot    = Join-Path $env:LOCALAPPDATA 'Q-Veil Whisper'
+if (-not (Test-Path -LiteralPath $StateRoot)) {
+    New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null
+}
+$InstanceFile = Join-Path $StateRoot 'instance.json'
+
+function Get-RunningWhisperInstance {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+        $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $obj -or [int]$obj.pid -le 0 -or [int]$obj.port -le 0 -or [string]::IsNullOrWhiteSpace($obj.token)) {
+            return $null
+        }
+        $proc = Get-Process -Id ([int]$obj.pid) -ErrorAction SilentlyContinue
+        if ($null -eq $proc -or $proc.HasExited) { return $null }
+        if ($proc.ProcessName -notlike 'qveil-whisper*') { return $null }
+        if (-not (Test-WhisperReady -HostName $ListenHost -Port ([int]$obj.port))) { return $null }
+        return $obj
+    } catch {
+        return $null
+    }
+}
+
+function Save-RunningWhisperInstance {
+    param([string]$Path, [int]$PidValue, [int]$PortValue, [string]$TokenValue)
+    $tmp = "$Path.tmp.$PID"
+    $payload = @{ pid = $PidValue; port = $PortValue; token = $TokenValue } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($tmp, $payload, [System.Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Open-WhisperWindow {
+    param([string]$Url, [switch]$WaitForClose)
+    $browserExe = Resolve-AppBrowser
+    if ($null -ne $browserExe) {
+        $profileDir = Join-Path $StateRoot 'WebViewProfile'
+        if (-not (Test-Path -LiteralPath $profileDir)) {
+            New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+        }
+        $browserArgs = @(
+            "--app=$Url",
+            '--window-size=1120,760',
+            "--user-data-dir=$profileDir",
+            '--no-first-run',
+            '--no-default-browser-check'
+        )
+        $startedAt = [System.DateTime]::UtcNow
+        $appProc = Start-Process -FilePath $browserExe -ArgumentList $browserArgs -PassThru
+        if ($WaitForClose -and $null -ne $appProc) {
+            $appProc.WaitForExit()
+            $elapsedMs = ([System.DateTime]::UtcNow - $startedAt).TotalMilliseconds
+            # If Chromium handed off the tab to an already-open profile window and exited
+            # immediately, do not tear down the daemon out from under the active window.
+            if ($elapsedMs -lt 1500) {
+                return $true
+            }
+        }
+        return $false
+    }
+    Start-Process $Url
+    return $true
+}
 
 $daemonProc = $null
 $keepDaemonRunning = $false
+$ownsInstanceFile = $false
+
+$launchMutex = New-Object System.Threading.Mutex($false, 'Local\QVeilWhisperLauncher')
+$mutexAcquired = $false
 
 try {
+    try {
+        $mutexAcquired = $launchMutex.WaitOne(5000)
+    } catch [System.Threading.AbandonedMutexException] {
+        $mutexAcquired = $true
+    }
+
+    # Single-instance handoff: if Q-Veil Whisper is already running, reuse it instead
+    # of spawning and immediately killing a second daemon when Chromium delegates the tab.
+    $existing = Get-RunningWhisperInstance -Path $InstanceFile
+    if ($null -ne $existing) {
+        $existingUrl = "http://${ListenHost}:$($existing.port)/?token=$($existing.token)"
+        $keepDaemonRunning = $true
+        $null = Open-WhisperWindow -Url $existingUrl
+        return
+    }
+
+    $ListenPort   = Get-FreeLoopbackPort
+    $ListenAddr   = "${ListenHost}:${ListenPort}"
+    $WhisperToken = New-WhisperAuthToken
+    $AppUrl       = "http://${ListenAddr}/?token=${WhisperToken}"
+
     $whisperExe = Resolve-WhisperExecutable
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -151,35 +236,35 @@ try {
         throw "Timed out waiting for Q-Veil Whisper on http://${ListenAddr}/."
     }
 
-    $browserExe = Resolve-AppBrowser
-    if ($null -ne $browserExe) {
-        $profileDir = Join-Path $env:LOCALAPPDATA 'Q-Veil Whisper\WebViewProfile'
-        if (-not (Test-Path -LiteralPath $profileDir)) {
-            New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
-        }
+    Save-RunningWhisperInstance -Path $InstanceFile -PidValue $daemonProc.Id -PortValue $ListenPort -TokenValue $WhisperToken
+    $ownsInstanceFile = $true
 
-        $browserArgs = @(
-            "--app=$AppUrl",
-            '--window-size=1120,760',
-            "--user-data-dir=$profileDir",
-            '--no-first-run',
-            '--no-default-browser-check'
-        )
-        $appProc = Start-Process -FilePath $browserExe -ArgumentList $browserArgs -PassThru
-        if ($null -ne $appProc) {
-            $appProc.WaitForExit()
-        }
-    } else {
-        # Fallback to default system browser; keep daemon alive for the browser tab.
+    if ($mutexAcquired) {
+        $launchMutex.ReleaseMutex()
+        $mutexAcquired = $false
+    }
+
+    $delegated = Open-WhisperWindow -Url $AppUrl -WaitForClose
+    if ($delegated) {
         $keepDaemonRunning = $true
-        Start-Process $AppUrl
     }
 } finally {
+    if ($mutexAcquired) {
+        try { $launchMutex.ReleaseMutex() } catch {}
+    }
+    try { $launchMutex.Dispose() } catch {}
+
     if (-not $keepDaemonRunning -and $null -ne $daemonProc) {
         try {
             if (-not $daemonProc.HasExited) {
-                $null = $daemonProc.CloseMainWindow()
-                if (-not $daemonProc.WaitForExit(1500)) {
+                # Headless -H=windowsgui Go binaries have MainWindowHandle == 0; avoid the 1.5s
+                # CloseMainWindow() no-op stall and terminate cleanly.
+                if ($daemonProc.MainWindowHandle -ne [System.IntPtr]::Zero) {
+                    $null = $daemonProc.CloseMainWindow()
+                    if (-not $daemonProc.WaitForExit(1500)) {
+                        Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
+                    }
+                } else {
                     Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
                 }
             }
@@ -187,6 +272,9 @@ try {
             # Best-effort cleanup on exit
         } finally {
             $daemonProc.Dispose()
+        }
+        if ($ownsInstanceFile) {
+            Remove-Item -LiteralPath $InstanceFile -Force -ErrorAction SilentlyContinue
         }
     }
 }

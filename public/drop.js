@@ -17,7 +17,7 @@
   const NACK_BATCH_LIMIT = 32; // Max missing chunk indices tracked per file_nack (burst capped to ACK_WINDOW_CHUNKS)
   const STALL_NACK_MS = 6000; // Auto-NACK if no new chunk arrives for 6 seconds
   const OUTGOING_TTL_MS = 10 * 60 * 1000; // Expire genuinely IDLE outbound transfers after 10 min of inactivity
-  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261230p';
+  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261230q';
   const OPFS_WORKER_INIT_TIMEOUT_MS = 15_000;
   const OPFS_WORKER_OP_TIMEOUT_MS = 60_000;
   const OPFS_POST_DOWNLOAD_CLEANUP_MS = 60_000;
@@ -1335,6 +1335,9 @@
       localVideoEl: $('local-video'),
       remoteVideoEl: $('remote-video'),
       enableFec: Boolean($('live-fec-toggle') && $('live-fec-toggle').checked),
+      // Keep broadcast HTTP/SSE universal for mixed Chrome + Safari/iOS viewers until subscriber WebTransport RX is enabled.
+      enableWebTransportUpgrade: false,
+      webTransportDiscoveryUrl: 'https://vpn.tsotchke.net/v1/uft/relays',
       expectedBroadcasterPin: expectedBroadcasterPin || '',
       onAutoplayMuted() {
         showUnmuteOverlay(true);

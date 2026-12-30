@@ -2046,9 +2046,12 @@ function createWorkbenchServer(options = {}) {
           return;
         }
         const isWhisperPage = safePath === '/whisper.html';
+        const isDropPage = safePath === '/drop.html';
         const cspHeader = isWhisperPage
           ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' https://vpn.tsotchke.net https://whisper.tsotchke.net https://workbench.tsotchke.net; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
-          : "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'";
+          : isDropPage
+            ? "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self' https://vpn.tsotchke.net https:; object-src 'none'; frame-ancestors 'none'"
+            : "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'";
         res.writeHead(200, {
           'Content-Type': MIME[ext] || 'application/octet-stream',
           'Cache-Control': 'no-cache',

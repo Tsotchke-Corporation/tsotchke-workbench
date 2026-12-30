@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -113,21 +114,93 @@ func writeWebTransportHealthHTTP(wtSrv *qveil.UFTWebTransportServer, w http.Resp
 	}
 }
 
+func isSpecificHost(h string) bool {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return !ip.IsUnspecified()
+	}
+	return true
+}
+
+func derivePublicUFTAddr(listenAddr, boundAddr, webTransportIPs, webTransportHosts, publicAddr string) string {
+	if strings.TrimSpace(listenAddr) == "" {
+		return ""
+	}
+	var port string
+	if boundAddr != "" {
+		if _, p, err := net.SplitHostPort(boundAddr); err == nil && p != "" && p != "0" {
+			port = p
+		}
+	}
+	if port == "" {
+		if _, p, err := net.SplitHostPort(listenAddr); err == nil && p != "" && p != "0" {
+			port = p
+		}
+	}
+	if port == "" {
+		return ""
+	}
+
+	var host string
+	for _, cand := range splitCommaTrim(webTransportIPs) {
+		if ip := net.ParseIP(cand); ip != nil && !ip.IsUnspecified() {
+			if ip4 := ip.To4(); ip4 != nil {
+				host = ip4.String()
+			} else {
+				host = ip.String()
+			}
+			break
+		}
+	}
+	if host == "" && publicAddr != "" {
+		if h, _, err := net.SplitHostPort(publicAddr); err == nil && isSpecificHost(h) {
+			host = h
+		} else if isSpecificHost(publicAddr) && !strings.Contains(publicAddr, ":") {
+			host = strings.TrimSpace(publicAddr)
+		}
+	}
+	if host == "" {
+		for _, cand := range splitCommaTrim(webTransportHosts) {
+			if isSpecificHost(cand) {
+				host = cand
+				break
+			}
+		}
+	}
+	if host == "" {
+		if h, _, err := net.SplitHostPort(listenAddr); err == nil && isSpecificHost(h) {
+			host = h
+		}
+	}
+	if host == "" && boundAddr != "" {
+		if h, _, err := net.SplitHostPort(boundAddr); err == nil && isSpecificHost(h) {
+			host = h
+		}
+	}
+	if host == "" {
+		return ""
+	}
+	return net.JoinHostPort(host, port)
+}
+
 type uftTransportsConfig struct {
 	QUICListen         string
 	WebTransportListen string
 	WebTransportHosts  string
 	WebTransportIPs    string
 	CertHTTPListen     string
+	PublicAddr         string
 }
 
-func startUFTTransportsLifecycle(cfg uftTransportsConfig) (stop func(), wtSrv *qveil.UFTWebTransportServer) {
+func startUFTTransportsLifecycle(cfg uftTransportsConfig) (stop func(), wtSrv *qveil.UFTWebTransportServer, quicSrv *qveil.UFTQUICServer) {
 	if cfg.QUICListen == "" && cfg.WebTransportListen == "" {
-		return func() {}, nil
+		return func() {}, nil, nil
 	}
 
 	sharedRelay := qveil.NewBlindMeshRelay()
-	var quicSrv *qveil.UFTQUICServer
 	var certHTTP *http.Server
 	var certHTTPDone chan struct{}
 
@@ -149,6 +222,15 @@ func startUFTTransportsLifecycle(cfg uftTransportsConfig) (stop func(), wtSrv *q
 				_ = quicSrv.Close()
 			}
 			log.Fatalf("uft-webtransport config error: %v", err)
+		}
+		if len(ipAddrs) == 0 && cfg.PublicAddr != "" {
+			if h, _, splitErr := net.SplitHostPort(cfg.PublicAddr); splitErr == nil && isSpecificHost(h) {
+				if ip := net.ParseIP(h); ip != nil && !ip.IsUnspecified() {
+					ipAddrs = append(ipAddrs, ip)
+				} else if len(dnsNames) == 0 {
+					dnsNames = append(dnsNames, h)
+				}
+			}
 		}
 		wtSrv, err = qveil.ListenUFTWebTransportServerWithRelay(cfg.WebTransportListen, sharedRelay, qveil.UFTQUICServerConfig{
 			CertDNSNames:    dnsNames,
@@ -225,7 +307,7 @@ func startUFTTransportsLifecycle(cfg uftTransportsConfig) (stop func(), wtSrv *q
 				log.Printf("qveild [uft-quic] shut down cleanly")
 			}
 		}
-	}, wtSrv
+	}, wtSrv, quicSrv
 }
 
 func main() {
@@ -301,8 +383,12 @@ func main() {
 	}
 	*uftWebTransportCertHTTP = strings.TrimSpace(*uftWebTransportCertHTTP)
 
-	writeDescriptor := func(role, listenAddr string, id qveil.PublicIdentity) {
-		if *descriptorOut == "" {
+	var wtSrv *qveil.UFTWebTransportServer
+	var quicSrv *qveil.UFTQUICServer
+	var descMu sync.Mutex
+
+	writeDescriptor := func(role, listenAddr string, id *qveil.ScopedIdentity) {
+		if *descriptorOut == "" || id == nil {
 			return
 		}
 		addr := *publicAddr
@@ -314,10 +400,49 @@ func main() {
 			Addr:         addr,
 			Jurisdiction: *jurisdiction,
 			ASN:          uint32(*asn),
-			Identity:     id,
+			Identity:     id.Public(),
 		}
-		if raw, err := json.MarshalIndent(desc, "", "  "); err == nil {
-			_ = os.WriteFile(*descriptorOut, raw, 0644)
+		if wtSrv != nil {
+			desc.UFTWebTransportAddr = derivePublicUFTAddr(
+				*uftWebTransportListen,
+				wtSrv.Addr().String(),
+				*uftWebTransportIP,
+				*uftWebTransportHost,
+				addr,
+			)
+			desc.UFTWebTransportCertHashes = wtSrv.CertManager().ActiveCertHashesHex()
+		}
+		if quicSrv != nil {
+			desc.UFTQUICAddr = derivePublicUFTAddr(
+				*uftQuicListen,
+				quicSrv.Addr().String(),
+				*uftWebTransportIP,
+				*uftWebTransportHost,
+				addr,
+			)
+		}
+		descMu.Lock()
+		err := qveil.WriteSignedRelayDescriptorAtomic(*descriptorOut, &desc, id)
+		descMu.Unlock()
+		if err != nil {
+			log.Printf("qveild: failed to write signed descriptor %s: %v", *descriptorOut, err)
+			return
+		}
+		if wtSrv != nil {
+			baseDesc := desc
+			outPath := *descriptorOut
+			wtSrv.CertManager().SetOnRotate(func(activeHashes []string) {
+				descMu.Lock()
+				defer descMu.Unlock()
+				rotated := baseDesc
+				rotated.UFTWebTransportCertHashes = append([]string(nil), activeHashes...)
+				rotated.DescriptorSig = nil
+				if rErr := qveil.WriteSignedRelayDescriptorAtomic(outPath, &rotated, id); rErr != nil {
+					log.Printf("qveild [uft-webtransport] failed to re-sign/write rotated descriptor %s: %v", outPath, rErr)
+				} else {
+					log.Printf("qveild [uft-webtransport] rotated cert -> re-signed & atomically updated %s (%d active hashes)", outPath, len(activeHashes))
+				}
+			})
 		}
 	}
 
@@ -364,12 +489,14 @@ func main() {
 		os.Exit(2)
 	}
 
-	stopUFT, wtSrv := startUFTTransportsLifecycle(uftTransportsConfig{
+	var stopUFT func()
+	stopUFT, wtSrv, quicSrv = startUFTTransportsLifecycle(uftTransportsConfig{
 		QUICListen:         *uftQuicListen,
 		WebTransportListen: *uftWebTransportListen,
 		WebTransportHosts:  *uftWebTransportHost,
 		WebTransportIPs:    *uftWebTransportIP,
 		CertHTTPListen:     *uftWebTransportCertHTTP,
+		PublicAddr:         *publicAddr,
 	})
 	defer stopUFT()
 
@@ -490,6 +617,7 @@ func main() {
 				log.Fatalf("quic guard start failed: %v", err)
 			}
 			defer g.Close()
+			writeDescriptor("guard", g.Addr, g.Identity)
 			fmt.Printf("qveild [guard/quic] listening on udp://%s | id=%s | padCells=%v | paidAdmission=%v\n", g.Addr, g.Identity.IDHex[:16], *padCells, guardVerifier != nil)
 			<-sigCh
 			return
@@ -530,7 +658,7 @@ func main() {
 				log.Printf("WARNING: co-located REALITY listener failed on %s: %v", *realityListen, rErr)
 			}
 		}
-		writeDescriptor("guard", g.Listener.Addr().String(), g.Identity.Public())
+		writeDescriptor("guard", g.Listener.Addr().String(), g.Identity)
 		fmt.Printf("qveild [guard] listening on %s | id=%s | padCells=%v | paidAdmission=%v\n", g.Listener.Addr(), g.Identity.IDHex[:16], *padCells, guardVerifier != nil)
 		<-sigCh
 
@@ -553,6 +681,7 @@ func main() {
 				log.Fatalf("quic exit start failed: %v", err)
 			}
 			defer e.Close()
+			writeDescriptor("exit", e.Addr, e.Identity)
 			fmt.Printf("qveild [exit/quic] listening on udp://%s | id=%s | padCells=%v | blockPort25=true\n", e.Addr, e.Identity.IDHex[:16], *padCells)
 			<-sigCh
 			return
@@ -587,7 +716,7 @@ func main() {
 			}
 			fmt.Printf("qveild [exit/quic] also listening on udp://%s | id=%s\n", qe.Addr, e.Identity.IDHex[:16])
 		}
-		writeDescriptor("exit", e.Listener.Addr().String(), e.Identity.Public())
+		writeDescriptor("exit", e.Listener.Addr().String(), e.Identity)
 		fmt.Printf("qveild [exit] listening on %s | id=%s | padCells=%v | blockPort25=true\n", e.Listener.Addr(), e.Identity.IDHex[:16], *padCells)
 		<-sigCh
 
@@ -808,7 +937,7 @@ func main() {
 		if advAddr == "" {
 			advAddr = ov.Listener.Addr().String()
 		}
-		writeDescriptor("middle", advAddr, ov.Identity.Public())
+		writeDescriptor("middle", advAddr, ov.Identity)
 		if *issuerURL != "" && *overlayVoucherFile != "" {
 			if rawV, rErr := os.ReadFile(*overlayVoucherFile); rErr == nil {
 				var v qveil.AccessVoucher

@@ -15,13 +15,13 @@ From the repository root:
 
 ```bash
 # Single-arch local build
-docker build -f deploy/docker/Dockerfile -t qveil:1.6.7 .
+docker build -f deploy/docker/Dockerfile -t qveil:1.6.8 .
 
 # Multi-arch build for linux/amd64 + linux/arm64 hosts
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f deploy/docker/Dockerfile \
-  -t ghcr.io/tsotchke-corporation/qveil:1.6.7 \
+  -t ghcr.io/tsotchke-corporation/qveil:1.6.8 \
   --push .
 ```
 
@@ -29,7 +29,7 @@ docker buildx build \
 
 ## Compose Profiles
 
-Set `QVEIL_IMAGE=qveil:1.6.7` if running a locally built image instead of the registry tag.
+Set `QVEIL_IMAGE=qveil:1.6.8` if running a locally built image instead of the registry tag.
 
 ### 1. Whisper Messenger (`--profile whisper`)
 
@@ -71,7 +71,7 @@ To restrict access to specific peers, pass `-allow <idHex1,idHex2>`. To reach th
 On a client node, dial the exposed service onto a strictly loopback-only port:
 
 ```bash
-docker run --rm --network host qveil:1.6.7 \
+docker run --rm --network host qveil:1.6.8 \
   /usr/local/bin/qveil-mesh connect \
   -rendezvous relay.example.net:9103 \
   -target <idHex>.qveil \
@@ -104,13 +104,13 @@ Supported `QVEIL_RELAY_MODE` values: `guard`, `middle`, `exit`, `rendezvous`, `m
 Build `dist/qveil-release/qveil-whisper_<version>_<arch>.deb` (works on Ubuntu CI via `dpkg-deb` and on macOS via the portable `ar` + `tar` fallback):
 
 ```bash
-./apps/desktop/linux/build-whisper-deb.sh 1.6.7 amd64
+./apps/desktop/linux/build-whisper-deb.sh 1.6.8 amd64
 ```
 
 Install and enable the bundled `systemd --user` service:
 
 ```bash
-sudo dpkg -i dist/qveil-release/qveil-whisper_1.6.7_amd64.deb
+sudo dpkg -i dist/qveil-release/qveil-whisper_1.6.8_amd64.deb
 systemctl --user daemon-reload
 systemctl --user enable --now qveil-whisper.service
 ```

@@ -15,6 +15,11 @@
   const FLAG_EPOCH_ROTATION = 0x10;
   const DEFAULT_PLI_MIN_INTERVAL_MS = 500;
   const DEFAULT_MAX_DATAGRAM_BYTES = 1200;
+  const DEFAULT_UFT_DISCOVERY_ENDPOINT = 'https://vpn.tsotchke.net/v1/uft/relays';
+  const UFT_MAX_DATAGRAM_BYTES = 1150;
+  const UFT_MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024;
+  const MAX_UFT_CERT_HASHES = 8;
+  const SHA256_LOWER_HEX_RE = /^[0-9a-f]{64}$/;
 
   const CODEC_PREFERENCE_LIST = Object.freeze([
     Object.freeze({
@@ -167,6 +172,21 @@
     };
   }
 
+  /**
+   * Parses a strict 64-character lowercase hexadecimal SHA-256 digest into a 32-byte Uint8Array.
+   * Throws TypeError on uppercase, wrong length, or non-hex characters.
+   */
+  function parseSha256HexToBytes(hexStr) {
+    if (typeof hexStr !== 'string' || !SHA256_LOWER_HEX_RE.test(hexStr)) {
+      throw new TypeError('Expected strict 64-character lowercase hex SHA-256 certificate hash');
+    }
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      out[i] = parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
   function decodeBase64ToUint8Array(b64) {
     if (typeof b64 !== 'string') {
       throw new TypeError('Expected base64 string');
@@ -231,7 +251,11 @@
 
       let bytes;
       if (typeof rawVal === 'string') {
-        bytes = decodeBase64ToUint8Array(rawVal);
+        if (SHA256_LOWER_HEX_RE.test(rawVal)) {
+          bytes = parseSha256HexToBytes(rawVal);
+        } else {
+          bytes = decodeBase64ToUint8Array(rawVal);
+        }
       } else {
         const view = toUint8Array(rawVal);
         bytes = new Uint8Array(view.byteLength);
@@ -586,6 +610,477 @@
       }
       this._transport = null;
       this._setMode('disconnected', 'closed');
+    }
+  }
+
+  /**
+   * Discovers live PQ-verified HTTP/3 WebTransport UFT v2 relays from qveil-issuer
+   * (`GET /v1/uft/relays`), strictly validating `https://` URLs and 64-hex SHA-256
+   * `serverCertificateHashes` (converted to W3C `{ algorithm: 'sha-256', value: Uint8Array(32) }`),
+   * sorting by lowest `rttMs`, and failing cleanly to `[]` when offline or unreachable.
+   */
+  async function discoverUftWebTransportRelays(endpoint = DEFAULT_UFT_DISCOVERY_ENDPOINT, opts = {}) {
+    const target = typeof endpoint === 'string' && endpoint.trim() ? endpoint.trim() : DEFAULT_UFT_DISCOVERY_ENDPOINT;
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const fetchImpl =
+      typeof options.fetchFn === 'function'
+        ? options.fetchFn
+        : (typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
+          ? globalThis.fetch.bind(globalThis)
+          : null);
+    if (!fetchImpl) {
+      return [];
+    }
+
+    const timeoutMs =
+      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : 4000;
+    const includeDead = Boolean(options.includeDead);
+
+    let controller = null;
+    let timer = null;
+    let abortListener = null;
+    try {
+      if (typeof AbortController === 'function') {
+        controller = new AbortController();
+        if (options.signal) {
+          if (options.signal.aborted) {
+            return [];
+          }
+          abortListener = () => controller.abort();
+          if (typeof options.signal.addEventListener === 'function') {
+            options.signal.addEventListener('abort', abortListener, { once: true });
+          }
+        }
+        timer = setTimeout(() => {
+          try { controller.abort(); } catch (_) {}
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      }
+
+      const fetchOpts = {
+        method: 'GET',
+        mode: 'cors',
+        cache: 'no-store',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+      };
+      if (controller) {
+        fetchOpts.signal = controller.signal;
+      } else if (options.signal) {
+        fetchOpts.signal = options.signal;
+      }
+
+      const res = await fetchImpl(target, fetchOpts);
+      if (!res || !res.ok) {
+        return [];
+      }
+      const body = await res.json();
+      if (!body || typeof body !== 'object' || body.ok === false || !Array.isArray(body.relays)) {
+        return [];
+      }
+
+      const validRelays = [];
+      for (const item of body.relays) {
+        if (!item || typeof item !== 'object') continue;
+        if (!includeDead && item.alive === false) continue;
+
+        if (typeof item.webTransportUrl !== 'string' || !item.webTransportUrl.trim()) continue;
+        let parsedUrl;
+        try {
+          parsedUrl = new URL(item.webTransportUrl.trim());
+        } catch (_) {
+          continue;
+        }
+        if (parsedUrl.protocol !== 'https:' || !parsedUrl.hostname || parsedUrl.username || parsedUrl.password) {
+          continue;
+        }
+
+        if (
+          !Array.isArray(item.serverCertificateHashes) ||
+          item.serverCertificateHashes.length === 0 ||
+          item.serverCertificateHashes.length > MAX_UFT_CERT_HASHES
+        ) {
+          continue;
+        }
+
+        const seenHex = new Set();
+        const w3cHashes = [];
+        const hexHashes = [];
+        let allHashesValid = true;
+        for (const rawHash of item.serverCertificateHashes) {
+          if (typeof rawHash !== 'string' || !SHA256_LOWER_HEX_RE.test(rawHash)) {
+            allHashesValid = false;
+            break;
+          }
+          if (seenHex.has(rawHash)) continue;
+          seenHex.add(rawHash);
+          w3cHashes.push({ algorithm: 'sha-256', value: parseSha256HexToBytes(rawHash) });
+          hexHashes.push(rawHash);
+        }
+        if (!allHashesValid || w3cHashes.length === 0) {
+          continue;
+        }
+
+        const rttMs =
+          typeof item.rttMs === 'number' && Number.isFinite(item.rttMs) && item.rttMs >= 0
+            ? item.rttMs
+            : Number.POSITIVE_INFINITY;
+
+        validRelays.push({
+          idHex: typeof item.idHex === 'string' ? item.idHex : '',
+          jurisdiction: typeof item.jurisdiction === 'string' ? item.jurisdiction : '',
+          asn: Number.isInteger(item.asn) ? item.asn : 0,
+          webTransportUrl: parsedUrl.href.replace(/\/+$/, ''),
+          quicAddr: typeof item.quicAddr === 'string' ? item.quicAddr : '',
+          serverCertificateHashes: w3cHashes,
+          serverCertificateHashesHex: hexHashes,
+          alive: item.alive !== false,
+          rttMs,
+          epoch: typeof body.epoch === 'string' ? body.epoch : '',
+        });
+      }
+
+      validRelays.sort((a, b) => a.rttMs - b.rttMs);
+      return validRelays;
+    } catch (_) {
+      return [];
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      if (abortListener && options.signal && typeof options.signal.removeEventListener === 'function') {
+        options.signal.removeEventListener('abort', abortListener);
+      }
+    }
+  }
+
+  /**
+   * QVEIL-UFT v2 HTTP/3 WebTransport bridge targeting Go's UFTWebTransportServer:
+   * - Opens `new WebTransport(relayUrl + '/' + encodeURIComponent(roomId), { serverCertificateHashes })`
+   * - Routes small frames (`<= 1150 B`) over unreliable HTTP/3 datagrams (enabling RS-FEC!)
+   * - Routes large frames (`> 1150 B`, e.g. 64 KiB keyframes) over length-prefixed (`uint32 BE`)
+   *   WebTransport unidirectional streams matching Go's `0x54` framing.
+   */
+  class UftWebTransportBridge {
+    constructor(options = {}) {
+      const rawUrl = typeof options.relayUrl === 'string' ? options.relayUrl : (options.url || '');
+      this.relayUrl = typeof rawUrl === 'string' ? rawUrl.trim().replace(/\/+$/, '') : '';
+      this.roomId = typeof options.roomId === 'string' ? options.roomId.trim() : '';
+      this.role = typeof options.role === 'string' ? options.role.trim().toLowerCase() : '';
+      this.maxDatagramBytes =
+        Number.isInteger(options.maxDatagramBytes) && options.maxDatagramBytes > 0
+          ? options.maxDatagramBytes
+          : UFT_MAX_DATAGRAM_BYTES;
+      this.maxFrameBytes =
+        Number.isInteger(options.maxFrameBytes) && options.maxFrameBytes > 0
+          ? options.maxFrameBytes
+          : UFT_MAX_STREAM_FRAME_BYTES;
+      this.serverCertificateHashes = normalizeServerCertificateHashes(options.serverCertificateHashes);
+      this._allowUnpinnedCA = Boolean(options.allowUnpinnedCA);
+      this._WebTransport = typeof options.WebTransport === 'function' ? options.WebTransport : null;
+      this.onFrame = typeof options.onFrame === 'function' ? options.onFrame : null;
+      this.onDatagram = typeof options.onDatagram === 'function' ? options.onDatagram : null;
+      this.onStreamFrame = typeof options.onStreamFrame === 'function' ? options.onStreamFrame : null;
+      this.onClose = typeof options.onClose === 'function' ? options.onClose : null;
+      this.onError = typeof options.onError === 'function' ? options.onError : null;
+
+      this.connected = false;
+      this.mode = 'disconnected';
+      this.targetUrl = '';
+      this._transport = null;
+      this._datagramWriter = null;
+      this._datagramReader = null;
+      this._uniStreamReader = null;
+      this._closed = false;
+      this.stats = {
+        datagramsSent: 0,
+        datagramsReceived: 0,
+        uniStreamsSent: 0,
+        uniStreamsReceived: 0,
+        bytesSent: 0,
+        bytesReceived: 0,
+        errors: 0,
+      };
+    }
+
+    buildUrl() {
+      if (!this.relayUrl) {
+        throw new Error('UftWebTransportBridge: relayUrl is required');
+      }
+      let parsed;
+      try {
+        parsed = new URL(this.relayUrl);
+      } catch (_) {
+        throw new Error(`UftWebTransportBridge: invalid relayUrl "${this.relayUrl}"`);
+      }
+      if (parsed.protocol !== 'https:') {
+        throw new Error(`UftWebTransportBridge: relayUrl must use https://, got ${parsed.protocol}`);
+      }
+      if (!this.roomId) {
+        throw new Error('UftWebTransportBridge: roomId is required');
+      }
+      let url = `${this.relayUrl}/${encodeURIComponent(this.roomId)}`;
+      if (this.role === 'publisher' || this.role === 'subscriber' || this.role === 'duplex') {
+        url += `?role=${encodeURIComponent(this.role)}`;
+      }
+      return url;
+    }
+
+    async connect() {
+      this._closed = false;
+      const WT = this._WebTransport || (typeof globalThis !== 'undefined' ? globalThis.WebTransport : undefined);
+      if (typeof WT !== 'function') {
+        throw new Error('UftWebTransportBridge: WebTransport API is unavailable');
+      }
+      const targetUrl = this.buildUrl();
+      if (!this._allowUnpinnedCA && (!Array.isArray(this.serverCertificateHashes) || this.serverCertificateHashes.length === 0)) {
+        throw new Error('UftWebTransportBridge: pinned serverCertificateHashes are required');
+      }
+
+      const wtOpts = {};
+      if (Array.isArray(this.serverCertificateHashes) && this.serverCertificateHashes.length > 0) {
+        wtOpts.serverCertificateHashes = this.serverCertificateHashes;
+      }
+
+      const transport = new WT(targetUrl, wtOpts);
+      await transport.ready;
+      this._transport = transport;
+      if (transport.datagrams && transport.datagrams.writable) {
+        this._datagramWriter = transport.datagrams.writable.getWriter();
+      }
+      this.connected = true;
+      this.mode = 'webtransport-datagram';
+      this.targetUrl = targetUrl;
+
+      this._startReadLoops(transport);
+
+      if (transport.closed && typeof transport.closed.then === 'function') {
+        transport.closed
+          .then(() => {
+            if (!this._closed) {
+              this.connected = false;
+              this.mode = 'disconnected';
+              if (this.onClose) {
+                try { this.onClose({ reason: 'closed' }); } catch (_) {}
+              }
+            }
+          })
+          .catch((err) => {
+            if (!this._closed) {
+              this.connected = false;
+              this.mode = 'disconnected';
+              this.stats.errors++;
+              if (this.onError) {
+                try { this.onError(err); } catch (_) {}
+              }
+              if (this.onClose) {
+                try { this.onClose({ reason: err && err.message ? err.message : 'closed_error' }); } catch (_) {}
+              }
+            }
+          });
+      }
+
+      return { connected: true, mode: this.mode, url: targetUrl };
+    }
+
+    _startReadLoops(transport) {
+      if (transport.datagrams && transport.datagrams.readable) {
+        const reader = transport.datagrams.readable.getReader();
+        this._datagramReader = reader;
+        (async () => {
+          try {
+            while (!this._closed) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value) {
+                const bytes = toUint8Array(value);
+                this.stats.datagramsReceived++;
+                this.stats.bytesReceived += bytes.byteLength;
+                if (this.onDatagram) this.onDatagram(bytes);
+                if (this.onFrame) this.onFrame(bytes, { transport: 'webtransport-datagram' });
+              }
+            }
+          } catch (_) {
+            // transport closed
+          }
+        })();
+      }
+
+      if (transport.incomingUnidirectionalStreams && typeof transport.incomingUnidirectionalStreams.getReader === 'function') {
+        const uniReader = transport.incomingUnidirectionalStreams.getReader();
+        this._uniStreamReader = uniReader;
+        (async () => {
+          try {
+            while (!this._closed) {
+              const { value: readable, done } = await uniReader.read();
+              if (done) break;
+              if (readable) {
+                this._drainIncomingUniStream(readable).catch(() => {});
+              }
+            }
+          } catch (_) {
+            // transport closed
+          }
+        })();
+      }
+    }
+
+    async _drainIncomingUniStream(readable) {
+      const streamReadable =
+        readable && typeof readable.getReader === 'function'
+          ? readable
+          : (readable && readable.readable && typeof readable.readable.getReader === 'function'
+            ? readable.readable
+            : null);
+      if (!streamReadable) return;
+
+      const reader = streamReadable.getReader();
+      let buf = new Uint8Array(0);
+      try {
+        while (!this._closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          const chunk = toUint8Array(value);
+          if (buf.byteLength + chunk.byteLength > this.maxFrameBytes + 4) {
+            this.stats.errors++;
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          const merged = new Uint8Array(buf.byteLength + chunk.byteLength);
+          merged.set(buf, 0);
+          merged.set(chunk, buf.byteLength);
+          buf = merged;
+
+          while (buf.byteLength >= 4) {
+            const dv = new DataView(buf.buffer, buf.byteOffset, 4);
+            const frameLen = dv.getUint32(0, false);
+            if (frameLen === 0 || frameLen > this.maxFrameBytes) {
+              this.stats.errors++;
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            if (buf.byteLength < 4 + frameLen) {
+              break;
+            }
+            const frame = buf.slice(4, 4 + frameLen);
+            buf = buf.slice(4 + frameLen);
+            this.stats.uniStreamsReceived++;
+            this.stats.bytesReceived += frame.byteLength;
+            if (this.onStreamFrame) this.onStreamFrame(frame);
+            if (this.onFrame) this.onFrame(frame, { transport: 'webtransport-unistream' });
+          }
+        }
+      } finally {
+        try { reader.releaseLock(); } catch (_) {}
+      }
+    }
+
+    async sendFrame(payload) {
+      const bytes = toUint8Array(payload);
+      if (bytes.byteLength === 0) {
+        throw new RangeError('UftWebTransportBridge: frame must not be empty');
+      }
+      if (bytes.byteLength > this.maxFrameBytes) {
+        throw new RangeError(`UftWebTransportBridge: frame length ${bytes.byteLength} exceeds max ${this.maxFrameBytes}`);
+      }
+      if (!this.connected || this._closed || !this._transport) {
+        throw new Error('UftWebTransportBridge: transport is not connected');
+      }
+
+      if (bytes.byteLength <= this.maxDatagramBytes && this._datagramWriter) {
+        await this._datagramWriter.write(bytes);
+        this.stats.datagramsSent++;
+        this.stats.bytesSent += bytes.byteLength;
+        return { transport: 'webtransport-datagram', bytes: bytes.byteLength };
+      }
+
+      return this.sendUniStreamFrame(bytes);
+    }
+
+    async send(payload) {
+      return this.sendFrame(payload);
+    }
+
+    async sendUniStreamFrame(payload) {
+      const bytes = toUint8Array(payload);
+      if (bytes.byteLength === 0) {
+        throw new RangeError('UftWebTransportBridge: frame must not be empty');
+      }
+      if (bytes.byteLength > this.maxFrameBytes) {
+        throw new RangeError(`UftWebTransportBridge: frame length ${bytes.byteLength} exceeds max ${this.maxFrameBytes}`);
+      }
+      if (!this.connected || this._closed || !this._transport) {
+        throw new Error('UftWebTransportBridge: transport is not connected');
+      }
+      if (typeof this._transport.createUnidirectionalStream !== 'function') {
+        throw new Error('UftWebTransportBridge: createUnidirectionalStream is unavailable');
+      }
+
+      const framed = new Uint8Array(4 + bytes.byteLength);
+      const dv = new DataView(framed.buffer, framed.byteOffset, 4);
+      dv.setUint32(0, bytes.byteLength, false); // uint32 big-endian length prefix matching Go 0x54 framing
+      framed.set(bytes, 4);
+
+      const uni = await this._transport.createUnidirectionalStream();
+      const writable =
+        uni && typeof uni.getWriter === 'function'
+          ? uni
+          : (uni && uni.writable && typeof uni.writable.getWriter === 'function' ? uni.writable : null);
+      if (!writable) {
+        throw new Error('UftWebTransportBridge: unidirectional stream missing WritableStream');
+      }
+      const writer = writable.getWriter();
+      try {
+        await writer.write(framed);
+        await writer.close();
+      } finally {
+        try { writer.releaseLock(); } catch (_) {}
+      }
+      this.stats.uniStreamsSent++;
+      this.stats.bytesSent += bytes.byteLength;
+      return {
+        transport: 'webtransport-unistream',
+        bytes: bytes.byteLength,
+        framedBytes: framed.byteLength,
+      };
+    }
+
+    async close() {
+      this._closed = true;
+      this.connected = false;
+      this.mode = 'disconnected';
+      try {
+        if (this._datagramWriter) {
+          await this._datagramWriter.close().catch(() => {});
+        }
+      } finally {
+        this._datagramWriter = null;
+      }
+      try {
+        if (this._datagramReader) {
+          await this._datagramReader.cancel().catch(() => {});
+        }
+      } finally {
+        this._datagramReader = null;
+      }
+      try {
+        if (this._uniStreamReader) {
+          await this._uniStreamReader.cancel().catch(() => {});
+        }
+      } finally {
+        this._uniStreamReader = null;
+      }
+      if (this._transport && typeof this._transport.close === 'function') {
+        try {
+          this._transport.close();
+        } catch (_) {}
+      }
+      this._transport = null;
     }
   }
 
@@ -994,11 +1489,17 @@
     FLAG_EPOCH_ROTATION,
     DEFAULT_PLI_MIN_INTERVAL_MS,
     DEFAULT_MAX_DATAGRAM_BYTES,
+    DEFAULT_UFT_DISCOVERY_ENDPOINT,
+    UFT_MAX_DATAGRAM_BYTES,
+    UFT_MAX_STREAM_FRAME_BYTES,
     CODEC_PREFERENCE_LIST,
     packEncodedChunk,
     unpackEncodedChunk,
+    parseSha256HexToBytes,
     normalizeServerCertificateHashes,
+    discoverUftWebTransportRelays,
     QVeilWebTransportBridge,
+    UftWebTransportBridge,
     QVeilWebCodecsPipeline,
   };
 });

@@ -1,5 +1,6 @@
 package net.tsotchke.qveil
 
+import android.Manifest
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -7,6 +8,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.IpPrefix
@@ -18,12 +20,15 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.util.Log
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.BufferedReader
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.Socket
@@ -32,7 +37,175 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+internal object WhisperSseNotificationParser {
+    data class ParsedNotification(
+        val dedupeKey: String,
+        val title: String,
+        val text: String,
+        val isCall: Boolean
+    )
+
+    private class MiniJsonParser(private val src: String) {
+        private var idx = 0
+
+        fun parseObject(): Map<String, Any?>? {
+            skipWs()
+            if (idx >= src.length || src[idx] != '{') return null
+            idx++
+            val map = LinkedHashMap<String, Any?>()
+            skipWs()
+            if (idx < src.length && src[idx] == '}') {
+                idx++
+                return map
+            }
+            while (idx < src.length) {
+                skipWs()
+                val key = parseString() ?: return null
+                skipWs()
+                if (idx >= src.length || src[idx] != ':') return null
+                idx++
+                val value = parseValue()
+                map[key] = value
+                skipWs()
+                if (idx >= src.length) return null
+                when (src[idx]) {
+                    ',' -> idx++
+                    '}' -> {
+                        idx++
+                        return map
+                    }
+                    else -> return null
+                }
+            }
+            return null
+        }
+
+        private fun parseValue(): Any? {
+            skipWs()
+            if (idx >= src.length) return null
+            return when (src[idx]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"' -> parseString()
+                't' -> if (src.startsWith("true", idx)) { idx += 4; true } else null
+                'f' -> if (src.startsWith("false", idx)) { idx += 5; false } else null
+                'n' -> if (src.startsWith("null", idx)) { idx += 4; null } else null
+                else -> parseNumber()
+            }
+        }
+
+        private fun parseArray(): List<Any?>? {
+            if (src[idx] != '[') return null
+            idx++
+            val list = ArrayList<Any?>()
+            skipWs()
+            if (idx < src.length && src[idx] == ']') {
+                idx++
+                return list
+            }
+            while (idx < src.length) {
+                list.add(parseValue())
+                skipWs()
+                if (idx >= src.length) return null
+                when (src[idx]) {
+                    ',' -> idx++
+                    ']' -> {
+                        idx++
+                        return list
+                    }
+                    else -> return null
+                }
+            }
+            return null
+        }
+
+        private fun parseString(): String? {
+            if (idx >= src.length || src[idx] != '"') return null
+            idx++
+            val sb = StringBuilder()
+            while (idx < src.length) {
+                val c = src[idx++]
+                when (c) {
+                    '"' -> return sb.toString()
+                    '\\' -> {
+                        if (idx >= src.length) return null
+                        when (val esc = src[idx++]) {
+                            '"', '\\', '/' -> sb.append(esc)
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (idx + 4 > src.length) return null
+                                val code = src.substring(idx, idx + 4).toIntOrNull(16) ?: return null
+                                sb.append(code.toChar())
+                                idx += 4
+                            }
+                            else -> sb.append(esc)
+                        }
+                    }
+                    else -> sb.append(c)
+                }
+            }
+            return null
+        }
+
+        private fun parseNumber(): String? {
+            val start = idx
+            while (idx < src.length && src[idx] in "0123456789-+eE.") idx++
+            return if (idx > start) src.substring(start, idx) else null
+        }
+
+        private fun skipWs() {
+            while (idx < src.length && src[idx].isWhitespace()) idx++
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun parse(eventName: String?, dataJson: String): ParsedNotification? {
+        if (dataJson.isBlank()) return null
+        val obj = MiniJsonParser(dataJson).parseObject() ?: return null
+        val kind = (eventName?.takeIf { it.isNotBlank() } ?: (obj["type"] as? String ?: "")).lowercase()
+        return when (kind) {
+            "message" -> {
+                val msg = obj["message"] as? Map<String, Any?> ?: return null
+                val direction = msg["direction"] as? String ?: ""
+                if (!direction.equals("in", ignoreCase = true)) {
+                    return null
+                }
+                val msgId = (msg["id"] as? String)?.takeIf { it.isNotBlank() }
+                    ?: "${obj["peerIdHex"] ?: ""}:${obj["timestampUnix"] ?: "0"}"
+                ParsedNotification(
+                    dedupeKey = "msg:$msgId",
+                    title = "Q-Veil Whisper",
+                    text = "New encrypted Whisper message",
+                    isCall = false
+                )
+            }
+            "call_signal" -> {
+                val sig = obj["callSignal"] as? Map<String, Any?> ?: return null
+                val sigKind = sig["kind"] as? String ?: ""
+                if (!sigKind.equals("call_offer", ignoreCase = true)) {
+                    return null
+                }
+                val callId = (sig["callId"] as? String)?.takeIf { it.isNotBlank() }
+                    ?: "${obj["peerIdHex"] ?: ""}:${obj["timestampUnix"] ?: "0"}"
+                val isVideo = (sig["mediaMode"] as? String).equals("video", ignoreCase = true)
+                ParsedNotification(
+                    dedupeKey = "call:$callId",
+                    title = "Incoming Encrypted Whisper Call",
+                    text = if (isVideo) "Tap to answer post-quantum video call" else "Tap to answer post-quantum voice call",
+                    isCall = true
+                )
+            }
+            else -> null
+        }
+    }
+}
 
 class QVeilVpnService : VpnService() {
     private val engineLock = Any()
@@ -47,13 +220,18 @@ class QVeilVpnService : VpnService() {
     private var lastNetworkId: String? = null
     private val monitoring = AtomicBoolean(false)
     private val whisperWatchdogRunning = AtomicBoolean(false)
+    private val whisperSseRunning = AtomicBoolean(false)
     private val whisperDesired = AtomicBoolean(false)
     private val whisperRestartScheduled = AtomicBoolean(false)
     private val pumping = AtomicBoolean(false)
     private val engineRunning = AtomicBoolean(false)
     private val connectGen = AtomicLong(0L)
     private val whisperGen = AtomicLong(0L)
+    private val whisperNotifIdSeq = AtomicInteger(2100)
     private var whisperWatchdogThread: Thread? = null
+    private var whisperSseThread: Thread? = null
+    @Volatile private var whisperSseConn: HttpURLConnection? = null
+    private val recentWhisperNotifIds = LinkedHashSet<String>()
     private var engineCrashCount = 0
     private val maxEngineCrashRetries = 3
     private var whisperCrashCount = 0
@@ -101,6 +279,7 @@ class QVeilVpnService : VpnService() {
         startWhisperIfNeeded()
         startCircuitMonitor()
         startWhisperWatchdog()
+        startWhisperSseListener()
         registerNetworkMigrationCallback()
 
         return when (startAction) {
@@ -360,6 +539,7 @@ class QVeilVpnService : VpnService() {
         whisperWatchdogRunning.set(false)
         whisperWatchdogThread?.interrupt()
         whisperWatchdogThread = null
+        stopWhisperSseListener()
         unregisterNetworkMigrationCallback()
         stopVpnInterface()
         stopWhisper()
@@ -1002,6 +1182,7 @@ class QVeilVpnService : VpnService() {
             whisperProcess = null
             terminateProcess(oldProc)
         }
+        disconnectWhisperSse()
         QVeilStateBus.update { it.copy(whisperReady = false, whisperViaVpn = upstreamSocks5 != null) }
 
         try {
@@ -1147,11 +1328,188 @@ class QVeilVpnService : VpnService() {
     }
 
     private fun stopWhisper(): Unit = synchronized(whisperLock) {
+        disconnectWhisperSse()
         val proc = whisperProcess
         whisperProcess = null
         activeWhisperUpstreamSocks5 = null
         terminateProcess(proc)
         QVeilStateBus.update { it.copy(whisperReady = false, whisperViaVpn = false) }
+    }
+
+    private fun disconnectWhisperSse() {
+        val conn = whisperSseConn
+        whisperSseConn = null
+        try {
+            conn?.disconnect()
+        } catch (_: Exception) {}
+    }
+
+    private fun stopWhisperSseListener() {
+        whisperSseRunning.set(false)
+        disconnectWhisperSse()
+        whisperSseThread?.interrupt()
+        whisperSseThread = null
+    }
+
+    private fun ensureWhisperMessageChannel(): NotificationManager? {
+        val nm = getSystemService(NotificationManager::class.java) ?: return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            nm.getNotificationChannel(WHISPER_NOTIF_CHANNEL_ID) == null
+        ) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    WHISPER_NOTIF_CHANNEL_ID,
+                    "Whisper Encrypted Messages",
+                    NotificationManager.IMPORTANCE_HIGH
+                )
+            )
+        }
+        return nm
+    }
+
+    private fun postWhisperBackgroundNotification(parsed: WhisperSseNotificationParser.ParsedNotification) {
+        synchronized(recentWhisperNotifIds) {
+            if (!recentWhisperNotifIds.add(parsed.dedupeKey)) {
+                return
+            }
+            if (recentWhisperNotifIds.size > 256) {
+                val it = recentWhisperNotifIds.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        val nm = ensureWhisperMessageChannel() ?: return
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_OPEN_TAB, MainActivity.TAB_WHISPER)
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            if (parsed.isCall) 2201 else 2200,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, WHISPER_NOTIF_CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        val notif = builder
+            .setContentTitle(parsed.title)
+            .setContentText(parsed.text)
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setCategory(if (parsed.isCall) Notification.CATEGORY_CALL else Notification.CATEGORY_MESSAGE)
+            .build()
+
+        val notifId = if (parsed.isCall) 2099 else whisperNotifIdSeq.incrementAndGet()
+        try {
+            nm.notify(notifId, notif)
+        } catch (e: SecurityException) {
+            Log.w("QVeilWhisperSSE", "Notification post denied: ${LogRedactor.redact(e.message.orEmpty(), QVeilStateBus.allSecrets())}")
+        } catch (e: Exception) {
+            Log.w("QVeilWhisperSSE", "Notification post error: ${LogRedactor.redact(e.message.orEmpty(), QVeilStateBus.allSecrets())}")
+        }
+    }
+
+    private fun startWhisperSseListener() {
+        if (!whisperSseRunning.compareAndSet(false, true)) return
+        ensureWhisperMessageChannel()
+        whisperSseThread = Thread({
+            var attempt = 0
+            try {
+                while (whisperSseRunning.get() && whisperDesired.get()) {
+                    if (!isProcessAlive(whisperProcess)) {
+                        attempt = 0
+                        try {
+                            Thread.sleep(750L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+
+                    val token = QVeilStateBus.whisperToken
+                    var conn: HttpURLConnection? = null
+                    try {
+                        val url = URL("http://127.0.0.1:${QVeilEngineClient.WHISPER_PORT}/api/whisper/events")
+                        conn = (url.openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 5_000
+                            readTimeout = 35_000
+                            instanceFollowRedirects = false
+                            setRequestProperty("X-QVeil-Token", token)
+                            setRequestProperty("Accept", "text/event-stream")
+                        }
+                        whisperSseConn = conn
+                        val code = conn.responseCode
+                        if (code != 200) {
+                            throw IllegalStateException("Whisper SSE HTTP $code")
+                        }
+                        attempt = 0
+                        BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                            var curEvent: String? = null
+                            val dataBuf = StringBuilder()
+                            while (whisperSseRunning.get() && whisperDesired.get()) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) {
+                                    if (dataBuf.isNotEmpty()) {
+                                        val parsed = WhisperSseNotificationParser.parse(curEvent, dataBuf.toString())
+                                        if (parsed != null) {
+                                            postWhisperBackgroundNotification(parsed)
+                                        }
+                                        dataBuf.setLength(0)
+                                    }
+                                    curEvent = null
+                                } else if (line.startsWith(":")) {
+                                    // SSE keepalive comment
+                                } else if (line.startsWith("event:")) {
+                                    curEvent = line.substring(6).trim()
+                                } else if (line.startsWith("data:")) {
+                                    if (dataBuf.isNotEmpty()) dataBuf.append('\n')
+                                    dataBuf.append(line.substring(5).trimStart())
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (whisperSseRunning.get() && whisperDesired.get()) {
+                            attempt++
+                            val backoffMs = VpnStartPolicy.computeBackoffMs(attempt, baseMs = 1000L, maxMs = 15_000L)
+                            Log.d("QVeilWhisperSSE", "SSE reconnect in ${backoffMs}ms (${LogRedactor.redact(e.message.orEmpty(), QVeilStateBus.allSecrets())})")
+                            try {
+                                Thread.sleep(backoffMs)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    } finally {
+                        if (whisperSseConn === conn) {
+                            whisperSseConn = null
+                        }
+                        try {
+                            conn?.disconnect()
+                        } catch (_: Exception) {}
+                    }
+                }
+            } finally {
+                whisperSseRunning.set(false)
+            }
+        }, "qveil-whisper-sse").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun stopEngine(): Unit = synchronized(engineLock) {
@@ -1177,5 +1535,6 @@ class QVeilVpnService : VpnService() {
         const val ACTION_REBUILD_TUN = "net.tsotchke.qveil.REBUILD_TUN"
         const val ACTION_RESTART_WHISPER = "net.tsotchke.qveil.RESTART_WHISPER"
         const val EXTRA_PRESET_ID = "preset_id"
+        const val WHISPER_NOTIF_CHANNEL_ID = "qveil_whisper_messages"
     }
 }

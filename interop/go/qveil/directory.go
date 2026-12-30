@@ -11,23 +11,272 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 // RelayDescriptor describes a single RAM-only Q-Veil Guard or Exit relay in the signed directory.
 type RelayDescriptor struct {
-	Role          string         `json:"role"`                    // "guard" or "exit"
-	Addr          string         `json:"addr"`                    // host:port (TCP)
-	QuicAddr      string         `json:"quicAddr"`                // optional host:port (UDP QUIC / HTTP/3)
-	RealityAddr   string         `json:"realityAddr,omitempty"`   // optional host:443 (TCP TLS 1.3 REALITY fallback)
-	RealitySNI    string         `json:"realitySni,omitempty"`    // optional same-ASN target SNI for REALITY
-	RealitySecret string         `json:"realitySecret,omitempty"` // optional bridge secret for REALITY SessionId auth
-	Draining      bool           `json:"draining,omitempty"`      // true when relay is draining for zero-downtime maintenance
-	Region        string         `json:"region"`                  // e.g. "eu-zurich", "is-reykjavik", "us-va"
-	Jurisdiction  string         `json:"jurisdiction"`            // ISO-3166-1 alpha-2, e.g. "CH", "IS", "SE"
-	ASN           uint32         `json:"asn"`                     // Autonomous System Number (enforces distinct network operators)
+	Role                      string         `json:"role"`                                // "guard" or "exit"
+	Addr                      string         `json:"addr"`                                // host:port (TCP)
+	QuicAddr                  string         `json:"quicAddr"`                            // optional host:port (UDP QUIC / HTTP/3)
+	RealityAddr               string         `json:"realityAddr,omitempty"`               // optional host:443 (TCP TLS 1.3 REALITY fallback)
+	RealitySNI                string         `json:"realitySni,omitempty"`                // optional same-ASN target SNI for REALITY
+	RealitySecret             string         `json:"realitySecret,omitempty"`             // optional bridge secret for REALITY SessionId auth
+	Draining                  bool           `json:"draining,omitempty"`                  // true when relay is draining for zero-downtime maintenance
+	Region                    string         `json:"region"`                              // e.g. "eu-zurich", "is-reykjavik", "us-va"
+	Jurisdiction              string         `json:"jurisdiction"`                        // ISO-3166-1 alpha-2, e.g. "CH", "IS", "SE"
+	ASN                       uint32         `json:"asn"`                                 // Autonomous System Number (enforces distinct network operators)
+	Identity                  PublicIdentity `json:"identity"`
+	UFTWebTransportAddr       string         `json:"uftWebTransportAddr,omitempty"`       // optional public host:port (HTTP/3 WebTransport UFT v2)
+	UFTQUICAddr               string         `json:"uftQuicAddr,omitempty"`               // optional public host:port (UDP QUIC UFT v2)
+	UFTWebTransportCertHashes []string       `json:"uftWebTransportCertHashes,omitempty"` // lowercase 64-hex SHA-256 leaf fingerprints from WebTransportCertManager.ActiveCertHashes()
+	DescriptorSig             *DualSig       `json:"descriptorSig,omitempty"`             // optional relay self-signature (Ed25519 + SLH-DSA + ML-DSA-87)
+}
+
+const (
+	relayDescriptorDomainPrefix = "qveil-relay-descriptor-v1:"
+	maxUFTCertHashesPerRelay    = 8
+)
+
+// IsValidSHA256Hex returns true iff s is a strict 64-character lowercase hexadecimal SHA-256 digest.
+func IsValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateUFTHostPort(addr string) error {
+	if addr == "" || strings.TrimSpace(addr) != addr {
+		return errors.New("invalid UFT host:port: empty or padded with whitespace")
+	}
+	if strings.ContainsAny(addr, "/?#@\\ \t\r\n") || strings.Contains(addr, "://") {
+		return fmt.Errorf("invalid UFT host:port %q: disallowed characters", addr)
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid UFT host:port %q: %w", addr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("invalid UFT host:port %q: empty host", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid UFT host:port %q: port out of range [1,65535]", addr)
+	}
+	return nil
+}
+
+// HasUFTDescriptorFields reports whether a RelayDescriptor carries any optional UFT v2 fields.
+func HasUFTDescriptorFields(d RelayDescriptor) bool {
+	return d.UFTWebTransportAddr != "" || d.UFTQUICAddr != "" || len(d.UFTWebTransportCertHashes) > 0
+}
+
+// ValidateRelayUFTFields strictly validates optional UFT v2 discovery fields whenever present.
+func ValidateRelayUFTFields(d RelayDescriptor) error {
+	if !HasUFTDescriptorFields(d) {
+		return nil
+	}
+	if d.UFTWebTransportAddr != "" {
+		if err := validateUFTHostPort(d.UFTWebTransportAddr); err != nil {
+			return fmt.Errorf("uftWebTransportAddr: %w", err)
+		}
+	}
+	if d.UFTQUICAddr != "" {
+		if err := validateUFTHostPort(d.UFTQUICAddr); err != nil {
+			return fmt.Errorf("uftQuicAddr: %w", err)
+		}
+	}
+	if len(d.UFTWebTransportCertHashes) > maxUFTCertHashesPerRelay {
+		return fmt.Errorf("uftWebTransportCertHashes: too many hashes (%d > %d)", len(d.UFTWebTransportCertHashes), maxUFTCertHashesPerRelay)
+	}
+	for i, h := range d.UFTWebTransportCertHashes {
+		if !IsValidSHA256Hex(h) {
+			return fmt.Errorf("uftWebTransportCertHashes[%d]: must be 64-char lowercase hex SHA-256", i)
+		}
+	}
+	return nil
+}
+
+type relayDescriptorTranscriptLegacy struct {
+	Role          string         `json:"role"`
+	Addr          string         `json:"addr"`
+	QuicAddr      string         `json:"quicAddr"`
+	RealityAddr   string         `json:"realityAddr,omitempty"`
+	RealitySNI    string         `json:"realitySni,omitempty"`
+	RealitySecret string         `json:"realitySecret,omitempty"`
+	Draining      bool           `json:"draining,omitempty"`
+	Region        string         `json:"region"`
+	Jurisdiction  string         `json:"jurisdiction"`
+	ASN           uint32         `json:"asn"`
 	Identity      PublicIdentity `json:"identity"`
+}
+
+type relayDescriptorTranscriptUFT struct {
+	relayDescriptorTranscriptLegacy
+	UFTWebTransportAddr       string   `json:"uftWebTransportAddr,omitempty"`
+	UFTQUICAddr               string   `json:"uftQuicAddr,omitempty"`
+	UFTWebTransportCertHashes []string `json:"uftWebTransportCertHashes,omitempty"`
+}
+
+// relayDescriptorSigningTranscript produces the canonical domain-separated bytes signed by a relay's
+// Ed25519 + SLH-DSA + ML-DSA-87 identity. For backwards compatibility during rolling upgrades, UFT v2
+// fields are included ONLY when at least one of them is non-empty (and strictly validated when present).
+func relayDescriptorSigningTranscript(desc RelayDescriptor) ([]byte, error) {
+	legacy := relayDescriptorTranscriptLegacy{
+		Role:          desc.Role,
+		Addr:          desc.Addr,
+		QuicAddr:      desc.QuicAddr,
+		RealityAddr:   desc.RealityAddr,
+		RealitySNI:    desc.RealitySNI,
+		RealitySecret: desc.RealitySecret,
+		Draining:      desc.Draining,
+		Region:        desc.Region,
+		Jurisdiction:  desc.Jurisdiction,
+		ASN:           desc.ASN,
+		Identity:      desc.Identity,
+	}
+	var raw []byte
+	var err error
+	if HasUFTDescriptorFields(desc) {
+		if err := ValidateRelayUFTFields(desc); err != nil {
+			return nil, err
+		}
+		withUFT := relayDescriptorTranscriptUFT{
+			relayDescriptorTranscriptLegacy: legacy,
+			UFTWebTransportAddr:             desc.UFTWebTransportAddr,
+			UFTQUICAddr:                     desc.UFTQUICAddr,
+			UFTWebTransportCertHashes:       desc.UFTWebTransportCertHashes,
+		}
+		raw, err = json.Marshal(withUFT)
+	} else {
+		raw, err = json.Marshal(legacy)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(relayDescriptorDomainPrefix)+len(raw))
+	copy(out, relayDescriptorDomainPrefix)
+	copy(out[len(relayDescriptorDomainPrefix):], raw)
+	return out, nil
+}
+
+// SignRelayDescriptor cryptographically signs a RelayDescriptor using the relay's own triple-family
+// identity (Ed25519 + FIPS-205 SLH-DSA-SHA2-128f + FIPS-204 ML-DSA-87), binding any UFT v2 addresses
+// and WebTransport serverCertificateHashes into the canonical transcript.
+func SignRelayDescriptor(desc *RelayDescriptor, signer *ScopedIdentity) error {
+	if desc == nil {
+		return errors.New("nil relay descriptor")
+	}
+	if signer == nil {
+		return errors.New("missing relay signer identity")
+	}
+	if desc.Identity.IDHex == "" {
+		desc.Identity = signer.Public()
+	} else if desc.Identity.IDHex != signer.IDHex {
+		return fmt.Errorf("FAIL-CLOSED: relay descriptor identity %s does not match signer %s", desc.Identity.IDHex, signer.IDHex)
+	}
+	transcript, err := relayDescriptorSigningTranscript(*desc)
+	if err != nil {
+		return err
+	}
+	sig := signer.DualSign(transcript)
+	desc.DescriptorSig = &sig
+	return nil
+}
+
+// VerifyRelayDescriptor verifies a self-signed RelayDescriptor's Ed25519 + SLH-DSA + ML-DSA-87
+// signature and strictly validates any embedded UFT v2 fields (including 64-hex cert hashes).
+func VerifyRelayDescriptor(desc *RelayDescriptor) error {
+	if desc == nil {
+		return errors.New("nil relay descriptor")
+	}
+	if desc.DescriptorSig == nil {
+		return errors.New("FAIL-CLOSED: relay descriptor missing PQ signature")
+	}
+	if err := desc.Identity.Validate(); err != nil {
+		return err
+	}
+	transcript, err := relayDescriptorSigningTranscript(*desc)
+	if err != nil {
+		return fmt.Errorf("relay descriptor UFT validation failed: %w", err)
+	}
+	if err := DualVerify(desc.Identity, transcript, *desc.DescriptorSig); err != nil {
+		return fmt.Errorf("relay descriptor dual signature invalid: %w", err)
+	}
+	return nil
+}
+
+// WriteSignedRelayDescriptorAtomic signs desc with signer and atomically writes the JSON descriptor
+// to path via temp file + fsync + os.Rename so readers never observe a partial descriptor during rotation.
+func WriteSignedRelayDescriptorAtomic(path string, desc *RelayDescriptor, signer *ScopedIdentity) error {
+	if path == "" {
+		return errors.New("descriptor output path is required")
+	}
+	if desc == nil || signer == nil {
+		return errors.New("descriptor and signer are required")
+	}
+	cp := *desc
+	if len(desc.UFTWebTransportCertHashes) > 0 {
+		cp.UFTWebTransportCertHashes = append([]string(nil), desc.UFTWebTransportCertHashes...)
+	}
+	cp.DescriptorSig = nil
+	if err := SignRelayDescriptor(&cp, signer); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(cp, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("mkdir descriptor dir %s: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".qveil-descriptor-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp descriptor: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		cleanup()
+		return fmt.Errorf("write temp descriptor: %w", err)
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temp descriptor: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("fsync temp descriptor: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp descriptor: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("atomic rename descriptor: %w", err)
+	}
+	desc.Identity = cp.Identity
+	desc.DescriptorSig = cp.DescriptorSig
+	return nil
 }
 
 // DirectoryPayload is the canonical body signed by the Directory Authority's Ed25519 + ML-DSA-87 keys.

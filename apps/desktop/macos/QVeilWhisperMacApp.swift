@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Security
+import UserNotifications
 @preconcurrency import WebKit
 
 private func findFreeLoopbackPort() -> UInt16 {
@@ -47,7 +48,7 @@ private func generateWhisperAuthToken(byteCount: Int = 32) -> String {
     return bytes.map { String(format: "%02x", $0) }.joined()
 }
 
-final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var statusItem: NSStatusItem!
@@ -62,6 +63,8 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private let maxRestartAttempts: Int = 5
     private var lastDaemonStartTime: Date = .distantPast
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+    private var unreadBadgeCount: Int = 0
+    private var notificationsAuthorized: Bool = false
 
     private let obsidianBg = NSColor(red: 0.027, green: 0.043, blue: 0.071, alpha: 1.0)
 
@@ -73,9 +76,40 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
 
         setupMainMenu()
         setupStatusBar()
+        setupUserNotifications()
         setupMainWindow()
         startWhisperDaemon()
         waitForServerAndLoad(generation: daemonGeneration)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        clearUnreadBadge()
+    }
+
+    private func canUseUserNotifications() -> Bool {
+        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else {
+            return false
+        }
+        return Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+    }
+
+    private func setupUserNotifications() {
+        guard canUseUserNotifications() else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, err in
+            if let err = err {
+                NSLog("Q-Veil Whisper notification authorization error: %@", err.localizedDescription)
+            }
+            DispatchQueue.main.async {
+                self?.notificationsAuthorized = granted
+            }
+        }
+    }
+
+    private func clearUnreadBadge() {
+        unreadBadgeCount = 0
+        NSApp.dockTile.badgeLabel = nil
     }
 
     private func prepareDaemonSession() {
@@ -96,6 +130,7 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
 
     func applicationWillTerminate(_ notification: Notification) {
         isShuttingDown = true
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "qveilNotify")
         stopWhisperDaemon()
     }
 
@@ -279,6 +314,7 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         window.center()
 
         let webConfig = WKWebViewConfiguration()
+        webConfig.userContentController.add(self, name: "qveilNotify")
         let debugEnabled = ProcessInfo.processInfo.environment["QVEIL_DEBUG"] == "1"
         webConfig.preferences.setValue(debugEnabled, forKey: "developerExtrasEnabled")
         webView = WKWebView(frame: window.contentView?.bounds ?? rect, configuration: webConfig)
@@ -428,7 +464,12 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         return false
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        clearUnreadBadge()
+    }
+
     @objc private func showMainWindow() {
+        clearUnreadBadge()
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
@@ -681,11 +722,81 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         let isLocal = proto == "http"
             && (host == "127.0.0.1" || host == "localhost" || host == "::1")
             && (origin.port == Int(listenPort) || origin.port == 0)
-        if isLocal && type == .microphone {
+        if isLocal && (type == .microphone || type == .camera || type == .cameraAndMicrophone) {
             decisionHandler(.grant)
         } else {
             decisionHandler(.deny)
         }
+    }
+
+    // MARK: - WKScriptMessageHandler & Native Notifications (qveilNotify)
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "qveilNotify" else { return }
+        guard let frameURL = message.frameInfo.request.url, isLocalAppURL(frameURL) else {
+            return
+        }
+        let payload = message.body as? [String: Any] ?? [:]
+        let rawTitle = (payload["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawBody = (payload["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isCall = (payload["isCall"] as? Bool) ?? false
+
+        let title = rawTitle.isEmpty ? "Q-Veil Whisper" : String(rawTitle.prefix(120))
+        let body = rawBody.isEmpty ? (isCall ? "Incoming encrypted Whisper call" : "New encrypted Whisper message") : String(rawBody.prefix(240))
+
+        let windowInactive = !NSApp.isActive || window == nil || !window.isKeyWindow || !window.isVisible
+        guard windowInactive || isCall else { return }
+
+        if windowInactive {
+            unreadBadgeCount += 1
+            NSApp.dockTile.badgeLabel = "\(unreadBadgeCount)"
+            NSApp.requestUserAttention(isCall ? .criticalRequest : .informationalRequest)
+        }
+
+        if canUseUserNotifications() {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            let req = UNNotificationRequest(
+                identifier: "qveil-whisper-\(UUID().uuidString)",
+                content: content,
+                trigger: nil
+            )
+            UNUserNotificationCenter.current().add(req) { err in
+                if let err = err {
+                    NSLog("Q-Veil Whisper UNNotification fallback: %@", err.localizedDescription)
+                    DispatchQueue.main.async {
+                        NSSound.beep()
+                    }
+                }
+            }
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        if #available(macOS 11.0, *) {
+            completionHandler([.banner, .sound, .badge])
+        } else {
+            completionHandler([.sound, .badge])
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            self?.showMainWindow()
+        }
+        completionHandler()
     }
 }
 

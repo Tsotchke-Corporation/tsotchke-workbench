@@ -9,12 +9,12 @@
 # All local control planes and proxies bind strictly to host loopback (127.0.0.1).
 
 x-qveil-image: &qveil-image
-  image: ${QVEIL_IMAGE:-ghcr.io/tsotchke-corporation/qveil:1.6.7}
+  image: ${QVEIL_IMAGE:-ghcr.io/tsotchke-corporation/qveil:1.6.8}
   build:
     context: ../..
     dockerfile: deploy/docker/Dockerfile
     args:
-      VERSION: ${QVEIL_VERSION:-1.6.7}
+      VERSION: ${QVEIL_VERSION:-1.6.8}
 
 services:
   # Standalone personal PQ messenger + built-in Q-Veil VPN shield.

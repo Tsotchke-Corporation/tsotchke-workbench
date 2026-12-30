@@ -41,6 +41,36 @@
     return null;
   }
 
+  function getQVeilWebCodecs(override) {
+    if (
+      override &&
+      typeof override.discoverUftWebTransportRelays === 'function' &&
+      typeof override.UftWebTransportBridge === 'function'
+    ) {
+      return override;
+    }
+    if (
+      globalThis.QVeilWebCodecs &&
+      typeof globalThis.QVeilWebCodecs.discoverUftWebTransportRelays === 'function' &&
+      typeof globalThis.QVeilWebCodecs.UftWebTransportBridge === 'function'
+    ) {
+      return globalThis.QVeilWebCodecs;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./qveil_webcodecs');
+        if (
+          mod &&
+          typeof mod.discoverUftWebTransportRelays === 'function' &&
+          typeof mod.UftWebTransportBridge === 'function'
+        ) {
+          return mod;
+        }
+      } catch (_e) {}
+    }
+    return null;
+  }
+
   const PRIVACY_TIERS = Object.freeze({
     standard: Object.freeze({
       id: 'standard',
@@ -953,6 +983,10 @@
       timesliceMs = DEFAULT_TIMESLICE_MS,
       enableFec = false,
       fecModule = null,
+      webTransportDiscoveryUrl = '',
+      enableWebTransportUpgrade = false,
+      webCodecsModule = null,
+      webTransportFetch = null,
       codecPref = null,
       expectedBroadcasterPin = '',
       pqc = null,
@@ -981,6 +1015,20 @@
       this._fecPruneTimer = null;
       this._fecStandbyLogged = false;
       this.fecRecoveredFrames = 0;
+      this.enableWebTransportUpgrade = Boolean(
+        enableWebTransportUpgrade ||
+        (typeof webTransportDiscoveryUrl === 'string' && webTransportDiscoveryUrl.trim().length > 0)
+      );
+      this.webTransportDiscoveryUrl = (typeof webTransportDiscoveryUrl === 'string' && webTransportDiscoveryUrl.trim().length > 0)
+        ? webTransportDiscoveryUrl.trim()
+        : 'https://vpn.tsotchke.net/v1/uft/relays';
+      this._webCodecsModule = webCodecsModule || null;
+      this._webTransportFetch = typeof webTransportFetch === 'function' ? webTransportFetch : null;
+      this._wtBridge = null;
+      this._wtRelay = null;
+      this._transportMode = (roomClient && typeof roomClient.transport === 'string' && roomClient.transport)
+        ? roomClient.transport
+        : 'relay';
       const rawPin = (typeof expectedBroadcasterPin === 'string' && expectedBroadcasterPin.trim())
         ? expectedBroadcasterPin
         : (roomClient && roomClient.mode === 'broadcast' && typeof roomClient.expectedInitiatorKeyHash === 'string'
@@ -1107,6 +1155,12 @@
     }
 
     _isFecTransportEligible() {
+      const localMode = typeof this._transportMode === 'string'
+        ? this._transportMode.trim().toLowerCase()
+        : '';
+      if (localMode === 'webtransport-datagram' || localMode === 'webtransport' || localMode === 'udp' || localMode === 'datagram') {
+        return true;
+      }
       const transport = this.roomClient && typeof this.roomClient.transport === 'string'
         ? this.roomClient.transport.trim().toLowerCase()
         : '';
@@ -1122,6 +1176,128 @@
       }
       // Minimal mock transports in unit tests with an explicit fecModule may exercise FEC directly
       return Boolean(this._fecModule);
+    }
+
+    async _teardownWebTransport(reason = null) {
+      const prev = this._wtBridge;
+      this._wtBridge = null;
+      this._wtRelay = null;
+      const fallbackTransport = (this.roomClient && typeof this.roomClient.transport === 'string' && this.roomClient.transport)
+        ? this.roomClient.transport
+        : 'relay';
+      this._transportMode = fallbackTransport;
+      if (prev && typeof prev.close === 'function') {
+        try {
+          await prev.close();
+        } catch (_e) {}
+      }
+      if (reason) {
+        this.onEvent({
+          type: 'webtransport_fallback',
+          reason,
+          transportMode: this._transportMode,
+          message: `WebTransport unavailable (${reason}) — using reliable HTTP/SSE relay`,
+        });
+        this._emitStats();
+      }
+    }
+
+    /**
+     * Opportunistically discovers and attaches a PQ-pinned HTTP/3 WebTransport UFT v2 bridge
+     * in 1:N `broadcast` mode (`_transportMode = 'webtransport-datagram'`, enabling RS-FEC!),
+     * always falling back cleanly to the reliable HTTP/SSE relay if WebTransport is unavailable
+     * or blocked (e.g. Safari or corporate UDP-443 firewalls).
+     */
+    async tryUpgradeWebTransport(opts = {}) {
+      const options = opts && typeof opts === 'object' ? opts : {};
+      const fallbackTransport = (this.roomClient && typeof this.roomClient.transport === 'string' && this.roomClient.transport)
+        ? this.roomClient.transport
+        : 'relay';
+      if (!options.force && (!this.roomClient || this.roomClient.mode !== 'broadcast')) {
+        this._transportMode = fallbackTransport;
+        return { upgraded: false, transportMode: this._transportMode, reason: 'not_broadcast_mode' };
+      }
+
+      const WT = typeof options.WebTransport === 'function'
+        ? options.WebTransport
+        : (typeof globalThis !== 'undefined' ? globalThis.WebTransport : undefined);
+      if (typeof WT !== 'function') {
+        await this._teardownWebTransport('webtransport_unavailable');
+        return { upgraded: false, transportMode: this._transportMode, reason: 'webtransport_unavailable' };
+      }
+
+      const wcMod = getQVeilWebCodecs(options.webCodecsModule || this._webCodecsModule);
+      if (!wcMod) {
+        await this._teardownWebTransport('webcodecs_module_unavailable');
+        return { upgraded: false, transportMode: this._transportMode, reason: 'webcodecs_module_unavailable' };
+      }
+
+      const discoveryUrl = (typeof options.discoveryUrl === 'string' && options.discoveryUrl.trim())
+        ? options.discoveryUrl.trim()
+        : this.webTransportDiscoveryUrl;
+      const relays = await wcMod.discoverUftWebTransportRelays(discoveryUrl, {
+        fetchFn: options.fetchFn || this._webTransportFetch,
+        timeoutMs: options.timeoutMs || 3000,
+      });
+      if (!Array.isArray(relays) || relays.length === 0) {
+        await this._teardownWebTransport('no_pinned_relays');
+        return { upgraded: false, transportMode: this._transportMode, reason: 'no_pinned_relays' };
+      }
+
+      const roomId = (this.roomClient && typeof this.roomClient.roomId === 'string' && this.roomClient.roomId)
+        ? this.roomClient.roomId
+        : (this.streamId || 'default');
+      const role = typeof options.role === 'string'
+        ? options.role
+        : (this.roomClient && this.roomClient.role === 'responder' ? 'subscriber' : 'publisher');
+
+      let lastReason = 'connect_failed';
+      for (const relay of relays) {
+        let bridge = null;
+        try {
+          bridge = new wcMod.UftWebTransportBridge({
+            relayUrl: relay.webTransportUrl,
+            roomId,
+            role,
+            serverCertificateHashes: relay.serverCertificateHashes,
+            WebTransport: WT,
+            onClose: () => {
+              if (this._wtBridge === bridge) {
+                this._teardownWebTransport('transport_closed').catch(() => {});
+              }
+            },
+          });
+          await bridge.connect();
+          await this._teardownWebTransport(null);
+          this._wtBridge = bridge;
+          this._wtRelay = relay;
+          this._transportMode = 'webtransport-datagram';
+          this._fecStandbyLogged = false;
+          this.onEvent({
+            type: 'webtransport_upgraded',
+            relayUrl: relay.webTransportUrl,
+            jurisdiction: relay.jurisdiction,
+            rttMs: relay.rttMs,
+            transportMode: this._transportMode,
+            message: `Upgraded broadcast transport to pinned HTTP/3 WebTransport (${relay.jurisdiction || 'edge'})`,
+          });
+          this._emitStats();
+          return {
+            upgraded: true,
+            transportMode: this._transportMode,
+            relay,
+            bridge,
+          };
+        } catch (err) {
+          lastReason = err && err.message ? err.message : 'connect_failed';
+          if (bridge) {
+            try { await bridge.close(); } catch (_e) {}
+          }
+        }
+      }
+
+      await this._teardownWebTransport(lastReason);
+      return { upgraded: false, transportMode: this._transportMode, reason: lastReason };
     }
 
     _startFecPruneTimer() {
@@ -1234,7 +1410,8 @@
         enableFec: this.enableFec,
         fecRecoveredFrames: this.fecRecoveredFrames,
         bytesTotal: this._bytesTotal,
-        transport: (this.roomClient && this.roomClient.transport) || 'relay',
+        transport: this._transportMode || (this.roomClient && this.roomClient.transport) || 'relay',
+        webTransportRelay: this._wtRelay ? this._wtRelay.webTransportUrl : null,
         muted: this.muted,
         streamId: this._broadcasting ? this.streamId : this.rxStreamId,
         codecFamily: codecFamilyFromMime(activeMime),
@@ -1526,6 +1703,9 @@
         const parityCount = FEC_PARITY_SHARDS;
         const fecPackets = this._txFecPacketizer.packetize(chunk, { dataCount, parityCount });
         const sentShards = [];
+        let wtFecFailed = false;
+        const usingWtBridge = Boolean(this._wtBridge && this._wtBridge.connected);
+
         for (let i = 0; i < fecPackets.length; i++) {
           const pkt = fecPackets[i];
           const seq = this.txFrameSeq++;
@@ -1554,14 +1734,28 @@
             fecParityCount: parityCount,
           };
           this._lastTxAt = Date.now();
-          await this.roomClient.sendBinaryEncrypted(meta, encryptedFrame, relayPinOpts);
+          if (usingWtBridge) {
+            try {
+              await this._wtBridge.sendFrame(encryptedFrame);
+            } catch (err) {
+              await this._teardownWebTransport(err && err.message ? err.message : 'webtransport_send_failed');
+              wtFecFailed = true;
+              break;
+            }
+          } else {
+            await this.roomClient.sendBinaryEncrypted(meta, encryptedFrame, relayPinOpts);
+          }
           this._recordTraffic(encryptedFrame.length);
           sentShards.push({ meta, encryptedFrame });
         }
-        this._framesSent += 1;
-        this._emitStats();
-        const last = sentShards[sentShards.length - 1];
-        return { meta: last.meta, encryptedFrame: last.encryptedFrame, fecShards: sentShards };
+
+        if (!wtFecFailed) {
+          this._framesSent += 1;
+          this._emitStats();
+          const last = sentShards[sentShards.length - 1];
+          return { meta: last.meta, encryptedFrame: last.encryptedFrame, fecShards: sentShards };
+        }
+        // WebTransport dropped mid-FEC: gracefully fall through below to send 1 unsplit frame over reliable HTTP/SSE!
       }
 
       const seq = this.txFrameSeq++;
@@ -1586,7 +1780,20 @@
         ...(isInitRepin ? { isInitRepin: true } : {}),
       };
       this._lastTxAt = Date.now();
-      await this.roomClient.sendBinaryEncrypted(meta, encryptedFrame, relayPinOpts);
+      let sentViaWt = false;
+      if (this._wtBridge && this._wtBridge.connected) {
+        try {
+          await this._wtBridge.sendFrame(encryptedFrame);
+          sentViaWt = true;
+        } catch (err) {
+          await this._teardownWebTransport(err && err.message ? err.message : 'webtransport_send_failed');
+        }
+      }
+      if (!sentViaWt || relayPinOpts) {
+        if (this.roomClient && typeof this.roomClient.sendBinaryEncrypted === 'function') {
+          await this.roomClient.sendBinaryEncrypted(meta, encryptedFrame, relayPinOpts);
+        }
+      }
       if (isCover) {
         this.txCoverFrames += 1;
       } else {
@@ -1771,6 +1978,9 @@
         this._syncState();
 
         await this._ensureTxEpochKey(this.txEpoch);
+        if (this.enableWebTransportUpgrade && this.roomClient && this.roomClient.mode === 'broadcast' && !this._wtBridge) {
+          await this.tryUpgradeWebTransport().catch(() => {});
+        }
         if (this.enableFec && !this._isFecTransportEligible() && !this._fecStandbyLogged) {
           this._fecStandbyLogged = true;
           this.onEvent({
@@ -2578,6 +2788,13 @@
       this._stopStatsTimer();
       this._stopFecPruneTimer();
 
+      const wtToClose = this._wtBridge;
+      this._wtBridge = null;
+      this._wtRelay = null;
+      this._transportMode = (this.roomClient && typeof this.roomClient.transport === 'string' && this.roomClient.transport)
+        ? this.roomClient.transport
+        : 'relay';
+
       if (this._recorder) {
         try {
           if (this._recorder.state !== 'inactive') {
@@ -2642,6 +2859,12 @@
       this.rxEpoch = 0;
       this.muted = false;
       this._statSamples = [];
+
+      if (wtToClose && typeof wtToClose.close === 'function') {
+        try {
+          await wtToClose.close();
+        } catch (_e) {}
+      }
 
       if (wasBroadcasting && this.roomClient && this.roomClient.state === 'connected') {
         try {

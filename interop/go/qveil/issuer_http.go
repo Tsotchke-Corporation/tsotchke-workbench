@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -571,6 +572,7 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/health/relays", s.handleRelayHealth)
 	mux.HandleFunc("/v1/directory", s.handleDirectory)
 	mux.HandleFunc("/v1/directory/threshold", s.handleThresholdDirectory)
+	mux.HandleFunc("/v1/uft/relays", s.handleUFTRelays)
 	mux.HandleFunc("/v1/pow/challenge", s.handlePoWChallenge)
 	mux.HandleFunc("/v1/pricing/tsotchke", s.handleTSOTCHKEPricing)
 	mux.HandleFunc("/v1/security/posture", s.handleSecurityPosture)
@@ -625,6 +627,26 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(self)")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://vpn.tsotchke.net https://whisper.tsotchke.net; frame-ancestors 'none'; base-uri 'self'")
 		origin := r.Header.Get("Origin")
+		if r.URL.Path == "/v1/uft/relays" {
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			if isAllowedUFTRelaysCORSOrigin(origin) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			}
+			if r.Method == http.MethodOptions {
+				if origin != "" && !isAllowedUFTRelaysCORSOrigin(origin) {
+					http.Error(w, "CORS origin forbidden", http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			mux.ServeHTTP(w, r)
+			return
+		}
 		// Do not expose wildcard CORS on relay directory, threshold directory, bridges, or health endpoints (anti-scraping defense).
 		if r.URL.Path != "/v1/directory" && r.URL.Path != "/v1/directory/threshold" && r.URL.Path != "/v1/bridges/claim" && r.URL.Path != "/v1/health/relays" {
 			allowedOrigin := origin == "https://pq.tsotchke.net" || origin == "https://vpn.tsotchke.net" || origin == "https://whisper.tsotchke.net" || (s.PublicURL != "" && origin == s.PublicURL)
@@ -826,6 +848,160 @@ func (s *IssuerHTTPServer) handleThresholdDirectory(w http.ResponseWriter, r *ht
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(tsd)
+}
+
+// isAllowedUFTRelaysCORSOrigin enforces the strict CORS allowlist for GET /v1/uft/relays.
+func isAllowedUFTRelaysCORSOrigin(origin string) bool {
+	switch origin {
+	case "https://workbench.tsotchke.net",
+		"https://whisper.tsotchke.net",
+		"https://vpn.tsotchke.net",
+		"https://tsotchke.net":
+		return true
+	}
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	h := u.Hostname()
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+// UFTRelayDiscoveryEntry is a single verified HTTP/3 WebTransport + QUIC UFT v2 relay advertised by GET /v1/uft/relays.
+type UFTRelayDiscoveryEntry struct {
+	IDHex                   string   `json:"idHex"`
+	Jurisdiction            string   `json:"jurisdiction"`
+	ASN                     uint32   `json:"asn"`
+	WebTransportURL         string   `json:"webTransportUrl"`
+	QUICAddr                string   `json:"quicAddr,omitempty"`
+	ServerCertificateHashes []string `json:"serverCertificateHashes"`
+	Alive                   bool     `json:"alive"`
+	RTTMs                   int64    `json:"rttMs"`
+}
+
+// UFTRelaysDiscoveryResponse is the JSON body returned by GET /v1/uft/relays.
+type UFTRelaysDiscoveryResponse struct {
+	OK      bool                     `json:"ok"`
+	Version string                   `json:"version"`
+	Epoch   string                   `json:"epoch"`
+	Relays  []UFTRelayDiscoveryEntry `json:"relays"`
+}
+
+// handleUFTRelays serves live verified HTTP/3 WebTransport UFT v2 relays sourced strictly from
+// the cryptographically verified signed directory (Ed25519 + SLH-DSA + ML-DSA-87), skipping any
+// relay missing valid host:port or strict lowercase 64-hex SHA-256 certificate pins.
+func (s *IssuerHTTPServer) handleUFTRelays(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	s.mu.RLock()
+	sd := s.signedDir
+	prober := s.prober
+	var authID string
+	if s.Authority != nil {
+		authID = s.Authority.IDHex
+	}
+	s.mu.RUnlock()
+
+	if sd == nil || authID == "" {
+		http.Error(w, "signed directory unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := VerifyDirectory(sd, authID, time.Now().UTC()); err != nil {
+		http.Error(w, "signed directory verification failed", http.StatusServiceUnavailable)
+		return
+	}
+
+	healthByAddr := make(map[string]RelayHealthStatus)
+	if prober != nil {
+		snap := prober.Snapshot()
+		if rawList, ok := snap["relays"].([]RelayHealthStatus); ok {
+			for _, st := range rawList {
+				healthByAddr[st.Addr] = st
+			}
+		}
+	}
+
+	relays := make([]UFTRelayDiscoveryEntry, 0, len(sd.Payload.Relays))
+	for _, rd := range sd.Payload.Relays {
+		if rd.Draining {
+			continue
+		}
+		if rd.DescriptorSig != nil {
+			rdCopy := rd
+			if err := VerifyRelayDescriptor(&rdCopy); err != nil {
+				continue
+			}
+		}
+		if rd.UFTWebTransportAddr == "" || validateUFTHostPort(rd.UFTWebTransportAddr) != nil {
+			continue
+		}
+		if len(rd.UFTWebTransportCertHashes) == 0 || len(rd.UFTWebTransportCertHashes) > maxUFTCertHashesPerRelay {
+			continue
+		}
+		seenHash := make(map[string]struct{}, len(rd.UFTWebTransportCertHashes))
+		validHashes := make([]string, 0, len(rd.UFTWebTransportCertHashes))
+		hashesOK := true
+		for _, h := range rd.UFTWebTransportCertHashes {
+			if !IsValidSHA256Hex(h) {
+				hashesOK = false
+				break
+			}
+			if _, dup := seenHash[h]; dup {
+				continue
+			}
+			seenHash[h] = struct{}{}
+			validHashes = append(validHashes, h)
+		}
+		if !hashesOK || len(validHashes) == 0 {
+			continue
+		}
+
+		quicAddr := ""
+		if rd.UFTQUICAddr != "" && validateUFTHostPort(rd.UFTQUICAddr) == nil {
+			quicAddr = rd.UFTQUICAddr
+		}
+
+		alive := true
+		var rttMs int64
+		if st, ok := healthByAddr[rd.Addr]; ok {
+			alive = st.Alive
+			rttMs = st.LatencyMs
+		}
+
+		relays = append(relays, UFTRelayDiscoveryEntry{
+			IDHex:                   rd.Identity.IDHex,
+			Jurisdiction:            rd.Jurisdiction,
+			ASN:                     rd.ASN,
+			WebTransportURL:         "https://" + rd.UFTWebTransportAddr + UFTWebTransportAltPath,
+			QUICAddr:                quicAddr,
+			ServerCertificateHashes: validHashes,
+			Alive:                   alive,
+			RTTMs:                   rttMs,
+		})
+	}
+
+	sort.SliceStable(relays, func(i, j int) bool {
+		if relays[i].Alive != relays[j].Alive {
+			return relays[i].Alive
+		}
+		return relays[i].RTTMs < relays[j].RTTMs
+	})
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(UFTRelaysDiscoveryResponse{
+		OK:      true,
+		Version: "2",
+		Epoch:   sd.Payload.Epoch,
+		Relays:  relays,
+	})
 }
 
 // clientIPFromRequest extracts the client IP for rate limiting. When behind a

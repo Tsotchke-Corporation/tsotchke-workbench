@@ -260,4 +260,56 @@ class QVeilRuntimeHelpersTest {
             QVeilEngineClient.whisperBootstrapUrl(tok2)
         )
     }
+
+    @Test
+    fun whisperSseNotificationParserHandlesIncomingMessagesAndCallOffersOnly() {
+        val incomingMsg = WhisperSseNotificationParser.parse(
+            "message",
+            """{"type":"message","peerIdHex":"abcd1234","message":{"id":"m1","direction":"in","body":"secret plaintext"}}"""
+        )
+        assertTrue(incomingMsg != null)
+        assertEquals("msg:m1", incomingMsg!!.dedupeKey)
+        assertFalse(incomingMsg.isCall)
+        assertFalse("Notification must not leak plaintext body", incomingMsg.text.contains("secret plaintext"))
+        assertEquals("New encrypted Whisper message", incomingMsg.text)
+
+        val outgoingMsg = WhisperSseNotificationParser.parse(
+            "message",
+            """{"type":"message","peerIdHex":"abcd1234","message":{"id":"m2","direction":"out","body":"hi"}}"""
+        )
+        assertNull("Outgoing messages must not fire notifications", outgoingMsg)
+
+        val voiceOffer = WhisperSseNotificationParser.parse(
+            "call_signal",
+            """{"type":"call_signal","peerIdHex":"abcd1234","callSignal":{"kind":"call_offer","callId":"c1","mediaMode":"audio"}}"""
+        )
+        assertTrue(voiceOffer != null)
+        assertTrue(voiceOffer!!.isCall)
+        assertEquals("call:c1", voiceOffer.dedupeKey)
+        assertTrue(voiceOffer.text.contains("voice"))
+
+        val videoOffer = WhisperSseNotificationParser.parse(
+            "call_signal",
+            """{"type":"call_signal","peerIdHex":"abcd1234","callSignal":{"kind":"call_offer","callId":"c2","mediaMode":"video"}}"""
+        )
+        assertTrue(videoOffer != null)
+        assertTrue(videoOffer!!.isCall)
+        assertTrue(videoOffer.text.contains("video"))
+
+        assertNull(
+            WhisperSseNotificationParser.parse(
+                "call_signal",
+                """{"type":"call_signal","peerIdHex":"abcd1234","callSignal":{"kind":"call_ice","callId":"c2"}}"""
+            )
+        )
+        assertNull(
+            WhisperSseNotificationParser.parse(
+                "vpn_status",
+                """{"type":"vpn_status","vpnConnected":true}"""
+            )
+        )
+        assertEquals("extra_open_tab", MainActivity.EXTRA_OPEN_TAB)
+        assertEquals("whisper", MainActivity.TAB_WHISPER)
+        assertEquals("qveil_whisper_messages", QVeilVpnService.WHISPER_NOTIF_CHANNEL_ID)
+    }
 }

@@ -97,6 +97,9 @@ type WebTransportCertConfig struct {
 	ListenAddr       string
 	CertLifetime     time.Duration
 	RotationInterval time.Duration
+	// OnRotate is invoked safely outside internal locks after every certificate rotation
+	// with the updated active (current + overlapping previous) lowercase 64-hex SHA-256 hashes.
+	OnRotate func(activeHashes []string)
 }
 
 type webTransportCertEntry struct {
@@ -120,6 +123,7 @@ type WebTransportCertManager struct {
 	current       *webTransportCertEntry
 	previous      *webTransportCertEntry
 	rotationCount uint64
+	onRotate      func(activeHashes []string)
 	closed        bool
 
 	stopCh chan struct{}
@@ -315,6 +319,7 @@ func NewWebTransportCertManager(cfg WebTransportCertConfig) (*WebTransportCertMa
 		certLifetime:     lifetime,
 		rotationInterval: rotInterval,
 		current:          initial,
+		onRotate:         cfg.OnRotate,
 		stopCh:           make(chan struct{}),
 		doneCh:           make(chan struct{}),
 	}
@@ -337,6 +342,14 @@ func (m *WebTransportCertManager) rotateLoop() {
 	}
 }
 
+// SetOnRotate registers or replaces the rotation callback invoked safely outside internal locks
+// after every automatic or manual certificate rotation.
+func (m *WebTransportCertManager) SetOnRotate(fn func(activeHashes []string)) {
+	m.mu.Lock()
+	m.onRotate = fn
+	m.mu.Unlock()
+}
+
 // RotateNow mints a fresh 13-day ECDSA P-256 certificate and promotes it to active while
 // retaining the previous certificate hash in ActiveCertHashes() for zero-downtime overlap.
 func (m *WebTransportCertManager) RotateNow() ([32]byte, error) {
@@ -345,13 +358,22 @@ func (m *WebTransportCertManager) RotateNow() ([32]byte, error) {
 		return [32]byte{}, err
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return [32]byte{}, errors.New("uft-webtransport: cert manager closed")
 	}
 	m.previous = m.current
 	m.current = entry
 	m.rotationCount++
+	cb := m.onRotate
+	var activeHex []string
+	if cb != nil {
+		activeHex = m.activeCertHashesHexLocked()
+	}
+	m.mu.Unlock()
+	if cb != nil {
+		cb(activeHex)
+	}
 	return entry.sha256, nil
 }
 
@@ -409,6 +431,26 @@ func (m *WebTransportCertManager) ActiveCertHashes() [][32]byte {
 		out = append(out, m.previous.sha256)
 	}
 	return out
+}
+
+func (m *WebTransportCertManager) activeCertHashesHexLocked() []string {
+	if m.current == nil {
+		return nil
+	}
+	out := make([]string, 0, 2)
+	out = append(out, hex.EncodeToString(m.current.sha256[:]))
+	if m.previous != nil && m.previous.sha256 != m.current.sha256 && time.Now().UTC().Before(m.previous.notAfter) {
+		out = append(out, hex.EncodeToString(m.previous.sha256[:]))
+	}
+	return out
+}
+
+// ActiveCertHashesHex returns lowercase 64-hex SHA-256 fingerprints for the current leaf
+// certificate plus any overlapping previous certificate still within its validity window.
+func (m *WebTransportCertManager) ActiveCertHashesHex() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.activeCertHashesHexLocked()
 }
 
 // RotationCount returns the number of completed certificate rotations since startup.

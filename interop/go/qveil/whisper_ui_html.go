@@ -888,6 +888,125 @@ const whisperDashboardHTML = `<!doctype html>
   .member-pick { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
   .member-pick:hover { background: var(--bg-hover); }
 
+  /* Wave 124C: Auto-Update Banner, Offline QR Codes, Notifications & PQ Call Overlay */
+  .update-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 6px 3px 10px; border-radius: 999px;
+    background: rgba(34, 211, 238, 0.14);
+    border: 1px solid rgba(34, 211, 238, 0.42);
+    color: var(--accent); font-size: 11.5px; font-weight: 600;
+    white-space: nowrap;
+  }
+  .update-pill a { color: var(--accent); text-decoration: none; }
+  .update-pill a:hover { text-decoration: underline; }
+  .update-dismiss {
+    width: 18px; height: 18px; border-radius: 999px;
+    display: inline-grid; place-items: center; padding: 0;
+    color: var(--fg-2); font-size: 13px; line-height: 1;
+  }
+  .update-dismiss:hover { background: rgba(148, 163, 184, 0.2); color: var(--fg); }
+
+  .qr-card {
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+    padding: 14px; border-radius: var(--radius-md);
+    background: var(--bg-0); border: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .qr-frame {
+    background: #ffffff; padding: 10px; border-radius: 10px;
+    display: inline-flex; align-items: center; justify-content: center;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  }
+  .qr-frame svg { display: block; max-width: 240px; max-height: 240px; width: 210px; height: 210px; }
+  .qr-caption { font-size: 11px; color: var(--muted); text-align: center; }
+  .qr-uri-box {
+    width: 100%; font-family: var(--font-mono); font-size: 11px; color: var(--fg-2);
+    background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 7px 9px; word-break: break-all; user-select: all;
+  }
+  .pref-toggle {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 11.5px; color: var(--fg-2); cursor: pointer;
+  }
+  .pref-toggle input { accent-color: var(--accent); cursor: pointer; }
+
+  .call-modal {
+    width: 100%; max-width: 580px;
+    background: var(--bg-1); border: 1px solid rgba(34, 211, 238, 0.35);
+    border-radius: var(--radius-lg); padding: 18px;
+    box-shadow: var(--shadow-lg); display: flex; flex-direction: column; gap: 12px;
+  }
+  .call-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .call-peer-title { font-size: 15.5px; font-weight: 700; color: var(--fg); }
+  .call-status-text { font-size: 12px; color: var(--accent); font-family: var(--font-mono); }
+  .call-hud-row {
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  }
+  .call-hud-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px;
+    font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
+    background: var(--bg-2); border: 1px solid var(--border); color: var(--fg-2);
+  }
+  .call-hud-badge.e2ee {
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.42);
+    color: #6ee7b7;
+  }
+  .call-hud-badge.srtp {
+    background: rgba(34, 211, 238, 0.12);
+    border-color: rgba(34, 211, 238, 0.36);
+    color: var(--accent);
+  }
+  .call-sas-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 9px; border-radius: 999px;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.36);
+    color: #fcd34d; font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+  }
+  .call-stage {
+    position: relative; width: 100%; min-height: 240px; max-height: 360px;
+    border-radius: var(--radius-md); overflow: hidden;
+    background: radial-gradient(circle at 50% 35%, rgba(34, 211, 238, 0.10), var(--bg-0) 70%);
+    border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .call-remote-video {
+    width: 100%; height: 100%; max-height: 360px; object-fit: cover; display: block;
+    background: #02050b;
+  }
+  .call-local-pip {
+    position: absolute; right: 12px; bottom: 12px;
+    width: 136px; height: 96px; border-radius: 10px;
+    object-fit: cover; background: #0b101a;
+    border: 1.5px solid rgba(34, 211, 238, 0.55);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  }
+  .call-audio-placeholder {
+    display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 24px;
+  }
+  .call-audio-avatar {
+    width: 74px; height: 74px; border-radius: 22px;
+    display: grid; place-items: center; font-size: 24px; font-weight: 800; color: #fff;
+    border: 2px solid rgba(34, 211, 238, 0.45);
+  }
+  .call-timer {
+    font-family: var(--font-mono); font-size: 16px; font-weight: 700; color: var(--fg);
+  }
+  .call-controls {
+    display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap;
+  }
+  .call-btn {
+    padding: 8px 15px; border-radius: 999px; font-size: 12.5px; font-weight: 650;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .call-btn.accept { background: var(--ok); color: #031e14; }
+  .call-btn.hangup { background: var(--err); color: #fff; }
+  .call-btn.muted { background: var(--warn-dim); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+
   .toast {
     position: fixed;
     bottom: 18px;
@@ -977,6 +1096,11 @@ const whisperDashboardHTML = `<!doctype html>
     </div>
 
     <div class="topbar-right">
+      <div id="update-pill" class="update-pill" hidden>
+        <a id="update-link" href="#" target="_blank" rel="noopener noreferrer">Update available</a>
+        <button id="btn-update-dismiss" class="update-dismiss" type="button" aria-label="Dismiss update">&times;</button>
+      </div>
+
       <div id="vpn-pill" class="vpn-pill">
         <span id="vpn-dot" class="status-dot"></span>
         <span id="vpn-label" class="vpn-label">VPN Off</span>
@@ -994,6 +1118,11 @@ const whisperDashboardHTML = `<!doctype html>
         <button id="btn-vpn-toggle" class="vpn-toggle-btn">Connect</button>
       </div>
 
+      <button id="btn-share-qr" class="btn btn-ghost" title="Show my offline Whisper QR code &amp; invite card">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2"/></svg>
+        <span class="copy-invite-text">Share QR</span>
+      </button>
+
       <button id="btn-copy-invite" class="btn btn-ghost" title="Copy your post-quantum invite card JSON">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
         <span class="copy-invite-text">Copy My PQ Invite Card</span>
@@ -1010,7 +1139,7 @@ const whisperDashboardHTML = `<!doctype html>
 
     <!-- Left Pane: Contacts -->
     <aside class="sidebar">
-      <div class="me-card">
+      <div id="me-card" class="me-card" style="cursor:pointer;" title="Click to open My Profile / Share Contact QR">
         <div id="me-avatar" class="avatar">QW</div>
         <div class="me-meta">
           <div id="me-name" class="me-name">Loading identity...</div>
@@ -1072,8 +1201,10 @@ const whisperDashboardHTML = `<!doctype html>
           </div>
         </div>
         <div class="chat-header-actions">
+          <button id="btn-call-audio" class="btn btn-ghost" style="padding:4px 9px;font-size:11.5px;" title="Start PQ-encrypted 1:1 voice call">&#128222; Call</button>
+          <button id="btn-call-video" class="btn btn-ghost" style="padding:4px 9px;font-size:11.5px;" title="Start PQ-encrypted 1:1 video call">&#128249; Video</button>
           <span id="transport-badge" class="transport-badge">Dead-Drop Relay</span>
-          <button id="btn-header-safety" class="btn btn-ghost" style="padding:4px 8px;font-size:11px;" title="Safety Number">Safety #</button>
+          <button id="btn-header-safety" class="btn btn-ghost" style="padding:4px 8px;font-size:11px;" title="Verify 60-digit Safety Number &amp; QR">Safety #</button>
           <span id="peer-crypto-chip" class="chip">4112B uniform cell</span>
         </div>
       </div>
@@ -1150,7 +1281,10 @@ const whisperDashboardHTML = `<!doctype html>
           <span id="insp-verified-pill" class="chip" style="font-size:9.5px;padding:1px 6px;">Unverified</span>
         </div>
         <div id="insp-safety-grid" class="safety-grid">—</div>
-        <button id="btn-insp-verify" class="btn btn-ok full-width">Mark Contact Verified</button>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <button id="btn-insp-verify" class="btn btn-ok full-width">Mark Contact Verified</button>
+          <button id="btn-insp-safety-qr" class="btn btn-ghost full-width" style="font-size:11px;">Show 60-Digit Safety QR</button>
+        </div>
       </div>
 
       <div class="panel">
@@ -1184,8 +1318,23 @@ const whisperDashboardHTML = `<!doctype html>
           <div class="kv"><span class="k">Identity</span><span class="v" id="insp-me-id">—</span></div>
         </div>
         <div style="display:flex;flex-direction:column;gap:6px;">
+          <button id="btn-insp-share-qr" class="btn btn-primary full-width">Show Share Contact QR</button>
           <button id="btn-insp-copy-card" class="btn btn-ghost full-width">Copy PQ Invite Card</button>
           <button id="btn-insp-copy-bundle" class="btn btn-ghost full-width" style="font-size:11px;">Copy Raw PreKey Bundle</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>Notifications &amp; Call Privacy</span></div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <label class="pref-toggle" title="Hide message text in OS notifications by default">
+            <span>Notification message previews</span>
+            <input id="pref-notif-previews" type="checkbox" />
+          </label>
+          <label class="pref-toggle" title="Scrub reflexive/host ICE leaks when routing privately">
+            <span>Strict ICE privacy scrubber</span>
+            <input id="pref-ice-privacy" type="checkbox" checked />
+          </label>
         </div>
       </div>
     </aside>
@@ -1271,6 +1420,10 @@ const whisperDashboardHTML = `<!doctype html>
         <div class="field-hint">Protects the QVEIL-LINK-V1 bundle with Argon2id + XChaCha20-Poly1305.</div>
       </div>
       <button id="btn-gen-link" class="btn btn-primary" style="margin-bottom:10px;">Generate &amp; Copy Link Bundle</button>
+      <div id="link-qr-wrap" class="qr-card" hidden>
+        <div id="link-qr-slot" class="qr-frame"></div>
+        <div id="link-qr-caption" class="qr-caption">Scan this 1-time PQ device-linking QR on your phone or second laptop.</div>
+      </div>
       <div class="field" id="link-bundle-out-wrap" hidden>
         <label for="link-bundle-out">QVEIL-LINK-V1 Bundle</label>
         <textarea id="link-bundle-out" readonly></textarea>
@@ -1291,6 +1444,80 @@ const whisperDashboardHTML = `<!doctype html>
         <input id="redeem-name-input" type="text" placeholder="e.g. MacBook Pro" />
       </div>
       <button id="btn-redeem-link" class="btn btn-primary">Import Account &amp; History</button>
+    </div>
+  </div>
+</div>
+
+<!-- My Profile / Share Contact QR Modal -->
+<div id="share-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="share-modal-title">Share Contact &amp; Offline QR</h3>
+      <button id="btn-share-close" class="btn-icon" aria-label="Close">&#10005;</button>
+    </div>
+    <div class="qr-card">
+      <div id="share-qr-slot" class="qr-frame"></div>
+      <div class="qr-caption">Offline SVG QR encoding your compact Whisper invite URI (zero external CDN).</div>
+      <div id="share-uri-text" class="qr-uri-box">—</div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;">
+      <button id="btn-share-copy-uri" class="btn btn-ghost" type="button">Copy Invite URI</button>
+      <button id="btn-share-copy-bundle" class="btn btn-ghost" type="button">Copy Raw Bundle</button>
+      <button id="btn-share-copy-card" class="btn btn-primary" type="button">Copy Full PQ Bundle</button>
+    </div>
+  </div>
+</div>
+
+<!-- Contact Safety Number Verify Modal -->
+<div id="safety-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="safety-modal-title">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="safety-modal-title">Verify 60-Digit Safety Number</h3>
+      <button id="btn-safety-close" class="btn-icon" aria-label="Close">&#10005;</button>
+    </div>
+    <div class="qr-card">
+      <div id="safety-qr-slot" class="qr-frame"></div>
+      <div id="safety-modal-peer" class="qr-caption">Compare this 60-digit safety number or scan QR in person.</div>
+    </div>
+    <div id="safety-modal-code" class="safety-grid" style="text-align:center;font-size:12.5px;">—</div>
+    <div class="modal-actions">
+      <button id="btn-safety-copy" class="btn btn-ghost" type="button">Copy Safety #</button>
+      <button id="btn-safety-verify" class="btn btn-ok" type="button">Mark Contact Verified</button>
+    </div>
+  </div>
+</div>
+
+<!-- 1:1 PQ-Encrypted Voice & Video Call Overlay Modal -->
+<div id="call-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="call-peer-title">
+  <div class="call-modal">
+    <div class="call-head">
+      <div>
+        <div id="call-peer-title" class="call-peer-title">Encrypted Call</div>
+        <div id="call-status-text" class="call-status-text">Initializing PQ call…</div>
+      </div>
+      <div id="call-timer" class="call-timer" hidden>00:00</div>
+    </div>
+    <div class="call-hud-row">
+      <span id="call-crypto-badge" class="call-hud-badge srtp">DTLS-SRTP + PQ Ratchet Signaling</span>
+      <span id="call-sas-pill" class="call-sas-pill" hidden>PQ Call Code: <span id="call-sas-code">----</span></span>
+      <span id="call-ice-badge" class="call-hud-badge">Zero-STUN (iceServers: [])</span>
+    </div>
+    <div class="call-stage">
+      <video id="call-remote-video" class="call-remote-video" autoplay playsinline hidden></video>
+      <audio id="call-remote-audio" autoplay></audio>
+      <div id="call-audio-placeholder" class="call-audio-placeholder">
+        <div id="call-avatar" class="call-audio-avatar">QW</div>
+        <div id="call-stage-note" style="font-size:12px;color:var(--muted);">Triple-Family PQ Ratchet Signaling</div>
+      </div>
+      <video id="call-local-video" class="call-local-pip" autoplay muted playsinline hidden></video>
+    </div>
+    <div class="call-controls">
+      <button id="btn-call-accept-audio" class="call-btn accept" type="button" hidden>&#128222; Accept Audio</button>
+      <button id="btn-call-accept-video" class="call-btn accept" type="button" hidden>&#128249; Accept Video</button>
+      <button id="btn-call-decline" class="call-btn hangup" type="button" hidden>&#10005; Decline</button>
+      <button id="btn-call-mute" class="call-btn btn-ghost" type="button" hidden>&#127908; Mute Mic</button>
+      <button id="btn-call-cam" class="call-btn btn-ghost" type="button" hidden>&#128249; Camera Off</button>
+      <button id="btn-call-hangup" class="call-btn hangup" type="button">&#128222; Hang Up</button>
     </div>
   </div>
 </div>
@@ -1329,7 +1556,1091 @@ const whisperDashboardHTML = `<!doctype html>
     toastTimer: null,
     pollInFlight: false,
     inspectorClosed: false,
+    showMessagePreviews: false,
+    call: {
+      active: false,
+      direction: '', // 'out' | 'in'
+      state: 'idle', // 'idle' | 'outgoing' | 'incoming' | 'active'
+      callId: '',
+      peerId: '',
+      mediaMode: 'audio',
+      pc: null,
+      localStream: null,
+      remoteStream: null,
+      pendingOffer: null,
+      pendingIce: [],
+      pqCallKeyBytes: null,
+      pqCallKeyB64: '',
+      sasCode: '',
+      sframeActive: false,
+      sframeWorker: null,
+      sframeWorkerUrl: '',
+      micMuted: false,
+      camOff: false,
+      startedAtMs: 0,
+      timerHandle: null,
+    },
   };
+
+  // ============================================================================
+  // Offline Pure-JS ISO/IEC 18004 QR Code Byte-Mode SVG Encoder (Versions 1-30)
+  // Zero external CDN, zero network calls, crisp <svg> with <rect> modules.
+  // ============================================================================
+  const QR_GF_EXP = new Uint8Array(512);
+  const QR_GF_LOG = new Uint8Array(256);
+  (() => {
+    let x = 1;
+    for (let i = 0; i < 255; i++) {
+      QR_GF_EXP[i] = x;
+      QR_GF_LOG[x] = i;
+      x <<= 1;
+      if (x & 0x100) x ^= 0x11d;
+    }
+    for (let i = 255; i < 512; i++) QR_GF_EXP[i] = QR_GF_EXP[i - 255];
+  })();
+
+  // ISO/IEC 18004 Table 9 [ecCodewordsPerBlock, totalBlocks] for versions 1..30.
+  const QR_ECC_L = [
+    null,
+    [7,1],[10,1],[15,1],[20,1],[26,1],[18,2],[20,2],[24,2],[30,2],[18,4],
+    [20,4],[24,4],[26,4],[30,4],[22,6],[24,6],[28,6],[30,6],[28,7],[28,8],
+    [28,8],[28,9],[30,9],[30,10],[26,12],[28,12],[30,12],[30,13],[30,14],[30,15]
+  ];
+  const QR_ECC_M = [
+    null,
+    [10,1],[16,1],[26,1],[18,2],[24,2],[16,4],[18,4],[22,4],[22,5],[26,5],
+    [30,5],[22,8],[22,9],[24,9],[24,10],[28,10],[28,11],[26,13],[26,14],[26,16],
+    [26,17],[28,17],[28,18],[28,20],[28,21],[28,23],[28,25],[28,26],[28,28],[28,29]
+  ];
+
+  function qrAlignCoords(ver) {
+    if (ver === 1) return [];
+    const numAlign = Math.floor(ver / 7) + 2;
+    const step = (ver === 32) ? 26 : Math.ceil((ver * 4 + 4) / (numAlign * 2 - 2)) * 2;
+    const res = [6];
+    for (let pos = ver * 4 + 10; res.length < numAlign; pos -= step) {
+      res.splice(1, 0, pos);
+    }
+    return res;
+  }
+
+  function qrTotalCodewords(ver) {
+    const size = ver * 4 + 17;
+    let rawBits = size * size - 192 - 2 * (size - 16) - 31;
+    if (ver >= 7) rawBits -= 36;
+    if (ver >= 2) {
+      const k = Math.floor(ver / 7) + 2;
+      rawBits -= (k * k - 3) * 25 - 2 * (k - 2) * 5;
+    }
+    return Math.floor(rawBits / 8);
+  }
+
+  function qrRsGenerator(deg) {
+    let poly = new Uint8Array([1]);
+    for (let i = 0; i < deg; i++) {
+      const next = new Uint8Array(poly.length + 1);
+      const factor = QR_GF_EXP[i];
+      for (let j = 0; j < poly.length; j++) {
+        next[j] ^= poly[j];
+        if (poly[j] !== 0) {
+          next[j + 1] ^= QR_GF_EXP[QR_GF_LOG[poly[j]] + QR_GF_LOG[factor]];
+        }
+      }
+      poly = next;
+    }
+    return poly;
+  }
+
+  function qrRsRemainder(data, ecLen) {
+    const gen = qrRsGenerator(ecLen);
+    const rem = new Uint8Array(ecLen);
+    for (let i = 0; i < data.length; i++) {
+      const factor = data[i] ^ rem[0];
+      rem.copyWithin(0, 1);
+      rem[ecLen - 1] = 0;
+      if (factor !== 0) {
+        const logF = QR_GF_LOG[factor];
+        for (let j = 0; j < ecLen; j++) {
+          if (gen[j + 1] !== 0) {
+            rem[j] ^= QR_GF_EXP[QR_GF_LOG[gen[j + 1]] + logF];
+          }
+        }
+      }
+    }
+    return rem;
+  }
+
+  function qrFormatBits(ecFormatCode, mask) {
+    const data = (ecFormatCode << 3) | mask;
+    let rem = data;
+    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    return ((data << 10) | rem) ^ 0x5412;
+  }
+
+  function qrVersionBits(ver) {
+    let rem = ver;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    return (ver << 12) | rem;
+  }
+
+  function qrEncodeMatrix(text, eccLevel) {
+    const bytes = encoder.encode(String(text || ''));
+    const useM = (eccLevel || 'M') === 'M';
+    let eccTable = useM ? QR_ECC_M : QR_ECC_L;
+    let ecFormatCode = useM ? 0 : 1; // M=00, L=01
+
+    function pickVersion(tbl) {
+      for (let v = 1; v < tbl.length; v++) {
+        const totalCW = qrTotalCodewords(v);
+        const [ecPerBlk, numBlks] = tbl[v];
+        const dataCW = totalCW - ecPerBlk * numBlks;
+        const ccBits = v < 10 ? 8 : 16;
+        const capBytes = Math.floor((dataCW * 8 - 4 - ccBits) / 8);
+        if (bytes.length <= capBytes) return v;
+      }
+      return -1;
+    }
+
+    let ver = pickVersion(eccTable);
+    if (ver < 0 && useM) {
+      eccTable = QR_ECC_L;
+      ecFormatCode = 1;
+      ver = pickVersion(eccTable);
+    }
+    if (ver < 0) return null;
+
+    const totalCW = qrTotalCodewords(ver);
+    const [ecPerBlk, numBlks] = eccTable[ver];
+    const dataCW = totalCW - ecPerBlk * numBlks;
+
+    // Build byte-mode bit stream
+    const bits = [];
+    const pushBits = (val, len) => {
+      for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+    };
+    pushBits(0b0100, 4); // Byte mode indicator
+    pushBits(bytes.length, ver < 10 ? 8 : 16);
+    for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
+    const maxDataBits = dataCW * 8;
+    const termLen = Math.min(4, maxDataBits - bits.length);
+    for (let i = 0; i < termLen; i++) bits.push(0);
+    while (bits.length % 8 !== 0) bits.push(0);
+    const dataBytes = new Uint8Array(dataCW);
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+      dataBytes[i >>> 3] = b;
+    }
+    for (let idx = bits.length >>> 3, padIdx = 0; idx < dataCW; idx++, padIdx++) {
+      dataBytes[idx] = (padIdx & 1) === 0 ? 0xec : 0x11;
+    }
+
+    // Split into RS blocks and interleave
+    const numLong = totalCW % numBlks;
+    const numShort = numBlks - numLong;
+    const shortDataLen = Math.floor(dataCW / numBlks);
+    const blocks = [];
+    const ecs = [];
+    let offset = 0;
+    for (let b = 0; b < numBlks; b++) {
+      const dLen = shortDataLen + (b >= numShort ? 1 : 0);
+      const blk = dataBytes.subarray(offset, offset + dLen);
+      offset += dLen;
+      blocks.push(blk);
+      ecs.push(qrRsRemainder(blk, ecPerBlk));
+    }
+
+    const codewords = new Uint8Array(totalCW);
+    let cwIdx = 0;
+    const maxBlockLen = shortDataLen + (numLong > 0 ? 1 : 0);
+    for (let i = 0; i < maxBlockLen; i++) {
+      for (let b = 0; b < numBlks; b++) {
+        if (i < blocks[b].length) codewords[cwIdx++] = blocks[b][i];
+      }
+    }
+    for (let i = 0; i < ecPerBlk; i++) {
+      for (let b = 0; b < numBlks; b++) {
+        codewords[cwIdx++] = ecs[b][i];
+      }
+    }
+
+    // Allocate matrix & function-module mask
+    const size = ver * 4 + 17;
+    const base = new Uint8Array(size * size);
+    const isFunc = new Uint8Array(size * size);
+    const setFunc = (r, c, dark) => {
+      if (r < 0 || r >= size || c < 0 || c >= size) return;
+      base[r * size + c] = dark ? 1 : 0;
+      isFunc[r * size + c] = 1;
+    };
+
+    // Timing patterns
+    for (let i = 0; i < size; i++) {
+      setFunc(6, i, (i & 1) === 0);
+      setFunc(i, 6, (i & 1) === 0);
+    }
+
+    // Finder patterns + white separators
+    const drawFinder = (cr, cc) => {
+      for (let dr = -4; dr <= 4; dr++) {
+        for (let dc = -4; dc <= 4; dc++) {
+          const dist = Math.max(Math.abs(dr), Math.abs(dc));
+          setFunc(cr + dr, cc + dc, dist !== 2 && dist !== 4);
+        }
+      }
+    };
+    drawFinder(3, 3);
+    drawFinder(3, size - 4);
+    drawFinder(size - 4, 3);
+
+    // Alignment patterns
+    const aligns = qrAlignCoords(ver);
+    for (let i = 0; i < aligns.length; i++) {
+      for (let j = 0; j < aligns.length; j++) {
+        if ((i === 0 && j === 0) || (i === 0 && j === aligns.length - 1) || (i === aligns.length - 1 && j === 0)) {
+          continue;
+        }
+        const cr = aligns[i], cc = aligns[j];
+        for (let dr = -2; dr <= 2; dr++) {
+          for (let dc = -2; dc <= 2; dc++) {
+            setFunc(cr + dr, cc + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+          }
+        }
+      }
+    }
+
+    // Reserve format info + dark module
+    const drawFormat = (mat, mask) => {
+      const fb = qrFormatBits(ecFormatCode, mask);
+      for (let i = 0; i <= 5; i++) mat[i * size + 8] = (fb >>> i) & 1;
+      mat[7 * size + 8] = (fb >>> 6) & 1;
+      mat[8 * size + 8] = (fb >>> 7) & 1;
+      mat[8 * size + 7] = (fb >>> 8) & 1;
+      for (let i = 9; i < 15; i++) mat[8 * size + (14 - i)] = (fb >>> i) & 1;
+      for (let i = 0; i < 8; i++) mat[8 * size + (size - 1 - i)] = (fb >>> i) & 1;
+      for (let i = 8; i < 15; i++) mat[(size - 15 + i) * size + 8] = (fb >>> i) & 1;
+      mat[(size - 8) * size + 8] = 1; // Dark module
+    };
+    for (let i = 0; i <= 8; i++) {
+      isFunc[i * size + 8] = 1;
+      isFunc[8 * size + i] = 1;
+    }
+    for (let i = 0; i < 8; i++) {
+      isFunc[8 * size + (size - 1 - i)] = 1;
+      isFunc[(size - 8 + i) * size + 8] = 1;
+    }
+
+    // Version info for V >= 7
+    if (ver >= 7) {
+      const vb = qrVersionBits(ver);
+      for (let i = 0; i < 18; i++) {
+        const bit = (vb >>> i) & 1;
+        const a = size - 11 + (i % 3);
+        const b = Math.floor(i / 3);
+        setFunc(a, b, bit === 1);
+        setFunc(b, a, bit === 1);
+      }
+    }
+
+    // Place data codewords in zig-zag columns
+    let bitIdx = 0;
+    const totalBits = codewords.length * 8;
+    for (let right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let vert = 0; vert < size; vert++) {
+        const r = (((right + 1) & 2) === 0) ? (size - 1 - vert) : vert;
+        for (let j = 0; j < 2; j++) {
+          const c = right - j;
+          const idx = r * size + c;
+          if (!isFunc[idx]) {
+            let dark = 0;
+            if (bitIdx < totalBits) {
+              dark = (codewords[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1;
+              bitIdx++;
+            }
+            base[idx] = dark;
+          }
+        }
+      }
+    }
+
+    const maskFn = (m, r, c) => {
+      switch (m) {
+        case 0: return ((r + c) & 1) === 0;
+        case 1: return (r & 1) === 0;
+        case 2: return (c % 3) === 0;
+        case 3: return ((r + c) % 3) === 0;
+        case 4: return (((Math.floor(r / 2) + Math.floor(c / 3)) & 1) === 0);
+        case 5: return ((r * c) % 2 + (r * c) % 3) === 0;
+        case 6: return ((((r * c) % 2 + (r * c) % 3) & 1) === 0);
+        case 7: return ((((r + c) % 2 + (r * c) % 3) & 1) === 0);
+        default: return false;
+      }
+    };
+
+    const penaltyScore = (mat) => {
+      let pen = 0;
+      let darkCount = 0;
+      // N1: horizontal & vertical runs >= 5
+      for (let r = 0; r < size; r++) {
+        let runColor = mat[r * size], runLen = 1;
+        darkCount += runColor;
+        for (let c = 1; c < size; c++) {
+          const v = mat[r * size + c];
+          darkCount += v;
+          if (v === runColor) {
+            runLen++;
+            if (runLen === 5) pen += 3;
+            else if (runLen > 5) pen += 1;
+          } else {
+            runColor = v;
+            runLen = 1;
+          }
+        }
+      }
+      for (let c = 0; c < size; c++) {
+        let runColor = mat[c], runLen = 1;
+        for (let r = 1; r < size; r++) {
+          const v = mat[r * size + c];
+          if (v === runColor) {
+            runLen++;
+            if (runLen === 5) pen += 3;
+            else if (runLen > 5) pen += 1;
+          } else {
+            runColor = v;
+            runLen = 1;
+          }
+        }
+      }
+      // N2: 2x2 blocks
+      for (let r = 0; r < size - 1; r++) {
+        for (let c = 0; c < size - 1; c++) {
+          const v = mat[r * size + c];
+          if (v === mat[r * size + c + 1] && v === mat[(r + 1) * size + c] && v === mat[(r + 1) * size + c + 1]) {
+            pen += 3;
+          }
+        }
+      }
+      // N3: finder-like 1:1:3:1:1 patterns with 4 light modules on either side
+      const checkN3 = (get) => {
+        for (let i = 0; i <= size - 11; i++) {
+          const b0 = get(i), b1 = get(i+1), b2 = get(i+2), b3 = get(i+3), b4 = get(i+4),
+                b5 = get(i+5), b6 = get(i+6), b7 = get(i+7), b8 = get(i+8), b9 = get(i+9), b10 = get(i+10);
+          if ((b0 && !b1 && b2 && b3 && b4 && !b5 && b6 && !b7 && !b8 && !b9 && !b10) ||
+              (!b0 && !b1 && !b2 && !b3 && b4 && !b5 && b6 && b7 && b8 && !b9 && b10)) {
+            pen += 40;
+          }
+        }
+      };
+      for (let r = 0; r < size; r++) checkN3((i) => mat[r * size + i]);
+      for (let c = 0; c < size; c++) checkN3((i) => mat[i * size + c]);
+      // N4: dark ratio balance
+      const pct = Math.abs(darkCount * 20 - size * size * 10);
+      pen += Math.floor(pct / (size * size)) * 10;
+      return pen;
+    };
+
+    let bestMat = null;
+    let bestPen = Infinity;
+    for (let m = 0; m < 8; m++) {
+      const cand = new Uint8Array(base);
+      for (let r = 0; r < size; r++) {
+        for (let c = 0; c < size; c++) {
+          const idx = r * size + c;
+          if (!isFunc[idx] && maskFn(m, r, c)) cand[idx] ^= 1;
+        }
+      }
+      drawFormat(cand, m);
+      const p = penaltyScore(cand);
+      if (p < bestPen) {
+        bestPen = p;
+        bestMat = cand;
+      }
+    }
+    return { version: ver, size, modules: bestMat };
+  }
+
+  function renderQrSvg(text, opts) {
+    const o = opts || {};
+    const ecc = o.ecc || 'M';
+    const quiet = typeof o.quiet === 'number' ? o.quiet : 4;
+    const qr = qrEncodeMatrix(text, ecc);
+    if (!qr) return null;
+
+    const ns = 'http://www.w3.org/2000/svg';
+    const dim = qr.size + quiet * 2;
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + dim + ' ' + dim);
+    svg.setAttribute('shape-rendering', 'crispEdges');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', o.label || 'Whisper QR Code');
+
+    const bg = document.createElementNS(ns, 'rect');
+    bg.setAttribute('x', '0');
+    bg.setAttribute('y', '0');
+    bg.setAttribute('width', String(dim));
+    bg.setAttribute('height', String(dim));
+    bg.setAttribute('fill', '#ffffff');
+    svg.appendChild(bg);
+
+    for (let r = 0; r < qr.size; r++) {
+      let c = 0;
+      while (c < qr.size) {
+        if (qr.modules[r * qr.size + c]) {
+          let run = 1;
+          while (c + run < qr.size && qr.modules[r * qr.size + c + run]) run++;
+          const rect = document.createElementNS(ns, 'rect');
+          rect.setAttribute('x', String(c + quiet));
+          rect.setAttribute('y', String(r + quiet));
+          rect.setAttribute('width', String(run));
+          rect.setAttribute('height', '1');
+          rect.setAttribute('fill', '#06090f');
+          svg.appendChild(rect);
+          c += run;
+        } else {
+          c++;
+        }
+      }
+    }
+    return svg;
+  }
+
+  function buildMyWhisperInviteUri() {
+    const p = state.profile;
+    if (!p || !p.idHex) return '';
+    const params = [
+      'id=' + encodeURIComponent(p.idHex),
+      'name=' + encodeURIComponent(p.displayName || 'Q-Veil User'),
+    ];
+    if (p.relayUrl) params.push('relay=' + encodeURIComponent(p.relayUrl));
+    return 'qveil-whisper://add?' + params.join('&');
+  }
+
+  function openShareModal() {
+    if (!state.profile || !state.profile.idHex) {
+      showToast('Identity still loading', 'err');
+      return;
+    }
+    const uri = buildMyWhisperInviteUri();
+    $('share-uri-text').textContent = uri;
+    const slot = $('share-qr-slot');
+    slot.replaceChildren();
+    const svg = renderQrSvg(uri, { ecc: 'M', label: 'Whisper Contact Invite QR' });
+    if (svg) slot.appendChild(svg);
+    $('share-modal').classList.add('open');
+  }
+
+  function closeShareModal() { $('share-modal').classList.remove('open'); }
+
+  function openSafetyModal() {
+    const peer = getSelectedContact();
+    if (!peer) return;
+    const formatted = formatSafetyNumber(peer.safetyNumber);
+    const digits = String(peer.safetyNumber || '').replace(/\s+/g, '');
+    $('safety-modal-peer').textContent = (peer.displayName || shortHex(peer.idHex, 12)) + (peer.verified ? ' (Verified)' : ' (Unverified)');
+    $('safety-modal-code').textContent = formatted;
+    const slot = $('safety-qr-slot');
+    slot.replaceChildren();
+    const svg = renderQrSvg(digits || formatted, { ecc: 'M', label: '60-digit Safety Number QR' });
+    if (svg) slot.appendChild(svg);
+    const vBtn = $('btn-safety-verify');
+    vBtn.disabled = !!peer.verified;
+    vBtn.textContent = peer.verified ? 'Safety Number Verified' : 'Mark Contact Verified';
+    $('safety-modal').classList.add('open');
+  }
+
+  function closeSafetyModal() { $('safety-modal').classList.remove('open'); }
+
+  // ============================================================================
+  // Native Background Notification Bridge (macOS WKWebView, Linux WebKitGTK, Web)
+  // ============================================================================
+  function dispatchNativeNotification(payload) {
+    if (!payload) return;
+    const isCall = !!payload.isCall;
+    if (!document.hidden && !isCall) return;
+    const title = isCall
+      ? ('Incoming Whisper Call \u2014 ' + (payload.senderName || 'Contact'))
+      : (payload.senderName || 'Q-Veil Whisper');
+    const body = payload.preview || (isCall ? 'Incoming encrypted Whisper call' : 'New encrypted Whisper message');
+    const msg = {
+      title,
+      body,
+      senderId: String(payload.senderId || ''),
+      senderName: String(payload.senderName || ''),
+      isCall,
+      timestamp: Number(payload.timestamp || Math.floor(Date.now() / 1000)),
+    };
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.qveilNotify) {
+        window.webkit.messageHandlers.qveilNotify.postMessage(msg);
+        return;
+      }
+    } catch (_) {}
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      try {
+        const n = new Notification(title, {
+          body,
+          tag: isCall ? 'qveil-whisper-call' : ('qveil-whisper-msg-' + (msg.senderId || 'in')),
+        });
+        n.onclick = () => { try { window.focus(); } catch (_) {} n.close(); };
+      } catch (_) {}
+    }
+  }
+
+  // ============================================================================
+  // 1:1 PQ-Encrypted Voice & Video Calling (Zero-STUN + PQ-SFrame E2EE)
+  // ============================================================================
+  function bytesToB64(u8) {
+    let bin = '';
+    for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+    return btoa(bin);
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(String(b64 || ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function derivePqCallSasCode(keyBytes) {
+    try {
+      if (window.crypto && window.crypto.subtle) {
+        const digest = new Uint8Array(await window.crypto.subtle.digest('SHA-256', keyBytes));
+        const a = ((digest[0] << 8) | digest[1]).toString(16).padStart(4, '0').toUpperCase();
+        const b = ((digest[2] << 8) | digest[3]).toString(16).padStart(4, '0').toUpperCase();
+        return a + '-' + b;
+      }
+    } catch (_) {}
+    let h1 = 0x811c9dc5, h2 = 0x01000193;
+    for (let i = 0; i < keyBytes.length; i++) {
+      h1 = Math.imul(h1 ^ keyBytes[i], 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (keyBytes[i] + i), 0x85ebca6b) >>> 0;
+    }
+    return (h1 & 0xffff).toString(16).padStart(4, '0').toUpperCase() + '-' +
+           (h2 & 0xffff).toString(16).padStart(4, '0').toUpperCase();
+  }
+
+  function shouldAllowIceCandidate(candStr) {
+    if (!candStr) return false;
+    const strictPrivacy = $('pref-ice-privacy') ? $('pref-ice-privacy').checked : true;
+    if (!strictPrivacy || !state.vpnConnected) return true;
+    // In privacy mode with VPN Shield active, scrub server-reflexive/peer-reflexive candidates
+    // so non-tunnel WAN IPs are never leaked in ICE signaling.
+    const lower = String(candStr).toLowerCase();
+    if (lower.includes(' typ srflx') || lower.includes(' typ prflx')) {
+      return false;
+    }
+    return true;
+  }
+
+  function createPqSFrameWorker() {
+    const src = [
+      "'use strict';",
+      'let aesKeyPromise = null;',
+      'let frameCounter = 1;',
+      'function importKey(raw) {',
+      '  if (!aesKeyPromise) {',
+      '    aesKeyPromise = crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);',
+      '  }',
+      '  return aesKeyPromise;',
+      '}',
+      'async function transformFrame(op, keyBytes, frame, controller) {',
+      '  try {',
+      '    const key = await importKey(keyBytes);',
+      '    const raw = new Uint8Array(frame.data);',
+      '    if (raw.byteLength === 0) { controller.enqueue(frame); return; }',
+      '    if (op === "encrypt") {',
+      '      const hdrLen = raw.byteLength > 2 ? 1 : 0;',
+      '      const iv = new Uint8Array(12);',
+      '      crypto.getRandomValues(iv.subarray(0, 8));',
+      '      const c = frameCounter++;',
+      '      iv[8] = (c >>> 24) & 0xff; iv[9] = (c >>> 16) & 0xff; iv[10] = (c >>> 8) & 0xff; iv[11] = c & 0xff;',
+      '      const pt = raw.subarray(hdrLen);',
+      '      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: raw.subarray(0, hdrLen) }, key, pt));',
+      '      const out = new Uint8Array(hdrLen + 2 + 12 + ct.byteLength);',
+      '      if (hdrLen) out.set(raw.subarray(0, hdrLen), 0);',
+      '      out[hdrLen] = 0x51; out[hdrLen + 1] = 0x56;',
+      '      out.set(iv, hdrLen + 2);',
+      '      out.set(ct, hdrLen + 14);',
+      '      frame.data = out.buffer;',
+      '      controller.enqueue(frame);',
+      '    } else {',
+      '      const hdrLen = (raw.byteLength >= 31 && raw[1] === 0x51 && raw[2] === 0x56) ? 1 : ((raw.byteLength >= 30 && raw[0] === 0x51 && raw[1] === 0x56) ? 0 : -1);',
+      '      if (hdrLen < 0) return;',
+      '      const iv = raw.subarray(hdrLen + 2, hdrLen + 14);',
+      '      const ct = raw.subarray(hdrLen + 14);',
+      '      const pt = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: raw.subarray(0, hdrLen) }, key, ct));',
+      '      const out = new Uint8Array(hdrLen + pt.byteLength);',
+      '      if (hdrLen) out.set(raw.subarray(0, hdrLen), 0);',
+      '      out.set(pt, hdrLen);',
+      '      frame.data = out.buffer;',
+      '      controller.enqueue(frame);',
+      '    }',
+      '  } catch (_) {}',
+      '}',
+      'self.onrtctransform = (ev) => {',
+      '  const tr = ev.transformer;',
+      '  const op = tr.options && tr.options.operation;',
+      '  const keyBytes = tr.options && tr.options.keyBytes;',
+      '  if (!op || !keyBytes) return;',
+      '  const stream = new TransformStream({ transform: (frame, ctrl) => transformFrame(op, keyBytes, frame, ctrl) });',
+      '  tr.readable.pipeThrough(stream).pipeTo(tr.writable).catch(() => {});',
+      '};',
+    ].join('\n');
+    const blob = new Blob([src], { type: 'application/javascript' });
+    const url = URL.createObjectURL(blob);
+    const worker = new Worker(url);
+    return { worker, url };
+  }
+
+  function attachEncodedTransform(transceiverOrEndpoint, op, keyBytes) {
+    if (!keyBytes || keyBytes.length !== 32) return false;
+    try {
+      if (typeof RTCRtpScriptTransform !== 'undefined' && typeof Worker !== 'undefined') {
+        if (!state.call.sframeWorker) {
+          const w = createPqSFrameWorker();
+          state.call.sframeWorker = w.worker;
+          state.call.sframeWorkerUrl = w.url;
+        }
+        transceiverOrEndpoint.transform = new RTCRtpScriptTransform(state.call.sframeWorker, {
+          operation: op,
+          keyBytes: new Uint8Array(keyBytes),
+        });
+        return true;
+      }
+    } catch (_) {}
+
+    try {
+      if (typeof transceiverOrEndpoint.createEncodedStreams === 'function' && window.crypto && window.crypto.subtle) {
+        const streams = transceiverOrEndpoint.createEncodedStreams();
+        const keyPromise = window.crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+        let counter = 1;
+        const ts = new TransformStream({
+          async transform(frame, controller) {
+            try {
+              const key = await keyPromise;
+              const raw = new Uint8Array(frame.data);
+              if (raw.byteLength === 0) { controller.enqueue(frame); return; }
+              if (op === 'encrypt') {
+                const hdrLen = raw.byteLength > 2 ? 1 : 0;
+                const iv = new Uint8Array(12);
+                window.crypto.getRandomValues(iv.subarray(0, 8));
+                const c = counter++;
+                iv[8] = (c >>> 24) & 0xff; iv[9] = (c >>> 16) & 0xff; iv[10] = (c >>> 8) & 0xff; iv[11] = c & 0xff;
+                const ct = new Uint8Array(await window.crypto.subtle.encrypt(
+                  { name: 'AES-GCM', iv, additionalData: raw.subarray(0, hdrLen) },
+                  key,
+                  raw.subarray(hdrLen)
+                ));
+                const out = new Uint8Array(hdrLen + 2 + 12 + ct.byteLength);
+                if (hdrLen) out.set(raw.subarray(0, hdrLen), 0);
+                out[hdrLen] = 0x51; out[hdrLen + 1] = 0x56;
+                out.set(iv, hdrLen + 2);
+                out.set(ct, hdrLen + 14);
+                frame.data = out.buffer;
+                controller.enqueue(frame);
+              } else {
+                const hdrLen = (raw.byteLength >= 31 && raw[1] === 0x51 && raw[2] === 0x56) ? 1
+                  : ((raw.byteLength >= 30 && raw[0] === 0x51 && raw[1] === 0x56) ? 0 : -1);
+                if (hdrLen < 0) return;
+                const iv = raw.subarray(hdrLen + 2, hdrLen + 14);
+                const ct = raw.subarray(hdrLen + 14);
+                const pt = new Uint8Array(await window.crypto.subtle.decrypt(
+                  { name: 'AES-GCM', iv, additionalData: raw.subarray(0, hdrLen) },
+                  key,
+                  ct
+                ));
+                const out = new Uint8Array(hdrLen + pt.byteLength);
+                if (hdrLen) out.set(raw.subarray(0, hdrLen), 0);
+                out.set(pt, hdrLen);
+                frame.data = out.buffer;
+                controller.enqueue(frame);
+              }
+            } catch (_) {}
+          },
+        });
+        streams.readable.pipeThrough(ts).pipeTo(streams.writable).catch(() => {});
+        return true;
+      }
+    } catch (_) {}
+
+    return false;
+  }
+
+  function updateCallHud() {
+    const c = state.call;
+    const modal = $('call-modal');
+    if (!c.active) {
+      modal.classList.remove('open');
+      return;
+    }
+    modal.classList.add('open');
+    const peerName = contactNameById(c.peerId);
+    $('call-peer-title').textContent = (c.mediaMode === 'video' ? '\ud83d\udcf9 ' : '\ud83d\udcde ') + peerName;
+    $('call-avatar').textContent = initials(peerName, c.peerId);
+    $('call-avatar').style.background = avatarColor(c.peerId);
+
+    const stLabel = c.state === 'outgoing'
+      ? 'Ringing (PQ Ratchet Signaling)\u2026'
+      : (c.state === 'incoming' ? ('Incoming Encrypted ' + (c.mediaMode === 'video' ? 'Video' : 'Voice') + ' Call')
+        : 'Connected \u00b7 Live Encrypted Call');
+    $('call-status-text').textContent = stLabel;
+
+    // Truthful media encryption HUD badge (NEVER fake PQ-SFrame if browser lacks Encoded Transform!)
+    const cryptoBadge = $('call-crypto-badge');
+    if (c.sframeActive) {
+      cryptoBadge.className = 'call-hud-badge e2ee';
+      cryptoBadge.textContent = 'PQ-SFrame Media E2EE';
+    } else {
+      cryptoBadge.className = 'call-hud-badge srtp';
+      cryptoBadge.textContent = 'DTLS-SRTP + PQ Ratchet Signaling';
+    }
+
+    if (c.sasCode) {
+      $('call-sas-pill').hidden = false;
+      $('call-sas-code').textContent = c.sasCode;
+    } else {
+      $('call-sas-pill').hidden = true;
+    }
+
+    const isIncoming = c.state === 'incoming';
+    const isActive = c.state === 'active';
+    $('btn-call-accept-audio').hidden = !isIncoming;
+    $('btn-call-accept-video').hidden = !(isIncoming && c.mediaMode === 'video');
+    $('btn-call-decline').hidden = !isIncoming;
+    $('btn-call-hangup').hidden = isIncoming;
+    $('btn-call-mute').hidden = isIncoming;
+    $('btn-call-cam').hidden = isIncoming || c.mediaMode !== 'video';
+    $('call-timer').hidden = !isActive;
+
+    const muteBtn = $('btn-call-mute');
+    muteBtn.classList.toggle('muted', c.micMuted);
+    muteBtn.textContent = c.micMuted ? '\ud83d\udd07 Unmute' : '\ud83c\udfa4 Mute Mic';
+
+    const camBtn = $('btn-call-cam');
+    camBtn.classList.toggle('muted', c.camOff);
+    camBtn.textContent = c.camOff ? '\ud83d\udcf7 Camera On' : '\ud83d\udcf9 Camera Off';
+
+    const hasRemoteVideo = !!(c.remoteStream && c.remoteStream.getVideoTracks().some((t) => t.readyState === 'live'));
+    $('call-remote-video').hidden = !hasRemoteVideo;
+    $('call-audio-placeholder').hidden = hasRemoteVideo;
+
+    const hasLocalVideo = !!(c.localStream && c.localStream.getVideoTracks().some((t) => t.enabled && t.readyState === 'live'));
+    $('call-local-video').hidden = !hasLocalVideo;
+  }
+
+  function startCallTimer() {
+    if (state.call.timerHandle) clearInterval(state.call.timerHandle);
+    state.call.startedAtMs = Date.now();
+    const tick = () => {
+      const sec = Math.max(0, Math.floor((Date.now() - state.call.startedAtMs) / 1000));
+      const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+      const ss = String(sec % 60).padStart(2, '0');
+      $('call-timer').textContent = mm + ':' + ss;
+    };
+    tick();
+    state.call.timerHandle = setInterval(tick, 1000);
+  }
+
+  function cleanupCallState() {
+    const c = state.call;
+    if (c.timerHandle) { clearInterval(c.timerHandle); c.timerHandle = null; }
+    if (c.pc) { try { c.pc.close(); } catch (_) {} c.pc = null; }
+    if (c.localStream) {
+      c.localStream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+      c.localStream = null;
+    }
+    if (c.sframeWorker) { try { c.sframeWorker.terminate(); } catch (_) {} c.sframeWorker = null; }
+    if (c.sframeWorkerUrl) { try { URL.revokeObjectURL(c.sframeWorkerUrl); } catch (_) {} c.sframeWorkerUrl = ''; }
+    $('call-remote-video').srcObject = null;
+    $('call-remote-audio').srcObject = null;
+    $('call-local-video').srcObject = null;
+    c.active = false;
+    c.direction = '';
+    c.state = 'idle';
+    c.callId = '';
+    c.peerId = '';
+    c.remoteStream = null;
+    c.pendingOffer = null;
+    c.pendingIce = [];
+    c.pqCallKeyBytes = null;
+    c.pqCallKeyB64 = '';
+    c.sasCode = '';
+    c.sframeActive = false;
+    c.micMuted = false;
+    c.camOff = false;
+    updateCallHud();
+  }
+
+  async function sendCallSignal(payload) {
+    return apiPost('/api/whisper/call/signal', payload);
+  }
+
+  function createCallPeerConnection(peerId, callId, keyBytes) {
+    const useInsertable = typeof RTCRtpScriptTransform === 'undefined' &&
+      typeof RTCRtpSender !== 'undefined' &&
+      typeof RTCRtpSender.prototype.createEncodedStreams === 'function';
+    // ZERO third-party STUN/TURN servers (strict zero-leak privacy!)
+    const rtcCfg = useInsertable
+      ? { iceServers: [], encodedInsertableStreams: true }
+      : { iceServers: [] };
+    const pc = new RTCPeerConnection(rtcCfg);
+    const remoteStream = new MediaStream();
+    state.call.remoteStream = remoteStream;
+    $('call-remote-video').srcObject = remoteStream;
+    $('call-remote-audio').srcObject = remoteStream;
+
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate || !ev.candidate.candidate) return;
+      if (!shouldAllowIceCandidate(ev.candidate.candidate)) return;
+      sendCallSignal({
+        peerIdHex: peerId,
+        kind: 'call_ice',
+        callId,
+        candidate: JSON.stringify(ev.candidate),
+      }).catch(() => {});
+    };
+
+    pc.ontrack = (ev) => {
+      if (ev.receiver && keyBytes) {
+        if (attachEncodedTransform(ev.receiver, 'decrypt', keyBytes)) {
+          state.call.sframeActive = true;
+        }
+      }
+      if (ev.track) {
+        remoteStream.addTrack(ev.track);
+        ev.track.onunmute = () => updateCallHud();
+      }
+      updateCallHud();
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected' && state.call.state !== 'active') {
+        state.call.state = 'active';
+        startCallTimer();
+        updateCallHud();
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (state.call.active) {
+          showToast('Call disconnected', '');
+          cleanupCallState();
+        }
+      }
+    };
+    return pc;
+  }
+
+  async function flushPendingIce(pc) {
+    const queued = state.call.pendingIce.slice();
+    state.call.pendingIce = [];
+    for (const raw of queued) {
+      try {
+        const cand = JSON.parse(raw);
+        await pc.addIceCandidate(new RTCIceCandidate(cand));
+      } catch (_) {}
+    }
+  }
+
+  async function startOutgoingCall(mediaMode) {
+    const peer = getSelectedContact();
+    if (!peer) return;
+    if (state.call.active) {
+      showToast('A call is already active', 'err');
+      return;
+    }
+    if (typeof RTCPeerConnection === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showToast('WebRTC calling unavailable in this browser', 'err');
+      return;
+    }
+    try {
+      const mode = mediaMode === 'video' ? 'video' : 'audio';
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: mode === 'video' });
+      const keyBytes = new Uint8Array(32);
+      window.crypto.getRandomValues(keyBytes);
+      const keyB64 = bytesToB64(keyBytes);
+      const sas = await derivePqCallSasCode(keyBytes);
+      const callId = 'call-' + Date.now().toString(36) + '-' + bytesToB64(window.crypto.getRandomValues(new Uint8Array(6))).replace(/[^a-zA-Z0-9]/g, '');
+
+      state.call.active = true;
+      state.call.direction = 'out';
+      state.call.state = 'outgoing';
+      state.call.callId = callId;
+      state.call.peerId = peer.idHex;
+      state.call.mediaMode = mode;
+      state.call.localStream = stream;
+      state.call.pqCallKeyBytes = keyBytes;
+      state.call.pqCallKeyB64 = keyB64;
+      state.call.sasCode = sas;
+      state.call.sframeActive = false;
+      $('call-local-video').srcObject = stream;
+
+      const pc = createCallPeerConnection(peer.idHex, callId, keyBytes);
+      state.call.pc = pc;
+      let anyTransform = false;
+      for (const track of stream.getTracks()) {
+        const sender = pc.addTrack(track, stream);
+        if (attachEncodedTransform(sender, 'encrypt', keyBytes)) anyTransform = true;
+      }
+      state.call.sframeActive = anyTransform;
+      updateCallHud();
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await sendCallSignal({
+        peerIdHex: peer.idHex,
+        kind: 'call_offer',
+        callId,
+        mediaMode: mode,
+        sdp: offer.sdp || '',
+        pqCallKeyB64: keyB64,
+        sasCode: sas,
+      });
+    } catch (e) {
+      cleanupCallState();
+      showToast('Call failed: ' + e.message, 'err');
+    }
+  }
+
+  async function acceptIncomingCall(answerMode) {
+    const c = state.call;
+    if (!c.active || c.state !== 'incoming' || !c.pendingOffer) return;
+    try {
+      const mode = answerMode === 'video' ? 'video' : 'audio';
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: mode === 'video' });
+      c.mediaMode = mode;
+      c.localStream = stream;
+      $('call-local-video').srcObject = stream;
+
+      const pc = createCallPeerConnection(c.peerId, c.callId, c.pqCallKeyBytes);
+      c.pc = pc;
+      await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: c.pendingOffer.sdp }));
+      let anyTransform = false;
+      for (const track of stream.getTracks()) {
+        const sender = pc.addTrack(track, stream);
+        if (c.pqCallKeyBytes && attachEncodedTransform(sender, 'encrypt', c.pqCallKeyBytes)) anyTransform = true;
+      }
+      if (anyTransform) c.sframeActive = true;
+      await flushPendingIce(pc);
+
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      c.state = 'active';
+      startCallTimer();
+      updateCallHud();
+
+      await sendCallSignal({
+        peerIdHex: c.peerId,
+        kind: 'call_answer',
+        callId: c.callId,
+        mediaMode: mode,
+        sdp: answer.sdp || '',
+        sasCode: c.sasCode,
+      });
+    } catch (e) {
+      await hangupCall(true);
+      showToast('Accept call failed: ' + e.message, 'err');
+    }
+  }
+
+  async function hangupCall(isReject) {
+    const peerId = state.call.peerId;
+    const callId = state.call.callId;
+    const kind = isReject ? 'call_reject' : 'call_hangup';
+    cleanupCallState();
+    if (peerId && callId) {
+      sendCallSignal({ peerIdHex: peerId, kind, callId }).catch(() => {});
+    }
+  }
+
+  async function handleIncomingCallSignal(sig) {
+    if (!sig || !sig.kind || !sig.callId) return;
+    const kind = sig.kind;
+    const peerId = String(sig.peerIdHex || '').toLowerCase();
+
+    if (kind === 'call_offer') {
+      if (state.call.active) {
+        sendCallSignal({ peerIdHex: peerId, kind: 'call_reject', callId: sig.callId }).catch(() => {});
+        return;
+      }
+      let keyBytes = null;
+      let sas = sig.sasCode || '';
+      if (sig.pqCallKeyB64) {
+        try {
+          keyBytes = b64ToBytes(sig.pqCallKeyB64);
+          if (keyBytes.length === 32) {
+            sas = await derivePqCallSasCode(keyBytes);
+          } else {
+            keyBytes = null;
+          }
+        } catch (_) { keyBytes = null; }
+      }
+      state.call.active = true;
+      state.call.direction = 'in';
+      state.call.state = 'incoming';
+      state.call.callId = sig.callId;
+      state.call.peerId = peerId;
+      state.call.mediaMode = sig.mediaMode === 'video' ? 'video' : 'audio';
+      state.call.pendingOffer = sig;
+      state.call.pendingIce = [];
+      state.call.pqCallKeyBytes = keyBytes;
+      state.call.pqCallKeyB64 = sig.pqCallKeyB64 || '';
+      state.call.sasCode = sas;
+      state.call.sframeActive = false;
+      updateCallHud();
+      return;
+    }
+
+    if (!state.call.active || state.call.callId !== sig.callId || (state.call.peerId && peerId !== state.call.peerId)) return;
+
+    if (kind === 'call_answer' && state.call.pc && sig.sdp) {
+      try {
+        await state.call.pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: sig.sdp }));
+        await flushPendingIce(state.call.pc);
+        state.call.state = 'active';
+        startCallTimer();
+        updateCallHud();
+      } catch (e) {
+        showToast('Call answer error: ' + e.message, 'err');
+        cleanupCallState();
+      }
+    } else if (kind === 'call_ice' && sig.candidate) {
+      if (state.call.pc && state.call.pc.remoteDescription) {
+        try {
+          await state.call.pc.addIceCandidate(new RTCIceCandidate(JSON.parse(sig.candidate)));
+        } catch (_) {}
+      } else {
+        state.call.pendingIce.push(sig.candidate);
+      }
+    } else if (kind === 'call_hangup' || kind === 'call_reject') {
+      cleanupCallState();
+      showToast(kind === 'call_reject' ? 'Call declined' : 'Call ended', '');
+    }
+  }
+
+  // ============================================================================
+  // In-App Auto-Update Banner Check
+  // ============================================================================
+  async function checkForAppUpdate() {
+    try {
+      const res = await apiGet('/api/whisper/update-check');
+      if (!res || res.updateAvailable !== true || !res.latestVersion) return;
+      const latest = String(res.latestVersion).trim();
+      try {
+        if (sessionStorage.getItem('qveil_dismissed_update') === latest) return;
+      } catch (_) {}
+      const releaseUrl = String(res.releaseUrl || '').trim();
+      const safeUrl = releaseUrl.startsWith('https://')
+        ? releaseUrl
+        : 'https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/latest';
+      const link = $('update-link');
+      link.textContent = 'Update available: ' + latest;
+      link.href = safeUrl;
+      $('update-pill').dataset.version = latest;
+      $('update-pill').hidden = false;
+    } catch (_) {
+      // Offline / unreachable: stay silently hidden.
+    }
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -1501,6 +2812,8 @@ const whisperDashboardHTML = `<!doctype html>
       try { relayLabel = new URL(p.relayUrl).host; } catch (_) { relayLabel = p.relayUrl; }
     }
     $('insp-relay').textContent = relayLabel;
+    state.showMessagePreviews = !!p.showMessagePreviews;
+    if ($('pref-notif-previews')) $('pref-notif-previews').checked = state.showMessagePreviews;
     if (p.vpnConnected && !state.vpnConnected) {
       updateVpnUi({ connected: true });
     }
@@ -1645,6 +2958,8 @@ const whisperDashboardHTML = `<!doctype html>
     $('safety-bar').hidden = !peer;
     $('inspector-peer-panel').hidden = !peer;
     $('btn-header-safety').hidden = !peer;
+    $('btn-call-audio').hidden = !peer;
+    $('btn-call-video').hidden = !peer;
     if (!hasThread) return;
 
     updateTransportBadge();
@@ -2426,6 +3741,8 @@ const whisperDashboardHTML = `<!doctype html>
 
   async function openDevicesModal() {
     switchDeviceTab('list');
+    $('link-qr-wrap').hidden = true;
+    $('link-qr-slot').replaceChildren();
     $('link-bundle-out-wrap').hidden = true;
     $('link-pin-input').value = '';
     $('redeem-bundle-input').value = '';
@@ -2447,9 +3764,28 @@ const whisperDashboardHTML = `<!doctype html>
     }
     try {
       const res = await apiPost('/api/whisper/devices/link', { passcode });
-      $('link-bundle-out').value = res.linkBundle || '';
+      const bundle = res.linkBundle || '';
+      const qrToken = res.qrLinkBundle || bundle;
+      $('link-bundle-out').value = bundle;
       $('link-bundle-out-wrap').hidden = false;
-      copyText(res.linkBundle || '', 'QVEIL-LINK-V1 bundle');
+
+      const qrSlot = $('link-qr-slot');
+      qrSlot.replaceChildren();
+      let svg = qrToken ? renderQrSvg(qrToken, { ecc: 'L', label: 'PQ Device Linking Token QR' }) : null;
+      if (!svg && res.accountId) {
+        const fallbackUri = 'qveil-whisper://link?acc=' + encodeURIComponent(res.accountId) +
+          '&epoch=' + encodeURIComponent(String(res.syncEpoch || 0)) +
+          (res.syncMailboxId ? ('&mb=' + encodeURIComponent(res.syncMailboxId)) : '');
+        svg = renderQrSvg(fallbackUri, { ecc: 'M', label: 'PQ Device Link Metadata QR' });
+        $('link-qr-caption').textContent = 'Snapshot large: use the copied QVEIL-LINK-V1 bundle to transfer full history.';
+      } else {
+        $('link-qr-caption').textContent = 'Scan this 1-time PQ device-linking QR on your phone or second laptop.';
+      }
+      if (svg) {
+        qrSlot.appendChild(svg);
+        $('link-qr-wrap').hidden = false;
+      }
+      copyText(bundle, 'QVEIL-LINK-V1 bundle');
     } catch (e) {
       errEl.textContent = e.message;
       errEl.className = 'modal-err show';
@@ -2557,6 +3893,16 @@ const whisperDashboardHTML = `<!doctype html>
       errEl.className = 'modal-err show';
       return;
     }
+    if (raw.startsWith('qveil-whisper://add')) {
+      try {
+        const u = new URL(raw);
+        const nm = u.searchParams.get('name') || '';
+        if (nm && !$('add-display-name').value.trim()) $('add-display-name').value = nm;
+      } catch (_) {}
+      errEl.textContent = 'Whisper QR URI parsed! Now paste the peer\'s full signed PQ Invite Card JSON to verify their ML-KEM-1024 + HQC-256 + SLH-DSA keys.';
+      errEl.className = 'modal-err show';
+      return;
+    }
     try {
       parsed = JSON.parse(raw);
     } catch (e) {
@@ -2661,6 +4007,18 @@ const whisperDashboardHTML = `<!doctype html>
         }
       } catch (_) {}
     });
+    es.addEventListener('call_signal', (ev) => {
+      try {
+        const data = JSON.parse(ev.data || '{}');
+        if (data && data.callSignal) handleIncomingCallSignal(data.callSignal);
+      } catch (_) {}
+    });
+    es.addEventListener('notification', (ev) => {
+      try {
+        const data = JSON.parse(ev.data || '{}');
+        dispatchNativeNotification(data);
+      } catch (_) {}
+    });
     const handleVpnEvent = (ev) => {
       try {
         const data = JSON.parse(ev.data || '{}');
@@ -2680,6 +4038,19 @@ const whisperDashboardHTML = `<!doctype html>
 
   function bindEvents() {
     $('btn-vpn-toggle').addEventListener('click', toggleVpn);
+    $('btn-update-dismiss').addEventListener('click', () => {
+      const ver = $('update-pill').dataset.version || '';
+      if (ver) { try { sessionStorage.setItem('qveil_dismissed_update', ver); } catch (_) {} }
+      $('update-pill').hidden = true;
+    });
+    $('btn-share-qr').addEventListener('click', openShareModal);
+    $('btn-insp-share-qr').addEventListener('click', openShareModal);
+    $('me-card').addEventListener('click', openShareModal);
+    $('btn-share-close').addEventListener('click', closeShareModal);
+    $('share-modal').addEventListener('click', (ev) => { if (ev.target === $('share-modal')) closeShareModal(); });
+    $('btn-share-copy-uri').addEventListener('click', () => copyText(buildMyWhisperInviteUri(), 'Whisper Invite URI'));
+    $('btn-share-copy-bundle').addEventListener('click', () => copyMyInviteCard(true));
+    $('btn-share-copy-card').addEventListener('click', () => copyMyInviteCard(false));
     $('btn-copy-invite').addEventListener('click', () => copyMyInviteCard(false));
     $('btn-empty-copy').addEventListener('click', () => copyMyInviteCard(false));
     $('btn-insp-copy-card').addEventListener('click', () => copyMyInviteCard(false));
@@ -2695,10 +4066,48 @@ const whisperDashboardHTML = `<!doctype html>
     $('btn-poll').addEventListener('click', () => pollInbox(true));
     $('btn-verify-peer').addEventListener('click', verifyCurrentPeer);
     $('btn-insp-verify').addEventListener('click', verifyCurrentPeer);
-    $('btn-header-safety').addEventListener('click', () => {
-      const ws = $('workspace');
-      if (window.innerWidth <= 1180) ws.classList.add('inspector-open-overlay');
-      else { state.inspectorClosed = false; ws.classList.remove('inspector-closed'); }
+    $('btn-insp-safety-qr').addEventListener('click', openSafetyModal);
+    $('btn-header-safety').addEventListener('click', openSafetyModal);
+    $('btn-safety-close').addEventListener('click', closeSafetyModal);
+    $('safety-modal').addEventListener('click', (ev) => { if (ev.target === $('safety-modal')) closeSafetyModal(); });
+    $('btn-safety-copy').addEventListener('click', () => {
+      const peer = getSelectedContact();
+      if (peer) copyText(formatSafetyNumber(peer.safetyNumber), 'Safety Number');
+    });
+    $('btn-safety-verify').addEventListener('click', async () => {
+      await verifyCurrentPeer();
+      openSafetyModal();
+    });
+    $('btn-call-audio').addEventListener('click', () => startOutgoingCall('audio'));
+    $('btn-call-video').addEventListener('click', () => startOutgoingCall('video'));
+    $('btn-call-accept-audio').addEventListener('click', () => acceptIncomingCall('audio'));
+    $('btn-call-accept-video').addEventListener('click', () => acceptIncomingCall('video'));
+    $('btn-call-decline').addEventListener('click', () => hangupCall(true));
+    $('btn-call-hangup').addEventListener('click', () => hangupCall(false));
+    $('btn-call-mute').addEventListener('click', () => {
+      if (!state.call.localStream) return;
+      state.call.micMuted = !state.call.micMuted;
+      state.call.localStream.getAudioTracks().forEach((t) => { t.enabled = !state.call.micMuted; });
+      updateCallHud();
+    });
+    $('btn-call-cam').addEventListener('click', () => {
+      if (!state.call.localStream) return;
+      state.call.camOff = !state.call.camOff;
+      state.call.localStream.getVideoTracks().forEach((t) => { t.enabled = !state.call.camOff; });
+      updateCallHud();
+    });
+    $('pref-notif-previews').addEventListener('change', async (ev) => {
+      const enabled = !!ev.target.checked;
+      state.showMessagePreviews = enabled;
+      if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        try { Notification.requestPermission(); } catch (_) {}
+      }
+      try {
+        await apiPost('/api/whisper/preferences', { showMessagePreviews: enabled });
+        showToast(enabled ? 'Notification previews enabled' : 'Notification previews hidden', 'ok');
+      } catch (e) {
+        showToast('Preference error: ' + e.message, 'err');
+      }
     });
     $('btn-audit').addEventListener('click', runVpnAudit);
     $('btn-send').addEventListener('click', sendMessage);
@@ -2768,6 +4177,8 @@ const whisperDashboardHTML = `<!doctype html>
         closeAddModal();
         closeGroupModal();
         closeDevicesModal();
+        closeShareModal();
+        closeSafetyModal();
         $('workspace').classList.remove('sidebar-open', 'inspector-open-overlay');
       }
     });
@@ -2777,6 +4188,7 @@ const whisperDashboardHTML = `<!doctype html>
     bindEvents();
     await Promise.all([loadProfile(), loadContacts(), loadGroups(), loadP2PStatus(), refreshVpnStatus(true)]);
     connectEvents();
+    checkForAppUpdate();
     setInterval(() => {
       if (!document.hidden) pollInbox(false);
     }, 15000);

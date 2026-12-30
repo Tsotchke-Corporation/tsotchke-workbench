@@ -4,7 +4,7 @@
 # to sign and notarize for zero-warning macOS Gatekeeper distribution.
 set -euo pipefail
 
-VERSION="${1:-${VERSION:-1.6.7}}"
+VERSION="${1:-${VERSION:-1.6.8}}"
 VERSION="${VERSION#v}"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 OUT="${2:-$REPO/interop/go/dist}"
@@ -64,7 +64,8 @@ cat >"$PLIST_TMP" <<PLIST
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Q-Veil Whisper uses the microphone to record end-to-end encrypted voice notes.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Q-Veil Whisper uses the microphone for end-to-end encrypted voice notes and 1:1 post-quantum calls.</string>
+  <key>NSCameraUsageDescription</key><string>Q-Veil Whisper uses the camera for end-to-end post-quantum encrypted 1:1 video calls.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key><true/>
@@ -80,7 +81,7 @@ chmod +x "$APP/Contents/Resources/qveil-whisper"
 swiftc -O -target "${SWIFT_ARCH}-apple-macos13.0" \
   "$REPO/apps/desktop/macos/QVeilWhisperMacApp.swift" \
   -o "$APP/Contents/MacOS/QVeilWhisper" \
-  -framework AppKit -framework WebKit -framework Foundation -framework Security
+  -framework AppKit -framework WebKit -framework Foundation -framework Security -framework UserNotifications
 
 SIGN_ID="${APPLE_SIGN_IDENTITY:-${APPLE_DEVELOPER_ID:--}}"
 SIGN_ARGS=(--force --deep --sign "$SIGN_ID")

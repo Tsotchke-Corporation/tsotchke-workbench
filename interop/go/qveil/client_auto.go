@@ -410,6 +410,9 @@ func directoryCachePath() string {
 	if custom := os.Getenv("QVEIL_DIRECTORY_CACHE"); custom != "" {
 		return custom
 	}
+	if walletDir := os.Getenv("QVEIL_WALLET_DIR"); walletDir != "" {
+		return filepath.Join(walletDir, "directory-cache.json")
+	}
 	cfgDir, err := os.UserConfigDir()
 	if err != nil || cfgDir == "" {
 		return ""
@@ -422,11 +425,40 @@ func saveCachedSignedDirectory(sd *SignedDirectory) {
 	if p == "" || sd == nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	if raw, err := json.Marshal(sd); err == nil {
-		_ = os.WriteFile(p, raw, 0o600)
+	raw, err := json.Marshal(sd)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".directory-cache-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		_ = os.Remove(tmpName)
 	}
 }
 

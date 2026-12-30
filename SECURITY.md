@@ -6,7 +6,7 @@ Tsotchke Corporation welcomes independent security audits, cryptographic review,
 
 | Version | Supported |
 | :--- | :--- |
-| `v1.6.7` (`v1.6.x` / `main`) | Yes (active security patches & live mainnet relays) |
+| `v1.6.8` (`v1.6.x` / `main`) | Yes (active security patches & live mainnet relays) |
 | `< v1.6.0` | Upgrade to latest `v1.6.x` release |
 
 ## Reporting a Vulnerability
@@ -22,7 +22,7 @@ Instead, report privately via either:
 - **Triage & Severity Assessment:** Within **5 business days**.
 - **Fix & Coordinated Disclosure:** Critical/High protocol, cryptographic, or leak bugs are patched immediately and released with a public security advisory and regression test under `go test -race` / `cargo test`.
 
-## Active Security Controls (`v1.6.7`)
+## Active Security Controls (`v1.6.8`)
 - **Whisper Local Control-Plane Auth:** Native desktop/mobile launchers bind `qveil-whisper` on an ephemeral loopback port with a fresh 256-bit random token; the HTTP server enforces `HttpOnly; SameSite=Strict` session cookies and `X-QVeil-Token` local authentication across all GET and POST API routes.
 - **Encrypted Whisper Identity & Ratchet Storage:** Persistent Whisper v3 identity keys and ratchet states are stored encrypted on disk with strict `0600` file permissions.
 - **Rotating WebTransport Certificates:** HTTP/3 WebTransport UFT v2 endpoints rotate 13-day ephemeral TLS certificates with fail-closed SHA-256 `serverCertificateHashes` pinning on the browser client.

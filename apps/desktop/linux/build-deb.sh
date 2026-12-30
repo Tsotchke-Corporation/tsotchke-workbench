@@ -9,7 +9,7 @@
 #   ./apps/desktop/linux/build-deb.sh [version] [arch] [bin_dir] [out_dir]
 set -euo pipefail
 
-VERSION="${1:-1.6.7}"
+VERSION="${1:-1.6.8}"
 ARCH="${2:-amd64}"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 BIN_DIR="${3:-$REPO/dist/qveil-release/qveil-v${VERSION}-linux-${ARCH}}"
