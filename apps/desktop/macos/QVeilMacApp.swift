@@ -721,7 +721,9 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let singleQuote: (String) -> String = { s in
             "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
-        let shellCmd = "QVEIL_WALLET_DIR=\(singleQuote(walletDir)) \(singleQuote(exe)) >/dev/null 2>&1 &"
+        let uid = getuid()
+        let gid = getgid()
+        let shellCmd = "QVEIL_WALLET_DIR=\(singleQuote(walletDir)) QVEIL_WALLET_UID=\(uid) QVEIL_WALLET_GID=\(gid) \(singleQuote(exe)) >/dev/null 2>&1 &"
         let appleEscaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let script = "do shell script \"\(appleEscaped)\" with administrator privileges"
         let proc = Process()

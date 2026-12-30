@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -91,6 +92,20 @@ func main() {
 			}
 			if cw, cErr := qveil.OpenDurableBlindCreditWallet(filepath.Join(walDir, "blind_credits.json")); cErr == nil {
 				ctrl.AttachCreditWallet(cw, nil)
+			}
+			// Wave 93: When elevated to root for L3 utun, chown wallet dir & files back to the
+			// real non-root user so future unprivileged launches never hit EACCES!
+			if os.Geteuid() == 0 {
+				if uStr, gStr := os.Getenv("QVEIL_WALLET_UID"), os.Getenv("QVEIL_WALLET_GID"); uStr != "" && gStr != "" {
+					if uid, uErr := strconv.Atoi(uStr); uErr == nil && uid > 0 {
+						if gid, gErr := strconv.Atoi(gStr); gErr == nil && gid >= 0 {
+							_ = os.Chown(walDir, uid, gid)
+							for _, name := range []string{"wallet.key", "wallet.enc.json", "blind_credits.json"} {
+								_ = os.Chown(filepath.Join(walDir, name), uid, gid)
+							}
+						}
+					}
+				}
 			}
 		}
 	}

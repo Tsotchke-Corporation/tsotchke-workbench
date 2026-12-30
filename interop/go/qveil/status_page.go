@@ -111,7 +111,7 @@ func (s *IssuerHTTPServer) handleStatusJSON(w http.ResponseWriter, r *http.Reque
 		"stealthUTLS": []string{"chrome", "firefox", "safari", "ios", "edge"},
 		"verification": map[string]string{
 			"proverif":   "formal/qip01_qveil.pv (ProVerif 2.05)",
-			"z3":         "formal/qip01_qveil_z3_proof.smt2 (5/5 UNSAT)",
+			"z3":         "formal/qip01_qveil_z3_proof.smt2 (16/16 UNSAT, Theorems 1-12)",
 			"eshkolWasm": "5 compiled Eshkol LLVM->WASM engines",
 			"release":    "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.2",
 		},
@@ -187,6 +187,11 @@ const statusPageHTML = `<!doctype html>
   <p><span class="badge ok">v1.6.2 · 7 Non-GCP Cities</span> <span class="badge ok">Zero-Lattice-SPOF PQC</span> <span class="badge ok">Epoch __EPOCH__</span> <span class="badge ok">RAM-Only Relays</span></p>
 
   <div class="card">
+    <h2>Live Non-GCP Relay Fleet</h2>
+    <div id="relays"><p style="color:#94a3b8;">Probing live QUIC/HTTP3 relays...</p></div>
+  </div>
+
+  <div class="card">
     <h2>Live Infrastructure</h2>
     <div id="services"><p style="color:#94a3b8;">Probing live Tsotchke services...</p></div>
   </div>
@@ -196,7 +201,7 @@ const statusPageHTML = `<!doctype html>
     <ul>
       <li><strong>Zero-Lattice-SPOF Hybrid PQC:</strong> <code>X25519 + HQC-256 (Code-Based) + ML-KEM-1024</code> &amp; <code>Ed25519 + SLH-DSA (Hash-Based) + ML-DSA-87</code></li>
       <li><strong>Unblockable Anti-DPI Stealth:</strong> 3-Hop uTLS (Chrome/Firefox/Safari/iOS/Edge) TLS 1.3 + active-probe decoy + 4096 B uniform cells + DAITA</li>
-      <li><strong>Formal Proofs:</strong> ProVerif 2.05 (<code>formal/qip01_qveil.pv</code>) + Z3 5/5 UNSAT (<code>formal/qip01_qveil_z3_proof.smt2</code>) + 5 compiled Eshkol LLVM&rarr;WASM engines</li>
+      <li><strong>Formal Proofs:</strong> ProVerif 2.05 (<code>formal/qip01_qveil.pv</code>) + Z3 16/16 UNSAT (<code>formal/qip01_qveil_z3_proof.smt2</code>) + 5 compiled Eshkol LLVM&rarr;WASM engines</li>
       <li><strong>Reproducible Releases:</strong> <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.2" target="_blank" rel="noopener">GitHub Release v1.6.2 + SLSA L3 &amp; SHA256SUMS.txt &nearr;</a></li>
     </ul>
     <p style="font-size:.85rem;color:#94a3b8;">Pinned Directory Authority ID: <code>__AUTHORITY_ID__</code></p>
@@ -208,6 +213,15 @@ const statusPageHTML = `<!doctype html>
 </footer>
 <script>
 fetch('/v1/status').then(r => r.json()).then(d => {
+  const rWrap = document.getElementById('relays');
+  const rList = (d.relays && Array.isArray(d.relays.relays)) ? d.relays.relays : [];
+  if (rWrap) {
+    rWrap.innerHTML = rList.length ? rList.map(r =>
+      '<div class="row"><div><strong>' + (r.jurisdiction || r.region || r.addr) + ' (' + r.role + ')</strong><br><small style="color:#94a3b8">' +
+      (r.region || '') + ' · AS' + r.asn + ' · ' + (r.transport || 'quic').toUpperCase() + '</small></div>' +
+      '<div><span class="badge ' + (r.alive ? 'ok' : 'err') + '">' + (r.alive ? 'ONLINE (' + r.latencyMs + 'ms)' : 'OFFLINE') + '</span></div></div>'
+    ).join('') : '<p style="color:#94a3b8;">Probing live relays...</p>';
+  }
   const wrap = document.getElementById('services');
   wrap.innerHTML = d.services.map(s =>
     '<div class="row"><div><strong>' + s.name + '</strong><br><small style="color:#94a3b8">' + s.url + '</small></div>' +

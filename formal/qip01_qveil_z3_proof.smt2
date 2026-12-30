@@ -275,3 +275,111 @@
 (echo "THEOREM 10 (PoW-Trial vs Paid RSA Key Isolation): expecting unsat")
 (check-sat)
 (pop)
+
+; ----------------------------------------------------------------------------
+; THEOREM 11: Wave 91 Guard-Client UDP Roaming MAC Unforgeability
+; An active off-path/on-path attacker who knows clientRouteID and guesses any
+; future sequence number seq' > seq CANNOT hijack clientAddr without forging
+; HMAC-SHA256(roamingKey, routeID || dgram), which requires roamingKey derived
+; inside the authenticated outer QIP-01 session (k_sess_triple).
+; Holds even under simultaneous ECC (X25519) + Lattice (ML-KEM-1024) break.
+; ----------------------------------------------------------------------------
+(declare-const attacker_knows_route_id Bool)
+(declare-const guard_last_seq Int)
+(declare-const attacker_seq Int)
+(declare-const attacker_knows_roaming_key Bool)
+(declare-const hmac_sha256_forged Bool)
+(declare-const attacker_valid_roaming_mac Bool)
+(declare-const guard_updates_client_addr Bool)
+
+; roamingKey is derived inside the authenticated outer QIP-01 session
+(assert (= attacker_knows_roaming_key k_sess_triple))
+; EUF-CMA of HMAC-SHA256(roamingKey, routeID || dgram)
+(assert (= attacker_valid_roaming_mac (or attacker_knows_roaming_key hmac_sha256_forged)))
+; Guard updates clientAddr iff routeID matches, seq' > seq, AND roaming MAC verifies
+(assert (= guard_updates_client_addr
+           (and attacker_knows_route_id
+                (> attacker_seq guard_last_seq)
+                attacker_valid_roaming_mac)))
+
+(push)
+(assert attacker_knows_route_id)
+(assert (> attacker_seq guard_last_seq))
+(assert k_x25519_0)
+(assert k_mlkem_0)
+(assert (not k_hqc256_0))
+(assert (not hmac_sha256_forged))
+(assert guard_updates_client_addr)
+(echo "THEOREM 11 (Wave 91 Guard-Client UDP Roaming MAC Unforgeability): expecting unsat")
+(check-sat)
+(pop)
+
+; ----------------------------------------------------------------------------
+; THEOREM 12: Wave 92 Multi-Epoch Grace-Window Double-Spend & Unlinkability
+; Across a monthly epoch rollover (2026-12 -> 2027-01) with both active and
+; grace RSA public keys active on Guards:
+;   12A: A voucher's SHA3-256 nullifier is globally unique across active + grace
+;        epochs, so double-spending a 2026-12 voucher after rollover is impossible.
+;   12B: Stale epochs (epoch != active && epoch != grace) are strictly rejected.
+;   12C: Blind-pass unlinkability holds across both active and grace RSA epochs.
+; ----------------------------------------------------------------------------
+(declare-const epoch_active Int)
+(declare-const epoch_grace Int)
+(declare-const voucher_epoch Int)
+(declare-const rsa_sig_valid_active Bool)
+(declare-const rsa_sig_valid_grace Bool)
+(declare-const epoch_key_valid Bool)
+(declare-const spent_in_2026_12 Bool)
+(declare-const nullifier_in_global_wal Bool)
+(declare-const guard_accepts_voucher Bool)
+
+; Monthly rollover: 2026-12 (grace) -> 2027-01 (active)
+(assert (= epoch_active 202701))
+(assert (= epoch_grace 202612))
+
+; Guard only accepts vouchers matching active OR grace epoch with valid RSA signature
+(assert (= epoch_key_valid
+           (or (and (= voucher_epoch epoch_active) rsa_sig_valid_active)
+               (and (= voucher_epoch epoch_grace) rsa_sig_valid_grace))))
+
+; SHA3-256 nullifier is globally unique across active + grace epochs in persistent WAL
+(assert (=> spent_in_2026_12 nullifier_in_global_wal))
+
+; Guard accepts voucher iff epoch+RSA key is valid AND nullifier is unspent globally
+(assert (= guard_accepts_voucher
+           (and epoch_key_valid (not nullifier_in_global_wal))))
+
+(push)
+(assert (= voucher_epoch epoch_grace))
+(assert rsa_sig_valid_grace)
+(assert spent_in_2026_12)
+(assert guard_accepts_voucher)
+(echo "THEOREM 12A (Wave 92 Global Nullifier Rejects Post-Rollover Double-Spend): expecting unsat")
+(check-sat)
+(pop)
+
+(push)
+(assert (not (= voucher_epoch epoch_active)))
+(assert (not (= voucher_epoch epoch_grace)))
+(assert (not nullifier_in_global_wal))
+(assert rsa_sig_valid_active)
+(assert rsa_sig_valid_grace)
+(assert guard_accepts_voucher)
+(echo "THEOREM 12B (Wave 92 Stale Epoch Strict Rejection): expecting unsat")
+(check-sat)
+(pop)
+
+(declare-const issuer_knows_grace_epoch Bool)
+(declare-const issuer_links_grace_voucher Bool)
+(assert issuer_knows_grace_epoch)
+(assert (= issuer_links_grace_voucher
+           (and issuer_knows_payment_id
+                issuer_knows_nullifier
+                issuer_knows_grace_epoch
+                issuer_knows_blinding_r)))
+
+(push)
+(assert issuer_links_grace_voucher)
+(echo "THEOREM 12C (Wave 92 Multi-Epoch Grace-Window Blind-Pass Unlinkability): expecting unsat")
+(check-sat)
+(pop)

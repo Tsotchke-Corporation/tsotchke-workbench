@@ -59,18 +59,36 @@ fun id_hash(pkey, pkey, pkey) : bitstring.
 fun hash_t12(dh_pub, kem_pk, hqc_pk, dh_pub, kem_ct, hqc_ct, pkey, pkey, pkey, bitstring) : bitstring.
 fun hash_t123(bitstring, pkey, pkey, pkey, bitstring) : bitstring.
 fun kdf_triple(dh_pub, bitstring, bitstring, bitstring) : sym_key.
+fun kdf_roaming(sym_key) : sym_key.
+fun hmac_sha256(sym_key, bitstring) : bitstring.
 fun aead_enc(bitstring, sym_key) : bitstring.
 reduc forall m: bitstring, k: sym_key; aead_dec(aead_enc(m, k), k) = m.
+
+(* Wave 92: Multi-Epoch Grace-Window RSA Voucher Primitives (2026-12 -> 2027-01) *)
+const epoch_active : bitstring.
+const epoch_grace  : bitstring.
+const epoch_stale  : bitstring.
+fun sign_rsa_voucher(bitstring, bitstring, skey) : bitstring.
+reduc forall nul: bitstring, ep: bitstring, k: skey;
+  verify_rsa_voucher(sign_rsa_voucher(nul, ep, k), ep, pk_of(k)) = nul.
 
 (* Security Events & Secret Payload *)
 free secret_payload : bitstring [private].
 event ResponderStarts(bitstring, bitstring, bitstring).
 event InitiatorAccepts(bitstring, bitstring, bitstring).
+event ClientSendsRoam(bitstring, bitstring, bitstring).
+event GuardAcceptsRoam(bitstring, bitstring, bitstring).
+event GuardAcceptsVoucherEpoch(bitstring, bitstring).
 
 query attacker(secret_payload).
 (* Injective server authentication & HQC-256 key agreement under pinned IDHex (even with total ECC+Lattice compromise) *)
 query idR: bitstring, t12: bitstring, ss_hqc: bitstring;
   inj-event(InitiatorAccepts(idR, t12, ss_hqc)) ==> inj-event(ResponderStarts(idR, t12, ss_hqc)).
+(* Wave 91: Guard-Client UDP Roaming MAC Unforgeability (even when routeID is public and ECC+Lattice are broken) *)
+query routeID: bitstring, dgram: bitstring, mac: bitstring;
+  inj-event(GuardAcceptsRoam(routeID, dgram, mac)) ==> inj-event(ClientSendsRoam(routeID, dgram, mac)).
+(* Wave 92: Stale epochs (epoch != active && epoch != grace) are strictly rejected by Guards *)
+query nul: bitstring; event(GuardAcceptsVoucherEpoch(nul, epoch_stale)).
 
 let Initiator(pinned_idR: bitstring, pkR_ed: pkey, pkR_dsa: pkey, pkR_slh: pkey) =
   (* Fresh unlinkable per-hop client identity (Wave 22 C2) *)
@@ -106,7 +124,15 @@ let Initiator(pinned_idR: bitstring, pkR_ed: pkey, pkR_dsa: pkey, pkR_slh: pkey)
   let sigI_slh = sign_slhdsa(t123, skI_slh) in
   let sessKey = kdf_triple(ss_x, ss_kem, ss_hqc, t123) in
   (* Msg3 (matches interop/go/qveil/crypto.go hsMsg3): InitID + triple signature over t123 + encrypted payload *)
-  out(net, (pk_of(skI_ed), pk_of(skI_dsa), pk_of(skI_slh), idI, sigI_ed, sigI_dsa, sigI_slh, aead_enc(secret_payload, sessKey))).
+  out(net, (pk_of(skI_ed), pk_of(skI_dsa), pk_of(skI_slh), idI, sigI_ed, sigI_dsa, sigI_slh, aead_enc(secret_payload, sessKey)));
+  (* Wave 91: Guard-Client UDP Roaming authenticated by HMAC-SHA256(roamingKey, routeID || dgram) *)
+  new routeID: bitstring;
+  new roam_dgram: bitstring;
+  out(net, routeID);
+  let roamingKey = kdf_roaming(sessKey) in
+  let roam_mac = hmac_sha256(roamingKey, (routeID, roam_dgram)) in
+  event ClientSendsRoam(routeID, roam_dgram, roam_mac);
+  out(net, (routeID, roam_dgram, roam_mac)).
 
 let Responder(skR_ed: skey, skR_dsa: skey, skR_slh: skey) =
   let idR = id_hash(pk_of(skR_ed), pk_of(skR_dsa), pk_of(skR_slh)) in
@@ -133,14 +159,31 @@ let Responder(skR_ed: skey, skR_dsa: skey, skR_slh: skey) =
   if verify_slhdsa(sigI_slh, pkI_slh) = t123 then
   let sessKey = kdf_triple(ss_x, ss_kem, ss_hqc, t123) in
   let pt = aead_dec(enc_m, sessKey) in
+  (* Wave 91: Guard verifies roaming MAC before updating clientAddr *)
+  let roamingKey = kdf_roaming(sessKey) in
+  in(net, (r_routeID: bitstring, r_dgram: bitstring, r_mac: bitstring));
+  if r_mac = hmac_sha256(roamingKey, (r_routeID, r_dgram)) then
+  event GuardAcceptsRoam(r_routeID, r_dgram, r_mac);
   0.
+
+(* Wave 92: Guard Multi-Epoch Grace-Window Voucher Gate *)
+let GuardVoucherGate(pk_active: pkey, pk_grace: pkey) =
+  in(net, (ep: bitstring, sig: bitstring));
+  if ep = epoch_active then
+    let nul = verify_rsa_voucher(sig, ep, pk_active) in
+    event GuardAcceptsVoucherEpoch(nul, ep)
+  else if ep = epoch_grace then
+    let nul = verify_rsa_voucher(sig, ep, pk_grace) in
+    event GuardAcceptsVoucherEpoch(nul, ep).
 
 process
   new skR_ed: skey; new skR_dsa: skey; new skR_slh: skey;
+  new sk_rsa_active: skey; new sk_rsa_grace: skey; new sk_rsa_stale: skey;
   let pinned_idR = id_hash(pk_of(skR_ed), pk_of(skR_dsa), pk_of(skR_slh)) in
-  (* Public relay keys & pinned IDHex *)
-  out(net, (pk_of(skR_ed), pk_of(skR_dsa), pk_of(skR_slh), pinned_idR));
-  (* ADVERSARIAL COMPROMISE: Leak ALL Ed25519 + ALL ML-DSA-87 lattice relay identity keys! *)
-  out(net, (skR_ed, skR_dsa));
+  (* Public relay keys, pinned IDHex, and epoch RSA public keys *)
+  out(net, (pk_of(skR_ed), pk_of(skR_dsa), pk_of(skR_slh), pinned_idR, pk_of(sk_rsa_active), pk_of(sk_rsa_grace)));
+  (* ADVERSARIAL COMPROMISE: Leak ALL Ed25519 + ALL ML-DSA-87 lattice relay identity keys + stale RSA key! *)
+  out(net, (skR_ed, skR_dsa, sk_rsa_stale));
   ( (!Initiator(pinned_idR, pk_of(skR_ed), pk_of(skR_dsa), pk_of(skR_slh)))
-  | (!Responder(skR_ed, skR_dsa, skR_slh)) )
+  | (!Responder(skR_ed, skR_dsa, skR_slh))
+  | (!GuardVoucherGate(pk_of(sk_rsa_active), pk_of(sk_rsa_grace))) )

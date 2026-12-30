@@ -2,9 +2,12 @@ package qveil
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"sync"
 	"time"
+
+	"github.com/quic-go/quic-go"
 )
 
 // RelayHealthStatus records the last live reachability check for a single Q-Veil relay.
@@ -14,6 +17,7 @@ type RelayHealthStatus struct {
 	Region       string `json:"region"`
 	Jurisdiction string `json:"jurisdiction"`
 	ASN          uint32 `json:"asn"`
+	Transport    string `json:"transport,omitempty"` // "quic" or "tcp"
 	Alive        bool   `json:"alive"`
 	LatencyMs    int64  `json:"latencyMs"`
 	CheckedAt    int64  `json:"checkedAtUnix"`
@@ -28,6 +32,7 @@ type DirectoryHealthProber struct {
 	interval  time.Duration
 	timeout   time.Duration
 	dialFn    func(ctx context.Context, addr string) error
+	quicDial  func(ctx context.Context, addr string) error
 
 	mu            sync.RWMutex
 	statuses      []RelayHealthStatus
@@ -59,6 +64,19 @@ func NewDirectoryHealthProber(srv *IssuerHTTPServer, relays []RelayDescriptor, i
 			_ = c.Close()
 			return nil
 		},
+		quicDial: func(ctx context.Context, addr string) error {
+			tlsCfg := &tls.Config{
+				InsecureSkipVerify: true, // Reachability probe only; data-plane pins Ed25519+SLH-DSA+ML-DSA-87!
+				NextProtos:         []string{QuicALPN},
+			}
+			qCfg := &quic.Config{HandshakeIdleTimeout: 3 * time.Second}
+			conn, err := quic.DialAddr(ctx, addr, tlsCfg, qCfg)
+			if err != nil {
+				return err
+			}
+			_ = conn.CloseWithError(0, "health-probe")
+			return nil
+		},
 	}
 }
 
@@ -75,7 +93,14 @@ func (p *DirectoryHealthProber) ProbeOnce(ctx context.Context) []RelayHealthStat
 			pCtx, cancel := context.WithTimeout(ctx, p.timeout)
 			defer cancel()
 			start := time.Now()
-			err := p.dialFn(pCtx, desc.Addr)
+			transport := "tcp"
+			var err error
+			if desc.QuicAddr != "" && p.quicDial != nil {
+				transport = "quic"
+				err = p.quicDial(pCtx, desc.QuicAddr)
+			} else {
+				err = p.dialFn(pCtx, desc.Addr)
+			}
 			lat := time.Since(start).Milliseconds()
 			statuses[idx] = RelayHealthStatus{
 				Addr:         desc.Addr,
@@ -83,6 +108,7 @@ func (p *DirectoryHealthProber) ProbeOnce(ctx context.Context) []RelayHealthStat
 				Region:       desc.Region,
 				Jurisdiction: desc.Jurisdiction,
 				ASN:          desc.ASN,
+				Transport:    transport,
 				Alive:        err == nil,
 				LatencyMs:    lat,
 				CheckedAt:    time.Now().UTC().Unix(),

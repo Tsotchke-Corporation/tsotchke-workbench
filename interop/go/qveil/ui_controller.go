@@ -567,6 +567,15 @@ func (d *DesktopController) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(d.Status())
 	})
+	mux.HandleFunc("/api/update/check", func(w http.ResponseWriter, r *http.Request) {
+		res, err := CheckForClientUpdate(r.Context(), nil)
+		if err != nil {
+			http.Error(w, "update check failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+	})
 	mux.HandleFunc("/api/wallet/status", func(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		wal := d.wallet

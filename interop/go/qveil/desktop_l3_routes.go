@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 var validTunIfacePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,31}$`)
@@ -378,7 +379,68 @@ type DesktopL3Session struct {
 	PriorDNS   map[string][]string
 	dev        *OSTunDevice
 	bridge     *ClientTUNBridge
+	mu         sync.Mutex
+	curGateway string
+	stopMon    chan struct{}
 	closeOnce  sync.Once
+}
+
+// BuildGatewayRefreshCmds returns the OS route commands to move the Guard /32 bypass host route
+// from oldGW to newGW when a laptop roams between Wi-Fi and a phone hotspot while L3 TUN is up.
+func BuildGatewayRefreshCmds(goos, guardIP, oldGW, newGW string) ([][]string, error) {
+	if net.ParseIP(guardIP) == nil || net.ParseIP(newGW) == nil {
+		return nil, errors.New("valid IPv4 guardIP and newGW required")
+	}
+	switch goos {
+	case "darwin":
+		return [][]string{
+			{"route", "-n", "delete", "-host", guardIP, oldGW},
+			{"route", "-n", "add", "-host", guardIP, newGW},
+		}, nil
+	case "linux":
+		return [][]string{
+			{"ip", "route", "replace", guardIP + "/32", "via", newGW},
+		}, nil
+	case "windows":
+		return [][]string{
+			{"route", "delete", guardIP, "mask", "255.255.255.255", oldGW},
+			{"route", "add", guardIP, "mask", "255.255.255.255", newGW, "metric", "5"},
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported OS %s", goos)
+	}
+}
+
+func (s *DesktopL3Session) monitorGatewayChanges() {
+	tk := time.NewTicker(5 * time.Second)
+	defer tk.Stop()
+	for {
+		select {
+		case <-s.stopMon:
+			return
+		case <-tk.C:
+			gw, err := DetectDefaultGateway()
+			if err != nil || gw == "" || gw == DesktopL3PeerIP || gw == DesktopL3ClientIP {
+				continue
+			}
+			s.mu.Lock()
+			oldGW := s.curGateway
+			if gw == oldGW {
+				s.mu.Unlock()
+				continue
+			}
+			cmds, cErr := BuildGatewayRefreshCmds(runtime.GOOS, s.Plan.GuardIP, oldGW, gw)
+			if cErr == nil {
+				for _, argv := range cmds {
+					_ = exec.Command(argv[0], argv[1:]...).Run()
+				}
+				s.curGateway = gw
+				s.Plan.OrigGateway = gw
+				saveDesktopL3RecoveryState(&DesktopL3RecoveryState{Plan: s.Plan, PriorDNS: s.PriorDNS})
+			}
+			s.mu.Unlock()
+		}
+	}
 }
 
 // StartDesktopL3TUN opens a real OS TUN device, configures split-default routes with Guard bypass,
@@ -435,13 +497,17 @@ func StartDesktopL3TUN(vpn *ClientVPN, guardAddr string, mtu int) (*DesktopL3Ses
 		return nil, err
 	}
 	bridge := StartClientTUNBridge(dev, vpn)
-	return &DesktopL3Session{
+	sess := &DesktopL3Session{
 		DeviceName: dev.Name(),
 		Plan:       plan,
 		PriorDNS:   priorDNS,
 		dev:        dev,
 		bridge:     bridge,
-	}, nil
+		curGateway: gw,
+		stopMon:    make(chan struct{}),
+	}
+	go sess.monitorGatewayChanges()
+	return sess, nil
 }
 
 // Close tears down split-default routes first so host connectivity is restored immediately,
@@ -452,6 +518,9 @@ func (s *DesktopL3Session) Close() error {
 	}
 	var err error
 	s.closeOnce.Do(func() {
+		if s.stopMon != nil {
+			close(s.stopMon)
+		}
 		err = TeardownDesktopL3Routes(s.Plan)
 		if len(s.PriorDNS) > 0 {
 			RestoreDarwinDNS(s.PriorDNS)

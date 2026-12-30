@@ -8,3 +8,4 @@ license = "MIT"
 [lib]
 name = "qveil_tun"
 path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
