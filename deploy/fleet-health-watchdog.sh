@@ -40,10 +40,11 @@ for entry in "${NODES[@]}"; do
     pw=\$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print \$2}' || echo unk)
     jrn=\$([ -d /var/log/journal ] && echo DISK || echo RAM)
     tun=\$(ip -o -4 addr show qveil0 2>/dev/null | grep -q '10\.77\.0\.1/16' && echo UP || echo DOWN)
-    echo \"\$sg|\$se|\$p8443|\$pfast|\$rx|\$tx|\$pw|\$jrn|\$tun\"
-  " 2>/dev/null || echo "err|err|0|0|0|0|unk|err|DOWN")"
+    fw=\$(iptables -S QVEIL_WAN_IN 2>/dev/null | grep -q -- '-j DROP' && echo DROP || echo OPEN)
+    echo \"\$sg|\$se|\$p8443|\$pfast|\$rx|\$tx|\$pw|\$jrn|\$tun|\$fw\"
+  " 2>/dev/null || echo "err|err|0|0|0|0|unk|err|DOWN|OPEN")"
 
-  IFS='|' read -r sg se p8443 pfast rx tx pw jrn tun <<< "$out"
+  IFS='|' read -r sg se p8443 pfast rx tx pw jrn tun fw <<< "$out"
   total_gb="$(awk -v r="$rx" -v t="$tx" 'BEGIN{printf "%.2f", (r+t)/1073741824.0}')"
   pct="$(awk -v g="$total_gb" -v c="$cap_gb" 'BEGIN{printf "%.1f", (g/c)*100.0}')"
   over="$(awk -v p="$pct" -v w="$WARN_PCT" 'BEGIN{print (p >= w) ? 1 : 0}')"
@@ -57,12 +58,12 @@ for entry in "${NODES[@]}"; do
     [[ "$se" == "active" ]] || svc_ok=0
   fi
 
-  hygiene="SSH:${pw}/J:${jrn}/T:${tun}"
+  hygiene="SSH:${pw}/J:${jrn}/T:${tun}/FW:${fw}"
   status="OK"
   if [[ "$svc_ok" -ne 1 ]] || [[ "$p8443" -lt 1 ]] || [[ "$pfast" -lt 1 ]] || [[ "$tun" != "UP" ]]; then
     status="DOWN"
     FAILED=1
-  elif [[ "$pw" != "no" ]] || [[ "$jrn" != "RAM" ]]; then
+  elif [[ "$pw" != "no" ]] || [[ "$jrn" != "RAM" ]] || [[ "$fw" != "DROP" ]]; then
     status="HYGIENE_WARN"
     FAILED=1
   elif [[ "$over" -eq 1 ]]; then

@@ -168,6 +168,7 @@ type RealityGuardConfig struct {
 	ServerName            string
 	UpstreamAddr          string // Real TLS 1.3 origin to transparently proxy unauthenticated probes to (e.g. "cloudflare.com:443")
 	TLSConfig             *tls.Config
+	Identity              *ScopedIdentity // Optional persistent guard identity (shares pinned IDHex with QUIC/TCP)
 	PadCells              bool
 	VoucherVerifier       *VoucherVerifier
 	AllowLoopbackUpstream bool // For local unit testing only; MUST be false in production
@@ -212,9 +213,12 @@ func StartRealityGuard(cfg RealityGuardConfig) (*RealityGuardServer, error) {
 		return nil, fmt.Errorf("UpstreamAddr blocked by anti-SSRF policy: %w", err)
 	}
 
-	id, err := GenerateScopedIdentity("guard_reality")
-	if err != nil {
-		return nil, err
+	id := cfg.Identity
+	if id == nil {
+		id, err = GenerateScopedIdentity("guard_reality")
+		if err != nil {
+			return nil, err
+		}
 	}
 	tlsCfg := cfg.TLSConfig
 	if tlsCfg == nil {

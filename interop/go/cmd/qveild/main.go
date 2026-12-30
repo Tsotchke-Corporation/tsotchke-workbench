@@ -50,6 +50,7 @@ func main() {
 	statusListen := flag.String("status-listen", "", "Optional local telemetry HTTP bind (e.g. 127.0.0.1:9099)")
 	useQuic := flag.Bool("quic", false, "Use native QUIC/UDP (ALPN=h3) transport instead of TCP")
 	useStealth := flag.Bool("stealth", false, "Use unblockable Anti-DPI TLS 1.3 + active-probe decoy Stealth transport")
+	realityListen := flag.String("reality-listen", "", "Optional co-located REALITY TLS 1.3 listener address on guard (e.g. :8447 with 443/tcp->8447 redirect)")
 	realityUpstream := flag.String("reality-upstream", "", "Optional v1.4.0 REALITY upstream TLS 1.3 origin (e.g. cloudflare.com:443) for transparent active-probe proxying")
 	stealthSecret := flag.String("stealth-secret", "", "Shared bridge secret (>=16 chars) for Anti-DPI HMAC-SHA3-256 stealth knocks (or set QVEIL_STEALTH_SECRET env)")
 	stealthSNI := flag.String("stealth-sni", "cdn.tsotchke.net", "Realistic SNI hostname for TLS 1.3 Stealth mode")
@@ -269,6 +270,25 @@ func main() {
 				}
 			}
 			fmt.Printf("qveild [guard/quic] also listening on udp://%s | id=%s\n", qg.Addr, g.Identity.IDHex[:16])
+		}
+		// Optional co-located TLS 1.3 REALITY listener sharing the EXACT same pinned Guard identity
+		// so active HTTPS probers on :443/tcp get transparently spliced to realityUpstream!
+		if *realityListen != "" && *realityUpstream != "" && len(*stealthSecret) >= 16 {
+			if rg, rErr := qveil.StartRealityGuard(qveil.RealityGuardConfig{
+				ListenAddr:      *realityListen,
+				BridgeSecret:    []byte(*stealthSecret),
+				ServerName:      *stealthSNI,
+				UpstreamAddr:    *realityUpstream,
+				Identity:        g.Identity,
+				PadCells:        *padCells,
+				VoucherVerifier: guardVerifier,
+			}); rErr == nil {
+				defer rg.Close()
+				fmt.Printf("qveild [guard/reality-tls13] also listening on tcp://%s | upstream=%s | id=%s\n",
+					rg.Listener.Addr(), *realityUpstream, g.Identity.IDHex[:16])
+			} else {
+				log.Printf("WARNING: co-located REALITY listener failed on %s: %v", *realityListen, rErr)
+			}
 		}
 		writeDescriptor("guard", g.Listener.Addr().String(), g.Identity.Public())
 		fmt.Printf("qveild [guard] listening on %s | id=%s | padCells=%v | paidAdmission=%v\n", g.Listener.Addr(), g.Identity.IDHex[:16], *padCells, guardVerifier != nil)

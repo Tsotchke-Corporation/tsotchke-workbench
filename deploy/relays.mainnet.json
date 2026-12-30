@@ -2,7 +2,7 @@
   {
     "role": "exit",
     "addr": "92.243.64.215:8443",
-    "quicAddr": "92.243.64.215:8443",
+    "quicAddr": "92.243.64.215:443",
     "region": "ca-ymq1",
     "jurisdiction": "CA",
     "asn": 9009,
@@ -17,7 +17,7 @@
   {
     "role": "exit",
     "addr": "89.46.232.63:8443",
-    "quicAddr": "89.46.232.63:8443",
+    "quicAddr": "89.46.232.63:443",
     "region": "ch-zrh1",
     "jurisdiction": "CH",
     "asn": 9009,
@@ -32,7 +32,7 @@
   {
     "role": "exit",
     "addr": "185.195.66.57:8443",
-    "quicAddr": "185.195.66.57:8443",
+    "quicAddr": "185.195.66.57:443",
     "region": "jp-tyo1",
     "jurisdiction": "JP",
     "asn": 9009,
@@ -47,7 +47,7 @@
   {
     "role": "exit",
     "addr": "5.22.211.107:8443",
-    "quicAddr": "5.22.211.107:8443",
+    "quicAddr": "5.22.211.107:443",
     "region": "nl-ams1",
     "jurisdiction": "NL",
     "asn": 202053,
@@ -62,7 +62,7 @@
   {
     "role": "guard",
     "addr": "145.225.90.111:8443",
-    "quicAddr": "145.225.90.111:8443",
+    "quicAddr": "145.225.90.111:443",
     "region": "se-sto1",
     "jurisdiction": "SE",
     "asn": 202053,
@@ -72,12 +72,15 @@
       "edPub": "eMjEVvlC0NamC/iAsY2eRgDRGNWl9vhpaPcyBrq3SJw=",
       "slhPub": "FscXgnIhmcRinEJ3sN2VxwuuCpXTKMFSB+hFMM2YhdA=",
       "dsaPub": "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"
-    }
+    },
+    "realityAddr": "145.225.90.111:443",
+    "realitySni": "www.cloudflare.com",
+    "realitySecret": "9ffef8583bcdc33e25a41a6946787d5093f27f0cb8683f32"
   },
   {
     "role": "exit",
     "addr": "209.151.149.249:8443",
-    "quicAddr": "209.151.149.249:8443",
+    "quicAddr": "209.151.149.249:443",
     "region": "us-nyc1",
     "jurisdiction": "US-NY",
     "asn": 25697,
@@ -92,7 +95,7 @@
   {
     "role": "guard",
     "addr": "209.151.146.28:8443",
-    "quicAddr": "209.151.146.28:8443",
+    "quicAddr": "209.151.146.28:443",
     "region": "us-sjo1",
     "jurisdiction": "US-WEST",
     "asn": 25697,
@@ -102,7 +105,10 @@
       "edPub": "9EzOaJAtVwmy5wQOI+qaVGS7zK/AA07e66Knv0onyvM=",
       "slhPub": "Ywz+mjy8/Mdg4LN23NfnMoWPU2Z/6mrvJTPH2MSjU+M=",
       "dsaPub": "mV8HH7T7RUAab0HW2FsLl8Qps6cOcK1ng+bqLy0UNM05rvBW3I9K1vRyKt8wwjJUKExJcLH/P+o/4Mo5A+/I7uNV0Q31fp5poPDKXBDse+dUonwMUkWy3/XdU+jsUTYkM1bqCmuXapMrbuy0OyEfpR4SR/pby+wa+bvsOST9E21IftEmOUBAiP3ZnhjCLWW5SbcqPJy04GJSJLgQqhJtvlhKzlbcyfEyjQiGbGUtk19gaYmBxBZVvIKzFNt6w9wzMHtTjUBMZYO3nILpbL+y/wCIV+zpVpskMn7k3c2qkFCR64J2dHKab9S/dJcLzaH3IPFte9lp7bHrB+bS7zkKUzdS23Qdwd4sHv/1wDlsaBEZejkUCalzCOGN49wZcuKrU7ZTCWnkQJOzUGT/FwvRgIDqWUoL2SH93yEJMaD4sLqJGdnmLgAt2bDTPqgLvT7LyOW/V+pfAEWnkM9/crt1k2KR/v29qzflQMSJnCJpRpJpT+IexwCFJfxmeF93HHDHesUcKdrosnszP9qv75CxirXq2tAtVl9m4dhodjgwoiUqIPLP24ZlCy2Z2+JWWKMpm/JRFKAdg4YwIy0WWjJLfjZchXRaUZBPhYltISNATEr3vej1+LfFrkxJxp3ACIIHrK6cnB3IHOg6bIOb4pkaSCIMQj+hNPr8PLuFeklTKbG+rVEULWHCBKBOQMEJ+WIzoFg8ExBWMTXQGRNO62Dxq5fXdVpjpt0KBgkkKHDo2M//fei2dBS3iQ1yXfgkYEHGHLL5JSnNNbAUo8saYySxKBlCnfs/ZBU/1khqJmco5rUoattfeByWnQmesnyhydAn5BE8DqyCEbGPPtpW+wtG6q/+JVq0fmi+ZCFMYW3ID48q7NyYQ7Npoz85jQNDT3pAfOXxrB+FFHZou6TsItyQolVOCpO97M92TL8mlUL+Zdd4dTtTukbstjPIoLj08uJ9LJZJBbzZsdhHqlM37rmzLycUq8HHcA7HB8nRAMHewdEcjSNKIw6a3GQdne7Ly5YJvvnb9jSlLQL0HXjhkNS4+KdCGXjqqt2ShoXJb8pIhw79oFmzL3jIYXjJfi7qLqDvSgR4DAp/LMGI+f6vQBmxLHBKEwAlxLVpvhGT7Ejfv3P0N3wTAbeBWF0pXz1HRjYZEywr1CBAhMAWb15KeR6zr9OLAshJm3c3q+cGCDK+j7x2CBeJ6mG1ghqHTImLCRa7Q26Fc17qqy+rhj6ZO0XYLxqbmhsNOvU+dvegkW3cemLKyFxvd4Wh6yH3EGwVRMnd+VXxlTVikXBJHkfbl/4vu8YjWXW2OeJE+77Ehi32uv7nLrpANXu99ph2F0bb6g4Qh8n6OtxLnb4NZYHx5YytZPiIRSQy8282QipEpCITQTsT35/Jk9aK69uIsvS9sikrSMKxNB7UJp3RQsE6tBcmPq8ExD3BKx1ahGONXEbsuOzOTXZpaliketrNJFI+YWN2/J4tezP5Jqz8Q+MP+PmZ95sdb5Ctg/Jf0P+YOtPuTO0ZY9hZ7nUHf68cuLMFqxLWyWeP+fH4AHKkeW2tIFw5ytK27l+G1w0pB+5X7muMR/RgYVdRabiWitT0GsSUCsXy1BxgMZg11lOl11Wp2sTtGWzRUzSiDb9UCyZgKwg+xE28Fz0TubzhkygoNJ9asRp26TQLxkzUmjq2KMB71EySXFLJG+RYemySi1HJkTh01Et0Wg/g/NKa4+m0mEZ0kVES7GRtSB/RNaofayoFpg7sg8ePUMBYmhETL9xj4t+Uur7qzj7qt1NEmHABcutdzP4vocUZ6KNkp6WaBwNW46J5pCI6I+b0wSXi1DJ6vqHOTuHTxmvsIFBYXzvUaGYvk73FjMFzulmlJCpdxmCJSyyXjBK/dUj1qDSVJVh3Rp/jbju4co93gXn9bkN9KsgH0hMFtEjLo/QM+Tauaw1y94jgqiRvhAy7SU0+2e5syknbS/aRwmOkce6IAa5RoxwYF424Cq2fUF8+StX5xB5vSf1roccZz7cfqYqhWcFfFVXHs8Vh/SmyADs8Ty+AecRpA/XNx2Az+U6VGp51s6SlGpiqR//GQ7xYh0FjT07RPn0QK5Hgc0TlV0xRzcZYTrUvFLShGHeegcAuyfG4T2XMbzyf6LTz33qWFgPuyYl3y5xgzJJ4LMLieov/vseSSFVp5ieQCrLfsbBsSKfzS6PV/JCVzYdgtI35xRBxzLF1Exr7A1fVdQFVNR9LosiAsO5hLnKJeRaoCeVC4RSKb6bgMFH6wVMRLYvlT2TC9d4/cYXSmOBjomEwhTTinsPQ2Yi1mfhF70w5Z03BSsuyObL7jqRMtrGFVHofVZT6un76mBEAXmBJtZW7ZV1R11WVZMkz64meQyVnJXnsDdBaFv0ZNPXVkPDvICbIsJi2eTi5BEQmOPi1haRNRvvPwhgKempg/0vp/+lbEAwGz8lKzizNBLeq3aTiPYYydHjNEmQo2suvIT5BqvAuciPoR6q04eHsHd6WV8Dg0w+lMVmpBQBqkpyBntN4yWmtttiETDrZM+0LkKKTO8LVl23VCMJnjj/OlIDsiZ6ZmXHRUKUkxgI71eft5nUfczFAlMHxI/bOfG+sASali/ySt9MIuFfi4zfN8JY2P60RWr9/5Shu9xbq3+t5YU8u+2NQwDOOWJRF9whvOrhyy3BgXQ+SJEn9eRfWfImi3jzRslpnxfNDm0DwQAJTzvh+26a16/nWBRTRaVbZ6kUAZv7dKBL6dDukYwbWBXQRtEkJL2b5sSGUG9vMJRGkYlrXA3u1FkudDLKBYgitCbJzr46UajDC0DoLqn0pEGji8gVvgBqFBk2zZHDJuGsKfSdL10+SW/3ZcDeFFCd+Fyfu++d37WJ1hlA4+XzcYdV8nvS6C9KelBJeeza1Pc+ogGAIpk3TenuWdlnfYPc9qLoL3aZz4VMiXkdAlijJDd7f8aQMtMOVc8xnO3Dzc6/XNwQerfmVKk13ebmisMD8kjFEmTFchI94srKvkvDmJUV7NhIe2eOXB4ebzyUUaOXxxWq4GPdTFJmQcPDYWgE/zZoNFSSBKytH0eGBAEX9QcKmvjnl7fEzfD3sVf+81Q3CV8eBuaLghY+jhIG6wdgfePIKbWDwXac+FQM3yCWe+LTpCCp3iJBsBMFan8tUvyFz68bkUbNa9NTVdLJO4QWCJPhUyJFUk/CxPSHu8IbQrzZ93xPoEGiovMOWHNqGjANt5lun3kAsY/Ippk9mYXZiQJZ0dU3r8kK6tGAJU9cfach986pid7rMb/V8uk04tAUTHLu6Lmvi9lqQl8pHn6h4GRSetDQNTJ5gzzXTga8ZeDu7TUekqymE5kLlN2v3/b1RndqnDE6ZiVfQ5QZFrrrIyvijy52MXQYQhZj6oNea8UaQ2qmkktCrzLqwouqtk4e/yWikdp71UDNjqr10pw/lofxwVkEFi/ydAXyLM6drRh9z"
-    }
+    },
+    "realityAddr": "209.151.146.28:443",
+    "realitySni": "www.cloudflare.com",
+    "realitySecret": "fa6d1a41fa8ff2145abb14de93dabd26326a07349a2ae0a2"
   },
   {
     "role": "exit",
