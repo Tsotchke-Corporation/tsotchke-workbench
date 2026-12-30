@@ -52,21 +52,24 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
-      - name: Build qveil-ui.exe, qveild.exe, qveil-voucher-mint.exe & wintun.dll
+      - name: Build qveil-ui.exe, qveild.exe, qveil-whisper.exe, qveil-voucher-mint.exe & wintun.dll
         shell: pwsh
         run: |
-          $stage = "dist\qveil-release\qveil-v1.6.2-windows-amd64"
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "1.6.3" }
+          $stage = "dist\qveil-release\qveil-v$ver-windows-amd64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Push-Location interop/go
           $env:CGO_ENABLED = "0"
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveil-ui.exe" ./cmd/qveil-ui
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveild.exe" ./cmd/qveild
+          go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveil-whisper.exe" ./cmd/qveil-whisper
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveil-voucher-mint.exe" ./cmd/qveil-voucher-mint
           Pop-Location
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
           Expand-Archive -Path wintun.zip -DestinationPath wintun_ext -Force
           Copy-Item wintun_ext\wintun\bin\amd64\wintun.dll "$stage\wintun.dll"
-          iscc apps/desktop/windows/qveil-setup.iss
+          iscc "/DMyAppVersion=$ver" apps/desktop/windows/qveil-setup.iss
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:

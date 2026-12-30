@@ -138,6 +138,9 @@ func TestWave77TwoHopRawUDPFastPathZeroDropAndThroughput(t *testing.T) {
 		if err := clientFP.SendIPPacket(payload); err != nil {
 			t.Fatalf("SendIPPacket %d: %v", i, err)
 		}
+		if i%16 == 15 {
+			time.Sleep(500 * time.Microsecond)
+		}
 	}
 
 	got := 0

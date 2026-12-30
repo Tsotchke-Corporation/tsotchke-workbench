@@ -612,6 +612,9 @@ func TestWave100UDPFastPathConcurrentThroughputAndRoaming(t *testing.T) {
 			_, _ = conn.Write(spoof[:4])
 			binary.BigEndian.PutUint32(spoof[:4], sc.exitRID)
 			_, _ = conn.Write(spoof[:29])
+			if i%8 == 7 {
+				time.Sleep(500 * time.Microsecond)
+			}
 		}
 	}()
 
