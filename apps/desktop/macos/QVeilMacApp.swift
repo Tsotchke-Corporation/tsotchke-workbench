@@ -44,6 +44,8 @@ final class MacVpnModel: ObservableObject {
     var onRekey: (() -> Void)?
     var onAudit: (() -> Void)?
     var onBuyPass: (() -> Void)?
+    var onExportVault: (() -> Void)?
+    var onImportVault: (() -> Void)?
     var onElevateL3: (() -> Void)?
     var onToggleAutoRoute: ((Bool) -> Void)?
 }
@@ -239,6 +241,11 @@ struct QVeilMacDashboardView: View {
                             .disabled(!model.connected)
                     }
 
+                    HStack(spacing: 10) {
+                        Button("Export Encrypted Vault") { model.onExportVault?() }
+                        Button("Import Vault Backup") { model.onImportVault?() }
+                    }
+
                     if !model.statusMessage.isEmpty {
                         Text(model.statusMessage)
                             .font(.system(size: 11, design: .monospaced))
@@ -309,6 +316,12 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         model.onBuyPass = { [weak self] in
             self?.startStripeCheckout()
+        }
+        model.onExportVault = { [weak self] in
+            self?.promptExportEncryptedVault()
+        }
+        model.onImportVault = { [weak self] in
+            self?.promptImportEncryptedVault()
         }
         model.onElevateL3 = { [weak self] in
             self?.relaunchElevatedForL3()
@@ -754,6 +767,119 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     return
                 }
             }
+        }
+    }
+
+    private func promptExportEncryptedVault() {
+        let alert = NSAlert()
+        alert.messageText = "Q-Veil Encrypted Pass Vault"
+        alert.informativeText = "Enter a passphrase (min 8 characters) to seal your anonymous passes with Argon2id + ChaCha20-Poly1305."
+        let pwField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        alert.accessoryView = pwField
+        alert.addButton(withTitle: "Export & Copy")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() != .alertFirstButtonReturn { return }
+        let passphrase = pwField.stringValue
+        guard passphrase.count >= 8 else {
+            model.statusMessage = "Passphrase must be at least 8 characters"
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self,
+                  let vUrl = URL(string: "http://\(self.listenAddr)/api/wallet/vouchers"),
+                  let eUrl = URL(string: "http://\(self.listenAddr)/api/vault/export") else { return }
+            URLSession.shared.dataTask(with: vUrl) { data, _, _ in
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let vouchers = obj["vouchers"] as? [[String: Any]], !vouchers.isEmpty else {
+                    DispatchQueue.main.async { self.model.statusMessage = "No unused passes in wallet to export" }
+                    return
+                }
+                var req = URLRequest(url: eUrl)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue(self.authToken, forHTTPHeaderField: "X-QVeil-Token")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: ["vouchers": vouchers, "passphrase": passphrase])
+                URLSession.shared.dataTask(with: req) { eData, eResp, _ in
+                    guard let http = eResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                          let eData = eData,
+                          let eObj = try? JSONSerialization.jsonObject(with: eData) as? [String: Any],
+                          let blob = eObj["blob"] as? String else {
+                        DispatchQueue.main.async { self.model.statusMessage = "Vault export failed" }
+                        return
+                    }
+                    let count = eObj["count"] as? Int ?? vouchers.count
+                    DispatchQueue.main.async {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString("QVEIL-VAULT-V1:\(blob)", forType: .string)
+                        self.model.statusMessage = "Encrypted \(count) passes copied to clipboard!"
+                    }
+                }.resume()
+            }.resume()
+        }
+    }
+
+    private func promptImportEncryptedVault() {
+        let alert = NSAlert()
+        alert.messageText = "Restore Encrypted Pass Vault"
+        alert.informativeText = "Paste your QVEIL-VAULT-V1:... backup and enter its passphrase."
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 64))
+        let blobField = NSTextField(frame: NSRect(x: 0, y: 34, width: 320, height: 24))
+        blobField.placeholderString = "QVEIL-VAULT-V1:..."
+        if let clip = NSPasteboard.general.string(forType: .string), clip.hasPrefix("QVEIL-VAULT-V1:") {
+            blobField.stringValue = clip
+        }
+        let pwField = NSSecureTextField(frame: NSRect(x: 0, y: 4, width: 320, height: 24))
+        pwField.placeholderString = "Vault passphrase"
+        container.addSubview(blobField)
+        container.addSubview(pwField)
+        alert.accessoryView = container
+        alert.addButton(withTitle: "Restore")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() != .alertFirstButtonReturn { return }
+        var blob = blobField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if blob.hasPrefix("QVEIL-VAULT-V1:") { blob = String(blob.dropFirst("QVEIL-VAULT-V1:".count)) }
+        let passphrase = pwField.stringValue
+        guard !blob.isEmpty, !passphrase.isEmpty else {
+            model.statusMessage = "Vault backup and passphrase are required"
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self,
+                  let oUrl = URL(string: "http://\(self.listenAddr)/api/vault/import"),
+                  let iUrl = URL(string: "http://\(self.listenAddr)/api/wallet/import") else { return }
+            var req = URLRequest(url: oUrl)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(self.authToken, forHTTPHeaderField: "X-QVeil-Token")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["blob": blob, "passphrase": passphrase])
+            URLSession.shared.dataTask(with: req) { oData, oResp, _ in
+                guard let http = oResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let oData = oData,
+                      let oObj = try? JSONSerialization.jsonObject(with: oData) as? [String: Any],
+                      let vouchers = oObj["vouchers"] as? [[String: Any]] else {
+                    DispatchQueue.main.async { self.model.statusMessage = "Wrong passphrase or corrupt vault backup" }
+                    return
+                }
+                var impReq = URLRequest(url: iUrl)
+                impReq.httpMethod = "POST"
+                impReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                impReq.setValue(self.authToken, forHTTPHeaderField: "X-QVeil-Token")
+                impReq.httpBody = try? JSONSerialization.data(withJSONObject: ["vouchers": vouchers])
+                URLSession.shared.dataTask(with: impReq) { iData, iResp, _ in
+                    guard let iHttp = iResp as? HTTPURLResponse, (200...299).contains(iHttp.statusCode),
+                          let iData = iData,
+                          let iObj = try? JSONSerialization.jsonObject(with: iData) as? [String: Any] else {
+                        DispatchQueue.main.async { self.model.statusMessage = "Wallet import failed" }
+                        return
+                    }
+                    let added = iObj["added"] as? Int ?? vouchers.count
+                    DispatchQueue.main.async {
+                        self.model.statusMessage = "Restored \(added) anonymous passes into encrypted wallet!"
+                    }
+                }.resume()
+            }.resume()
         }
     }
 

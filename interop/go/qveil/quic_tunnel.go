@@ -77,13 +77,13 @@ func (g *QuicGuardServer) serve(ctx context.Context) {
 			continue
 		}
 		if g.RateLimiter != nil && !g.RateLimiter.Allow(conn.RemoteAddr().String()) {
-			_ = conn.CloseWithError(0x100, "rate-limited")
+			_ = conn.CloseWithError(0x100, "")
 			continue
 		}
 		go func(c *quic.Conn) {
 			stream, err := c.AcceptStream(ctx)
 			if err != nil {
-				_ = c.CloseWithError(1, "accept-stream-failed")
+				_ = c.CloseWithError(0x100, "")
 				return
 			}
 			rwc := &quicStreamConn{stream: stream, conn: c}
@@ -185,7 +185,7 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session, clie
 	}
 	exitStream, err := qConn.OpenStreamSync(ctx)
 	if err != nil {
-		_ = qConn.CloseWithError(1, "open-exit-stream-failed")
+		_ = qConn.CloseWithError(0x100, "")
 		return
 	}
 	exitRWC := &quicStreamConn{stream: exitStream, conn: qConn}
@@ -346,7 +346,7 @@ func (e *QuicExitServer) serve(ctx context.Context) {
 		go func(c *quic.Conn) {
 			stream, err := c.AcceptStream(ctx)
 			if err != nil {
-				_ = c.CloseWithError(1, "accept-stream-failed")
+				_ = c.CloseWithError(0x100, "")
 				return
 			}
 			rwc := &quicStreamConn{stream: stream, conn: c}

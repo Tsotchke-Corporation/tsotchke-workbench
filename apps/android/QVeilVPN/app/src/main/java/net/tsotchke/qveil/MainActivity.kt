@@ -958,6 +958,78 @@ private fun AnonymousPassWalletScreen(state: QVeilUiState) {
             Text("Import Pass into Encrypted Wallet")
         }
 
+        // 1-Tap Encrypted Pass Vault Backup & Multi-Device Transfer
+        var vaultPassphrase by remember { mutableStateOf("") }
+        var vaultBlobInput by remember { mutableStateOf("") }
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardBg),
+            border = BorderStroke(1.dp, SubtleBorder),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Encrypted Pass Vault (Multi-Device Sync)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(
+                    "Back up or move your anonymous passes between phone and laptop using Argon2id + ChaCha20-Poly1305.",
+                    color = MutedSlate,
+                    fontSize = 11.sp
+                )
+                OutlinedTextField(
+                    value = vaultPassphrase,
+                    onValueChange = { vaultPassphrase = it },
+                    label = { Text("Vault Passphrase (min 8 chars)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp)
+                )
+                OutlinedTextField(
+                    value = vaultBlobInput,
+                    onValueChange = { vaultBlobInput = it },
+                    label = { Text("Paste QVEIL-VAULT-V1:... backup to restore") },
+                    minLines = 2,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                val (blob, msg) = QVeilEngineClient.exportEncryptedVault(vaultPassphrase)
+                                withContext(Dispatchers.Main) {
+                                    if (blob != null) {
+                                        val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Q-Veil Encrypted Vault", blob))
+                                        vaultBlobInput = blob
+                                    }
+                                    statusMsg = msg
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Export & Copy", fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                val (_, msg) = QVeilEngineClient.importEncryptedVault(vaultBlobInput, vaultPassphrase)
+                                val w = QVeilEngineClient.fetchWalletStatus()
+                                QVeilStateBus.update { it.copy(wallet = w) }
+                                withContext(Dispatchers.Main) {
+                                    statusMsg = msg
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Restore Vault", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
         Button(
             onClick = {
                 Thread {

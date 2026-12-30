@@ -84,7 +84,7 @@ func (q *quicStreamConn) Close() error {
 	q.stream.CancelRead(0)
 	_ = q.stream.SetDeadline(time.Unix(1, 0))
 	_ = q.stream.Close()
-	return q.conn.CloseWithError(0, "qveil-close")
+	return q.conn.CloseWithError(0x100, "")
 }
 
 // QuicListener accepts incoming QUIC/UDP connections and performs the QIP-01 post-quantum handshake over each stream.
@@ -137,7 +137,7 @@ func (q *QuicListener) AcceptSession(ctx context.Context) (*Session, error) {
 	}
 	stream, err := conn.AcceptStream(ctx)
 	if err != nil {
-		_ = conn.CloseWithError(1, "accept-stream-failed")
+		_ = conn.CloseWithError(0x100, "")
 		return nil, err
 	}
 	rwc := &quicStreamConn{stream: stream, conn: conn}
@@ -178,7 +178,7 @@ func DialQuicSession(ctx context.Context, addr string, localID *ScopedIdentity, 
 	}
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		_ = conn.CloseWithError(1, "open-stream-failed")
+		_ = conn.CloseWithError(0x100, "")
 		return nil, err
 	}
 	rwc := &quicStreamConn{stream: stream, conn: conn}
@@ -248,7 +248,7 @@ func DialQuicMobileSession(ctx context.Context, addr string, localID *ScopedIden
 	}
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		_ = conn.CloseWithError(1, "open-stream-failed")
+		_ = conn.CloseWithError(0x100, "")
 		_ = tr.Close()
 		_ = udpConn.Close()
 		return nil, err

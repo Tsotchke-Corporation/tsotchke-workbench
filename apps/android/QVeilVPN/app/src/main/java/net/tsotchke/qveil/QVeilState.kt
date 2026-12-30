@@ -333,6 +333,94 @@ object QVeilEngineClient {
         }
     }
 
+    fun exportEncryptedVault(passphrase: String): Pair<String?, String> {
+        if (passphrase.length < 8) return null to "Passphrase must be at least 8 characters"
+        return try {
+            val wJson = getJson("$BASE/api/wallet/vouchers", 3000)
+                ?: return null to "Wallet unavailable"
+            val vouchers = wJson.optJSONArray("vouchers")
+            if (vouchers == null || vouchers.length() == 0) {
+                return null to "No unused passes in wallet to back up"
+            }
+            val payload = JSONObject()
+                .put("vouchers", vouchers)
+                .put("passphrase", passphrase)
+            val conn = URL("$BASE/api/vault/export").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 4000
+            conn.readTimeout = 8000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("X-QVeil-Token", QVeilStateBus.authToken)
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            conn.disconnect()
+            if (code in 200..299) {
+                val obj = JSONObject(body)
+                val blob = obj.optString("blob", "")
+                val count = obj.optInt("count", vouchers.length())
+                if (blob.isNotBlank()) "QVEIL-VAULT-V1:$blob" to "Encrypted $count passes copied to clipboard!"
+                else null to "Vault export returned empty blob"
+            } else {
+                null to (body.trim().ifEmpty { "Vault export failed (HTTP $code)" })
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "Vault export error")
+        }
+    }
+
+    fun importEncryptedVault(rawBlob: String, passphrase: String): Pair<Boolean, String> {
+        val cleanBlob = rawBlob.trim().removePrefix("QVEIL-VAULT-V1:").trim()
+        if (cleanBlob.isBlank()) return false to "Paste an encrypted vault backup first"
+        if (passphrase.isBlank()) return false to "Enter the vault passphrase"
+        return try {
+            val payload = JSONObject()
+                .put("blob", cleanBlob)
+                .put("passphrase", passphrase)
+            val conn = URL("$BASE/api/vault/import").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 4000
+            conn.readTimeout = 8000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("X-QVeil-Token", QVeilStateBus.authToken)
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            conn.disconnect()
+            if (code !in 200..299) {
+                return false to (body.trim().ifEmpty { "Wrong passphrase or corrupt vault (HTTP $code)" })
+            }
+            val obj = JSONObject(body)
+            val vouchers = obj.optJSONArray("vouchers") ?: return false to "Vault contained no passes"
+            val impPayload = JSONObject().put("vouchers", vouchers)
+            val impConn = URL("$BASE/api/wallet/import").openConnection() as HttpURLConnection
+            impConn.requestMethod = "POST"
+            impConn.connectTimeout = 4000
+            impConn.readTimeout = 8000
+            impConn.doOutput = true
+            impConn.setRequestProperty("Content-Type", "application/json")
+            impConn.setRequestProperty("X-QVeil-Token", QVeilStateBus.authToken)
+            impConn.outputStream.use { it.write(impPayload.toString().toByteArray(Charsets.UTF_8)) }
+            val impCode = impConn.responseCode
+            val impBody = (if (impCode in 200..299) impConn.inputStream else impConn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            impConn.disconnect()
+            if (impCode in 200..299) {
+                val impObj = JSONObject(impBody)
+                val added = impObj.optInt("added", vouchers.length())
+                true to "Restored $added anonymous passes from encrypted vault!"
+            } else {
+                false to (impBody.trim().ifEmpty { "Wallet import failed (HTTP $impCode)" })
+            }
+        } catch (e: Exception) {
+            false to (e.message ?: "Vault import error")
+        }
+    }
+
     fun connect(preset: CircuitPreset, daitaStealth: Boolean): Pair<Boolean, String?> {
         return try {
             val payload = JSONObject().apply {
