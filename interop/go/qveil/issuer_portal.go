@@ -562,7 +562,7 @@ const issuerPortalHTML = `<!doctype html>
   <!-- 1. HERO -->
   <section class="hero" style="margin-top:0;">
     <div>
-      <span class="pill beta">7 Non-GCP Cities · 6 Countries · v1.6.2</span>
+      <span class="pill beta">7 Global Cities · 6 Countries · v1.6.2</span>
       <h1>A post-quantum VPN that doesn't know who you are.</h1>
       <p class="lead">
         No account. No email. No activity logs. Q-Veil routes your traffic through separate post-quantum encrypted relays using cryptographically unlinkable access passes. Try it free in seconds — no credit card required.
@@ -612,7 +612,7 @@ const issuerPortalHTML = `<!doctype html>
         <span class="muted small" id="net-sub"></span>
       </div>
       <div class="small muted">
-        <strong>7 non-GCP cities live across 6 countries</strong> (New York dual-IP, San Jose, Stockholm, Zürich, Amsterdam, Montréal, Tokyo) · 3 independent ASNs · RAM-only exits.
+        <strong>7 global cities across 6 countries</strong> (New York, San Jose, Stockholm, Zürich, Amsterdam, Montréal, Tokyo) · 3 independent networks · RAM-only exits.
       </div>
     </div>
     <div class="relay-chips" id="relay-chips" aria-live="polite"></div>
@@ -930,7 +930,7 @@ const issuerPortalHTML = `<!doctype html>
           <tr><td>Encryption</td><td class="muted">Classical (X25519 / AES) or lattice-only</td><td><strong>3 independent families</strong> (ECDH + Code-Based HQC-256 + Lattice ML-KEM-1024)</td></tr>
           <tr><td>Routing</td><td class="muted">Single server sees both IP &amp; destination</td><td><strong>2-hop / 3-hop</strong> with distinct country &amp; ASN enforcement (0% hyperscaler)</td></tr>
           <tr><td>Device Tunnel</td><td class="muted">Closed-source app</td><td><strong>Open-source L3 TUN</strong> (Android, macOS utun, Linux, Windows Wintun) + SOCKS5</td></tr>
-          <tr><td>Locations</td><td class="muted">Virtual/cloud IPs</td><td><strong>7 independent non-GCP cities</strong> (New York rotating dual-IP, San Jose, Stockholm, Zürich, Amsterdam, Montréal, Tokyo)</td></tr>
+          <tr><td>Locations</td><td class="muted">Virtual/cloud IPs</td><td><strong>7 global cities across 6 countries</strong> (New York, San Jose, Stockholm, Zürich, Amsterdam, Montréal, Tokyo)</td></tr>
         </tbody>
       </table>
     </div>
@@ -949,7 +949,7 @@ const issuerPortalHTML = `<!doctype html>
     </details>
     <details>
       <summary>Where are the Q-Veil servers located?</summary>
-      <p>We operate 7 independent non-hyperscaler servers across 6 countries — New York (rotating dual-IP), San Jose, Stockholm, Zürich, Amsterdam, Montréal, and Tokyo — split across 3 independent ASNs (UpCloud &amp; EDIS, 0% AWS/GCP/Azure). Every exit runs RAM-only with no disk logs, and we never list fake virtual locations.</p>
+      <p>We operate dedicated RAM-only servers across 7 cities in 6 countries — New York, San Jose, Stockholm, Zürich, Amsterdam, Montréal, and Tokyo — split across 3 independent networks. Every exit runs in memory with no disk logs, and every listed city is a real physical location.</p>
     </details>
     <details>
       <summary>Is the 2-hop connection slower than a normal VPN?</summary>
