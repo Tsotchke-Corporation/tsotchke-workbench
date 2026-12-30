@@ -36,7 +36,9 @@ func main() {
 	mode := flag.String("mode", "", "Node mode: guard | middle | exit | overlay | client | auto | rendezvous | hidden | mix")
 	rendezvousAddr := flag.String("rendezvous", "", "Rendezvous relay host:port (hidden mode)")
 	backendAddr := flag.String("backend", "", "Local TCP service host:port to expose at <id>.qveil (hidden mode)")
-	identityKey := flag.String("identity-key", "", "Optional 0600 file path to persist permanent <id>.qveil identity (hidden mode)")
+	identityKey := flag.String("identity-key", "", "Optional 0600 file path to persist permanent node identity (guard/middle/exit/hidden mode)")
+	pinGuardID := flag.String("pin-guard-id", "", "Optional pinned Guard IDHex (client mode, fail-closed MITM defense)")
+	pinExitID := flag.String("pin-exit-id", "", "Optional pinned Exit IDHex (client mode, fail-closed MITM defense)")
 	listen := flag.String("listen", "127.0.0.1:9101", "Listen address (guard/exit) or SOCKS5 bind address (client/auto)")
 	guardAddr := flag.String("guard", "", "Guard relay host:port (client mode)")
 	middleAddr := flag.String("middle", "", "Optional Middle relay host:port for 3-hop Q-Veil (client mode)")
@@ -236,16 +238,6 @@ func main() {
 				}
 			}(vv, dirURL, *authorityID)
 		}
-		if *useQuic {
-			g, err := qveil.StartGuardQuic(*listen, *padCells, guardVerifier)
-			if err != nil {
-				log.Fatalf("quic guard start failed: %v", err)
-			}
-			defer g.Close()
-			fmt.Printf("qveild [guard/quic] listening on udp://%s | id=%s | padCells=%v | paidAdmission=%v\n", g.Addr, g.Identity.IDHex[:16], *padCells, guardVerifier != nil)
-			<-sigCh
-			return
-		}
 		var guardID *qveil.ScopedIdentity
 		if *identityKey != "" {
 			var idErr error
@@ -253,6 +245,16 @@ func main() {
 			if idErr != nil {
 				log.Fatalf("load/create persistent guard identity %s: %v", *identityKey, idErr)
 			}
+		}
+		if *useQuic {
+			g, err := qveil.StartGuardQuicWithIdentity(*listen, *padCells, guardVerifier, guardID)
+			if err != nil {
+				log.Fatalf("quic guard start failed: %v", err)
+			}
+			defer g.Close()
+			fmt.Printf("qveild [guard/quic] listening on udp://%s | id=%s | padCells=%v | paidAdmission=%v\n", g.Addr, g.Identity.IDHex[:16], *padCells, guardVerifier != nil)
+			<-sigCh
+			return
 		}
 		g, err := qveil.StartGuardWithIdentity(*listen, *padCells, guardVerifier, guardID)
 		if err != nil {
@@ -299,16 +301,6 @@ func main() {
 			BlockSMTPPort25: true,
 			AllowLoopback:   *allowLoopback,
 		}
-		if *useQuic {
-			e, err := qveil.StartExitQuic(*listen, policy, *padCells)
-			if err != nil {
-				log.Fatalf("quic exit start failed: %v", err)
-			}
-			defer e.Close()
-			fmt.Printf("qveild [exit/quic] listening on udp://%s | id=%s | padCells=%v | blockPort25=true\n", e.Addr, e.Identity.IDHex[:16], *padCells)
-			<-sigCh
-			return
-		}
 		var exitID *qveil.ScopedIdentity
 		if *identityKey != "" {
 			var idErr error
@@ -316,6 +308,16 @@ func main() {
 			if idErr != nil {
 				log.Fatalf("load/create persistent exit identity %s: %v", *identityKey, idErr)
 			}
+		}
+		if *useQuic {
+			e, err := qveil.StartExitQuicWithIdentity(*listen, policy, *padCells, exitID)
+			if err != nil {
+				log.Fatalf("quic exit start failed: %v", err)
+			}
+			defer e.Close()
+			fmt.Printf("qveild [exit/quic] listening on udp://%s | id=%s | padCells=%v | blockPort25=true\n", e.Addr, e.Identity.IDHex[:16], *padCells)
+			<-sigCh
+			return
 		}
 		e, err := qveil.StartExitWithIdentity(*listen, policy, *padCells, exitID)
 		if err != nil {
@@ -352,18 +354,39 @@ func main() {
 		<-sigCh
 
 	case "client":
+		pinnedGuard := strings.TrimSpace(*pinGuardID)
+		pinnedExit := strings.TrimSpace(*pinExitID)
 		var c *qveil.ClientVPN
 		var err error
 		if *useStealth {
+			if pinnedGuard != "" || pinnedExit != "" {
+				log.Fatal("-pin-guard-id/-pin-exit-id are not supported with -stealth")
+			}
 			c, err = qveil.StartStealthClientSOCKS5(*listen, *guardAddr, *stealthSNI, *exitAddr, []byte(*stealthSecret), nil, *stealthInsecure)
 		} else if *middleAddr != "" && *useQuic {
-			c, err = qveil.StartClient3HopSOCKS5Quic(context.Background(), *listen, *guardAddr, *middleAddr, *exitAddr, qveil.ThreeHopOptions{PadCells: *padCells})
+			c, err = qveil.StartClient3HopSOCKS5Quic(context.Background(), *listen, *guardAddr, *middleAddr, *exitAddr, qveil.ThreeHopOptions{
+				PadCells:         *padCells,
+				PinnedGuardIDHex: pinnedGuard,
+				PinnedExitIDHex:  pinnedExit,
+			})
 		} else if *middleAddr != "" {
-			c, err = qveil.StartClient3HopSOCKS5(*listen, *guardAddr, *middleAddr, *exitAddr, qveil.ThreeHopOptions{PadCells: *padCells})
+			c, err = qveil.StartClient3HopSOCKS5(*listen, *guardAddr, *middleAddr, *exitAddr, qveil.ThreeHopOptions{
+				PadCells:         *padCells,
+				PinnedGuardIDHex: pinnedGuard,
+				PinnedExitIDHex:  pinnedExit,
+			})
 		} else if *useQuic {
-			c, err = qveil.StartClientSOCKS5Quic(context.Background(), *listen, *guardAddr, *exitAddr, qveil.ClientCircuitOptions{PadCells: *padCells})
+			c, err = qveil.StartClientSOCKS5Quic(context.Background(), *listen, *guardAddr, *exitAddr, qveil.ClientCircuitOptions{
+				PadCells:         *padCells,
+				PinnedGuardIDHex: pinnedGuard,
+				PinnedExitIDHex:  pinnedExit,
+			})
 		} else {
-			c, err = qveil.StartClientSOCKS5(*listen, *guardAddr, *exitAddr, *padCells)
+			c, err = qveil.StartClientSOCKS5WithOptions(*listen, *guardAddr, *exitAddr, qveil.ClientCircuitOptions{
+				PadCells:         *padCells,
+				PinnedGuardIDHex: pinnedGuard,
+				PinnedExitIDHex:  pinnedExit,
+			})
 		}
 		if err != nil {
 			log.Fatalf("client start failed: %v", err)

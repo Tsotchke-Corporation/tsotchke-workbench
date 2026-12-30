@@ -133,6 +133,7 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 		streams:    make(map[uint32]*asyncStreamWriter),
 	}
 	c.alive.Store(true)
+	// rxLoop() starts the sleep/wake MsgPing watchdog (matching 2-hop quic_tunnel.go).
 	go c.rxLoop()
 	go c.acceptSOCKS()
 	return c, nil

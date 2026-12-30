@@ -26,6 +26,7 @@
 <body>
 <div class="wrap">
   <span class="badge">ZERO PHONE NUMBER · UNIFORM 4112B CELLS · RAM-ONLY BURN-ON-FETCH</span>
+  <span class="badge" style="background:#451a03;color:#fcd34d;margin-left:6px;">BROWSER WEBCRYPTO PREVIEW (P-384 + AES-GCM) — USE NATIVE qveil-chat FOR PQ TRIPLE-HYBRID (X25519 + HQC-256 + ML-KEM-1024)</span>
   <h1>Q-Veil Whisper</h1>
   <p class="lead">Send end-to-end encrypted, zero-metadata messages in any browser with zero signup. Messages are padded to an exact 4096-byte uniform cell, sealed with ECDH-P384 + AES-256-GCM, dropped to a rotating RAM-only mailbox, and burned immediately on fetch. For full Post-Quantum SPQR (<code>X25519 + HQC-256 + ML-KEM-1024</code>), download <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.1.0" style="color:#6ee7b7;"><code>qveil-chat</code> v1.1.0</a>.</p>
 
@@ -62,7 +63,7 @@
 </div>
 
 <script>
-const RELAY = 'https://qveil-issuer-production.up.railway.app';
+const RELAY = 'https://vpn.tsotchke.net';
 const CELL_SIZE = 4096;
 let myKeyPair = null;
 let myPubB64 = '';

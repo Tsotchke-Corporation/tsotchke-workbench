@@ -46,9 +46,11 @@ import (
 const (
 	WhisperCellSize       = 4096 // Uniform padded plaintext size (defeats length-correlation attacks)
 	WhisperMaxPlaintext   = WhisperCellSize - 4
-	WhisperDefaultBoxTTL  = 24 * time.Hour
-	WhisperMaxBoxMsgs     = 256
-	maxWhisperSkippedKeys = 64 // Bounded out-of-order skipped-message-key cache per epoch
+	WhisperDefaultBoxTTL       = 24 * time.Hour
+	WhisperMaxBoxMsgs          = 256
+	WhisperMaxBundleAge        = 30 * 24 * time.Hour
+	WhisperMaxBundleFutureSkew = 5 * time.Minute
+	maxWhisperSkippedKeys      = 64 // Bounded out-of-order skipped-message-key cache per epoch
 )
 
 // HybridKEMPublic holds the triple-family Zero-Lattice-SPOF KEM public keys:
@@ -226,6 +228,20 @@ func VerifyPreKeyBundle(b WhisperPreKeyBundle) error {
 	}
 	if b.Identity.IDHex == "" {
 		return errors.New("incomplete whisper public identity")
+	}
+	if b.Identity.Role == "" || b.Identity.Role != "whisper_user" {
+		return fmt.Errorf("FAIL-CLOSED: invalid whisper identity role %q", b.Identity.Role)
+	}
+	if b.IssuedUnix <= 0 {
+		return errors.New("FAIL-CLOSED: Whisper PreKeyBundle missing valid IssuedUnix timestamp")
+	}
+	now := time.Now().UTC()
+	issuedAt := time.Unix(b.IssuedUnix, 0).UTC()
+	if now.Sub(issuedAt) > WhisperMaxBundleAge {
+		return fmt.Errorf("FAIL-CLOSED: Whisper PreKeyBundle expired (age %s > %s)", now.Sub(issuedAt).Truncate(time.Second), WhisperMaxBundleAge)
+	}
+	if issuedAt.Sub(now) > WhisperMaxBundleFutureSkew {
+		return fmt.Errorf("FAIL-CLOSED: Whisper PreKeyBundle timestamp too far in future (skew %s > %s)", issuedAt.Sub(now).Truncate(time.Second), WhisperMaxBundleFutureSkew)
 	}
 	signMsg := whisperBundleSignBytes(b.Version, b.Identity.IDHex, b.KEMPub, b.IssuedUnix)
 	if err := DualVerify(b.Identity, signMsg, b.Sigs); err != nil {
@@ -798,12 +814,13 @@ func (d *WhisperDeadDropServer) handleFetch(w http.ResponseWriter, r *http.Reque
 // ============================================================================
 
 type WhisperGroupChannel struct {
-	mu       sync.Mutex
-	GroupID  string
-	Epoch    uint64
-	GroupKey [32]byte
-	MsgNum   uint64
-	Members  map[string]bool
+	mu         sync.Mutex
+	GroupID    string
+	Epoch      uint64
+	GroupKey   [32]byte
+	MsgNum     uint64
+	Members    map[string]bool
+	lastMsgNum map[string]uint64
 }
 
 func NewWhisperGroupChannel(groupID string, memberIDs []string) (*WhisperGroupChannel, error) {
@@ -816,10 +833,11 @@ func NewWhisperGroupChannel(groupID string, memberIDs []string) (*WhisperGroupCh
 		m[id] = true
 	}
 	return &WhisperGroupChannel{
-		GroupID:  groupID,
-		Epoch:    1,
-		GroupKey: key,
-		Members:  m,
+		GroupID:    groupID,
+		Epoch:      1,
+		GroupKey:   key,
+		Members:    m,
+		lastMsgNum: make(map[string]uint64),
 	}, nil
 }
 
@@ -835,6 +853,7 @@ func (g *WhisperGroupChannel) RemoveMemberAndRekey(memberID string) ([32]byte, u
 	g.Epoch++
 	g.GroupKey = kdfWhisper32("qveil-whisper-group-rekey-v1", g.GroupKey[:], fresh[:])
 	g.MsgNum = 0
+	g.lastMsgNum = make(map[string]uint64)
 	return g.GroupKey, g.Epoch, nil
 }
 
@@ -867,6 +886,9 @@ func (g *WhisperGroupChannel) OpenGroupMessage(senderID string, epoch, msgNum ui
 	if epoch != g.Epoch || !g.Members[senderID] {
 		return nil, errors.New("FAIL-CLOSED: invalid group epoch or sender")
 	}
+	if last, seen := g.lastMsgNum[senderID]; seen && msgNum <= last {
+		return nil, errors.New("FAIL-CLOSED: replayed group message number")
+	}
 	aead, err := chacha20poly1305.NewX(g.GroupKey[:])
 	if err != nil {
 		return nil, err
@@ -876,7 +898,15 @@ func (g *WhisperGroupChannel) OpenGroupMessage(senderID string, epoch, msgNum ui
 	if err != nil {
 		return nil, errors.New("FAIL-CLOSED: group AEAD authentication failed")
 	}
-	return unpadWhisperCell(cell)
+	pt, err := unpadWhisperCell(cell)
+	if err != nil {
+		return nil, err
+	}
+	if g.lastMsgNum == nil {
+		g.lastMsgNum = make(map[string]uint64)
+	}
+	g.lastMsgNum[senderID] = msgNum
+	return pt, nil
 }
 
 // Keep unused imports clean (ecdh/subtle used for constant-time / future direct checks).

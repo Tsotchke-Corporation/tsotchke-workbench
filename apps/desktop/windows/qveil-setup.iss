@@ -17,7 +17,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Source: "..\..\..\dist\qveil-release\qveil-v1.6.2-windows-amd64\qveil-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\dist\qveil-release\qveil-v1.6.2-windows-amd64\qveild.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\dist\qveil-release\qveil-v1.6.2-windows-amd64\qveil-voucher-mint.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\..\dist\qveil-release\qveil-v1.6.2-windows-amd64\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\..\dist\qveil-release\qveil-v1.6.2-windows-amd64\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Q-Veil VPN"; Filename: "{app}\qveil-ui.exe"; Parameters: "-listen 127.0.0.1:9443"

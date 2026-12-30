@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,11 +28,42 @@ import (
 
 const (
 	udpFastPathBufSize      = 8 * 1024 * 1024 // 8 MiB kernel socket buffers
+	udpFastPathScratchSize  = 2048            // Pooled wire/read scratch buffer size
 	udpRoamingMACLen        = 8               // 64-bit truncated HMAC-SHA256 Guard-Client roaming MAC
 	udpSetupFlagMAC    byte = 0x01            // Client advertises Guard-Client roaming MAC support
 	MsgL3UDPSetup      byte = 0x22            // Client -> Guard (outerSess): [2B exitUDPPort | 4B exitRouteID | optional 1B flags]
 	MsgL3UDPReady      byte = 0x23            // Exit -> Client (innerSess) / Guard -> Client (outerSess): [2B udpPort | 4B routeID | optional 32B roamingKey]
 )
+
+type udpWireBuf struct {
+	b [udpFastPathScratchSize]byte
+}
+
+type udpMACScratch struct {
+	inner [sha256.BlockSize + udpFastPathScratchSize]byte
+	outer [sha256.BlockSize + sha256.Size]byte
+}
+
+var (
+	udpWireBufPool = sync.Pool{
+		New: func() any { return new(udpWireBuf) },
+	}
+	udpMACScratchPool = sync.Pool{
+		New: func() any { return new(udpMACScratch) },
+	}
+)
+
+func addrPortEqual(a, b netip.AddrPort) bool {
+	return a.Port() == b.Port() && a.Addr().Unmap() == b.Addr().Unmap()
+}
+
+func exitAddrMatches(src, pinned netip.AddrPort) bool {
+	if src.Port() != pinned.Port() {
+		return false
+	}
+	sa, pa := src.Addr().Unmap(), pinned.Addr().Unmap()
+	return sa == pa || (sa.IsLoopback() && pa.IsLoopback())
+}
 
 func encodeL3UDPInfo(port uint16, routeID uint32) []byte {
 	b := make([]byte, 6)
@@ -71,6 +103,26 @@ func decodeL3UDPInfoWithKey(b []byte) (uint16, uint32, []byte, bool) {
 }
 
 func computeUDPRoamingMAC(key, payload []byte) [udpRoamingMACLen]byte {
+	// Zero-alloc RFC 2104 HMAC-SHA256 fast path for standard 32-byte roaming keys.
+	if len(key) == 32 && len(payload) <= udpFastPathScratchSize {
+		ms := udpMACScratchPool.Get().(*udpMACScratch)
+		for i := 0; i < 32; i++ {
+			ms.inner[i] = key[i] ^ 0x36
+			ms.outer[i] = key[i] ^ 0x5c
+		}
+		for i := 32; i < sha256.BlockSize; i++ {
+			ms.inner[i] = 0x36
+			ms.outer[i] = 0x5c
+		}
+		copy(ms.inner[sha256.BlockSize:], payload)
+		innerSum := sha256.Sum256(ms.inner[:sha256.BlockSize+len(payload)])
+		copy(ms.outer[sha256.BlockSize:], innerSum[:])
+		outerSum := sha256.Sum256(ms.outer[:])
+		udpMACScratchPool.Put(ms)
+		var out [udpRoamingMACLen]byte
+		copy(out[:], outerSum[:udpRoamingMACLen])
+		return out
+	}
 	mac := hmac.New(sha256.New, key)
 	mac.Write(payload)
 	sum := mac.Sum(nil)
@@ -94,8 +146,9 @@ type guardUDPRoute struct {
 	clientRouteID  uint32
 	exitRouteID    uint32
 	exitAddr       *net.UDPAddr
+	exitAddrPort   netip.AddrPort
 	roamingKey     []byte // Optional 32-byte Guard-Client HMAC-SHA256 roaming auth key
-	clientAddr     atomic.Pointer[net.UDPAddr]
+	clientAddr     atomic.Pointer[netip.AddrPort]
 	lastClientNano atomic.Int64
 	lastSeq        atomic.Uint64
 }
@@ -147,11 +200,16 @@ func (g *GuardUDPFastPath) RegisterRouteWithKey(exitUDPAddr string, exitRouteID 
 	if len(roamingKey) == 32 {
 		rk = append([]byte(nil), roamingKey...)
 	}
+	exitAP := eAddr.AddrPort()
+	if exitAP.IsValid() && exitAP.Addr().Is4In6() {
+		exitAP = netip.AddrPortFrom(exitAP.Addr().Unmap(), exitAP.Port())
+	}
 	cid := randomRouteID()
 	rt := &guardUDPRoute{
 		clientRouteID: cid,
 		exitRouteID:   exitRouteID,
 		exitAddr:      eAddr,
+		exitAddrPort:  exitAP,
 		roamingKey:    rk,
 	}
 	g.byClientID.Store(cid, rt)
@@ -179,9 +237,11 @@ func (g *GuardUDPFastPath) Close() error {
 }
 
 func (g *GuardUDPFastPath) serveLoop() {
-	buf := make([]byte, 2048)
+	wb := udpWireBufPool.Get().(*udpWireBuf)
+	defer udpWireBufPool.Put(wb)
+	buf := wb.b[:]
 	for !g.closed.Load() {
-		n, src, err := g.conn.ReadFromUDP(buf)
+		n, src, err := g.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			if g.closed.Load() {
 				return
@@ -218,18 +278,18 @@ func (g *GuardUDPFastPath) serveLoop() {
 			nowNano := time.Now().UnixNano()
 			cur := rt.clientAddr.Load()
 			if cur == nil {
-				cpAddr := *src
+				cpAddr := src
 				rt.clientAddr.Store(&cpAddr)
 				rt.lastClientNano.Store(nowNano)
 				rt.lastSeq.Store(seq)
-			} else if cur.IP.Equal(src.IP) && cur.Port == src.Port {
+			} else if addrPortEqual(*cur, src) {
 				rt.lastClientNano.Store(nowNano)
 				if seq > rt.lastSeq.Load() {
 					rt.lastSeq.Store(seq)
 				}
 			} else if len(rt.roamingKey) == 32 {
 				// Cryptographically authenticated roaming via HMAC-SHA256 roamingKey -> instant 0ms Rebind!
-				cpAddr := *src
+				cpAddr := src
 				rt.clientAddr.Store(&cpAddr)
 				rt.lastClientNano.Store(nowNano)
 				if seq > rt.lastSeq.Load() {
@@ -247,13 +307,17 @@ func (g *GuardUDPFastPath) serveLoop() {
 				if seq == 0 || seq <= rt.lastSeq.Load() || tagZero {
 					continue
 				}
-				cpAddr := *src
+				cpAddr := src
 				rt.clientAddr.Store(&cpAddr)
 				rt.lastClientNano.Store(nowNano)
 				rt.lastSeq.Store(seq)
 			}
 			binary.BigEndian.PutUint32(buf[:4], rt.exitRouteID)
-			_, _ = g.conn.WriteToUDP(buf[:fwdLen], rt.exitAddr)
+			if rt.exitAddrPort.IsValid() {
+				_, _ = g.conn.WriteToUDPAddrPort(buf[:fwdLen], rt.exitAddrPort)
+			} else {
+				_, _ = g.conn.WriteToUDP(buf[:fwdLen], rt.exitAddr)
+			}
 			g.FwdUpPkts.Add(1)
 			continue
 		}
@@ -261,13 +325,20 @@ func (g *GuardUDPFastPath) serveLoop() {
 		// 2. Check Exit -> Client direction (matches exitRouteID AND pinned Exit IP:port!)
 		if v, ok := g.byExitID.Load(rid); ok {
 			rt := v.(*guardUDPRoute)
-			ipMatch := src.IP.Equal(rt.exitAddr.IP) || (src.IP.IsLoopback() && rt.exitAddr.IP.IsLoopback())
-			if !ipMatch || src.Port != rt.exitAddr.Port {
+			var pinnedOK bool
+			if rt.exitAddrPort.IsValid() {
+				pinnedOK = exitAddrMatches(src, rt.exitAddrPort)
+			} else {
+				ipMatch := src.Addr().AsSlice()
+				srcIP := net.IP(ipMatch)
+				pinnedOK = (srcIP.Equal(rt.exitAddr.IP) || (srcIP.IsLoopback() && rt.exitAddr.IP.IsLoopback())) && int(src.Port()) == rt.exitAddr.Port
+			}
+			if !pinnedOK {
 				continue // Reject spoofed non-Exit injection/amplification
 			}
 			if cAddr := rt.clientAddr.Load(); cAddr != nil {
 				binary.BigEndian.PutUint32(buf[:4], rt.clientRouteID)
-				_, _ = g.conn.WriteToUDP(buf[:n], cAddr)
+				_, _ = g.conn.WriteToUDPAddrPort(buf[:n], *cAddr)
 				g.FwdDownPkts.Add(1)
 			}
 		}
@@ -278,7 +349,7 @@ type exitUDPSession struct {
 	routeID   uint32
 	sess      *Session
 	onPacket  func(ipPkt []byte)
-	guardAddr atomic.Pointer[net.UDPAddr]
+	guardAddr atomic.Pointer[netip.AddrPort]
 }
 
 // ExitUDPFastPath terminates E2E PQ ChaCha20-Poly1305 L3 UDP datagrams on the Exit relay
@@ -336,10 +407,18 @@ func (e *ExitUDPFastPath) RegisterSession(sess *Session, onPacket func(ipPkt []b
 		if err != nil {
 			return err
 		}
-		wire := make([]byte, 4+len(dg))
+		total := 4 + len(dg)
+		var wire []byte
+		if total <= udpFastPathScratchSize {
+			wb := udpWireBufPool.Get().(*udpWireBuf)
+			defer udpWireBufPool.Put(wb)
+			wire = wb.b[:total]
+		} else {
+			wire = make([]byte, total)
+		}
 		binary.BigEndian.PutUint32(wire[:4], rid)
 		copy(wire[4:], dg)
-		_, err = e.conn.WriteToUDP(wire, gAddr)
+		_, err = e.conn.WriteToUDPAddrPort(wire, *gAddr)
 		if err == nil {
 			e.TxPkts.Add(1)
 		}
@@ -364,9 +443,11 @@ func (e *ExitUDPFastPath) Close() error {
 }
 
 func (e *ExitUDPFastPath) serveLoop() {
-	buf := make([]byte, 2048)
+	wb := udpWireBufPool.Get().(*udpWireBuf)
+	defer udpWireBufPool.Put(wb)
+	buf := wb.b[:]
 	for !e.closed.Load() {
-		n, src, err := e.conn.ReadFromUDP(buf)
+		n, src, err := e.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			if e.closed.Load() {
 				return
@@ -392,8 +473,10 @@ func (e *ExitUDPFastPath) serveLoop() {
 		if oErr != nil {
 			continue // Drop tampered/replayed packets BEFORE updating guardAddr!
 		}
-		cpAddr := *src
-		es.guardAddr.Store(&cpAddr)
+		if cur := es.guardAddr.Load(); cur == nil || !addrPortEqual(*cur, src) {
+			cpAddr := src
+			es.guardAddr.Store(&cpAddr)
+		}
 		if len(pkt) == 0 {
 			continue // Authenticated 0-byte keepalive/roaming probe succeeded!
 		}
@@ -484,13 +567,22 @@ func (c *ClientUDPFastPath) SendKeepalive() error {
 
 func (c *ClientUDPFastPath) writeSealedDatagram(conn *net.UDPConn, dg []byte) error {
 	extra := 0
-	if len(c.roamingKey) == 32 {
+	hasKey := len(c.roamingKey) == 32
+	if hasKey {
 		extra = udpRoamingMACLen
 	}
-	wire := make([]byte, 4+len(dg)+extra)
+	total := 4 + len(dg) + extra
+	var wire []byte
+	if total <= udpFastPathScratchSize {
+		wb := udpWireBufPool.Get().(*udpWireBuf)
+		defer udpWireBufPool.Put(wb)
+		wire = wb.b[:total]
+	} else {
+		wire = make([]byte, total)
+	}
 	binary.BigEndian.PutUint32(wire[:4], c.routeID)
 	copy(wire[4:4+len(dg)], dg)
-	if extra > 0 {
+	if hasKey {
 		tag := computeUDPRoamingMAC(c.roamingKey, wire[:4+len(dg)])
 		copy(wire[4+len(dg):], tag[:])
 	}
@@ -546,7 +638,9 @@ func (c *ClientUDPFastPath) Close() error {
 }
 
 func (c *ClientUDPFastPath) rxLoopConn(conn *net.UDPConn) {
-	buf := make([]byte, 2048)
+	wb := udpWireBufPool.Get().(*udpWireBuf)
+	defer udpWireBufPool.Put(wb)
+	buf := wb.b[:]
 	for !c.closed.Load() && c.conn.Load() == conn {
 		n, err := conn.Read(buf)
 		if err != nil {
