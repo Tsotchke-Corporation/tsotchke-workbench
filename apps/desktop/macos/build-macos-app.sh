@@ -4,7 +4,7 @@
 # to sign and notarize for zero-warning macOS Gatekeeper distribution.
 set -euo pipefail
 
-VERSION="${1:-1.6.1}"
+VERSION="${1:-1.6.2}"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 OUT="${2:-$REPO/interop/go/dist}"
 mkdir -p "$OUT"

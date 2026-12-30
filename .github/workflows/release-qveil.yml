@@ -108,16 +108,16 @@ jobs:
           go-version: '1.26.x'
       - name: Build Q-Veil macOS .app.zip
         run: |
-          VER="${GITHUB_REF_NAME:-v1.6.2}"
-          bash apps/desktop/macos/build-macos-app.sh
-          mv apps/desktop/macos/dist/Q-Veil-macos-arm64.app.zip "apps/desktop/macos/dist/Q-Veil-${VER}-macos-arm64.app.zip" 2>/dev/null || true
+          VER="${GITHUB_REF_NAME#v}"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.2"
+          bash apps/desktop/macos/build-macos-app.sh "$VER"
       - name: Upload macOS app bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: qveil-macos-app
-          path: apps/desktop/macos/dist/*.app.zip
+          path: interop/go/dist/*.app.zip
       - name: Attach macOS .app.zip to GitHub Release (on tag push)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: apps/desktop/macos/dist/*.app.zip
+          files: interop/go/dist/*.app.zip
