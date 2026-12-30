@@ -21,6 +21,7 @@ const {
   CHUNK_HEADER_BYTES,
   packEncodedChunk,
   unpackEncodedChunk,
+  normalizeServerCertificateHashes,
   QVeilWebTransportBridge,
   QVeilWebCodecsPipeline,
 } = require('../public/qveil_webcodecs.js');
@@ -325,6 +326,220 @@ test('Test #4: QVeilWebTransportBridge gracefully falls back to roomClient.sendB
   } finally {
     if (prevWT !== undefined) {
       globalThis.WebTransport = prevWT;
+    }
+  }
+});
+
+test('Test #5 (Wave 119A): QVeilWebTransportBridge normalizes serverCertificateHashes and handles mock WebTransport UFTv2 datagram send/receive + fallback', async () => {
+  const hashBytesA = crypto.randomBytes(32);
+  const hashB64A = hashBytesA.toString('base64');
+  const hashBytesB = new Uint8Array(crypto.randomBytes(32));
+
+  // 5a. Direct normalization checks: base64 string, raw Uint8Array(32), and object form
+  const norm = normalizeServerCertificateHashes([
+    hashB64A,
+    hashBytesB,
+    { algorithm: 'SHA-256', value: hashB64A },
+  ]);
+  assert.equal(norm.length, 3);
+  assert.equal(norm[0].algorithm, 'sha-256');
+  assert.ok(norm[0].value instanceof Uint8Array);
+  assert.equal(norm[0].value.byteLength, 32);
+  assert.equal(Buffer.compare(Buffer.from(norm[0].value), hashBytesA), 0);
+  assert.equal(norm[1].algorithm, 'sha-256');
+  assert.ok(norm[1].value instanceof Uint8Array);
+  assert.equal(Buffer.compare(Buffer.from(norm[1].value), Buffer.from(hashBytesB)), 0);
+  assert.equal(norm[2].algorithm, 'sha-256');
+  assert.equal(Buffer.compare(Buffer.from(norm[2].value), hashBytesA), 0);
+
+  // Reject wrong digest length and unsupported algorithms fail-closed
+  assert.throws(() => normalizeServerCertificateHashes([Buffer.alloc(16).toString('base64')]), /32-byte/i);
+  assert.throws(() => normalizeServerCertificateHashes([new Uint8Array(31)]), /32-byte/i);
+  assert.throws(
+    () => normalizeServerCertificateHashes([{ algorithm: 'sha-1', value: hashBytesB }]),
+    /sha-256/i
+  );
+
+  // 5b. Mock WebTransport verifying opts.serverCertificateHashes + sendUFTv2Frame / onUFTv2Frame
+  const capturedCalls = [];
+  const writtenDatagrams = [];
+  const inboundQueue = [];
+  let resolveInbound = null;
+
+  function pushInboundDatagram(bytes) {
+    if (resolveInbound) {
+      const r = resolveInbound;
+      resolveInbound = null;
+      r({ value: bytes, done: false });
+    } else {
+      inboundQueue.push(bytes);
+    }
+  }
+
+  class MockWebTransport {
+    constructor(url, opts) {
+      capturedCalls.push({ url, opts });
+      this.closed = false;
+      this.ready = Promise.resolve();
+      this.datagrams = {
+        writable: {
+          getWriter: () => ({
+            write: async (chunk) => {
+              writtenDatagrams.push(new Uint8Array(chunk));
+            },
+            close: async () => {},
+          }),
+        },
+        readable: {
+          getReader: () => ({
+            read: () => {
+              if (this.closed) {
+                return Promise.resolve({ value: undefined, done: true });
+              }
+              if (inboundQueue.length > 0) {
+                return Promise.resolve({ value: inboundQueue.shift(), done: false });
+              }
+              return new Promise((resolve) => {
+                resolveInbound = resolve;
+              });
+            },
+            cancel: async () => {
+              this.closed = true;
+              if (resolveInbound) {
+                const r = resolveInbound;
+                resolveInbound = null;
+                r({ value: undefined, done: true });
+              }
+            },
+          }),
+        },
+      };
+    }
+
+    close() {
+      this.closed = true;
+      if (resolveInbound) {
+        const r = resolveInbound;
+        resolveInbound = null;
+        r({ value: undefined, done: true });
+      }
+    }
+  }
+
+  const prevWT = globalThis.WebTransport;
+  globalThis.WebTransport = MockWebTransport;
+
+  try {
+    const fallbackSent = [];
+    const mockRoomClient = {
+      async sendBinary(bytes) {
+        fallbackSent.push(new Uint8Array(bytes));
+      },
+    };
+
+    const bridge = new QVeilWebTransportBridge({
+      url: 'https://127.0.0.1:4433/qveil/uft/v2?role=duplex',
+      roomClient: mockRoomClient,
+      serverCertificateHashes: [hashB64A, hashBytesB],
+    });
+
+    const receivedUFTv2 = [];
+    const unsub = bridge.onUFTv2Frame((frame) => {
+      receivedUFTv2.push(new Uint8Array(frame));
+    });
+
+    const conn = await bridge.connect();
+    assert.equal(conn.mode, 'webtransport');
+    assert.equal(conn.connected, true);
+    assert.equal(capturedCalls.length, 1);
+    assert.equal(capturedCalls[0].url, 'https://127.0.0.1:4433/qveil/uft/v2?role=duplex');
+    assert.ok(Array.isArray(capturedCalls[0].opts.serverCertificateHashes));
+    assert.equal(capturedCalls[0].opts.serverCertificateHashes.length, 2);
+    assert.deepEqual(capturedCalls[0].opts.serverCertificateHashes[0].algorithm, 'sha-256');
+    assert.equal(
+      Buffer.compare(Buffer.from(capturedCalls[0].opts.serverCertificateHashes[0].value), hashBytesA),
+      0
+    );
+    assert.equal(
+      Buffer.compare(Buffer.from(capturedCalls[0].opts.serverCertificateHashes[1].value), Buffer.from(hashBytesB)),
+      0
+    );
+
+    // Send a 25-byte-header UFTv2 frame over WebTransport datagram
+    const outboundFrame = new Uint8Array(33);
+    outboundFrame[0] = 2; // UFTv2 version
+    outboundFrame[1] = 1; // LiveVideo class
+    outboundFrame.set([0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4], 25);
+
+    const sendRes = await bridge.sendUFTv2Frame(outboundFrame);
+    assert.equal(sendRes.transport, 'webtransport-datagram');
+    assert.equal(sendRes.bytes, outboundFrame.byteLength);
+    assert.equal(writtenDatagrams.length, 1);
+    assert.equal(Buffer.compare(Buffer.from(writtenDatagrams[0]), Buffer.from(outboundFrame)), 0);
+    assert.equal(fallbackSent.length, 0);
+    assert.equal(bridge.stats.uftv2FramesSent, 1);
+
+    // Receive an inbound UFTv2 frame from WebTransport datagrams
+    const inboundFrame = new Uint8Array(29);
+    inboundFrame[0] = 2;
+    inboundFrame[1] = 4; // AIWeightDAG class
+    inboundFrame.set([0xca, 0xfe, 0xba, 0xbe], 25);
+    pushInboundDatagram(inboundFrame);
+
+    // Allow microtask read loop to dispatch
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(receivedUFTv2.length, 1);
+    assert.equal(Buffer.compare(Buffer.from(receivedUFTv2[0]), Buffer.from(inboundFrame)), 0);
+    assert.equal(bridge.stats.uftv2FramesReceived, 1);
+
+    unsub();
+    await bridge.close();
+
+    // 5c. Fallback path when WebTransport is unavailable: sendUFTv2Frame -> roomClient.sendBinary
+    delete globalThis.WebTransport;
+    let fallbackInboundHandler = null;
+    const fbSent = [];
+    const fbRoomClient = {
+      async sendBinary(bytes) {
+        fbSent.push(new Uint8Array(bytes));
+      },
+      onBinary(cb) {
+        fallbackInboundHandler = cb;
+        return () => {
+          fallbackInboundHandler = null;
+        };
+      },
+    };
+    const fbReceived = [];
+    const fbBridge = new QVeilWebTransportBridge({
+      url: 'https://127.0.0.1:4433/qveil/uft/v2',
+      roomClient: fbRoomClient,
+      serverCertificateHashes: [hashB64A],
+      onUFTv2Frame: (f) => fbReceived.push(new Uint8Array(f)),
+    });
+    const fbConn = await fbBridge.connect();
+    assert.equal(fbConn.mode, 'fallback');
+    assert.equal(fbConn.connected, true);
+
+    const fbSendRes = await fbBridge.sendUFTv2Frame(outboundFrame);
+    assert.equal(fbSendRes.transport, 'fallback');
+    assert.equal(fbSent.length, 1);
+    assert.equal(Buffer.compare(Buffer.from(fbSent[0]), Buffer.from(outboundFrame)), 0);
+    assert.equal(fbBridge.stats.uftv2FramesSent, 1);
+
+    assert.equal(typeof fallbackInboundHandler, 'function');
+    fallbackInboundHandler(inboundFrame);
+    assert.equal(fbReceived.length, 1);
+    assert.equal(Buffer.compare(Buffer.from(fbReceived[0]), Buffer.from(inboundFrame)), 0);
+    assert.equal(fbBridge.stats.uftv2FramesReceived, 1);
+
+    await fbBridge.close();
+    assert.equal(fallbackInboundHandler, null);
+  } finally {
+    if (prevWT !== undefined) {
+      globalThis.WebTransport = prevWT;
+    } else {
+      delete globalThis.WebTransport;
     }
   }
 });

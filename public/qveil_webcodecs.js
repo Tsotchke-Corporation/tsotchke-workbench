@@ -167,9 +167,91 @@
     };
   }
 
+  function decodeBase64ToUint8Array(b64) {
+    if (typeof b64 !== 'string') {
+      throw new TypeError('Expected base64 string');
+    }
+    const normalized = b64.trim().replace(/-/g, '+').replace(/_/g, '/');
+    if (normalized.length === 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) {
+      throw new TypeError('Invalid base64 SHA-256 certificate hash');
+    }
+    const padLen = (4 - (normalized.length % 4)) % 4;
+    const padded = normalized + '='.repeat(padLen);
+    if (typeof Buffer === 'function') {
+      const buf = Buffer.from(padded, 'base64');
+      return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+    }
+    if (typeof globalThis !== 'undefined' && typeof globalThis.atob === 'function') {
+      const bin = globalThis.atob(padded);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    }
+    throw new Error('No base64 decoder available in this environment');
+  }
+
+  /**
+   * Normalizes W3C WebTransport `serverCertificateHashes` entries from:
+   * - base64 / base64url strings (decoding to 32 bytes)
+   * - 32-byte Uint8Array / ArrayBuffer / ArrayBufferView
+   * - `{ algorithm?: 'sha-256', value: string | Uint8Array | ArrayBuffer }`
+   * into strict W3C WebTransportHash descriptors:
+   *   `{ algorithm: 'sha-256', value: Uint8Array(32) }`.
+   */
+  function normalizeServerCertificateHashes(input) {
+    if (input === null || input === undefined) {
+      return null;
+    }
+    const list = Array.isArray(input) ? input : [input];
+    const normalized = [];
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      let algorithm = 'sha-256';
+      let rawVal = entry;
+
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        !(entry instanceof Uint8Array) &&
+        !(entry instanceof ArrayBuffer) &&
+        !ArrayBuffer.isView(entry)
+      ) {
+        if (entry.algorithm !== undefined) {
+          if (typeof entry.algorithm !== 'string' || entry.algorithm.toLowerCase() !== 'sha-256') {
+            throw new RangeError(
+              `serverCertificateHashes[${i}].algorithm must be 'sha-256', got ${String(entry.algorithm)}`
+            );
+          }
+          algorithm = 'sha-256';
+        }
+        rawVal = entry.value;
+      }
+
+      let bytes;
+      if (typeof rawVal === 'string') {
+        bytes = decodeBase64ToUint8Array(rawVal);
+      } else {
+        const view = toUint8Array(rawVal);
+        bytes = new Uint8Array(view.byteLength);
+        bytes.set(view);
+      }
+
+      if (bytes.byteLength !== 32) {
+        throw new RangeError(
+          `serverCertificateHashes[${i}] must be a 32-byte SHA-256 digest, got ${bytes.byteLength} bytes`
+        );
+      }
+      normalized.push({ algorithm, value: bytes });
+    }
+    return normalized;
+  }
+
   /**
    * Lightweight WebTransport QUIC Datagram + Bidirectional Stream bridge with
-   * automatic graceful fallback to `roomClient.sendBinary(...)` when WebTransport
+   * W3C `serverCertificateHashes` normalization, `QVEIL-UFT v2` frame hooks,
+   * and automatic graceful fallback to `roomClient.sendBinary(...)` when WebTransport
    * is unavailable or fails to connect.
    */
   class QVeilWebTransportBridge {
@@ -177,15 +259,21 @@
       this.url = options.url || null;
       this.roomClient = options.roomClient || null;
       this.maxDatagramSize = options.maxDatagramSize ?? DEFAULT_MAX_DATAGRAM_BYTES;
-      this.serverCertificateHashes = options.serverCertificateHashes || null;
+      this.serverCertificateHashes = normalizeServerCertificateHashes(options.serverCertificateHashes);
       this.onDatagram = typeof options.onDatagram === 'function' ? options.onDatagram : null;
       this.onStream = typeof options.onStream === 'function' ? options.onStream : null;
       this.onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null;
+
+      this._uftv2Listeners = new Set();
+      if (typeof options.onUFTv2Frame === 'function') {
+        this._uftv2Listeners.add(options.onUFTv2Frame);
+      }
 
       this.mode = 'disconnected'; // 'disconnected' | 'webtransport' | 'fallback'
       this._transport = null;
       this._datagramWriter = null;
       this._datagramReader = null;
+      this._fallbackUnsub = null;
       this._closed = false;
       this.stats = {
         datagramsSent: 0,
@@ -193,8 +281,68 @@
         streamsSent: 0,
         streamsReceived: 0,
         fallbackSent: 0,
+        uftv2FramesSent: 0,
+        uftv2FramesReceived: 0,
         errors: 0,
       };
+    }
+
+    /**
+     * Registers a callback invoked for every inbound QVEIL-UFT v2 frame
+     * (from WebTransport datagrams or fallback roomClient binary messages).
+     * Returns an unsubscribe function.
+     */
+    onUFTv2Frame(cb) {
+      if (typeof cb !== 'function') {
+        throw new TypeError('onUFTv2Frame callback must be a function');
+      }
+      this._uftv2Listeners.add(cb);
+      return () => {
+        this._uftv2Listeners.delete(cb);
+      };
+    }
+
+    _dispatchUFTv2Frame(bytes) {
+      if (this._uftv2Listeners.size === 0) {
+        return;
+      }
+      this.stats.uftv2FramesReceived++;
+      for (const cb of this._uftv2Listeners) {
+        cb(bytes);
+      }
+    }
+
+    _attachFallbackReceiver() {
+      if (
+        !this._fallbackUnsub &&
+        this.roomClient &&
+        typeof this.roomClient.onBinary === 'function'
+      ) {
+        const unsub = this.roomClient.onBinary((raw) => {
+          if (this._closed) return;
+          const bytes = toUint8Array(raw);
+          if (this.onDatagram) {
+            this.onDatagram(bytes);
+          }
+          this._dispatchUFTv2Frame(bytes);
+        });
+        if (typeof unsub === 'function') {
+          this._fallbackUnsub = unsub;
+        }
+      }
+    }
+
+    /**
+     * Delivers an inbound fallback binary payload into `onUFTv2Frame` / `onDatagram` hooks
+     * when the caller pumps frames from `roomClient` manually.
+     */
+    receiveFallbackFrame(raw) {
+      const bytes = toUint8Array(raw);
+      if (this.onDatagram) {
+        this.onDatagram(bytes);
+      }
+      this._dispatchUFTv2Frame(bytes);
+      return bytes;
     }
 
     _setMode(nextMode, reason) {
@@ -236,6 +384,7 @@
         } catch (err) {
           this.stats.errors++;
           if (this._canFallback()) {
+            this._attachFallbackReceiver();
             this._setMode('fallback', err && err.message ? err.message : 'webtransport_failed');
             return {
               mode: 'fallback',
@@ -254,6 +403,7 @@
 
       if (this._canFallback()) {
         const reason = typeof WT !== 'function' ? 'webtransport_unavailable' : 'no_webtransport_url';
+        this._attachFallbackReceiver();
         this._setMode('fallback', reason);
         return { mode: 'fallback', connected: true, fallbackReason: reason };
       }
@@ -263,7 +413,7 @@
     }
 
     _startReadLoops(transport) {
-      if (transport.datagrams && transport.datagrams.readable && this.onDatagram) {
+      if (transport.datagrams && transport.datagrams.readable) {
         const reader = transport.datagrams.readable.getReader();
         this._datagramReader = reader;
         (async () => {
@@ -272,8 +422,12 @@
               const { value, done } = await reader.read();
               if (done) break;
               if (value) {
+                const bytes = toUint8Array(value);
                 this.stats.datagramsReceived++;
-                this.onDatagram(toUint8Array(value));
+                if (this.onDatagram) {
+                  this.onDatagram(bytes);
+                }
+                this._dispatchUFTv2Frame(bytes);
               }
             }
           } catch (_) {
@@ -299,6 +453,33 @@
           }
         })();
       }
+    }
+
+    /**
+     * Transmits one raw QVEIL-UFT v2 wire frame over HTTP/3 WebTransport datagrams,
+     * falling back transparently to WebTransport reliable stream (for frames > maxDatagramSize)
+     * or `roomClient.sendBinary(...)` whenever WebTransport is unavailable.
+     */
+    async sendUFTv2Frame(raw) {
+      const bytes = toUint8Array(raw);
+      if (bytes.byteLength === 0) {
+        throw new RangeError('QVeilWebTransportBridge: UFTv2 frame must not be empty');
+      }
+
+      if (
+        this.mode === 'webtransport' &&
+        bytes.byteLength > this.maxDatagramSize &&
+        this._transport &&
+        typeof this._transport.createBidirectionalStream === 'function'
+      ) {
+        const res = await this.sendReliable(bytes);
+        this.stats.uftv2FramesSent++;
+        return res;
+      }
+
+      const res = await this.sendDatagram(bytes);
+      this.stats.uftv2FramesSent++;
+      return res;
     }
 
     async sendDatagram(payload) {
@@ -374,6 +555,14 @@
 
     async close() {
       this._closed = true;
+      if (this._fallbackUnsub) {
+        try {
+          this._fallbackUnsub();
+        } catch (_) {
+          // ignore
+        }
+        this._fallbackUnsub = null;
+      }
       try {
         if (this._datagramWriter) {
           await this._datagramWriter.close().catch(() => {});
@@ -808,6 +997,7 @@
     CODEC_PREFERENCE_LIST,
     packEncodedChunk,
     unpackEncodedChunk,
+    normalizeServerCertificateHashes,
     QVeilWebTransportBridge,
     QVeilWebCodecsPipeline,
   };
