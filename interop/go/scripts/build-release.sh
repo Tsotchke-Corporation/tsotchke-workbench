@@ -28,9 +28,17 @@ for target in "${TARGETS[@]}"; do
   UI_BIN="$OUT_DIR/qveil-ui-${GOOS}-${GOARCH}${EXT}"
   echo "Building $UI_BIN (reproducible)..."
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$UI_BIN" ./cmd/qveil-ui
+
+  WHISPER_BIN="$OUT_DIR/qveil-whisper-${GOOS}-${GOARCH}${EXT}"
+  echo "Building $WHISPER_BIN (reproducible)..."
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$WHISPER_BIN" ./cmd/qveil-whisper
+
+  MESH_BIN="$OUT_DIR/qveil-mesh-${GOOS}-${GOARCH}${EXT}"
+  echo "Building $MESH_BIN (reproducible)..."
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$MESH_BIN" ./cmd/qveil-mesh
 done
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$OUT_DIR/qveil-issuer-linux-amd64" ./cmd/qveil-issuer
 
-(cd "$OUT_DIR" && shasum -a 256 qveild-* qveil-ui-* qveil-issuer-* > SHA256SUMS.txt)
+(cd "$OUT_DIR" && shasum -a 256 qveild-* qveil-ui-* qveil-whisper-* qveil-mesh-* qveil-issuer-* > SHA256SUMS.txt)
 cat "$OUT_DIR/SHA256SUMS.txt"

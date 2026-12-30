@@ -149,6 +149,7 @@ func writeLegalPage(w http.ResponseWriter, title, heading, subtitle, bodyHTML st
     <nav class="nav-links" aria-label="Primary">
       <a href="/#quickstart">Quickstart</a>
       <a href="/#pricing">Pricing</a>
+      <a href="https://whisper.tsotchke.net">Whisper &nearr;</a>
       <a href="/status">Status &amp; Proofs</a>
       <a href="/terms">Terms</a>
       <a href="/privacy">Privacy</a>
@@ -556,6 +557,7 @@ const issuerPortalHTML = `<!doctype html>
       <a href="#how-it-works">How It Works</a>
       <a href="#pricing">Pricing</a>
       <a href="#network">Network</a>
+      <a href="https://whisper.tsotchke.net">Whisper &nearr;</a>
       <a href="#faq">FAQ</a>
       <a class="btn btn-primary btn-sm" id="nav-dl-btn" href="#quickstart">Download Free</a>
     </nav>

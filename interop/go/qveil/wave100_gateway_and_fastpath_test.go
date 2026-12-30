@@ -546,12 +546,14 @@ func TestWave100UDPFastPathConcurrentThroughputAndRoaming(t *testing.T) {
 			doneCh:   make(chan struct{}),
 		}
 
-		var replyFn func([]byte) error
+		var replyFn atomic.Pointer[func([]byte) error]
 		exitRID, _, rFn, unreg := exitFP.RegisterSession(exitSess, func(ipPkt []byte) {
 			sc.exitRx.Add(1)
-			_ = replyFn(ipPkt)
+			if fn := replyFn.Load(); fn != nil {
+				_ = (*fn)(ipPkt)
+			}
 		})
-		replyFn = rFn
+		replyFn.Store(&rFn)
 		sc.exitRID = exitRID
 		sc.unregExit = unreg
 		defer unreg()
