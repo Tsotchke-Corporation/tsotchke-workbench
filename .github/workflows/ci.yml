@@ -10,7 +10,7 @@ jobs:
     name: Node 24 — Workbench, Eshkol WASM, Moonlab PQC WASM & Q-Veil
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -32,7 +32,7 @@ jobs:
     name: PyTorch CPU — H0 Model Handoff Drill (<10s CI Gate)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -45,7 +45,7 @@ jobs:
     name: Formal Proof — Z3 SMT-LIB2 (11/11 QIP-01 + Q-Veil Theorems)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Z3
         run: sudo apt-get update && sudo apt-get install -y z3
       - name: Verify all QIP-01 + Q-Veil theorems prove unsat
@@ -64,7 +64,7 @@ jobs:
     name: Formal Proof — ProVerif Applied Pi-Calculus (QIP-01)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install ProVerif 2.05 (content-addressed opam.ocaml.org CDN mirror, zero INRIA hang)
         run: |
           sudo apt-get update
@@ -91,7 +91,7 @@ jobs:
     name: Go Q-Veil VPN & Interop — ML-KEM-1024 + ML-DSA-87 + QUIC + TUN + RFC 9474
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: interop/go/go.mod
@@ -122,7 +122,7 @@ jobs:
     name: Rust Circle-STARK M31 — DEEP-ALI AIR Prover & Verifier
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run zero-dependency DEEP-ALI Circle-STARK M31 tests
         working-directory: interop/rust/qveil-stark-prover
         run: cargo test --release -- --nocapture

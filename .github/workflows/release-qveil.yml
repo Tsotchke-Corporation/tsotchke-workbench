@@ -16,7 +16,7 @@ jobs:
     name: Cross-Compile 5-Platform Static Binaries & Linux .deb
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
@@ -49,7 +49,7 @@ jobs:
     name: Build Windows x64 Inno Setup Installer (+ wintun.dll)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
@@ -86,7 +86,7 @@ jobs:
     name: Build Android Rust JNI Data-Plane (libqveil_tun.so)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -110,7 +110,7 @@ jobs:
     needs: build-android-rust-jni
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
@@ -176,7 +176,7 @@ jobs:
     name: Build macOS arm64 Native .app Bundle
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
