@@ -273,13 +273,166 @@ test('Drop Security #5: ackSeq prunes already-received chunk messages (seq > 2) 
   }
 });
 
-test('Drop UI & Static Assets: /drop serves v=20261230d, Bot Shield, Pairing PIN UI, and 50 GB streaming drop.js', async () => {
+test('Drop Security #6: Out-of-order delivery & 10% simulated chunk drop recovers to 100% via sliding replay window + file_nack retransmit', async () => {
+  const srv = createWorkbenchServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const pqc = await getPqc();
+    const roomId = `nack_ooo_${crypto.randomBytes(5).toString('hex')}`;
+    const totalChunks = 20;
+    const chunkSize = 4096;
+    const payload = crypto.randomBytes(totalChunks * chunkSize);
+    const transferId = 'tx-unstallable-1';
+    const droppedSet = new Set([4, 15]); // 10% simulated drop (2 of 20 chunks)
+
+    const rxMap = new Map();
+    const rxReceivedSet = new Set();
+    let bobCompleted = false;
+    let aliceReceivedComplete = false;
+    let nackCount = 0;
+
+    const alice = new QVeilRoomClient({
+      baseUrl: base,
+      roomId,
+      role: 'initiator',
+      pqc,
+      async onMessage(msg) {
+        if (msg.type === 'file_nack' && msg.transferId === transferId) {
+          nackCount += 1;
+          for (const idx of msg.missing.slice(0, 32)) {
+            const slice = payload.subarray(idx * chunkSize, (idx + 1) * chunkSize);
+            await alice.sendEncrypted({
+              type: 'file_chunk',
+              transferId,
+              index: idx,
+              chunkSha256: await sha256Hex(slice),
+              dataB64: Buffer.from(slice).toString('base64'),
+            });
+          }
+          await alice.sendEncrypted({ type: 'file_end', transferId, totalChunks });
+        } else if (msg.type === 'file_complete' && msg.transferId === transferId) {
+          aliceReceivedComplete = true;
+        }
+      },
+    });
+    await alice.start({ pollIntervalMs: 0 });
+    const aliceIk = alice.getInitiatorKeyHash();
+
+    const bob = new QVeilRoomClient({
+      baseUrl: base,
+      roomId,
+      role: 'responder',
+      pqc,
+      expectedInitiatorKeyHash: aliceIk,
+      async onMessage(msg) {
+        if (msg.type === 'file_chunk' && msg.transferId === transferId) {
+          const bytes = new Uint8Array(Buffer.from(msg.dataB64, 'base64'));
+          assert.equal(await sha256Hex(bytes), msg.chunkSha256);
+          if (!rxReceivedSet.has(msg.index)) {
+            rxReceivedSet.add(msg.index);
+            rxMap.set(msg.index, Buffer.from(bytes));
+          }
+          if (rxReceivedSet.size === totalChunks && !bobCompleted) {
+            bobCompleted = true;
+            await bob.sendEncrypted({ type: 'file_complete', transferId });
+          }
+        } else if (msg.type === 'file_end' && msg.transferId === transferId) {
+          if (rxReceivedSet.size < totalChunks) {
+            const missing = [];
+            for (let i = 0; i < totalChunks; i++) {
+              if (!rxReceivedSet.has(i)) missing.push(i);
+            }
+            await bob.sendEncrypted({ type: 'file_nack', transferId, missing });
+          }
+        }
+      },
+    });
+
+    await bob.start({ pollIntervalMs: 0 });
+    await alice._pollOnce();
+    await bob._pollOnce();
+
+    // Encrypt all 20 chunks + file_start + file_end, then deliver out-of-order with 10% dropped
+    const startEnv = await alice._encryptDataEnvelope({
+      type: 'file_start',
+      transferId,
+      name: 'model.bin',
+      size: payload.length,
+      totalChunks,
+    });
+    const chunkEnvs = [];
+    for (let i = 0; i < totalChunks; i++) {
+      const slice = payload.subarray(i * chunkSize, (i + 1) * chunkSize);
+      chunkEnvs.push({
+        index: i,
+        env: await alice._encryptDataEnvelope({
+          type: 'file_chunk',
+          transferId,
+          index: i,
+          chunkSha256: await sha256Hex(slice),
+          dataB64: Buffer.from(slice).toString('base64'),
+        }),
+      });
+    }
+    const endEnv = await alice._encryptDataEnvelope({ type: 'file_end', transferId, totalChunks });
+
+    // Deliver start, then chunks in scrambled out-of-order sequence (skipping 10% dropped), plus duplicate replay
+    await bob._handleRelayMessage(startEnv);
+    const scrambled = [
+      chunkEnvs[3], chunkEnvs[0], chunkEnvs[2], chunkEnvs[1],
+      chunkEnvs[7], chunkEnvs[5], chunkEnvs[6], // chunk 4 dropped!
+      chunkEnvs[11], chunkEnvs[8], chunkEnvs[10], chunkEnvs[9],
+      chunkEnvs[14], chunkEnvs[12], chunkEnvs[13], // chunk 15 dropped!
+      chunkEnvs[19], chunkEnvs[16], chunkEnvs[18], chunkEnvs[17],
+    ];
+    for (const item of scrambled) {
+      assert.equal(droppedSet.has(item.index), false);
+      await bob._handleRelayMessage(item.env);
+    }
+    // Replay a duplicate packet — must be silently ignored by 64-packet sliding window
+    const beforeDupSize = rxReceivedSet.size;
+    await bob._handleRelayMessage(chunkEnvs[0].env);
+    assert.equal(rxReceivedSet.size, beforeDupSize);
+    assert.equal(rxReceivedSet.size, totalChunks - droppedSet.size); // 18 of 20 (90%)
+
+    // Deliver file_end -> Bob sends file_nack([4, 15]) -> Alice retransmits -> Bob completes 100% -> Alice gets file_complete
+    await bob._handleRelayMessage(endEnv);
+    await alice._pollOnce(); // Alice receives file_nack and retransmits missing chunks + file_end
+    await bob._pollOnce();   // Bob receives retransmitted chunks 4 & 15, reaches 100%, sends file_complete
+    await alice._pollOnce(); // Alice receives file_complete
+
+    assert.equal(nackCount, 1);
+    assert.equal(rxReceivedSet.size, totalChunks);
+    assert.equal(bobCompleted, true);
+    assert.equal(aliceReceivedComplete, true);
+
+    // Verify 100% byte-for-byte reassembly
+    const ordered = [];
+    for (let i = 0; i < totalChunks; i++) ordered.push(rxMap.get(i));
+    assert.deepEqual(Buffer.concat(ordered), payload);
+
+    // Verify sliding replay window rejects packets older than rxHighest - 64
+    assert.equal(bob._checkReplayWindow(bob.rxHighest), false);
+    bob.rxHighest = 100;
+    bob.rxBitmap = 1n;
+    assert.equal(bob._checkReplayWindow(36), false); // 100 - 36 === 64 (too old)
+    assert.equal(bob._checkReplayWindow(37), true);  // 100 - 37 === 63 (in window)
+
+    alice.stop();
+    bob.stop();
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+});
+
+test('Drop UI & Static Assets: /drop serves v=20261230g, Bot Shield, Pairing PIN UI, and 50 GB streaming drop.js', async () => {
   const srv = createWorkbenchServer();
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
   try {
     const html = await (await fetch(`${base}/drop`)).text();
-    assert.ok(html.includes('?v=20261230f'));
+    assert.ok(html.includes('?v=20261230g'));
     assert.ok(html.includes('Encrypted Room Ready — Click to Join'));
     assert.ok(html.includes('Generate 6-Digit PIN'));
     assert.ok(html.includes('50 GB'));
@@ -289,6 +442,11 @@ test('Drop UI & Static Assets: /drop serves v=20261230d, Bot Shield, Pairing PIN
     assert.ok(dropJs.includes('showSaveFilePicker'));
     assert.ok(dropJs.includes('file.slice('));
     assert.ok(dropJs.includes('chunkSha256'));
+    assert.ok(dropJs.includes('file_end'));
+    assert.ok(dropJs.includes('file_nack'));
+    assert.ok(dropJs.includes('file_complete'));
+    assert.ok(dropJs.includes('receivedSet'));
+    assert.ok(dropJs.includes('p2p_upgraded'));
   } finally {
     await new Promise((r) => srv.close(r));
   }

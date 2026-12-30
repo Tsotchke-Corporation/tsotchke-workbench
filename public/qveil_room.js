@@ -199,11 +199,19 @@
       this.rxPrefix = null;
       this.txSeq = 0;
       this.rxHighest = -1;
+      this.rxBitmap = 0n;
       this._iEphX = null;
       this._iEphKem = null;
       this._msg1 = null;
       this._rPending = null;
       this._hs1InitiatorIdHex = null;
+      this._pc = null;
+      this._dc = null;
+      this._p2pReady = false;
+      this._rtcPendingIce = [];
+      this._dcFragBuf = new Map();
+      this._dcFragId = 0;
+      this.transport = 'relay';
     }
 
     getInitiatorKeyHash() {
@@ -212,27 +220,45 @@
     }
 
     async _post(opaqueEnvelope) {
-      const res = await fetch(`${this.baseUrl}/api/qveil/relay`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          roomId: this.roomId,
-          senderId: this.senderId,
-          senderRole: this.role,
-          opaqueEnvelope,
-        }),
+      const maxRetries = 3;
+      const bodyStr = JSON.stringify({
+        roomId: this.roomId,
+        senderId: this.senderId,
+        senderRole: this.role,
+        opaqueEnvelope,
       });
-      if (!res.ok) {
-        let detail = '';
+      let lastErr = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
-          const errBody = await res.json();
-          if (errBody && errBody.error) detail = ` (${errBody.error})`;
-        } catch (_e) {}
-        const err = new Error(`Relay POST failed: HTTP ${res.status}${detail}`);
-        err.status = res.status;
-        throw err;
+          const res = await fetch(`${this.baseUrl}/api/qveil/relay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: bodyStr,
+          });
+          if (res.ok) return res.json();
+          let detail = '';
+          try {
+            const errBody = await res.json();
+            if (errBody && errBody.error) detail = ` (${errBody.error})`;
+          } catch (_e) {}
+          const err = new Error(`Relay POST failed: HTTP ${res.status}${detail}`);
+          err.status = res.status;
+          // Never retry client errors (400, 403, 413, etc.)
+          if (res.status >= 400 && res.status < 500) {
+            throw err;
+          }
+          lastErr = err;
+        } catch (err) {
+          if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
+            throw err;
+          }
+          lastErr = err;
+        }
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 250 * (2 ** attempt)));
+        }
       }
-      return res.json();
+      throw lastErr;
     }
 
     async _pollOnce() {
@@ -317,6 +343,7 @@
       this.rxPrefix = this.role === 'initiator' ? r2iPrefix : i2rPrefix;
       this.txSeq = 0;
       this.rxHighest = -1;
+      this.rxBitmap = 0n;
       this.state = 'connected';
       this.locked = true;
       this.onStatus({
@@ -333,6 +360,9 @@
         sas: this.sas,
         roomId: this.roomId,
       });
+      if (typeof RTCPeerConnection === 'function') {
+        this._initP2P().catch(() => {});
+      }
     }
 
     async start({ pollIntervalMs = 800 } = {}) {
@@ -387,6 +417,231 @@
       if (this.pollTimer) {
         clearInterval(this.pollTimer);
         this.pollTimer = null;
+      }
+      this._closeP2P();
+    }
+
+    _closeP2P() {
+      this._p2pReady = false;
+      this.transport = 'relay';
+      this._rtcPendingIce = [];
+      this._dcFragBuf.clear();
+      if (this._dc) {
+        try { this._dc.close(); } catch (_e) {}
+        this._dc = null;
+      }
+      if (this._pc) {
+        try { this._pc.close(); } catch (_e) {}
+        this._pc = null;
+      }
+    }
+
+    _createPeerConnection() {
+      if (this._pc) return this._pc;
+      const pc = new RTCPeerConnection({
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun.cloudflare.com:3478' },
+        ],
+      });
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && this.state === 'connected') {
+          this._sendEncryptedViaRelay({
+            kind: 'qveil_rtc_ice',
+            candidate: typeof ev.candidate.toJSON === 'function' ? ev.candidate.toJSON() : ev.candidate,
+          }).catch(() => {});
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
+          this._p2pReady = false;
+          this.transport = 'relay';
+        }
+      };
+      pc.ondatachannel = (ev) => {
+        if (ev && ev.channel) this._attachDataChannel(ev.channel);
+      };
+      this._pc = pc;
+      return pc;
+    }
+
+    _attachDataChannel(dc) {
+      this._dc = dc;
+      try { dc.bufferedAmountLowThreshold = 1024 * 1024; } catch (_e) {}
+      dc.onopen = () => {
+        this._p2pReady = true;
+        this.transport = 'webrtc_p2p';
+        this.onStatus({
+          state: 'p2p_upgraded',
+          transport: 'webrtc_p2p',
+          sas: this.sas,
+          role: this.role,
+          roomId: this.roomId,
+        });
+      };
+      dc.onclose = () => {
+        this._p2pReady = false;
+        this.transport = 'relay';
+      };
+      dc.onerror = () => {
+        this._p2pReady = false;
+        this.transport = 'relay';
+      };
+      dc.onmessage = (ev) => {
+        try {
+          const text = typeof ev.data === 'string' ? ev.data : decUtf8(new Uint8Array(ev.data));
+          if (text.startsWith('QVF:')) {
+            const firstColon = text.indexOf(':', 4);
+            const secondColon = text.indexOf(':', firstColon + 1);
+            if (firstColon === -1 || secondColon === -1) return;
+            const fid = text.slice(4, firstColon);
+            const [idxStr, totalStr] = text.slice(firstColon + 1, secondColon).split('/');
+            const idx = Number(idxStr);
+            const total = Number(totalStr);
+            const part = text.slice(secondColon + 1);
+            if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 0 || idx >= total || total > 1024) return;
+            let entry = this._dcFragBuf.get(fid);
+            if (!entry) {
+              entry = { parts: new Array(total), count: 0, total };
+              this._dcFragBuf.set(fid, entry);
+            }
+            if (entry.parts[idx] === undefined) {
+              entry.parts[idx] = part;
+              entry.count += 1;
+            }
+            if (entry.count === entry.total) {
+              this._dcFragBuf.delete(fid);
+              const env = JSON.parse(entry.parts.join(''));
+              this._handleRelayMessage(env).catch(() => {});
+            }
+            return;
+          }
+          const env = JSON.parse(text);
+          this._handleRelayMessage(env).catch(() => {});
+        } catch (_e) {}
+      };
+    }
+
+    async _initP2P() {
+      if (typeof RTCPeerConnection !== 'function' || this.state !== 'connected') return;
+      if (this.role === 'initiator') {
+        const pc = this._createPeerConnection();
+        const dc = pc.createDataChannel('qveil-p2p', { ordered: true });
+        this._attachDataChannel(dc);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        const sdp = pc.localDescription && typeof pc.localDescription.toJSON === 'function'
+          ? pc.localDescription.toJSON()
+          : { type: offer.type, sdp: offer.sdp };
+        await this._sendEncryptedViaRelay({ kind: 'qveil_rtc_offer', sdp });
+      }
+    }
+
+    async _handleRtcSignal(msg) {
+      if (typeof RTCPeerConnection !== 'function' || this.state !== 'connected') return;
+      try {
+        if (msg.kind === 'qveil_rtc_offer' && this.role === 'responder') {
+          const pc = this._createPeerConnection();
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          while (this._rtcPendingIce.length > 0) {
+            const cand = this._rtcPendingIce.shift();
+            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          }
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          const sdp = pc.localDescription && typeof pc.localDescription.toJSON === 'function'
+            ? pc.localDescription.toJSON()
+            : { type: answer.type, sdp: answer.sdp };
+          await this._sendEncryptedViaRelay({ kind: 'qveil_rtc_answer', sdp });
+        } else if (msg.kind === 'qveil_rtc_answer' && this.role === 'initiator' && this._pc) {
+          await this._pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          while (this._rtcPendingIce.length > 0) {
+            const cand = this._rtcPendingIce.shift();
+            await this._pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          }
+        } else if (msg.kind === 'qveil_rtc_ice' && msg.candidate) {
+          if (this._pc && this._pc.remoteDescription) {
+            await this._pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+          } else {
+            this._rtcPendingIce.push(msg.candidate);
+          }
+        }
+      } catch (_e) {
+        this._p2pReady = false;
+        this.transport = 'relay';
+      }
+    }
+
+    async _waitForDcBackpressure() {
+      const MAX_BUFFERED = 4 * 1024 * 1024;
+      while (this._dc && this._dc.readyState === 'open' && this._dc.bufferedAmount >= MAX_BUFFERED) {
+        await new Promise((resolve) => {
+          const dc = this._dc;
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (dc && typeof dc.removeEventListener === 'function') {
+              dc.removeEventListener('bufferedamountlow', finish);
+            }
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(finish, 50);
+          if (dc && typeof dc.addEventListener === 'function') {
+            dc.addEventListener('bufferedamountlow', finish, { once: true });
+          }
+        });
+      }
+    }
+
+    async _sendViaDataChannel(envelope) {
+      if (!this._p2pReady || !this._dc || this._dc.readyState !== 'open') {
+        throw new Error('DataChannel not open');
+      }
+      const serialized = JSON.stringify(envelope);
+      const FRAME_BYTES = 60000;
+      if (serialized.length <= FRAME_BYTES) {
+        await this._waitForDcBackpressure();
+        if (!this._dc || this._dc.readyState !== 'open') throw new Error('DataChannel closed');
+        this._dc.send(serialized);
+        return;
+      }
+      const fid = String(++this._dcFragId);
+      const total = Math.ceil(serialized.length / FRAME_BYTES);
+      for (let i = 0; i < total; i++) {
+        await this._waitForDcBackpressure();
+        if (!this._dc || this._dc.readyState !== 'open') throw new Error('DataChannel closed');
+        const slice = serialized.slice(i * FRAME_BYTES, (i + 1) * FRAME_BYTES);
+        this._dc.send(`QVF:${fid}:${i}/${total}:${slice}`);
+      }
+    }
+
+    _checkReplayWindow(seq) {
+      if (!Number.isInteger(seq) || seq < 0) return false;
+      if (this.rxHighest === -1) return true;
+      if (seq > this.rxHighest) return true;
+      const diff = this.rxHighest - seq;
+      if (diff >= 64) return false;
+      return (this.rxBitmap & (1n << BigInt(diff))) === 0n;
+    }
+
+    _commitReplayWindow(seq) {
+      const MASK64 = (1n << 64n) - 1n;
+      if (this.rxHighest === -1) {
+        this.rxHighest = seq;
+        this.rxBitmap = 1n;
+        return;
+      }
+      if (seq > this.rxHighest) {
+        const shift = BigInt(seq - this.rxHighest);
+        this.rxBitmap = shift >= 64n ? 1n : (((this.rxBitmap << shift) & MASK64) | 1n);
+        this.rxHighest = seq;
+      } else {
+        const diff = this.rxHighest - seq;
+        if (diff < 64) {
+          this.rxBitmap |= (1n << BigInt(diff));
+        }
       }
     }
 
@@ -501,18 +756,23 @@
 
       if (this.state === 'connected' && env.kind === 'qveil_data' && env.fromRole !== this.role) {
         if (env.transcriptHashHex !== this.transcriptHashHex) return;
-        if (!Number.isInteger(env.seq) || env.seq <= this.rxHighest) return;
+        if (!this._checkReplayWindow(env.seq)) return;
         const iv = new Uint8Array(12);
         iv.set(this.rxPrefix, 0);
         new DataView(iv.buffer).setBigUint64(4, BigInt(env.seq), false);
         const aad = encUtf8(JSON.stringify({ protocol: PROTOCOL, transcriptHashHex: this.transcriptHashHex, seq: env.seq, fromRole: env.fromRole }));
         const pt = new Uint8Array(await subtle().decrypt({ name: 'AES-GCM', iv, additionalData: aad }, this.rxKey, fromB64(env.ciphertextB64)));
-        this.rxHighest = env.seq;
-        this.onMessage(JSON.parse(decUtf8(pt)));
+        this._commitReplayWindow(env.seq);
+        const msg = JSON.parse(decUtf8(pt));
+        if (msg && (msg.kind === 'qveil_rtc_offer' || msg.kind === 'qveil_rtc_answer' || msg.kind === 'qveil_rtc_ice')) {
+          await this._handleRtcSignal(msg);
+          return;
+        }
+        await this.onMessage(msg);
       }
     }
 
-    async sendEncrypted(payloadObj) {
+    async _encryptDataEnvelope(payloadObj) {
       if (this.state !== 'connected') throw new Error('Q-Veil session not connected yet');
       const seq = this.txSeq++;
       const iv = new Uint8Array(12);
@@ -520,14 +780,33 @@
       new DataView(iv.buffer).setBigUint64(4, BigInt(seq), false);
       const aad = encUtf8(JSON.stringify({ protocol: PROTOCOL, transcriptHashHex: this.transcriptHashHex, seq, fromRole: this.role }));
       const ct = new Uint8Array(await subtle().encrypt({ name: 'AES-GCM', iv, additionalData: aad }, this.txKey, encUtf8(JSON.stringify(payloadObj))));
-      await this._post({
+      return {
         kind: 'qveil_data',
         protocol: PROTOCOL,
         transcriptHashHex: this.transcriptHashHex,
         fromRole: this.role,
         seq,
         ciphertextB64: toB64(ct),
-      });
+      };
+    }
+
+    async _sendEncryptedViaRelay(payloadObj) {
+      const envelope = await this._encryptDataEnvelope(payloadObj);
+      await this._post(envelope);
+    }
+
+    async sendEncrypted(payloadObj) {
+      const envelope = await this._encryptDataEnvelope(payloadObj);
+      if (this._p2pReady && this._dc && this._dc.readyState === 'open') {
+        try {
+          await this._sendViaDataChannel(envelope);
+          return;
+        } catch (_e) {
+          this._p2pReady = false;
+          this.transport = 'relay';
+        }
+      }
+      await this._post(envelope);
     }
   }
 
