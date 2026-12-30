@@ -34,11 +34,11 @@ func TestWhisperPortalHostAndPathRouting(t *testing.T) {
 		t.Fatalf("whisper host /: got %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "Q-Veil Whisper") || !strings.Contains(body, "qveil-whisper_1.6.2_amd64.deb") {
+	if !strings.Contains(body, "Q-Veil Whisper") || !strings.Contains(body, "qveil-whisper_1.6.3_amd64.deb") {
 		t.Fatalf("whisper host / did not render Whisper portal")
 	}
-	if strings.Contains(strings.ToLower(body), "gcp") || strings.Contains(strings.ToLower(body), "hyperscaler") {
-		t.Fatalf("whisper portal leaked internal cloud jargon")
+	if strings.Contains(strings.ToLower(body), "gcp") || strings.Contains(strings.ToLower(body), "hyperscaler") || strings.Contains(strings.ToLower(body), "computer_mesh") {
+		t.Fatalf("whisper portal leaked internal jargon")
 	}
 	if rec.Header().Get("Strict-Transport-Security") == "" {
 		t.Fatalf("missing HSTS header")
