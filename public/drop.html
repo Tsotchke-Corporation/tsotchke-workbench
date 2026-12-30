@@ -48,15 +48,47 @@
     <!-- Landing / Room Create -->
     <div id="view-start" class="card">
       <h1>Post-Quantum Secret Room &amp; File Drop</h1>
-      <p class="sub">Share secrets, <code>.env</code> files, seed phrases, or documents end-to-end encrypted directly in your browser using <strong>X25519 + ML-KEM-1024 + ML-DSA-87 + AES-256-GCM</strong>. Zero accounts. Zero server decryption. RAM-only blind relay.</p>
-      <div class="row">
-        <button id="create-room-btn" class="primary">Create Quantum-Safe Room</button>
-        <input id="join-room-input" type="text" placeholder="Or paste room ID / invite link to join..." style="flex:1;min-width:220px;" />
-        <button id="join-room-btn" class="ghost">Join Room</button>
+      <p class="sub">Share secrets, <code>.env</code> files, seed phrases, or multi-GB models end-to-end encrypted directly in your browser using <strong>X25519 + ML-KEM-1024 + HQC-256 + ML-DSA-87 + AES-256-GCM</strong>. Zero accounts. Zero server decryption. RAM-only blind relay.</p>
+
+      <!-- Click-to-Join Bot Shield (shown when opening #r=... invite links) -->
+      <div id="bot-shield-box" class="invite-box hidden" style="margin-top:0;margin-bottom:16px;border-style:solid;">
+        <div style="font-size:15px;font-weight:700;color:var(--ok);margin-bottom:6px;">Encrypted Room Ready — Click to Join</div>
+        <div style="font-size:13px;color:var(--muted);margin-bottom:8px;">
+          Bot Shield active: handshake does not start until you click Join.
+          Room: <code id="bot-shield-room" class="mono"></code>
+          <span id="bot-shield-ik-wrap" class="hidden"> &middot; Initiator Key Pin: <code id="bot-shield-ik" class="mono"></code></span>
+        </div>
+        <div id="bot-shield-pin-row" class="row hidden" style="margin-bottom:10px;">
+          <input id="bot-shield-pin-input" type="text" inputmode="numeric" maxlength="12" placeholder="Enter 6-digit Pairing PIN (shared out-of-band)..." style="flex:1;min-width:200px;" />
+        </div>
+        <div class="row">
+          <button id="bot-shield-join-btn" class="primary">Encrypted Room Ready — Click to Join</button>
+          <span id="bot-shield-status" style="font-size:13px;color:var(--muted);"></span>
+        </div>
       </div>
+
+      <div style="margin-bottom:12px;">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Create a locked 2-party room (optional 6-digit Pairing PIN is mixed into HKDF keys &amp; never put in the URL):</div>
+        <div class="row">
+          <input id="create-pin-input" type="text" inputmode="numeric" maxlength="12" placeholder="Optional 6-digit Pairing PIN..." style="flex:1;min-width:180px;max-width:240px;" />
+          <button id="gen-pin-btn" class="ghost" type="button">Generate 6-Digit PIN</button>
+          <button id="create-room-btn" class="primary">Create Quantum-Safe Room</button>
+        </div>
+      </div>
+
+      <div style="border-top:1px solid var(--border);padding-top:12px;">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Or join an existing room:</div>
+        <div class="row">
+          <input id="join-room-input" type="text" placeholder="Paste room ID or #r=... invite link to join..." style="flex:2;min-width:220px;" />
+          <input id="join-pin-input" type="text" inputmode="numeric" maxlength="12" placeholder="6-digit PIN (optional)" style="flex:1;min-width:140px;max-width:180px;" />
+          <button id="join-room-btn" class="ghost">Join Room</button>
+        </div>
+      </div>
+
       <div id="invite-box" class="invite-box hidden">
-        <div style="font-size:13px;margin-bottom:6px;"><strong>Send this 1-time link to your peer</strong> (the PQ handshake completes automatically when they open it):</div>
+        <div style="font-size:13px;margin-bottom:6px;"><strong>Send this 1-time zero-trust link to your peer</strong> (the <code>#fragment</code> never hits the server; peer clicks Join to complete PQ handshake):</div>
         <div id="invite-link" class="mono"></div>
+        <div id="invite-pin-note" class="hidden" style="font-size:12px;color:var(--ok);margin-top:6px;">Pairing PIN active (NOT included in link — share PIN separately): <code id="invite-pin-val" class="mono"></code></div>
         <div class="row" style="margin-top:10px;">
           <button id="copy-link-btn" class="primary">Copy Invite Link</button>
           <span id="wait-status" style="font-size:13px;color:var(--muted);">Waiting for peer to join...</span>
@@ -68,7 +100,7 @@
     <div id="view-room" class="card hidden">
       <div class="row" style="justify-content:space-between;margin-bottom:12px;">
         <div>
-          <strong>E2E Post-Quantum Channel Active</strong>
+          <strong>E2E Post-Quantum Channel Active</strong> <span id="pin-badge" class="pill ok hidden" style="margin-left:6px;font-size:11px;padding:2px 8px;">PIN Bound</span>
           <div style="font-size:12px;color:var(--muted);">Verify SAS Code with peer: <code id="sas-code" class="mono">...</code></div>
         </div>
         <button id="burn-btn" class="danger">Burn Room &amp; Erase Keys</button>
@@ -79,7 +111,7 @@
         <button id="send-btn" class="primary">Send</button>
       </div>
       <div id="file-dropzone" class="dropzone">
-        Drop any file here (or click to choose, up to 1.5 MB) to send E2E Post-Quantum Encrypted
+        Drop any file here (or click to choose, up to 50 GB &middot; streams straight to disk) to send E2E Post-Quantum Encrypted
         <input id="file-input" type="file" class="hidden" />
       </div>
     </div>
@@ -91,9 +123,9 @@
     </footer>
   </div>
 
-  <script src="/moonlab_pqc_wasm.js?v=20261230c"></script>
-  <script src="/qip01_browser.js?v=20261230c"></script>
-  <script src="/qveil_room.js?v=20261230c"></script>
-  <script src="/drop.js?v=20261230c"></script>
+  <script src="/moonlab_pqc_wasm.js?v=20261230e"></script>
+  <script src="/qip01_browser.js?v=20261230e"></script>
+  <script src="/qveil_room.js?v=20261230e"></script>
+  <script src="/drop.js?v=20261230e"></script>
 </body>
 </html>

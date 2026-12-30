@@ -161,18 +161,38 @@
    * (`POST /api/qveil/relay` + `GET /api/qveil/poll`).
    */
   class QVeilRoomClient {
-    constructor({ baseUrl = '', roomId, role, pqc, onStatus, onMessage }) {
+    constructor({
+      baseUrl = '',
+      roomId,
+      role,
+      pqc,
+      pairingPin = '',
+      expectedInitiatorKeyHash = '',
+      onStatus,
+      onMessage,
+      onPeerJoined,
+    }) {
       this.baseUrl = baseUrl;
       this.roomId = roomId;
       this.role = role; // 'initiator' | 'responder'
       this.pqc = pqc;
+      this.pairingPin = typeof pairingPin === 'string' ? pairingPin.trim() : '';
+      this.expectedInitiatorKeyHash = typeof expectedInitiatorKeyHash === 'string'
+        ? expectedInitiatorKeyHash.trim().toLowerCase()
+        : '';
       this.onStatus = onStatus || (() => {});
       this.onMessage = onMessage || (() => {});
+      this.onPeerJoined = onPeerJoined || (() => {});
       this.identity = null;
+      this.senderId = null;
+      this.peerIdHex = null;
       this.sinceSeq = 0;
+      this._ackSeq = 0;
       this.pollTimer = null;
       this.state = 'idle';
+      this.locked = false;
       this.transcriptHashHex = null;
+      this.sas = null;
       this.txKey = null;
       this.rxKey = null;
       this.txPrefix = null;
@@ -183,25 +203,72 @@
       this._iEphKem = null;
       this._msg1 = null;
       this._rPending = null;
+      this._hs1InitiatorIdHex = null;
+    }
+
+    getInitiatorKeyHash() {
+      if (!this.identity || !this.identity.scopedIdHex) return null;
+      return this.identity.scopedIdHex.slice(0, 16);
     }
 
     async _post(opaqueEnvelope) {
       const res = await fetch(`${this.baseUrl}/api/qveil/relay`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roomId: this.roomId, opaqueEnvelope }),
+        body: JSON.stringify({
+          roomId: this.roomId,
+          senderId: this.senderId,
+          senderRole: this.role,
+          opaqueEnvelope,
+        }),
       });
-      if (!res.ok) throw new Error(`Relay POST failed: HTTP ${res.status}`);
+      if (!res.ok) {
+        let detail = '';
+        try {
+          const errBody = await res.json();
+          if (errBody && errBody.error) detail = ` (${errBody.error})`;
+        } catch (_e) {}
+        const err = new Error(`Relay POST failed: HTTP ${res.status}${detail}`);
+        err.status = res.status;
+        throw err;
+      }
       return res.json();
     }
 
     async _pollOnce() {
-      const res = await fetch(`${this.baseUrl}/api/qveil/poll?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}`);
-      if (!res.ok) return;
-      const data = await res.json();
-      for (const item of data.messages || []) {
-        if (item.seq > this.sinceSeq) this.sinceSeq = item.seq;
-        await this._handleRelayMessage(item.opaqueEnvelope);
+      if (this._polling) return;
+      this._polling = true;
+      try {
+        let url = `${this.baseUrl}/api/qveil/poll?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}`;
+        if (this._ackSeq > 0) url += `&ackSeq=${this._ackSeq}`;
+        if (this.senderId) url += `&senderId=${encodeURIComponent(this.senderId)}`;
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const data = await res.json();
+        let batchErr = null;
+        for (const item of data.messages || []) {
+          if (item.seq > this.sinceSeq) this.sinceSeq = item.seq;
+          try {
+            await this._handleRelayMessage(item.opaqueEnvelope);
+          } catch (msgErr) {
+            if (this.state !== 'connected') {
+              throw msgErr;
+            }
+            if (!batchErr) batchErr = msgErr;
+            continue;
+          }
+          if (
+            item.opaqueEnvelope &&
+            item.opaqueEnvelope.kind === 'qveil_data' &&
+            item.opaqueEnvelope.fromRole !== this.role &&
+            item.seq > this._ackSeq
+          ) {
+            this._ackSeq = item.seq;
+          }
+        }
+        if (batchErr) throw batchErr;
+      } finally {
+        this._polling = false;
       }
     }
 
@@ -212,20 +279,36 @@
     }
 
     async _dualVerify(pubId, digest, sigs) {
-      const edPub = await subtle().importKey('raw', fromB64(pubId.ed25519PubB64), { name: 'Ed25519' }, false, ['verify']);
+      if (!pubId || !pubId.ed25519PubB64 || !pubId.mldsa87PubB64 || !sigs) return false;
+      const edRaw = fromB64(pubId.ed25519PubB64);
+      const dsaRaw = fromB64(pubId.mldsa87PubB64);
+      if (pubId.scopedIdHex && pubId.scopeRole) {
+        const expectedHex = toHex(this.pqc.sha3_256(concatBytes(encUtf8(`qip01-id:${pubId.scopeRole}:`), edRaw, dsaRaw)));
+        if (pubId.scopedIdHex !== expectedHex) return false;
+      }
+      const edPub = await subtle().importKey('raw', edRaw, { name: 'Ed25519' }, false, ['verify']);
       const edOk = await subtle().verify({ name: 'Ed25519' }, edPub, fromB64(sigs.ed25519SigB64), digest);
       if (!edOk) return false;
-      return this.pqc.mldsa87Verify(fromB64(pubId.mldsa87PubB64), digest, fromB64(sigs.mldsa87SigB64));
+      return this.pqc.mldsa87Verify(dsaRaw, digest, fromB64(sigs.mldsa87SigB64));
     }
 
     async _activateSession(xShared, kemShared, hqcShared, t123Hash) {
-      const ikm = hqcShared ? concatBytes(xShared, kemShared, hqcShared) : concatBytes(xShared, kemShared);
-      const i2rKey = await subtle().importKey('raw', hkdfSha3(this.pqc, ikm, t123Hash, 'qveil-room/i2r/key', 32), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-      const r2iKey = await subtle().importKey('raw', hkdfSha3(this.pqc, ikm, t123Hash, 'qveil-room/r2i/key', 32), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-      const i2rPrefix = hkdfSha3(this.pqc, ikm, t123Hash, 'qveil-room/i2r/iv', 4);
-      const r2iPrefix = hkdfSha3(this.pqc, ikm, t123Hash, 'qveil-room/r2i/iv', 4);
+      const ikmParts = [xShared, kemShared];
+      if (hqcShared) ikmParts.push(hqcShared);
+      let sasHash = t123Hash;
+      if (this.pairingPin) {
+        const pinBytes = encUtf8('qveil-pin-v1:' + this.pairingPin);
+        ikmParts.push(pinBytes);
+        sasHash = this.pqc.sha3_256(concatBytes(t123Hash, pinBytes));
+      }
+      const ikm = concatBytes(...ikmParts);
+      const i2rKey = await subtle().importKey('raw', hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/i2r/key', 32), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+      const r2iKey = await subtle().importKey('raw', hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/r2i/key', 32), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+      const i2rPrefix = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/i2r/iv', 4);
+      const r2iPrefix = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/r2i/iv', 4);
 
       this.transcriptHashHex = toHex(t123Hash);
+      this.sas = toHex(sasHash).slice(0, 16);
       this.txKey = this.role === 'initiator' ? i2rKey : r2iKey;
       this.rxKey = this.role === 'initiator' ? r2iKey : i2rKey;
       this.txPrefix = this.role === 'initiator' ? i2rPrefix : r2iPrefix;
@@ -233,7 +316,21 @@
       this.txSeq = 0;
       this.rxHighest = -1;
       this.state = 'connected';
-      this.onStatus({ state: 'connected', sas: this.transcriptHashHex.slice(0, 16), role: this.role, roomId: this.roomId });
+      this.locked = true;
+      this.onStatus({
+        state: 'connected',
+        sas: this.sas,
+        role: this.role,
+        roomId: this.roomId,
+        locked: true,
+        pinBound: Boolean(this.pairingPin),
+      });
+      this.onPeerJoined({
+        role: this.role,
+        peerIdHex: this.peerIdHex,
+        sas: this.sas,
+        roomId: this.roomId,
+      });
     }
 
     async start({ pollIntervalMs = 800 } = {}) {
@@ -241,6 +338,7 @@
         ? Qip01Browser.generateScopedIdentity
         : require('./qip01_browser').generateScopedIdentity;
       this.identity = await genId(this.pqc, 'ephemeral_client');
+      this.senderId = this.identity.scopedIdHex.slice(0, 24);
 
       if (this.role === 'initiator') {
         this._iEphX = await genX25519();
@@ -249,6 +347,7 @@
         this._msg1 = {
           kind: 'qveil_hs1',
           protocol: PROTOCOL,
+          initiatorScopedIdHex: this.identity.scopedIdHex,
           ephemeralX25519B64: toB64(this._iEphX.pubRaw),
           ephemeralMlKem1024B64: toB64(this._iEphKem.publicKey),
           ...(this._iEphHqc ? { ephemeralHqc256B64: toB64(this._iEphHqc.publicKey) } : {}),
@@ -256,14 +355,28 @@
         };
         this.state = 'awaiting_hs2';
         await this._post(this._msg1);
-        this.onStatus({ state: 'awaiting_hs2', role: 'initiator', roomId: this.roomId });
+        this.onStatus({
+          state: 'awaiting_hs2',
+          role: 'initiator',
+          roomId: this.roomId,
+          initiatorKeyHash: this.getInitiatorKeyHash(),
+        });
       } else {
         this.state = 'awaiting_hs1';
         this.onStatus({ state: 'awaiting_hs1', role: 'responder', roomId: this.roomId });
       }
 
       if (pollIntervalMs > 0) {
-        this.pollTimer = setInterval(() => { this._pollOnce().catch(() => {}); }, pollIntervalMs);
+        this.pollTimer = setInterval(() => {
+          this._pollOnce().catch((err) => {
+            this.onStatus({
+              state: 'error',
+              error: err && err.message ? err.message : String(err),
+              role: this.role,
+              roomId: this.roomId,
+            });
+          });
+        }, pollIntervalMs);
       }
       await this._pollOnce();
     }
@@ -278,7 +391,34 @@
     async _handleRelayMessage(env) {
       if (!env || typeof env !== 'object') return;
 
+      // Once 1 peer has completed handshake (locked), ignore any subsequent handshake attempts from 3rd parties
+      if (
+        this.locked &&
+        (env.kind === 'qveil_hs1' ||
+          env.kind === 'qveil_hs2' ||
+          env.kind === 'qveil_hs3' ||
+          env.kind === 'client_hello' ||
+          env.kind === 'server_hello')
+      ) {
+        return;
+      }
+
       if (this.role === 'responder' && this.state === 'awaiting_hs1' && env.kind === 'qveil_hs1') {
+        this.state = 'processing_hs1';
+        const hs1IdHex = typeof env.initiatorScopedIdHex === 'string'
+          ? env.initiatorScopedIdHex
+          : (env.initiatorIdentity && typeof env.initiatorIdentity.scopedIdHex === 'string' ? env.initiatorIdentity.scopedIdHex : '');
+        if (this.expectedInitiatorKeyHash) {
+          if (!hs1IdHex || !hs1IdHex.toLowerCase().startsWith(this.expectedInitiatorKeyHash)) {
+            const msg = 'Initiator identity hash mismatch — possible MITM or hijacked link';
+            this.state = 'error';
+            this.stop();
+            this.onStatus({ state: 'error', error: msg, role: this.role, roomId: this.roomId });
+            throw new Error(msg);
+          }
+        }
+        this._hs1InitiatorIdHex = hs1IdHex || null;
+
         const rEphX = await genX25519();
         const xShared = await x25519Shared(rEphX.privateKey, fromB64(env.ephemeralX25519B64));
         const { ciphertext: kemCt, sharedSecret: kemShared } = this.pqc.mlkem1024Encaps(fromB64(env.ephemeralMlKem1024B64));
@@ -308,6 +448,7 @@
       }
 
       if (this.role === 'initiator' && this.state === 'awaiting_hs2' && env.kind === 'qveil_hs2') {
+        this.state = 'processing_hs2';
         const { responderSigs, ...msg2Body } = env;
         const t12Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ msg1: this._msg1, msg2Body })));
         const ok = await this._dualVerify(msg2Body.responderIdentity, t12Hash, responderSigs);
@@ -322,6 +463,7 @@
           this._iEphHqc.secretKey.fill(0);
         }
 
+        this.peerIdHex = msg2Body.responderIdentity.scopedIdHex || null;
         const msg3Body = { kind: 'qveil_hs3', protocol: PROTOCOL, initiatorIdentity: this.identity.publicIdentity };
         const t123Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ t12HashHex: toHex(t12Hash), msg3Body })));
         const initiatorSigs = await this._dualSign(t123Hash);
@@ -331,10 +473,25 @@
       }
 
       if (this.role === 'responder' && this.state === 'awaiting_hs3' && env.kind === 'qveil_hs3') {
+        this.state = 'processing_hs3';
         const { initiatorSigs, ...msg3Body } = env;
         const t123Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ t12HashHex: toHex(this._rPending.t12Hash), msg3Body })));
         const ok = await this._dualVerify(msg3Body.initiatorIdentity, t123Hash, initiatorSigs);
         if (!ok) throw new Error('Q-Veil handshake rejected: invalid Initiator ML-DSA-87/Ed25519 signature');
+
+        const verifiedIdHex = (msg3Body.initiatorIdentity && msg3Body.initiatorIdentity.scopedIdHex) || '';
+        if (
+          (this.expectedInitiatorKeyHash && !verifiedIdHex.toLowerCase().startsWith(this.expectedInitiatorKeyHash)) ||
+          (this._hs1InitiatorIdHex && verifiedIdHex !== this._hs1InitiatorIdHex)
+        ) {
+          const msg = 'Initiator identity hash mismatch — possible MITM or hijacked link';
+          this.state = 'error';
+          this.stop();
+          this.onStatus({ state: 'error', error: msg, role: this.role, roomId: this.roomId });
+          throw new Error(msg);
+        }
+
+        this.peerIdHex = verifiedIdHex || null;
         await this._activateSession(this._rPending.xShared, this._rPending.kemShared, this._rPending.hqcShared, t123Hash);
         this._rPending = null;
         return;

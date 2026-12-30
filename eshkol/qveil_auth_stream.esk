@@ -1,0 +1,140 @@
+;;; Tsotchke Q-Veil Authorized-Stream Policy & Verifier (Eshkol v1.4.0)
+;;;
+;;; Compiled via `eshkol-run --wasm` to LLVM->WASM for browser & verifier execution.
+;;; Formal 1-to-1 authorized stream policy & monotonic security invariants:
+;;;   1. verify-room-transition(state, role, has-pin, pin-ok, ik-pin-ok, peer-count) -> 1 (ALLOW) | 0 (DENY)
+;;;      - Strict 2-party lock (0 <= peer-count <= 2)
+;;;      - Mandatory initiator key-hash pin match (ik-pin-ok == 1)
+;;;      - Mandatory PIN match when PIN is enabled (has-pin == 0 or pin-ok == 1)
+;;;      - Monotonic state progression: IDLE(0) -> WAITING(1) -> HANDSHAKE(2) -> AUTHORIZED(3) -> BURNED(4)
+;;;   2. verify-chunk-monotonic(expected-seq, got-seq, chunk-bytes, max-chunk-bytes, room-bytes, max-room-bytes) -> 1 | 0
+;;;      - Strict monotonic chunk sequence (got-seq == expected-seq; zero replay/reorder)
+;;;      - Per-chunk size bound (0 < chunk-bytes <= max-chunk-bytes)
+;;;      - Global RAM budget bound (room-bytes + chunk-bytes <= max-room-bytes)
+;;;   3. verify-stream-ratchet(epoch, elapsed-sec, max-epoch-sec, frame-count, max-frames) -> 1 (HEALTHY) | 0 (REKEY_REQUIRED)
+;;;      - Enforces mandatory SPQR re-key when elapsed-sec >= max-epoch-sec or frame-count >= max-frames
+
+;; Room lifecycle state constants (strictly monotonic: 0 -> 1 -> 2 -> 3 -> 4)
+(define STATE-IDLE 0)
+(define STATE-WAITING 1)
+(define STATE-HANDSHAKE 2)
+(define STATE-AUTHORIZED 3)
+(define STATE-BURNED 4)
+
+;; Role constants
+(define ROLE-INITIATOR 0)
+(define ROLE-JOINER 1)
+
+;; Predicate: exact +1 monotonic state transition from IDLE(0) through BURNED(4)
+(define (room-transition-monotonic? prev-state next-state)
+  (and (>= prev-state STATE-IDLE)
+       (< prev-state STATE-BURNED)
+       (= next-state (+ prev-state 1))))
+
+;; 1. Formal 1-to-1 Room Transition Policy Verifier
+;; Returns 1 (ALLOW) or 0 (DENY)
+(define (verify-room-transition state role has-pin pin-ok ik-pin-ok peer-count)
+  (let ((state-ok (room-transition-monotonic? state (+ state 1)))
+        (role-ok (or (= role ROLE-INITIATOR) (= role ROLE-JOINER)))
+        (peer-lock-ok (and (>= peer-count 0) (<= peer-count 2)))
+        (ik-ok (= ik-pin-ok 1))
+        (pin-gate-ok (if (= has-pin 0) #t (= pin-ok 1))))
+    (if (and state-ok role-ok peer-lock-ok ik-ok pin-gate-ok) 1 0)))
+
+;; 2. Strict Monotonic Chunk Sequence & RAM Budget Verifier
+;; Returns 1 (ALLOW) or 0 (DENY)
+(define (verify-chunk-monotonic expected-seq got-seq chunk-bytes max-chunk-bytes room-bytes max-room-bytes)
+  (let ((seq-ok (and (>= expected-seq 0) (= got-seq expected-seq)))
+        (chunk-ok (and (> max-chunk-bytes 0)
+                       (> chunk-bytes 0)
+                       (<= chunk-bytes max-chunk-bytes)))
+        (ram-ok (and (>= room-bytes 0)
+                     (> max-room-bytes 0)
+                     (<= (+ room-bytes chunk-bytes) max-room-bytes))))
+    (if (and seq-ok chunk-ok ram-ok) 1 0)))
+
+;; 3. SPQR Stream Ratchet Health Verifier
+;; Returns 1 (HEALTHY) or 0 (MANDATORY SPQR RE-KEY REQUIRED)
+(define (verify-stream-ratchet epoch elapsed-sec max-epoch-sec frame-count max-frames)
+  (let ((epoch-ok (>= epoch 0))
+        (time-ok (and (>= elapsed-sec 0)
+                      (> max-epoch-sec 0)
+                      (< elapsed-sec max-epoch-sec)))
+        (frames-ok (and (>= frame-count 0)
+                        (> max-frames 0)
+                        (< frame-count max-frames))))
+    (if (and epoch-ok time-ok frames-ok) 1 0)))
+
+;; ============================================================================
+;; Built-in Formal Verification Vector (executed by WASM main() & JIT runner)
+;; ============================================================================
+
+;; Room transition allow cases (IDLE->WAITING->HANDSHAKE->AUTHORIZED->BURNED)
+(define t-room-allow-idle-wait  (verify-room-transition STATE-IDLE ROLE-INITIATOR 1 1 1 1))
+(define t-room-allow-wait-hs    (verify-room-transition STATE-WAITING ROLE-JOINER 1 1 1 2))
+(define t-room-allow-hs-auth    (verify-room-transition STATE-HANDSHAKE ROLE-JOINER 0 0 1 2))
+(define t-room-allow-auth-burn  (verify-room-transition STATE-AUTHORIZED ROLE-INITIATOR 0 0 1 2))
+
+;; Room transition deny cases
+(define t-room-deny-wrong-pin   (verify-room-transition STATE-WAITING ROLE-JOINER 1 0 1 2))
+(define t-room-deny-third-party (verify-room-transition STATE-WAITING ROLE-JOINER 1 1 1 3))
+(define t-room-deny-ik-mismatch (verify-room-transition STATE-WAITING ROLE-JOINER 1 1 0 2))
+(define t-room-deny-burned      (verify-room-transition STATE-BURNED ROLE-INITIATOR 0 0 1 1))
+(define t-room-deny-rollback    (if (room-transition-monotonic? STATE-AUTHORIZED STATE-WAITING) 1 0))
+(define t-room-deny-skip        (if (room-transition-monotonic? STATE-IDLE STATE-AUTHORIZED) 1 0))
+
+;; Chunk monotonic allow & deny cases
+(define t-chunk-allow-valid     (verify-chunk-monotonic 0 0 65536 524288 0 524288000))
+(define t-chunk-allow-boundary  (verify-chunk-monotonic 10 10 524288 524288 523763712 524288000))
+(define t-chunk-deny-replay     (verify-chunk-monotonic 5 4 1024 524288 4096 1048576))
+(define t-chunk-deny-reorder    (verify-chunk-monotonic 5 6 1024 524288 4096 1048576))
+(define t-chunk-deny-oversize   (verify-chunk-monotonic 1 1 524289 524288 0 10485760))
+(define t-chunk-deny-ram-budget (verify-chunk-monotonic 1 1 65536 524288 1000000 1048576))
+
+;; Stream ratchet allow & deny cases
+(define t-ratchet-allow-healthy (verify-stream-ratchet 1 30 300 100 10000))
+(define t-ratchet-deny-expired  (verify-stream-ratchet 1 300 300 100 10000))
+(define t-ratchet-deny-frames   (verify-stream-ratchet 1 10 300 10000 10000))
+(define t-ratchet-deny-neg-ep   (verify-stream-ratchet -1 10 300 0 10000))
+
+;; Aggregate pass indicators (1 = pass, 0 = fail)
+(define room-policy-pass
+  (if (and (= t-room-allow-idle-wait 1)
+           (= t-room-allow-wait-hs 1)
+           (= t-room-allow-hs-auth 1)
+           (= t-room-allow-auth-burn 1)
+           (= t-room-deny-wrong-pin 0)
+           (= t-room-deny-third-party 0)
+           (= t-room-deny-ik-mismatch 0)
+           (= t-room-deny-burned 0)
+           (= t-room-deny-rollback 0)
+           (= t-room-deny-skip 0))
+      1 0))
+
+(define chunk-policy-pass
+  (if (and (= t-chunk-allow-valid 1)
+           (= t-chunk-allow-boundary 1)
+           (= t-chunk-deny-replay 0)
+           (= t-chunk-deny-reorder 0)
+           (= t-chunk-deny-oversize 0)
+           (= t-chunk-deny-ram-budget 0))
+      1 0))
+
+(define ratchet-policy-pass
+  (if (and (= t-ratchet-allow-healthy 1)
+           (= t-ratchet-deny-expired 0)
+           (= t-ratchet-deny-frames 0)
+           (= t-ratchet-deny-neg-ep 0))
+      1 0))
+
+(define all-pass
+  (if (and (= room-policy-pass 1)
+           (= chunk-policy-pass 1)
+           (= ratchet-policy-pass 1))
+      1 0))
+
+;; Emit structured numeric witness lines (matches eshkol_wasm_runner.js convention)
+(display room-policy-pass) (newline)
+(display chunk-policy-pass) (newline)
+(display ratchet-policy-pass) (newline)
+(display all-pass) (newline)

@@ -230,6 +230,33 @@
     };
   }
 
+  async function runQVeilAuthStreamWasm(opts) {
+    const options = opts || {};
+    const bytes = options.bytes || await fetchWasmBytes(options.url || '/wasm/eshkol_qveil_auth_stream.wasm');
+    const out = await executeEshkolWasmBytes(bytes, options.RuntimeCtor, options.consoleObj);
+    const nums = out.lines.map((x) => Number(x));
+    const metrics = {
+      room_policy_pass: nums[0],
+      chunk_policy_pass: nums[1],
+      ratchet_policy_pass: nums[2],
+      all_pass: nums[3],
+    };
+    const passed =
+      metrics.room_policy_pass === 1 &&
+      metrics.chunk_policy_pass === 1 &&
+      metrics.ratchet_policy_pass === 1 &&
+      metrics.all_pass === 1;
+    return {
+      engine: 'Eshkol v1.4.0 LLVM->WASM (Q-Veil 1-to-1 Authorized-Stream Policy Verifier)',
+      module: 'eshkol_qveil_auth_stream.wasm',
+      executionLocation: 'browser_client_local_zero_server',
+      elapsedMs: out.elapsedMs,
+      metrics,
+      passed,
+      raw: out.lines,
+    };
+  }
+
   return {
     executeEshkolWasmBytes,
     runQgtAdWasm,
@@ -237,5 +264,6 @@
     runQVeilPolicyWasm,
     runCptpChannelWasm,
     runRoutingOracleWasm,
+    runQVeilAuthStreamWasm,
   };
 });

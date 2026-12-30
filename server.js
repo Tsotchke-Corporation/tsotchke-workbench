@@ -103,17 +103,62 @@ function buildAllGalleryFixtures() {
 
 const GALLERY = buildAllGalleryFixtures();
 
-// Bounded, ephemeral, zero-knowledge Q-Veil opaque-ciphertext relay (10m TTL, max 128 rooms, 2048 msgs/room)
+// Bounded, ephemeral, zero-knowledge Q-Veil opaque-ciphertext relay (10m TTL, max 128 rooms, 2048 msgs/room, 192 MiB global RAM cap)
 const QVEIL_ROOMS = new Map();
 const QVEIL_MAX_ROOMS = 128;
 const QVEIL_MAX_MSGS_PER_ROOM = 2048;
+const QVEIL_MAX_GLOBAL_BYTES = 192 * 1024 * 1024;
 const QVEIL_TTL_MS = 10 * 60 * 1000;
+let qveilGlobalBytes = 0;
+
+function deleteQveilRoom(roomId) {
+  const room = QVEIL_ROOMS.get(roomId);
+  if (!room) return;
+  qveilGlobalBytes = Math.max(0, qveilGlobalBytes - (room.bytes || 0));
+  QVEIL_ROOMS.delete(roomId);
+}
 
 function pruneQveilRooms(now = Date.now()) {
   for (const [roomId, room] of QVEIL_ROOMS.entries()) {
-    room.messages = room.messages.filter((m) => now - m.ts <= QVEIL_TTL_MS);
+    let removedBytes = 0;
+    const kept = [];
+    for (const m of room.messages) {
+      if (now - m.ts <= QVEIL_TTL_MS) {
+        kept.push(m);
+      } else {
+        removedBytes += m.approxBytes || 0;
+      }
+    }
+    room.messages = kept;
+    if (removedBytes > 0) {
+      room.bytes = Math.max(0, (room.bytes || 0) - removedBytes);
+      qveilGlobalBytes = Math.max(0, qveilGlobalBytes - removedBytes);
+    }
     if (room.messages.length === 0 && now - room.updatedAt > QVEIL_TTL_MS) {
-      QVEIL_ROOMS.delete(roomId);
+      deleteQveilRoom(roomId);
+    }
+  }
+}
+
+function enforceQveilGlobalCap(protectedRoomId) {
+  while (qveilGlobalBytes > QVEIL_MAX_GLOBAL_BYTES && QVEIL_ROOMS.size > 1) {
+    let victimKey = null;
+    for (const key of QVEIL_ROOMS.keys()) {
+      if (key !== protectedRoomId) {
+        victimKey = key;
+        break;
+      }
+    }
+    if (!victimKey) break;
+    deleteQveilRoom(victimKey);
+  }
+  if (qveilGlobalBytes > QVEIL_MAX_GLOBAL_BYTES && protectedRoomId && QVEIL_ROOMS.has(protectedRoomId)) {
+    const room = QVEIL_ROOMS.get(protectedRoomId);
+    while (qveilGlobalBytes > QVEIL_MAX_GLOBAL_BYTES && room.messages.length > 1) {
+      const dropped = room.messages.shift();
+      const b = dropped ? dropped.approxBytes || 0 : 0;
+      room.bytes = Math.max(0, (room.bytes || 0) - b);
+      qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
     }
   }
 }
@@ -256,26 +301,49 @@ function createWorkbenchServer() {
         if (!body.opaqueEnvelope || typeof body.opaqueEnvelope !== 'object') {
           return sendJson(res, 400, { error: 'opaqueEnvelope object required' });
         }
+        const rawSenderId = typeof body.senderId === 'string' && body.senderId.trim()
+          ? body.senderId.trim().slice(0, 128)
+          : (typeof body.senderRole === 'string' && body.senderRole.trim()
+            ? `role:${body.senderRole.trim().slice(0, 64)}`
+            : '');
         const now = Date.now();
         pruneQveilRooms(now);
         if (!QVEIL_ROOMS.has(roomId)) {
           if (QVEIL_ROOMS.size >= QVEIL_MAX_ROOMS) {
             const oldestKey = QVEIL_ROOMS.keys().next().value;
-            QVEIL_ROOMS.delete(oldestKey);
+            deleteQveilRoom(oldestKey);
           }
-          QVEIL_ROOMS.set(roomId, { nextSeq: 1, updatedAt: now, messages: [] });
+          QVEIL_ROOMS.set(roomId, { nextSeq: 1, updatedAt: now, bytes: 0, participants: new Set(), messages: [] });
         }
         const room = QVEIL_ROOMS.get(roomId);
+        // Strict 2-party room lock: reject any 3rd distinct participant
+        if (rawSenderId) {
+          if (!room.participants.has(rawSenderId)) {
+            if (room.participants.size >= 2) {
+              return sendJson(res, 403, { error: 'Room is locked to 2 authorized participants' });
+            }
+            room.participants.add(rawSenderId);
+          }
+        }
+        const approxBytes = Buffer.byteLength(JSON.stringify(body.opaqueEnvelope), 'utf8');
         const seq = room.nextSeq++;
         room.updatedAt = now;
-        room.messages.push({ seq, ts: now, opaqueEnvelope: body.opaqueEnvelope });
-        if (room.messages.length > QVEIL_MAX_MSGS_PER_ROOM) room.messages.shift();
+        room.messages.push({ seq, ts: now, approxBytes, senderId: rawSenderId, opaqueEnvelope: body.opaqueEnvelope });
+        room.bytes += approxBytes;
+        qveilGlobalBytes += approxBytes;
+        if (room.messages.length > QVEIL_MAX_MSGS_PER_ROOM) {
+          const dropped = room.messages.shift();
+          const b = dropped ? dropped.approxBytes || 0 : 0;
+          room.bytes = Math.max(0, room.bytes - b);
+          qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
+        }
+        enforceQveilGlobalCap(roomId);
         return sendJson(res, 200, {
           accepted: true,
           roomId,
           seq,
           ttlSeconds: QVEIL_TTL_MS / 1000,
-          honestScope: 'Zero-knowledge opaque relay: server stores ciphertext for 60s max and never holds E2E keys.',
+          honestScope: 'Zero-knowledge opaque relay: server stores ciphertext in bounded RAM and never holds E2E keys.',
         });
       }
 
@@ -283,12 +351,36 @@ function createWorkbenchServer() {
         const roomId = String(urlObj.searchParams.get('roomId') || '').trim();
         const rawSince = Number(urlObj.searchParams.get('since') || '0');
         const since = Number.isFinite(rawSince) && rawSince >= 0 ? rawSince : 0;
+        const rawAckSeq = Number(urlObj.searchParams.get('ackSeq') || '0');
+        const ackSeq = Number.isFinite(rawAckSeq) && rawAckSeq > 2 ? Math.floor(rawAckSeq) : 0;
+        const pollSenderId = String(urlObj.searchParams.get('senderId') || '').trim().slice(0, 128);
         if (!/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
           return sendJson(res, 400, { error: 'Invalid roomId' });
         }
         pruneQveilRooms();
         const room = QVEIL_ROOMS.get(roomId);
-        const msgs = room ? room.messages.filter((m) => m.seq > since) : [];
+        if (room && ackSeq > 2) {
+          let prunedBytes = 0;
+          const kept = [];
+          for (const m of room.messages) {
+            const shouldPrune = m.seq > 2 && m.seq <= ackSeq && (!pollSenderId || !m.senderId || m.senderId !== pollSenderId);
+            if (shouldPrune) {
+              prunedBytes += m.approxBytes || 0;
+            } else {
+              kept.push(m);
+            }
+          }
+          room.messages = kept;
+          if (prunedBytes > 0) {
+            room.bytes = Math.max(0, room.bytes - prunedBytes);
+            qveilGlobalBytes = Math.max(0, qveilGlobalBytes - prunedBytes);
+          }
+        }
+        const msgs = room
+          ? room.messages
+            .filter((m) => m.seq > since)
+            .map((m) => ({ seq: m.seq, ts: m.ts, opaqueEnvelope: m.opaqueEnvelope }))
+          : [];
         return sendJson(res, 200, { roomId, messages: msgs });
       }
 
