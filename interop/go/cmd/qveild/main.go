@@ -32,6 +32,46 @@ func deriveUDPFastPathAddr(listenAddr string) string {
 	return net.JoinHostPort(host, strconv.Itoa(p+1))
 }
 
+func startUFTQUICLifecycle(listenAddr string) func() {
+	if listenAddr == "" {
+		return func() {}
+	}
+	type startResult struct {
+		srv *qveil.UFTQUICServer
+		err error
+	}
+	started := make(chan startResult, 1)
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+
+	go func() {
+		defer close(doneCh)
+		uftSrv, err := qveil.ListenUFTQUICServer(listenAddr, qveil.UFTQUICServerConfig{})
+		started <- startResult{srv: uftSrv, err: err}
+		if err != nil {
+			return
+		}
+		fmt.Printf("qveild [uft-quic] listening on udp://%s | alpn=%s | zero-knowledge blind relay\n",
+			uftSrv.Addr(), qveil.UFTv2QuicALPN)
+		<-stopCh
+		if err := uftSrv.Close(); err != nil {
+			log.Printf("qveild [uft-quic] close error: %v", err)
+		} else {
+			log.Printf("qveild [uft-quic] shut down cleanly")
+		}
+	}()
+
+	res := <-started
+	if res.err != nil {
+		<-doneCh
+		log.Fatalf("uft-quic server start failed on %s: %v", listenAddr, res.err)
+	}
+	return func() {
+		close(stopCh)
+		<-doneCh
+	}
+}
+
 func main() {
 	mode := flag.String("mode", "", "Node mode: guard | middle | exit | overlay | client | auto | rendezvous | hidden | mix")
 	rendezvousAddr := flag.String("rendezvous", "", "Rendezvous relay host:port (hidden mode)")
@@ -75,10 +115,15 @@ func main() {
 	overlayVoucherFile := flag.String("overlay-voucher", "", "Optional path to AccessVoucher JSON for autonomous /v1/overlay/announce heartbeat")
 	requireVoucher := flag.Bool("require-voucher", false, "Enforce paid RFC 9474 blind voucher admission on Guard using verified -issuer-url directory RSA key")
 	nullifierWAL := flag.String("nullifier-wal", "", "Optional crash-safe SHA3-256 nullifier WAL path for paid Guard admission")
+	uftQuicListen := flag.String("uft-quic-listen", "", "Optional QVEIL-UFT v2 QUIC datagram blind relay listen address (e.g. :4443; or set QVEIL_UFT_QUIC_LISTEN env)")
 	flag.Parse()
 	if *stealthSecret == "" {
 		*stealthSecret = os.Getenv("QVEIL_STEALTH_SECRET")
 	}
+	if *uftQuicListen == "" {
+		*uftQuicListen = os.Getenv("QVEIL_UFT_QUIC_LISTEN")
+	}
+	*uftQuicListen = strings.TrimSpace(*uftQuicListen)
 
 	writeDescriptor := func(role, listenAddr string, id qveil.PublicIdentity) {
 		if *descriptorOut == "" {
@@ -134,6 +179,17 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	switch *mode {
+	case "guard", "middle", "exit", "client", "auto", "rendezvous", "hidden", "overlay", "mix":
+	default:
+		fmt.Fprintf(os.Stderr, "Usage: qveild -mode <guard|middle|exit|overlay|client|auto|rendezvous|hidden|mix> [flags]\n")
+		flag.PrintDefaults()
+		os.Exit(2)
+	}
+
+	stopUFT := startUFTQUICLifecycle(*uftQuicListen)
+	defer stopUFT()
 
 	switch *mode {
 	case "guard", "middle":

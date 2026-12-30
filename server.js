@@ -242,6 +242,11 @@ function isValidAgentCert(cert, nowSec = Math.floor(Date.now() / 1000)) {
   if (typeof payload.signatureHex !== 'string' || !/^[0-9a-fA-F]{64,}$/.test(payload.signatureHex)) return false;
 
   const rootPubHex = String(process.env.QVEIL_AGENT_ROOT_ED25519_PUB_HEX || '').trim();
+  const isProdEnv = Boolean(process.env.RAILWAY_ENVIRONMENT || process.env.NODE_ENV === 'production');
+  if (!rootPubHex && isProdEnv) {
+    // Fail closed in production: never accept unverified agent_listener certs when root pubkey is not configured
+    return false;
+  }
   if (rootPubHex) {
     if (!/^[0-9a-fA-F]{64}$/.test(rootPubHex)) return false;
     if (payload.signatureHex.length !== 128) return false;

@@ -1,14 +1,23 @@
 package net.tsotchke.qveil
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +48,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
@@ -53,8 +63,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -85,6 +97,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import java.io.ByteArrayInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -150,6 +164,7 @@ class MainActivity : ComponentActivity() {
                     onPauseCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_PAUSE_CAPTIVE) },
                     onResumeCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_RESUME_CAPTIVE) },
                     onRebuildTun = { dispatchServiceAction(QVeilVpnService.ACTION_REBUILD_TUN) },
+                    onEnsureWhisperRunning = { dispatchServiceAction(QVeilVpnService.ACTION_START) },
                     onOpenSystemVpnSettings = {
                         try {
                             startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
@@ -188,6 +203,7 @@ private fun QVeilRootApp(
     onPauseCaptive: () -> Unit,
     onResumeCaptive: () -> Unit,
     onRebuildTun: () -> Unit,
+    onEnsureWhisperRunning: () -> Unit,
     onOpenSystemVpnSettings: () -> Unit
 ) {
     val state by QVeilStateBus.state.collectAsState()
@@ -236,18 +252,24 @@ private fun QVeilRootApp(
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.Security, contentDescription = "Privacy") },
-                    label = { Text("Privacy", fontSize = 11.sp) }
+                    icon = { Icon(Icons.Default.Chat, contentDescription = "Whisper") },
+                    label = { Text("Whisper", fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.Apps, contentDescription = "Apps") },
-                    label = { Text("Apps", fontSize = 11.sp) }
+                    icon = { Icon(Icons.Default.Security, contentDescription = "Privacy") },
+                    label = { Text("Privacy", fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Default.Apps, contentDescription = "Apps") },
+                    label = { Text("Apps", fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
                     icon = { Icon(Icons.Default.AccountBalanceWallet, contentDescription = "Passes") },
                     label = { Text("Passes", fontSize = 11.sp) }
                 )
@@ -270,15 +292,204 @@ private fun QVeilRootApp(
                     onPauseCaptive = onPauseCaptive,
                     onResumeCaptive = onResumeCaptive
                 )
-                1 -> PrivacyAndDnsScreen(
+                1 -> WhisperWebViewScreen(
+                    state = state,
+                    onEnsureWhisperRunning = onEnsureWhisperRunning
+                )
+                2 -> PrivacyAndDnsScreen(
                     state = state,
                     onRebuildTun = onRebuildTun,
                     onReconnect = { onConnect(state.preset) },
                     onOpenSystemVpnSettings = onOpenSystemVpnSettings
                 )
-                2 -> SplitTunnelScreen(onSplitTunnelChanged = onRebuildTun)
-                3 -> AnonymousPassWalletScreen(state = state)
+                3 -> SplitTunnelScreen(onSplitTunnelChanged = onRebuildTun)
+                4 -> AnonymousPassWalletScreen(state = state)
             }
+        }
+    }
+}
+
+private fun isAllowedWhisperNavigationUri(uri: Uri?): Boolean {
+    if (uri == null) return false
+    val scheme = uri.scheme?.lowercase() ?: return false
+    if (scheme != "http") return false
+    val host = uri.host?.lowercase() ?: return false
+    return (host == "127.0.0.1" || host == "localhost") && uri.port == QVeilEngineClient.WHISPER_PORT
+}
+
+private fun isAllowedWhisperSubresourceUri(uri: Uri?): Boolean {
+    if (isAllowedWhisperNavigationUri(uri)) return true
+    val scheme = uri?.scheme?.lowercase() ?: return false
+    return scheme == "data" || scheme == "blob"
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun WhisperWebViewScreen(
+    state: QVeilUiState,
+    onEnsureWhisperRunning: () -> Unit
+) {
+    var ready by remember { mutableStateOf(state.whisperReady) }
+    var probeAttempt by remember { mutableIntStateOf(0) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    LaunchedEffect(state.whisperReady, probeAttempt) {
+        if (state.whisperReady) {
+            ready = true
+            return@LaunchedEffect
+        }
+        onEnsureWhisperRunning()
+        for (i in 0 until 30) {
+            val ok = withContext(Dispatchers.IO) { QVeilEngineClient.isWhisperReady() }
+            if (ok) {
+                QVeilStateBus.update { it.copy(whisperReady = true) }
+                ready = true
+                return@LaunchedEffect
+            }
+            delay(250)
+        }
+    }
+
+    BackHandler(enabled = webViewRef?.canGoBack() == true) {
+        webViewRef?.goBack()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBg)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(CardBg)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = "WHISPER v3",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 1.2.sp
+                )
+                Text(
+                    text = "Local Loopback 127.0.0.1:${QVeilEngineClient.WHISPER_PORT} • Post-Quantum E2EE",
+                    color = MutedSlate,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            IconButton(
+                onClick = {
+                    val wv = webViewRef
+                    if (wv != null && ready) {
+                        wv.loadUrl(
+                            QVeilEngineClient.WHISPER_URL,
+                            mapOf("X-QVeil-Token" to QVeilStateBus.authToken)
+                        )
+                    } else {
+                        probeAttempt++
+                    }
+                }
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = "Reload Whisper", tint = QuantumCyan)
+            }
+        }
+
+        if (!ready) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator(color = QuantumCyan, modifier = Modifier.size(36.dp))
+                    Text(
+                        text = "Starting local Whisper v3 engine...",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Binding encrypted Argon2id + XChaCha20-Poly1305 store on loopback 127.0.0.1:${QVeilEngineClient.WHISPER_PORT}",
+                        color = MutedSlate,
+                        fontSize = 12.sp
+                    )
+                    OutlinedButton(
+                        onClick = { probeAttempt++ },
+                        border = BorderStroke(1.dp, QuantumCyan.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Retry", color = QuantumCyan)
+                    }
+                }
+            }
+        } else {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { context ->
+                    val origin = "http://127.0.0.1:${QVeilEngineClient.WHISPER_PORT}"
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setCookie(origin, "qveil_token=${QVeilStateBus.authToken}; Path=/; SameSite=Strict")
+                    cm.flush()
+
+                    WebView(context).apply {
+                        setBackgroundColor(android.graphics.Color.parseColor("#070B12"))
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        settings.setSupportMultipleWindows(false)
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val uri = request?.url
+                                // Strictly allow loopback Whisper engine only; block all external URLs.
+                                return !isAllowedWhisperNavigationUri(uri)
+                            }
+
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val uri = request?.url
+                                if (!isAllowedWhisperSubresourceUri(uri)) {
+                                    return WebResourceResponse(
+                                        "text/plain",
+                                        "utf-8",
+                                        403,
+                                        "Forbidden",
+                                        emptyMap(),
+                                        ByteArrayInputStream(ByteArray(0))
+                                    )
+                                }
+                                return null
+                            }
+                        }
+                        loadUrl(
+                            QVeilEngineClient.WHISPER_URL,
+                            mapOf("X-QVeil-Token" to QVeilStateBus.authToken)
+                        )
+                        webViewRef = this
+                    }
+                },
+                onRelease = { view ->
+                    if (webViewRef === view) webViewRef = null
+                    view.stopLoading()
+                    view.destroy()
+                }
+            )
         }
     }
 }

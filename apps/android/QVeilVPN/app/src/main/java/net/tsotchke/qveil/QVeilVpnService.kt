@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 class QVeilVpnService : VpnService() {
     private var engineProcess: Process? = null
+    private var whisperProcess: Process? = null
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tunSocket: Socket? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -60,9 +61,10 @@ class QVeilVpnService : VpnService() {
             monitoring.set(false)
             unregisterNetworkMigrationCallback()
             stopVpnInterface()
+            stopWhisper()
             stopEngine()
             QVeilStateBus.update {
-                it.copy(connected = false, connecting = false, tunActive = false, captivePausedUntilMs = 0L)
+                it.copy(connected = false, connecting = false, tunActive = false, whisperReady = false, captivePausedUntilMs = 0L)
             }
             requestTileRefresh()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -90,6 +92,7 @@ class QVeilVpnService : VpnService() {
         startForegroundNotification(lastConnected)
         engineCrashCount = 0
         startEngineIfNeeded()
+        startWhisperIfNeeded()
         startCircuitMonitor()
         registerNetworkMigrationCallback()
 
@@ -745,6 +748,65 @@ class QVeilVpnService : VpnService() {
     }
 
     @Synchronized
+    private fun startWhisperIfNeeded() {
+        if (isProcessAlive(whisperProcess)) {
+            return
+        }
+        val bin = File(applicationInfo.nativeLibraryDir, "libqveil_whisper.so")
+        if (!bin.exists()) return
+        try {
+            val storeFile = File(filesDir, "whisper-store.enc")
+            val pb = ProcessBuilder(
+                bin.absolutePath,
+                "-no-open",
+                "-listen", "127.0.0.1:${QVeilEngineClient.WHISPER_PORT}",
+                "-store", storeFile.absolutePath
+            )
+            pb.environment()["QVEIL_AUTH_TOKEN"] = QVeilStateBus.authToken
+            pb.environment()["HOME"] = filesDir.absolutePath
+            pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            whisperProcess = proc
+            // Drain stdout/stderr so the 64KB pipe buffer can never stall the Whisper engine.
+            Thread {
+                try {
+                    proc.inputStream.bufferedReader().use { reader ->
+                        while (reader.readLine() != null) {
+                            // discard
+                        }
+                    }
+                } catch (_: Exception) {}
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            Thread {
+                val deadline = System.currentTimeMillis() + 6000L
+                while (System.currentTimeMillis() < deadline && isProcessAlive(proc)) {
+                    if (QVeilEngineClient.isWhisperReady()) {
+                        QVeilStateBus.update { it.copy(whisperReady = true) }
+                        return@Thread
+                    }
+                    try { Thread.sleep(200) } catch (_: InterruptedException) { return@Thread }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+        } catch (e: Exception) {
+            Log.w("QVeilWhisper", "Failed to start libqveil_whisper.so: ${e.message}")
+        }
+    }
+
+    @Synchronized
+    private fun stopWhisper() {
+        try { whisperProcess?.destroy() } catch (_: Exception) {}
+        whisperProcess = null
+        QVeilStateBus.update { it.copy(whisperReady = false) }
+    }
+
+    @Synchronized
     private fun stopEngine() {
         engineRunning.set(false)
         try { engineProcess?.destroy() } catch (_: Exception) {}
@@ -756,6 +818,7 @@ class QVeilVpnService : VpnService() {
         monitoring.set(false)
         unregisterNetworkMigrationCallback()
         stopVpnInterface()
+        stopWhisper()
         stopEngine()
         scheduler.shutdownNow()
         super.onDestroy()

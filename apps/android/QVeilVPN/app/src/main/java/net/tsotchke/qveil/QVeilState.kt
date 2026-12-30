@@ -76,6 +76,7 @@ data class WalletSummary(
 
 data class QVeilUiState(
     val engineReady: Boolean = false,
+    val whisperReady: Boolean = false,
     val connected: Boolean = false,
     val connecting: Boolean = false,
     val reconnecting: Boolean = false,
@@ -272,9 +273,13 @@ object SplitTunnelStore {
 
 object QVeilEngineClient {
     private const val BASE = "http://127.0.0.1:9099"
+    const val WHISPER_PORT = 9098
+    const val WHISPER_URL = "http://127.0.0.1:9098/"
     const val MAINNET_AUTHORITY_ID = "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
 
     fun fetchStatus(): JSONObject? = getJson("$BASE/api/status", 900)
+
+    fun isWhisperReady(): Boolean = getJson("http://127.0.0.1:$WHISPER_PORT/api/whisper/profile", 900) != null
 
     fun fetchRelayRttMs(): Map<String, Long> {
         val json = getJson("$BASE/api/directory/relays", 6000) ?: return emptyMap()

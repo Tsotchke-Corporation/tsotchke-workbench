@@ -126,7 +126,7 @@ jobs:
         with:
           name: qveil-android-rust-jni
           path: apps/android/QVeilVPN/app/src/main/jniLibs/arm64-v8a
-      - name: Cross-compile Go engine (libqveil_engine.so for linux/arm64)
+      - name: Cross-compile Go engines (libqveil_engine.so + libqveil_whisper.so for linux/arm64)
         working-directory: interop/go
         run: |
           mkdir -p ../../apps/android/QVeilVPN/app/src/main/jniLibs/arm64-v8a
@@ -134,7 +134,12 @@ jobs:
             go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" \
             -o ../../apps/android/QVeilVPN/app/src/main/jniLibs/arm64-v8a/libqveil_engine.so \
             ./cmd/qveil-ui
-          chmod +x ../../apps/android/QVeilVPN/app/src/main/jniLibs/arm64-v8a/libqveil_engine.so
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+            go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" \
+            -o ../../apps/android/QVeilVPN/app/src/main/jniLibs/arm64-v8a/libqveil_whisper.so \
+            ./cmd/qveil-whisper
+          chmod +x ../../apps/android/QVeilVPN/app/src/main/jniLibs/arm64-v8a/libqveil_engine.so \
+            ../../apps/android/QVeilVPN/app/src/main/jniLibs/arm64-v8a/libqveil_whisper.so
       - name: Build Android arm64 APK
         working-directory: apps/android/QVeilVPN
         env:
