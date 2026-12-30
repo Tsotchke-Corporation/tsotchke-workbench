@@ -1,0 +1,462 @@
+package qveil
+
+import (
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+
+	"golang.org/x/crypto/blake2b"
+)
+
+// PUCJobClass identifies the useful-compute workload class attested by a PUC receipt.
+// Numeric values match eshkol/qveil_puc_verify.esk.
+type PUCJobClass uint8
+
+const (
+	PUCJobClassQuantumSim      PUCJobClass = 0
+	PUCJobClassGeoRefineQuant  PUCJobClass = 1
+	PUCJobClassInferenceVerify PUCJobClass = 2
+	PUCJobClassMerkleRelay     PUCJobClass = 3
+
+	pucMinNonceBytes = 16
+	pucMaxNonceBytes = 64
+)
+
+// Valid reports whether c is a recognized Proof-of-Useful-Compute job class.
+func (c PUCJobClass) Valid() bool {
+	return c <= PUCJobClassMerkleRelay
+}
+
+// String returns the canonical snake_case name of the PUC job class.
+func (c PUCJobClass) String() string {
+	switch c {
+	case PUCJobClassQuantumSim:
+		return "quantum_sim"
+	case PUCJobClassGeoRefineQuant:
+		return "georefine_quant"
+	case PUCJobClassInferenceVerify:
+		return "inference_verify"
+	case PUCJobClassMerkleRelay:
+		return "merkle_relay"
+	default:
+		return fmt.Sprintf("unknown(%d)", uint8(c))
+	}
+}
+
+var (
+	// ErrPUCInvalidJobClass is returned when a receipt specifies an unrecognized PUCJobClass.
+	ErrPUCInvalidJobClass = errors.New("puc: invalid job class")
+
+	// ErrPUCInvalidReceipt is returned when required receipt fields are missing or malformed.
+	ErrPUCInvalidReceipt = errors.New("puc: malformed compute receipt")
+
+	// ErrPUCDeadlineExpired is returned when CompletedAtUnix > DeadlineUnix.
+	ErrPUCDeadlineExpired = errors.New("puc: receipt completed after deadline")
+
+	// ErrPUCInvalidSignature is returned when Triple-Family PQ verification fails.
+	ErrPUCInvalidSignature = errors.New("puc: invalid triple-family PQ signature")
+
+	// ErrPUCMerkleRootMismatch is returned when an input or output SwarmDAG Merkle root does not match.
+	ErrPUCMerkleRootMismatch = errors.New("puc: SwarmDAG BLAKE2b Merkle root mismatch")
+
+	// ErrPUCReceiptReplay is returned when a receipt nonce has already been claimed in the ledger.
+	ErrPUCReceiptReplay = errors.New("puc: receipt nonce replay / double-claim rejected")
+
+	// ErrPUCInsufficientQuorum is returned when fewer than MinQuorum independent verifiers attested the receipt.
+	ErrPUCInsufficientQuorum = errors.New("puc: insufficient independent verifier quorum")
+
+	// ErrPUCRewardOverflow is returned when ComputeUnits * UnitRate exceeds MaxReward or overflows uint64.
+	ErrPUCRewardOverflow = errors.New("puc: compute reward exceeds maximum safe bound")
+
+	// ErrPUCUntrustedVerifier is returned when a verifier is not in the ledger's configured trusted set.
+	ErrPUCUntrustedVerifier = errors.New("puc: verifier not in trusted verifier set")
+)
+
+// PUCVerifierAttestation is an independent verifier's Triple-Family PQ attestation
+// over a PUCJobReceipt digest.
+type PUCVerifierAttestation struct {
+	VerifierID  string         `json:"verifierId"`
+	VerifierPub PublicIdentity `json:"verifierPub"`
+	Signature   DualSig        `json:"signature"`
+}
+
+// PUCJobReceipt cryptographically binds a useful-compute execution's input & output
+// BLAKE2b SwarmDAG Merkle roots, compute units, deadline, and unique nonce under the
+// worker's Triple-Family PQ identity (Ed25519 + SLH-DSA-SHA2-128f + ML-DSA-87).
+type PUCJobReceipt struct {
+	JobID            string         `json:"jobId"`
+	WorkerID         string         `json:"workerId"`
+	JobClass         PUCJobClass    `json:"jobClass"`
+	InputMerkleRoot  [32]byte       `json:"inputMerkleRoot"`
+	OutputMerkleRoot [32]byte       `json:"outputMerkleRoot"`
+	ComputeUnits     uint64         `json:"computeUnits"`
+	CompletedAtUnix  int64          `json:"completedAtUnix"`
+	DeadlineUnix     int64          `json:"deadlineUnix"`
+	NonceHex         string         `json:"nonceHex"`
+	WorkerPub        PublicIdentity `json:"workerPub"`
+	WorkerSig        DualSig        `json:"workerSig"`
+}
+
+func isZeroRoot32(r [32]byte) bool {
+	var zero [32]byte
+	return subtle.ConstantTimeCompare(r[:], zero[:]) == 1
+}
+
+func normalizePUCNonceHex(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < pucMinNonceBytes*2 || len(trimmed) > pucMaxNonceBytes*2 || len(trimmed)%2 != 0 {
+		return "", fmt.Errorf("%w: nonce must be %d..%d hex-encoded bytes", ErrPUCInvalidReceipt, pucMinNonceBytes, pucMaxNonceBytes)
+	}
+	decoded, err := hex.DecodeString(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid nonce hex: %v", ErrPUCInvalidReceipt, err)
+	}
+	return hex.EncodeToString(decoded), nil
+}
+
+func validatePUCReceiptFields(receipt *PUCJobReceipt) (string, error) {
+	if receipt == nil {
+		return "", fmt.Errorf("%w: nil receipt", ErrPUCInvalidReceipt)
+	}
+	if !receipt.JobClass.Valid() {
+		return "", fmt.Errorf("%w: %d", ErrPUCInvalidJobClass, uint8(receipt.JobClass))
+	}
+	if strings.TrimSpace(receipt.JobID) == "" {
+		return "", fmt.Errorf("%w: empty jobId", ErrPUCInvalidReceipt)
+	}
+	if strings.TrimSpace(receipt.WorkerID) == "" {
+		return "", fmt.Errorf("%w: empty workerId", ErrPUCInvalidReceipt)
+	}
+	if isZeroRoot32(receipt.InputMerkleRoot) {
+		return "", fmt.Errorf("%w: zero inputMerkleRoot", ErrPUCInvalidReceipt)
+	}
+	if isZeroRoot32(receipt.OutputMerkleRoot) {
+		return "", fmt.Errorf("%w: zero outputMerkleRoot", ErrPUCInvalidReceipt)
+	}
+	if receipt.ComputeUnits == 0 {
+		return "", fmt.Errorf("%w: computeUnits must be >= 1", ErrPUCInvalidReceipt)
+	}
+	if receipt.CompletedAtUnix < 0 || receipt.DeadlineUnix < 0 {
+		return "", fmt.Errorf("%w: timestamps must be non-negative", ErrPUCInvalidReceipt)
+	}
+	if receipt.CompletedAtUnix > receipt.DeadlineUnix {
+		return "", fmt.Errorf("%w: completedAt=%d > deadline=%d", ErrPUCDeadlineExpired, receipt.CompletedAtUnix, receipt.DeadlineUnix)
+	}
+	normNonce, err := normalizePUCNonceHex(receipt.NonceHex)
+	if err != nil {
+		return "", err
+	}
+	return normNonce, nil
+}
+
+func writeLenPrefixedString(h interface{ Write([]byte) (int, error) }, s string) {
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(s))
+}
+
+// PUCReceiptDigest computes the domain-separated BLAKE2b-256 signing digest for a PUCJobReceipt.
+func PUCReceiptDigest(receipt *PUCJobReceipt) ([32]byte, error) {
+	var out [32]byte
+	normNonce, err := validatePUCReceiptFields(receipt)
+	if err != nil {
+		return out, err
+	}
+	h, err := blake2b.New256(nil)
+	if err != nil {
+		return out, fmt.Errorf("blake2b init: %w", err)
+	}
+	_, _ = h.Write([]byte("qveil-puc-receipt-v1:"))
+	writeLenPrefixedString(h, receipt.JobID)
+	writeLenPrefixedString(h, receipt.WorkerID)
+	_, _ = h.Write([]byte{byte(receipt.JobClass)})
+	_, _ = h.Write(receipt.InputMerkleRoot[:])
+	_, _ = h.Write(receipt.OutputMerkleRoot[:])
+
+	var numBuf [24]byte
+	binary.BigEndian.PutUint64(numBuf[0:8], receipt.ComputeUnits)
+	binary.BigEndian.PutUint64(numBuf[8:16], uint64(receipt.CompletedAtUnix))
+	binary.BigEndian.PutUint64(numBuf[16:24], uint64(receipt.DeadlineUnix))
+	_, _ = h.Write(numBuf[:])
+
+	writeLenPrefixedString(h, normNonce)
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+func pucVerifierAttestDigest(receiptDigest [32]byte, verifierID string) ([32]byte, error) {
+	var out [32]byte
+	h, err := blake2b.New256(nil)
+	if err != nil {
+		return out, fmt.Errorf("blake2b init: %w", err)
+	}
+	_, _ = h.Write([]byte("qveil-puc-verifier-attest-v1:"))
+	_, _ = h.Write(receiptDigest[:])
+	writeLenPrefixedString(h, verifierID)
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+// SignPUCReceipt binds WorkerID/WorkerPub and signs receipt with workerID's Triple-Family PQ keypair.
+func SignPUCReceipt(workerID *ScopedIdentity, receipt *PUCJobReceipt) error {
+	if workerID == nil {
+		return fmt.Errorf("%w: nil worker identity", ErrPUCInvalidReceipt)
+	}
+	if receipt == nil {
+		return fmt.Errorf("%w: nil receipt", ErrPUCInvalidReceipt)
+	}
+	if receipt.WorkerID == "" {
+		receipt.WorkerID = workerID.IDHex
+	} else if receipt.WorkerID != workerID.IDHex {
+		return fmt.Errorf("%w: receipt workerId does not match signing identity", ErrPUCInvalidReceipt)
+	}
+	normNonce, err := normalizePUCNonceHex(receipt.NonceHex)
+	if err != nil {
+		return err
+	}
+	receipt.NonceHex = normNonce
+
+	digest, err := PUCReceiptDigest(receipt)
+	if err != nil {
+		return err
+	}
+	receipt.WorkerPub = workerID.Public()
+	receipt.WorkerSig = workerID.DualSign(digest[:])
+	return nil
+}
+
+// SignPUCVerifierAttestation produces an independent verifier's Triple-Family PQ attestation
+// over a verified PUCJobReceipt.
+func SignPUCVerifierAttestation(verifierID *ScopedIdentity, receipt *PUCJobReceipt) (PUCVerifierAttestation, error) {
+	if verifierID == nil {
+		return PUCVerifierAttestation{}, fmt.Errorf("%w: nil verifier identity", ErrPUCInvalidReceipt)
+	}
+	if receipt == nil {
+		return PUCVerifierAttestation{}, fmt.Errorf("%w: nil receipt", ErrPUCInvalidReceipt)
+	}
+	if err := VerifyPUCReceipt(receipt, receipt.WorkerPub); err != nil {
+		return PUCVerifierAttestation{}, err
+	}
+	if verifierID.IDHex == receipt.WorkerID {
+		return PUCVerifierAttestation{}, fmt.Errorf("%w: worker cannot self-attest as verifier", ErrPUCInsufficientQuorum)
+	}
+	receiptDigest, err := PUCReceiptDigest(receipt)
+	if err != nil {
+		return PUCVerifierAttestation{}, err
+	}
+	attestDigest, err := pucVerifierAttestDigest(receiptDigest, verifierID.IDHex)
+	if err != nil {
+		return PUCVerifierAttestation{}, err
+	}
+	return PUCVerifierAttestation{
+		VerifierID:  verifierID.IDHex,
+		VerifierPub: verifierID.Public(),
+		Signature:   verifierID.DualSign(attestDigest[:]),
+	}, nil
+}
+
+// VerifyPUCReceipt validates all receipt fields, deadline, job class, and Triple-Family PQ signature
+// fail-closed against workerPub.
+func VerifyPUCReceipt(receipt *PUCJobReceipt, workerPub PublicIdentity) error {
+	digest, err := PUCReceiptDigest(receipt)
+	if err != nil {
+		return err
+	}
+	if err := workerPub.Validate(); err != nil {
+		return fmt.Errorf("%w: %v", ErrPUCInvalidSignature, err)
+	}
+	if subtle.ConstantTimeCompare([]byte(workerPub.IDHex), []byte(receipt.WorkerID)) != 1 {
+		return fmt.Errorf("%w: workerPub IDHex mismatch", ErrPUCInvalidSignature)
+	}
+	if err := DualVerify(workerPub, digest[:], receipt.WorkerSig); err != nil {
+		return fmt.Errorf("%w: %v", ErrPUCInvalidSignature, err)
+	}
+	return nil
+}
+
+// VerifyPUCReceiptWithDAGs verifies the receipt signature and checks that its InputMerkleRoot
+// and OutputMerkleRoot exactly match the provided BLAKE2b SwarmDAGs.
+func VerifyPUCReceiptWithDAGs(receipt *PUCJobReceipt, workerPub PublicIdentity, inputDAG, outputDAG *SwarmDAG) error {
+	if err := VerifyPUCReceipt(receipt, workerPub); err != nil {
+		return err
+	}
+	if inputDAG == nil || outputDAG == nil {
+		return fmt.Errorf("%w: nil SwarmDAG", ErrPUCMerkleRootMismatch)
+	}
+	if subtle.ConstantTimeCompare(receipt.InputMerkleRoot[:], inputDAG.Root[:]) != 1 {
+		return fmt.Errorf("%w: input root mismatch", ErrPUCMerkleRootMismatch)
+	}
+	if subtle.ConstantTimeCompare(receipt.OutputMerkleRoot[:], outputDAG.Root[:]) != 1 {
+		return fmt.Errorf("%w: output root mismatch", ErrPUCMerkleRootMismatch)
+	}
+	return nil
+}
+
+// PUCRewardSafe computes computeUnits * unitRate iff computeUnits >= 1, unitRate >= 1,
+// maxReward >= 1, and computeUnits <= maxReward / unitRate (matching eshkol/qveil_puc_verify.esk).
+func PUCRewardSafe(computeUnits, unitRate, maxReward uint64) (uint64, error) {
+	if computeUnits == 0 || unitRate == 0 || maxReward == 0 {
+		return 0, fmt.Errorf("%w: computeUnits, unitRate, and maxReward must be >= 1", ErrPUCRewardOverflow)
+	}
+	if computeUnits > maxReward/unitRate {
+		return 0, fmt.Errorf("%w: computeUnits=%d exceeds maxReward/unitRate=%d", ErrPUCRewardOverflow, computeUnits, maxReward/unitRate)
+	}
+	return computeUnits * unitRate, nil
+}
+
+// PUCLedgerConfig configures quorum, pricing, and optional trusted verifiers for PUCReceiptLedger.
+type PUCLedgerConfig struct {
+	MinQuorum        int
+	UnitRate         uint64
+	MaxReward        uint64
+	TrustedVerifiers map[string]PublicIdentity
+}
+
+// PUCReceiptLedger is a concurrency-safe, replay-proof Proof-of-Useful-Compute credit ledger.
+type PUCReceiptLedger struct {
+	mu               sync.RWMutex
+	minQuorum        int
+	unitRate         uint64
+	maxReward        uint64
+	trustedVerifiers map[string]PublicIdentity
+	seenNonces       map[string]struct{}
+	balances         map[string]uint64
+	acceptedCount    int
+}
+
+// NewPUCReceiptLedger constructs a validated PUCReceiptLedger.
+func NewPUCReceiptLedger(cfg PUCLedgerConfig) (*PUCReceiptLedger, error) {
+	if cfg.MinQuorum < 1 {
+		return nil, fmt.Errorf("%w: minQuorum must be >= 1", ErrPUCInsufficientQuorum)
+	}
+	if cfg.UnitRate == 0 || cfg.MaxReward == 0 {
+		return nil, fmt.Errorf("%w: unitRate and maxReward must be >= 1", ErrPUCRewardOverflow)
+	}
+	trusted := make(map[string]PublicIdentity, len(cfg.TrustedVerifiers))
+	for id, pub := range cfg.TrustedVerifiers {
+		if err := pub.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid trusted verifier %q: %w", id, err)
+		}
+		if id != "" && id != pub.IDHex {
+			return nil, fmt.Errorf("trusted verifier key %q does not match IDHex %q", id, pub.IDHex)
+		}
+		trusted[pub.IDHex] = pub
+	}
+	return &PUCReceiptLedger{
+		minQuorum:        cfg.MinQuorum,
+		unitRate:         cfg.UnitRate,
+		maxReward:        cfg.MaxReward,
+		trustedVerifiers: trusted,
+		seenNonces:       make(map[string]struct{}),
+		balances:         make(map[string]uint64),
+	}, nil
+}
+
+// SubmitReceipt verifies the receipt signature, independent verifier quorum, overflow-safe reward,
+// and nonce uniqueness, then atomically credits the worker's PUC balance.
+func (l *PUCReceiptLedger) SubmitReceipt(
+	receipt *PUCJobReceipt,
+	workerPub PublicIdentity,
+	attestations []PUCVerifierAttestation,
+) (uint64, error) {
+	if err := VerifyPUCReceipt(receipt, workerPub); err != nil {
+		return 0, err
+	}
+	reward, err := PUCRewardSafe(receipt.ComputeUnits, l.unitRate, l.maxReward)
+	if err != nil {
+		return 0, err
+	}
+	normNonce, err := normalizePUCNonceHex(receipt.NonceHex)
+	if err != nil {
+		return 0, err
+	}
+	receiptDigest, err := PUCReceiptDigest(receipt)
+	if err != nil {
+		return 0, err
+	}
+
+	// Verify independent verifier quorum before mutating ledger state.
+	seenVerifiers := make(map[string]struct{}, len(attestations))
+	validVerifiers := 0
+	for _, att := range attestations {
+		if err := att.VerifierPub.Validate(); err != nil {
+			continue
+		}
+		if att.VerifierID != att.VerifierPub.IDHex {
+			continue
+		}
+		// Worker cannot self-attest as an independent verifier.
+		if subtle.ConstantTimeCompare([]byte(att.VerifierID), []byte(receipt.WorkerID)) == 1 {
+			continue
+		}
+		if _, dup := seenVerifiers[att.VerifierID]; dup {
+			continue
+		}
+		if len(l.trustedVerifiers) > 0 {
+			pinned, ok := l.trustedVerifiers[att.VerifierID]
+			if !ok {
+				continue
+			}
+			att.VerifierPub = pinned
+		}
+		attestDigest, err := pucVerifierAttestDigest(receiptDigest, att.VerifierID)
+		if err != nil {
+			continue
+		}
+		if err := DualVerify(att.VerifierPub, attestDigest[:], att.Signature); err != nil {
+			continue
+		}
+		seenVerifiers[att.VerifierID] = struct{}{}
+		validVerifiers++
+	}
+	if validVerifiers < l.minQuorum {
+		return 0, fmt.Errorf("%w: got %d valid independent verifiers, need >= %d", ErrPUCInsufficientQuorum, validVerifiers, l.minQuorum)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if _, replayed := l.seenNonces[normNonce]; replayed {
+		return 0, fmt.Errorf("%w: nonce %s", ErrPUCReceiptReplay, normNonce)
+	}
+	cur := l.balances[receipt.WorkerID]
+	if reward > math.MaxUint64-cur {
+		return 0, fmt.Errorf("%w: worker credit balance overflow", ErrPUCRewardOverflow)
+	}
+	l.seenNonces[normNonce] = struct{}{}
+	l.balances[receipt.WorkerID] = cur + reward
+	l.acceptedCount++
+	return reward, nil
+}
+
+// CreditBalance returns the accumulated PUC credit balance for workerID.
+func (l *PUCReceiptLedger) CreditBalance(workerID string) uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.balances[workerID]
+}
+
+// SeenNonce reports whether nonceHex has already been accepted by the ledger.
+func (l *PUCReceiptLedger) SeenNonce(nonceHex string) bool {
+	norm, err := normalizePUCNonceHex(nonceHex)
+	if err != nil {
+		return false
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	_, ok := l.seenNonces[norm]
+	return ok
+}
+
+// AcceptedCount returns the total number of accepted PUC receipts.
+func (l *PUCReceiptLedger) AcceptedCount() int {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.acceptedCount
+}

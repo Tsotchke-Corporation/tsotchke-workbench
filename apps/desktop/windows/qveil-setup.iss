@@ -21,13 +21,15 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Source: "..\..\..\dist\qveil-release\qveil-v{#MyAppVersion}-windows-amd64\qveil-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\dist\qveil-release\qveil-v{#MyAppVersion}-windows-amd64\qveild.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\dist\qveil-release\qveil-v{#MyAppVersion}-windows-amd64\qveil-whisper.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "qveil-whisper-desktop.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\dist\qveil-release\qveil-v{#MyAppVersion}-windows-amd64\qveil-voucher-mint.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\dist\qveil-release\qveil-v{#MyAppVersion}-windows-amd64\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Q-Veil VPN"; Filename: "{app}\qveil-ui.exe"; Parameters: "-listen 127.0.0.1:9443"
-Name: "{group}\Q-Veil Whisper"; Filename: "{app}\qveil-whisper.exe"
+Name: "{group}\Q-Veil Whisper"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\qveil-whisper-desktop.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\qveil-whisper.exe"
 Name: "{autodesktop}\Q-Veil VPN"; Filename: "{app}\qveil-ui.exe"; Parameters: "-listen 127.0.0.1:9443"
+Name: "{autodesktop}\Q-Veil Whisper"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\qveil-whisper-desktop.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\qveil-whisper.exe"
 
 [Run]
 Filename: "{app}\qveil-ui.exe"; Parameters: "-listen 127.0.0.1:9443"; Description: "Launch Q-Veil Post-Quantum VPN"; Flags: nowait postinstall skipifsilent

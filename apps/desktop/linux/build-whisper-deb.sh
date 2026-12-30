@@ -4,6 +4,8 @@
 #
 # Packages:
 #   - /usr/local/bin/qveil-whisper
+#   - /usr/bin/qveil-whisper-desktop
+#   - /usr/bin/qveil-whisper-gtk (when GTK3 + WebKit2GTK dev headers are available on build host)
 #   - /usr/share/applications/qveil-whisper.desktop
 #   - /usr/lib/systemd/user/qveil-whisper.service
 #
@@ -19,9 +21,15 @@ REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 BIN_DIR="${3:-$REPO/dist/qveil-release/qveil-v${VERSION}-linux-${ARCH}}"
 OUT_DIR="${4:-$REPO/dist/qveil-release}"
 DESKTOP_SRC="$REPO/apps/desktop/linux/qveil-whisper.desktop"
+LAUNCHER_SRC="$REPO/apps/desktop/linux/qveil-whisper-desktop.sh"
+GTK_SRC="$REPO/apps/desktop/linux/qveil-whisper-gtk.c"
 
 if [[ ! -f "$DESKTOP_SRC" ]]; then
   echo "ERROR: Missing desktop entry: $DESKTOP_SRC" >&2
+  exit 1
+fi
+if [[ ! -f "$LAUNCHER_SRC" ]]; then
+  echo "ERROR: Missing desktop launcher: $LAUNCHER_SRC" >&2
   exit 1
 fi
 
@@ -33,6 +41,7 @@ trap 'rm -rf "${STAGE:?}"' EXIT
 PKG_ROOT="$STAGE/pkg"
 mkdir -p \
   "$PKG_ROOT/DEBIAN" \
+  "$PKG_ROOT/usr/bin" \
   "$PKG_ROOT/usr/local/bin" \
   "$PKG_ROOT/usr/share/applications" \
   "$PKG_ROOT/usr/lib/systemd/user"
@@ -68,7 +77,55 @@ resolve_binary() {
 }
 
 resolve_binary "qveil-whisper" "./cmd/qveil-whisper"
+install -m 0755 "$LAUNCHER_SRC" "$PKG_ROOT/usr/bin/qveil-whisper-desktop"
 install -m 0644 "$DESKTOP_SRC" "$PKG_ROOT/usr/share/applications/qveil-whisper.desktop"
+
+build_gtk_shell_if_available() {
+  if [[ ! -f "$GTK_SRC" ]]; then
+    return 0
+  fi
+
+  local host_os host_arch_raw host_arch webkit_pkg=""
+  host_os="$(uname -s 2>/dev/null || true)"
+  host_arch_raw="$(uname -m 2>/dev/null || true)"
+  case "$host_arch_raw" in
+    x86_64|amd64) host_arch="amd64" ;;
+    aarch64|arm64) host_arch="arm64" ;;
+    armv7l|armhf) host_arch="armhf" ;;
+    *) host_arch="$host_arch_raw" ;;
+  esac
+
+  if [[ "$host_os" != "Linux" || "$host_arch" != "$ARCH" ]]; then
+    echo "==> Skipping optional qveil-whisper-gtk native build (host ${host_os}/${host_arch} != linux/${ARCH}); launcher will use browser app-window fallback."
+    return 0
+  fi
+
+  if ! command -v cc >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+    echo "==> Skipping optional qveil-whisper-gtk native build (cc or pkg-config not available)."
+    return 0
+  fi
+
+  if pkg-config --exists gtk+-3.0 webkit2gtk-4.1 2>/dev/null; then
+    webkit_pkg="webkit2gtk-4.1"
+  elif pkg-config --exists gtk+-3.0 webkit2gtk-4.0 2>/dev/null; then
+    webkit_pkg="webkit2gtk-4.0"
+  else
+    echo "==> Skipping optional qveil-whisper-gtk native build (webkit2gtk-4.1 / webkit2gtk-4.0 not installed)."
+    return 0
+  fi
+
+  echo "==> Building native GTK3 + ${webkit_pkg} desktop shell (qveil-whisper-gtk)..."
+  # shellcheck disable=SC2046
+  if cc -O2 -Wall -Wextra -o "$PKG_ROOT/usr/bin/qveil-whisper-gtk" "$GTK_SRC" \
+      $(pkg-config --cflags --libs gtk+-3.0 "$webkit_pkg"); then
+    chmod 0755 "$PKG_ROOT/usr/bin/qveil-whisper-gtk"
+  else
+    echo "==> WARNING: Optional qveil-whisper-gtk build failed; continuing with browser app-window launcher." >&2
+    rm -f "$PKG_ROOT/usr/bin/qveil-whisper-gtk"
+  fi
+}
+
+build_gtk_shell_if_available
 
 cat >"$PKG_ROOT/usr/lib/systemd/user/qveil-whisper.service" <<'EOF'
 [Unit]

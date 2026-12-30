@@ -1,0 +1,151 @@
+;;; Tsotchke Q-Veil Proof-of-Useful-Compute (PUC) Policy Verifier (Eshkol v1.4.0)
+;;;
+;;; Compiled via `eshkol-run --wasm` to LLVM->WASM for browser & verifier execution.
+;;; Formal Proof-of-Useful-Compute (PUC) invariants:
+;;;   1. puc-job-class-valid?(job-class) -> 1 (ALLOW) | 0 (DENY)
+;;;      - Job classes: 0 = QuantumSim, 1 = GeoRefineQuant, 2 = InferenceVerify, 3 = MerkleRelay
+;;;   2. puc-quorum-valid?(verifier-count, min-quorum) -> 1 (ALLOW) | 0 (DENY)
+;;;      - min-quorum >= 1 and verifier-count >= min-quorum
+;;;   3. puc-reward-safe?(compute-units, unit-rate, max-reward) -> 1 (ALLOW) | 0 (DENY)
+;;;      - compute-units >= 1, unit-rate >= 1, max-reward >= 1
+;;;      - Overflow-safe bound: compute-units <= quotient(max-reward, unit-rate)
+;;;   4. verify-puc-job-receipt(job-class, compute-units, unit-rate, max-reward,
+;;;                             verifier-count, min-quorum,
+;;;                             completed-at, deadline-at, nonce-fresh) -> 1 (ALLOW) | 0 (DENY)
+;;;      - All predicates hold, 0 <= completed-at <= deadline-at, and nonce-fresh == 1
+
+;; Job class constants (matching Go interop/go/qveil/puc_compute_verifier.go)
+(define PUC-JOB-QUANTUM-SIM      0)
+(define PUC-JOB-GEOREFINE-QUANT  1)
+(define PUC-JOB-INFERENCE-VERIFY 2)
+(define PUC-JOB-MERKLE-RELAY     3)
+
+;; 1. Job class validity predicate: 0 <= job-class <= 3
+;; Returns 1 (VALID) or 0 (INVALID)
+(define (puc-job-class-valid? job-class)
+  (if (and (>= job-class PUC-JOB-QUANTUM-SIM)
+           (<= job-class PUC-JOB-MERKLE-RELAY))
+      1 0))
+
+;; 2. Verifier quorum predicate: min-quorum >= 1 and verifier-count >= min-quorum
+;; Returns 1 (VALID) or 0 (INVALID)
+(define (puc-quorum-valid? verifier-count min-quorum)
+  (if (and (>= min-quorum 1)
+           (>= verifier-count min-quorum))
+      1 0))
+
+;; 3. Overflow-safe reward predicate:
+;;    compute-units >= 1, unit-rate >= 1, max-reward >= 1,
+;;    and compute-units <= quotient(max-reward, unit-rate)
+;; Returns 1 (SAFE) or 0 (UNSAFE)
+(define (puc-reward-safe? compute-units unit-rate max-reward)
+  (if (and (>= compute-units 1)
+           (>= unit-rate 1)
+           (>= max-reward 1)
+           (<= compute-units (quotient max-reward unit-rate)))
+      1 0))
+
+;; 4. Complete PUC job receipt policy verifier
+;; Returns 1 (ALLOW) or 0 (DENY)
+(define (verify-puc-job-receipt job-class compute-units unit-rate max-reward verifier-count min-quorum completed-at deadline-at nonce-fresh)
+  (let ((class-ok  (= (puc-job-class-valid? job-class) 1))
+        (reward-ok (= (puc-reward-safe? compute-units unit-rate max-reward) 1))
+        (quorum-ok (= (puc-quorum-valid? verifier-count min-quorum) 1))
+        (time-ok   (and (>= completed-at 0)
+                        (>= deadline-at 0)
+                        (<= completed-at deadline-at)))
+        (nonce-ok  (= nonce-fresh 1)))
+    (if (and class-ok reward-ok quorum-ok time-ok nonce-ok) 1 0)))
+
+;; ============================================================================
+;; Built-in Formal Verification Vector (executed by WASM main() & JIT runner)
+;; ============================================================================
+
+;; Job class checks
+(define t-class-quantum-sim      (puc-job-class-valid? PUC-JOB-QUANTUM-SIM))
+(define t-class-georefine-quant  (puc-job-class-valid? PUC-JOB-GEOREFINE-QUANT))
+(define t-class-inference-verify (puc-job-class-valid? PUC-JOB-INFERENCE-VERIFY))
+(define t-class-merkle-relay     (puc-job-class-valid? PUC-JOB-MERKLE-RELAY))
+(define t-class-deny-neg         (puc-job-class-valid? -1))
+(define t-class-deny-high        (puc-job-class-valid? 4))
+
+;; Quorum & reward safety checks
+(define t-quorum-allow-exact     (puc-quorum-valid? 3 3))
+(define t-quorum-allow-surplus   (puc-quorum-valid? 5 2))
+(define t-quorum-deny-short      (puc-quorum-valid? 2 3))
+(define t-quorum-deny-zero-min   (puc-quorum-valid? 1 0))
+(define t-reward-allow-exact     (puc-reward-safe? 100 50 5000))
+(define t-reward-allow-under     (puc-reward-safe? 99 50 5000))
+(define t-reward-deny-over       (puc-reward-safe? 101 50 5000))
+(define t-reward-deny-zero-units (puc-reward-safe? 0 50 5000))
+(define t-reward-deny-zero-rate  (puc-reward-safe? 10 0 5000))
+(define t-reward-deny-zero-max   (puc-reward-safe? 10 50 0))
+
+;; Full receipt allow cases
+(define t-rcpt-allow-quantum
+  (verify-puc-job-receipt PUC-JOB-QUANTUM-SIM 100 25 10000 3 2 1700001000 1700002000 1))
+(define t-rcpt-allow-georefine-exact-deadline
+  (verify-puc-job-receipt PUC-JOB-GEOREFINE-QUANT 200 50 10000 2 2 1700002000 1700002000 1))
+(define t-rcpt-allow-inference
+  (verify-puc-job-receipt PUC-JOB-INFERENCE-VERIFY 1 1 1 1 1 0 0 1))
+(define t-rcpt-allow-merkle-relay
+  (verify-puc-job-receipt PUC-JOB-MERKLE-RELAY 500 10 5000 4 3 1700000000 1700009999 1))
+
+;; Full receipt deny cases
+(define t-rcpt-deny-bad-class
+  (verify-puc-job-receipt 4 100 25 10000 3 2 1700001000 1700002000 1))
+(define t-rcpt-deny-reward-overflow
+  (verify-puc-job-receipt PUC-JOB-QUANTUM-SIM 401 25 10000 3 2 1700001000 1700002000 1))
+(define t-rcpt-deny-low-quorum
+  (verify-puc-job-receipt PUC-JOB-QUANTUM-SIM 100 25 10000 1 2 1700001000 1700002000 1))
+(define t-rcpt-deny-expired
+  (verify-puc-job-receipt PUC-JOB-QUANTUM-SIM 100 25 10000 3 2 1700002001 1700002000 1))
+(define t-rcpt-deny-replayed-nonce
+  (verify-puc-job-receipt PUC-JOB-QUANTUM-SIM 100 25 10000 3 2 1700001000 1700002000 0))
+
+;; Aggregate pass indicators (1 = pass, 0 = fail)
+(define job-class-policy-pass
+  (if (and (= t-class-quantum-sim 1)
+           (= t-class-georefine-quant 1)
+           (= t-class-inference-verify 1)
+           (= t-class-merkle-relay 1)
+           (= t-class-deny-neg 0)
+           (= t-class-deny-high 0))
+      1 0))
+
+(define quorum-reward-policy-pass
+  (if (and (= t-quorum-allow-exact 1)
+           (= t-quorum-allow-surplus 1)
+           (= t-quorum-deny-short 0)
+           (= t-quorum-deny-zero-min 0)
+           (= t-reward-allow-exact 1)
+           (= t-reward-allow-under 1)
+           (= t-reward-deny-over 0)
+           (= t-reward-deny-zero-units 0)
+           (= t-reward-deny-zero-rate 0)
+           (= t-reward-deny-zero-max 0))
+      1 0))
+
+(define receipt-policy-pass
+  (if (and (= t-rcpt-allow-quantum 1)
+           (= t-rcpt-allow-georefine-exact-deadline 1)
+           (= t-rcpt-allow-inference 1)
+           (= t-rcpt-allow-merkle-relay 1)
+           (= t-rcpt-deny-bad-class 0)
+           (= t-rcpt-deny-reward-overflow 0)
+           (= t-rcpt-deny-low-quorum 0)
+           (= t-rcpt-deny-expired 0)
+           (= t-rcpt-deny-replayed-nonce 0))
+      1 0))
+
+(define all-pass
+  (if (and (= job-class-policy-pass 1)
+           (= quorum-reward-policy-pass 1)
+           (= receipt-policy-pass 1))
+      1 0))
+
+;; Emit structured numeric witness lines (matches eshkol_wasm_runner.js convention)
+(display job-class-policy-pass) (newline)
+(display quorum-reward-policy-pass) (newline)
+(display receipt-policy-pass) (newline)
+(display all-pass) (newline)
