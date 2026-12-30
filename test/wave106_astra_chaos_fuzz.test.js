@@ -101,14 +101,22 @@ test('Astra Fuzz #1: 1,200+ mutated, truncated, overflow, and random binary fram
     rejectedCount += 1;
   }
 
-  // 4) Wrong magic byte (all 255 invalid magic values)
+  // 4) Wrong magic byte (all 254 invalid magic values; 0x56=standard, 0x57=stealth/padded)
   for (let b = 0; b < 256; b++) {
-    if (b === FRAME_MAGIC) continue;
+    if (b === FRAME_MAGIC || b === 0x57) continue;
     const mutated = new Uint8Array(validFrame);
     mutated[0] = b;
     totalFuzzCases += 1;
     assert.throws(() => peekMediaFrameHeader(mutated), /Invalid media frame magic/);
     await assert.rejects(() => decryptMediaFrame(mediaKey, ivPrefix, mutated, epoch, streamId), /bad magic/);
+    rejectedCount += 1;
+  }
+  // Flipping 0x56 -> 0x57 still fails AEAD authentication (magic byte is bound in AAD)
+  {
+    const crossMagic = new Uint8Array(validFrame);
+    crossMagic[0] = 0x57;
+    totalFuzzCases += 1;
+    await assert.rejects(() => decryptMediaFrame(mediaKey, ivPrefix, crossMagic, epoch, streamId));
     rejectedCount += 1;
   }
 

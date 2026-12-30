@@ -439,7 +439,7 @@ test('Drop Security #6: Out-of-order delivery & 10% simulated chunk drop recover
   }
 });
 
-test('Drop UI & Static Assets: /drop serves v=20261230l, Bot Shield, Pairing PIN UI, Live PQ Stream, and 50 GB streaming drop.js', async () => {
+test('Drop UI & Static Assets: /drop serves v=20261230m, Bot Shield, Pairing PIN UI, Live PQ Stream, and 50 GB streaming drop.js', async () => {
   const srv = createWorkbenchServer();
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
@@ -449,8 +449,8 @@ test('Drop UI & Static Assets: /drop serves v=20261230l, Bot Shield, Pairing PIN
     assert.ok(csp.includes("media-src 'self' blob:"));
     assert.ok(csp.includes("connect-src 'self'"));
     const html = await htmlRes.text();
-    assert.ok(html.includes('?v=20261230l'));
-    assert.ok(html.includes('/qveil_livestream.js?v=20261230l'));
+    assert.ok(html.includes('?v=20261230m'));
+    assert.ok(html.includes('/qveil_livestream.js?v=20261230m'));
     assert.ok(html.includes('Encrypted Room Ready — Click to Join'));
     assert.ok(html.includes('Generate 6-Digit PIN'));
     assert.ok(html.includes('50 GB'));
@@ -543,5 +543,126 @@ test('Drop Security #8: stop() zeroes all secret Uint8Array buffers and nulls ke
     assert.equal(bob._rPending, null);
   } finally {
     await new Promise((r) => srv.close(r));
+  }
+});
+
+test('Drop Security #9 (Wave 108A): Zero third-party STUN default, strict privacyMode relay-only policy, & ICE candidate scrubber blocks host/srflx/prflx leaks', async () => {
+  const pqc = await getPqc();
+
+  // 1) Static source check: zero hardcoded Google or Cloudflare STUN servers
+  const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'qveil_room.js'), 'utf8');
+  assert.equal(src.includes('stun.l.google.com'), false, 'Hardcoded Google STUN server must be removed');
+  assert.equal(src.includes('stun.cloudflare.com'), false, 'Hardcoded Cloudflare STUN server must be removed');
+
+  // 2) Default constructor: iceServers === [], privacyMode === 'strict'
+  const defaultClient = new QVeilRoomClient({ baseUrl: 'http://127.0.0.1:0', roomId: 'room_strict_01', role: 'initiator', pqc });
+  assert.deepEqual(defaultClient.iceServers, []);
+  assert.equal(defaultClient.privacyMode, 'strict');
+
+  // 3) scrubIceCandidate unit verification
+  const hostCand = 'candidate:842163049 1 udp 2122260223 192.168.1.42 56143 typ host generation 0';
+  const srflxCand = 'candidate:2999745851 1 udp 1686052607 203.0.113.42 54321 typ srflx raddr 192.168.1.42 rport 56143 generation 0';
+  const prflxCand = 'candidate:123456789 1 udp 1853824767 203.0.113.42 54322 typ prflx raddr 192.168.1.42 rport 56143 generation 0';
+  const relayCand = 'candidate:333333333 1 udp 41885439 198.51.100.10 49152 typ relay raddr 0.0.0.0 rport 0 generation 0';
+
+  assert.equal(typeof QVeilRoomClient.scrubIceCandidate, 'function');
+  assert.equal(QVeilRoomClient.scrubIceCandidate(hostCand, 'strict'), null);
+  assert.equal(QVeilRoomClient.scrubIceCandidate(srflxCand, 'strict'), null);
+  assert.equal(QVeilRoomClient.scrubIceCandidate(prflxCand, 'strict'), null);
+  assert.equal(QVeilRoomClient.scrubIceCandidate('', 'strict'), null);
+  assert.equal(QVeilRoomClient.scrubIceCandidate(null, 'strict'), null);
+  assert.equal(QVeilRoomClient.scrubIceCandidate('candidate:1 1 udp 1 1.2.3.4 9999 typ unknown', 'strict'), null);
+  assert.equal(QVeilRoomClient.scrubIceCandidate(relayCand, 'strict'), relayCand);
+  // Omitting privacyMode fails closed to strict
+  assert.equal(QVeilRoomClient.scrubIceCandidate(hostCand), null);
+  assert.equal(QVeilRoomClient.scrubIceCandidate(relayCand), relayCand);
+  // Direct mode allows host/srflx/prflx/relay
+  assert.equal(QVeilRoomClient.scrubIceCandidate(hostCand, 'direct'), hostCand);
+  assert.equal(QVeilRoomClient.scrubIceCandidate(srflxCand, 'direct'), srflxCand);
+  assert.equal(QVeilRoomClient.scrubIceCandidate(prflxCand, 'direct'), prflxCand);
+  assert.equal(QVeilRoomClient.scrubIceCandidate(relayCand, 'direct'), relayCand);
+
+  // 4) RTCPeerConnection policy & onicecandidate scrubbing
+  const prevRTC = globalThis.RTCPeerConnection;
+  const createdConfigs = [];
+  class MockRTCPeerConnection {
+    constructor(cfg) {
+      this.cfg = cfg;
+      createdConfigs.push(cfg);
+      this.onicecandidate = null;
+      this.onconnectionstatechange = null;
+      this.ondatachannel = null;
+    }
+    createDataChannel() { return { readyState: 'connecting', close() {} }; }
+    async createOffer() { return { type: 'offer', sdp: 'v=0' }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    close() {}
+  }
+  globalThis.RTCPeerConnection = MockRTCPeerConnection;
+
+  try {
+    // 4a) strict + empty iceServers -> skips RTCPeerConnection completely
+    defaultClient.state = 'connected';
+    assert.equal(defaultClient._createPeerConnection(), null);
+    await defaultClient._initP2P();
+    assert.equal(createdConfigs.length, 0, 'strict mode with empty iceServers must NEVER instantiate RTCPeerConnection');
+
+    // 4b) strict + TURN server -> iceTransportPolicy === 'relay' and onicecandidate blocks host/srflx/prflx, allows relay
+    const turnServers = [{ urls: 'turns:turn.example.com:5349', username: 'u', credential: 'p' }];
+    const strictTurnClient = new QVeilRoomClient({
+      baseUrl: 'http://127.0.0.1:0',
+      roomId: 'room_strict_turn',
+      role: 'initiator',
+      pqc,
+      privacyMode: 'strict',
+      iceServers: turnServers,
+    });
+    strictTurnClient.state = 'connected';
+    const sentIce = [];
+    strictTurnClient._sendEncryptedViaRelay = async (payload) => { sentIce.push(payload); };
+
+    const pcStrict = strictTurnClient._createPeerConnection();
+    assert.ok(pcStrict);
+    assert.equal(createdConfigs.length, 1);
+    assert.equal(createdConfigs[0].iceTransportPolicy, 'relay');
+    assert.deepEqual(createdConfigs[0].iceServers, turnServers);
+
+    pcStrict.onicecandidate({ candidate: { toJSON: () => ({ candidate: hostCand }) } });
+    pcStrict.onicecandidate({ candidate: { toJSON: () => ({ candidate: srflxCand }) } });
+    pcStrict.onicecandidate({ candidate: { toJSON: () => ({ candidate: prflxCand }) } });
+    assert.equal(sentIce.length, 0, 'strict onicecandidate MUST NOT send host, srflx, or prflx candidates');
+
+    pcStrict.onicecandidate({ candidate: { toJSON: () => ({ candidate: relayCand }) } });
+    assert.equal(sentIce.length, 1, 'strict onicecandidate MUST allow relay candidates');
+    assert.equal(sentIce[0].kind, 'qveil_rtc_ice');
+    assert.equal(sentIce[0].candidate.candidate, relayCand);
+    strictTurnClient.stop();
+
+    // 4c) direct + explicit iceServers -> iceTransportPolicy === 'all' and allows host/srflx
+    const directClient = new QVeilRoomClient({
+      baseUrl: 'http://127.0.0.1:0',
+      roomId: 'room_direct_01',
+      role: 'initiator',
+      pqc,
+      privacyMode: 'direct',
+      iceServers: [{ urls: 'stun:stun.example.org:3478' }],
+    });
+    directClient.state = 'connected';
+    const sentDirectIce = [];
+    directClient._sendEncryptedViaRelay = async (payload) => { sentDirectIce.push(payload); };
+
+    const pcDirect = directClient._createPeerConnection();
+    assert.ok(pcDirect);
+    assert.equal(createdConfigs.length, 2);
+    assert.equal(createdConfigs[1].iceTransportPolicy, 'all');
+
+    pcDirect.onicecandidate({ candidate: { toJSON: () => ({ candidate: hostCand }) } });
+    pcDirect.onicecandidate({ candidate: { toJSON: () => ({ candidate: srflxCand }) } });
+    assert.equal(sentDirectIce.length, 2, 'direct mode onicecandidate should allow host and srflx candidates');
+    directClient.stop();
+  } finally {
+    if (prevRTC === undefined) delete globalThis.RTCPeerConnection;
+    else globalThis.RTCPeerConnection = prevRTC;
+    defaultClient.stop();
   }
 });

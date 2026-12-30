@@ -169,11 +169,24 @@
     return new Uint8Array(await subtle().deriveBits({ name: 'X25519', public: rk }, priv, 256));
   }
 
+  function scrubIceCandidate(candidateStr, privacyMode = 'strict') {
+    if (typeof candidateStr !== 'string' || candidateStr.length === 0) return null;
+    const mode = privacyMode === 'direct' ? 'direct' : 'strict';
+    if (mode === 'direct') return candidateStr;
+    if (/\btyp\s+(host|srflx|prflx)\b/i.test(candidateStr)) return null;
+    if (!/\btyp\s+relay\b/i.test(candidateStr)) return null;
+    return candidateStr;
+  }
+
   /**
    * Two-device live Q-Veil client operating purely over a zero-knowledge opaque relay
    * (`POST /api/qveil/relay` + `GET /api/qveil/poll`).
    */
   class QVeilRoomClient {
+    static scrubIceCandidate(candidateStr, privacyMode = 'strict') {
+      return scrubIceCandidate(candidateStr, privacyMode);
+    }
+
     constructor({
       baseUrl = '',
       roomId,
@@ -182,6 +195,7 @@
       pairingPin = '',
       expectedInitiatorKeyHash = '',
       iceServers,
+      privacyMode = 'strict',
       onStatus,
       onError,
       onMessage,
@@ -196,12 +210,8 @@
       this.expectedInitiatorKeyHash = typeof expectedInitiatorKeyHash === 'string'
         ? expectedInitiatorKeyHash.trim().toLowerCase()
         : '';
-      this.iceServers = Array.isArray(iceServers)
-        ? iceServers
-        : [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun.cloudflare.com:3478' },
-          ];
+      this.privacyMode = privacyMode === 'direct' ? 'direct' : 'strict';
+      this.iceServers = Array.isArray(iceServers) ? iceServers : [];
       this.onStatus = onStatus || (() => {});
       this.onError = typeof onError === 'function' ? onError : null;
       this.onMessage = onMessage || (() => {});
@@ -563,7 +573,7 @@
         sas: this.sas,
         roomId: this.roomId,
       });
-      if (typeof RTCPeerConnection === 'function') {
+      if (typeof RTCPeerConnection === 'function' && !(this.privacyMode === 'strict' && this.iceServers.length === 0)) {
         this._initP2P().catch(() => {});
       }
     }
@@ -786,15 +796,29 @@
     }
 
     _createPeerConnection() {
+      if (this.privacyMode === 'strict' && this.iceServers.length === 0) {
+        return null;
+      }
       if (this._pc) return this._pc;
-      const pc = new RTCPeerConnection({
+      const rtcConfig = {
         iceServers: this.iceServers,
-      });
+      };
+      if (this.iceServers.length > 0) {
+        rtcConfig.iceTransportPolicy = this.privacyMode === 'strict' ? 'relay' : 'all';
+      }
+      const pc = new RTCPeerConnection(rtcConfig);
       pc.onicecandidate = (ev) => {
         if (ev.candidate && this.state === 'connected') {
+          const candObj = typeof ev.candidate.toJSON === 'function' ? ev.candidate.toJSON() : ev.candidate;
+          const candStr = typeof candObj === 'string'
+            ? candObj
+            : (candObj && typeof candObj.candidate === 'string' ? candObj.candidate : '');
+          if (!scrubIceCandidate(candStr, this.privacyMode)) {
+            return;
+          }
           this._sendEncryptedViaRelay({
             kind: 'qveil_rtc_ice',
-            candidate: typeof ev.candidate.toJSON === 'function' ? ev.candidate.toJSON() : ev.candidate,
+            candidate: candObj,
           }).catch(() => {});
         }
       };
@@ -962,8 +986,10 @@
 
     async _initP2P() {
       if (typeof RTCPeerConnection !== 'function' || this.state !== 'connected') return;
+      if (this.privacyMode === 'strict' && this.iceServers.length === 0) return;
       if (this.role === 'initiator') {
         const pc = this._createPeerConnection();
+        if (!pc) return;
         const dc = pc.createDataChannel('qveil-p2p', { ordered: true });
         this._attachDataChannel(dc);
         const offer = await pc.createOffer();
@@ -977,9 +1003,11 @@
 
     async _handleRtcSignal(msg) {
       if (typeof RTCPeerConnection !== 'function' || this.state !== 'connected') return;
+      if (this.privacyMode === 'strict' && this.iceServers.length === 0) return;
       try {
         if (msg.kind === 'qveil_rtc_offer' && this.role === 'responder') {
           const pc = this._createPeerConnection();
+          if (!pc) return;
           await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
           while (this._rtcPendingIce.length > 0) {
             const cand = this._rtcPendingIce.shift();
@@ -998,6 +1026,12 @@
             await this._pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
           }
         } else if (msg.kind === 'qveil_rtc_ice' && msg.candidate) {
+          const candStr = typeof msg.candidate === 'string'
+            ? msg.candidate
+            : (msg.candidate && typeof msg.candidate.candidate === 'string' ? msg.candidate.candidate : '');
+          if (!scrubIceCandidate(candStr, this.privacyMode)) {
+            return;
+          }
           if (this._pc && this._pc.remoteDescription) {
             await this._pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
           } else {
@@ -1378,5 +1412,5 @@
     }
   }
 
-  return { QVeilRoomClient, x25519Shared };
+  return { QVeilRoomClient, x25519Shared, scrubIceCandidate };
 });

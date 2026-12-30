@@ -60,6 +60,9 @@ test('Eshkol Q-Veil Authorized-Stream WASM executes in EshkolRuntime and passes 
   assert.equal(out.metrics.chunk_policy_pass, 1);
   assert.equal(out.metrics.ratchet_policy_pass, 1);
   assert.equal(out.metrics.all_pass, 1);
+  assert.equal(Number(out.raw[4]), 1, 'mls_group_policy_pass must be 1');
+  assert.equal(Number(out.raw[5]), 1, 'datagram_window_policy_pass must be 1');
+  assert.equal(Number(out.raw[6]), 1, 'fec_padding_policy_pass must be 1');
 });
 
 test('Eshkol Q-Veil Authorized-Stream policy functions enforce all allow and deny edge cases via eshkol-run', (t) => {
@@ -117,6 +120,34 @@ test('Eshkol Q-Veil Authorized-Stream policy functions enforce all allow and den
     ['deny_exhausted_frame_budget', '(verify-stream-ratchet 1 10 300 10000 10000)', 0],
     ['deny_negative_epoch', '(verify-stream-ratchet -1 10 300 0 10000)', 0],
     ['deny_overflow_epoch_u32', '(verify-stream-ratchet 4294967296 10 300 0 10000)', 0],
+
+    // 1:N PQ-MLS Group Policy: ALLOW & DENY
+    ['allow_mls_group_valid', '(verify-mls-group-policy 10 256 6 5 0)', 1],
+    ['allow_mls_group_exact_bounds', '(verify-mls-group-policy 256 256 5 5 0)', 1],
+    ['allow_mls_group_singleton', '(verify-mls-group-policy 1 1 0 0 0)', 1],
+    ['deny_mls_group_empty', '(verify-mls-group-policy 0 256 6 5 0)', 0],
+    ['deny_mls_group_oversize', '(verify-mls-group-policy 257 256 6 5 0)', 0],
+    ['deny_mls_group_stale_epoch', '(verify-mls-group-policy 10 256 4 5 0)', 0],
+    ['deny_mls_group_revoked', '(verify-mls-group-policy 10 256 6 5 1)', 0],
+
+    // QUIC Datagram 1024-bit Sliding Window: ALLOW & DENY
+    ['allow_dgram_advance_highest', '(verify-datagram-window 2050 2000 1024)', 1],
+    ['allow_dgram_exact_highest', '(verify-datagram-window 2000 2000 1024)', 1],
+    ['allow_dgram_exact_window_edge', '(verify-datagram-window 976 2000 1024)', 1],
+    ['allow_dgram_seq_zero_in_window', '(verify-datagram-window 0 1024 1024)', 1],
+    ['deny_dgram_outside_window', '(verify-datagram-window 975 2000 1024)', 0],
+    ['deny_dgram_negative_seq', '(verify-datagram-window -1 2000 1024)', 0],
+
+    // FEC & Padding Bucket Policy: ALLOW & DENY
+    ['allow_fec_padding_standard', '(verify-fec-and-padding-policy 16 4 4096 256)', 1],
+    ['allow_fec_padding_max_bounds', '(verify-fec-and-padding-policy 64 32 1280 128)', 1],
+    ['allow_fec_padding_zero_parity', '(verify-fec-and-padding-policy 1 0 512 512)', 1],
+    ['deny_fec_zero_data_shards', '(verify-fec-and-padding-policy 0 4 4096 256)', 0],
+    ['deny_fec_excess_data_shards', '(verify-fec-and-padding-policy 65 4 4096 256)', 0],
+    ['deny_fec_negative_parity', '(verify-fec-and-padding-policy 16 -1 4096 256)', 0],
+    ['deny_fec_excess_parity', '(verify-fec-and-padding-policy 16 33 4096 256)', 0],
+    ['deny_fec_zero_pad_bucket', '(verify-fec-and-padding-policy 16 4 4096 0)', 0],
+    ['deny_fec_unaligned_wire_len', '(verify-fec-and-padding-policy 16 4 4097 256)', 0],
   ];
 
   const harnessLines = [

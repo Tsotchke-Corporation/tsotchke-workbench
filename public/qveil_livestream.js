@@ -8,14 +8,51 @@
   'use strict';
 
   const FRAME_MAGIC = 0x56; // 'V'
-  const HEADER_BYTES = 21; // [1B 0x56][4B BE epoch][4B BE frameSeq][12B IV]
+  const MEDIA_FRAME_MAGIC_PADDED = 0x57; // 'W' — 4096B stealth bucket / DAITA cover frame
+  const HEADER_BYTES = 21; // [1B magic][4B BE epoch][4B BE frameSeq][12B IV]
   const GCM_TAG_BYTES = 16;
+  const STEALTH_BUCKET_BYTES = 4096;
+  const PADDED_FLAG_BUCKET = 0x01;
+  const PADDED_FLAG_COVER = 0x02;
+  const PADDED_ENVELOPE_BYTES = 5; // [1B flags][4B BE origLen]
+  const DAITA_COVER_INTERVAL_MS = 500;
+  const DAITA_IDLE_THRESHOLD_MS = 450;
   const DEFAULT_EPOCH_ROTATION_MS = 5 * 60 * 1000; // 5 minutes
   const DEFAULT_TIMESLICE_MS = 300; // 250ms-500ms low-latency MediaRecorder chunks
   const HKDF_SALT = new TextEncoder().encode('qveil-pq-livestream-salt-v1');
 
+  const PRIVACY_TIERS = Object.freeze({
+    standard: Object.freeze({
+      id: 'standard',
+      label: 'Standard',
+      bucketBytes: 0,
+      daitaCover: false,
+    }),
+    stealth: Object.freeze({
+      id: 'stealth',
+      label: 'Stealth (4KB Pad)',
+      bucketBytes: STEALTH_BUCKET_BYTES,
+      daitaCover: false,
+    }),
+    paranoid: Object.freeze({
+      id: 'paranoid',
+      label: 'Paranoid (DAITA Cover)',
+      bucketBytes: STEALTH_BUCKET_BYTES,
+      daitaCover: true,
+    }),
+  });
+
   const subtle = () => globalThis.crypto.subtle;
   const encUtf8 = (s) => new TextEncoder().encode(s);
+
+  function fillRandomBytes(buf) {
+    const MAX_CHUNK = 65536;
+    for (let offset = 0; offset < buf.length; offset += MAX_CHUNK) {
+      const end = Math.min(buf.length, offset + MAX_CHUNK);
+      globalThis.crypto.getRandomValues(buf.subarray(offset, end));
+    }
+    return buf;
+  }
 
   function toUint8Array(input) {
     if (input instanceof Uint8Array) return input;
@@ -79,7 +116,8 @@
   }
 
   /**
-   * Peeks the unauthenticated header of a media frame (magic, epoch, frameSeq).
+   * Peeks the unauthenticated header of a media frame (magic, epoch, frameSeq, padded).
+   * Accepts both 0x56 (standard) and 0x57 (4096B stealth padded / DAITA cover).
    * Always pass the frame through decryptMediaFrame before trusting any bytes.
    */
   function peekMediaFrameHeader(frameBytes) {
@@ -87,7 +125,7 @@
     if (buf.length < HEADER_BYTES + GCM_TAG_BYTES) {
       throw new Error('Media frame too short');
     }
-    if (buf[0] !== FRAME_MAGIC) {
+    if (buf[0] !== FRAME_MAGIC && buf[0] !== MEDIA_FRAME_MAGIC_PADDED) {
       throw new Error('Invalid media frame magic');
     }
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -95,13 +133,19 @@
       magic: buf[0],
       epoch: dv.getUint32(1, false),
       frameSeq: dv.getUint32(5, false),
+      padded: buf[0] === MEDIA_FRAME_MAGIC_PADDED,
     };
   }
 
   /**
    * Encrypts a single live media frame with AES-256-GCM.
-   * Wire format: [1B magic 0x56 ('V')][4B BE epoch][4B BE frameSeq][12B IV][AES-256-GCM ciphertext+tag]
-   * AAD = [1B 0x56][4B BE epoch][4B BE frameSeq][UTF-8 streamId]
+   * Standard (0x56) wire format:
+   *   [1B magic 0x56][4B BE epoch][4B BE frameSeq][12B IV][AES-256-GCM ciphertext+tag]
+   * Stealth / Paranoid (0x57) wire format:
+   *   [1B magic 0x57][4B BE epoch][4B BE frameSeq][12B IV][AES-256-GCM ciphertext+tag]
+   *   where decrypted plaintext is [1B flags][4B BE origLen][origBytes...][randomPad...]
+   *   padded so total wire length is an exact multiple of STEALTH_BUCKET_BYTES (4096 B).
+   * AAD = [1B magic][4B BE epoch][4B BE frameSeq][UTF-8 streamId]
    * IV  = [4B ivPrefix][4B BE epoch][4B BE frameSeq]
    *
    * @param {CryptoKey} mediaKey
@@ -109,10 +153,11 @@
    * @param {number} epoch
    * @param {number} frameSeq
    * @param {Uint8Array|ArrayBuffer} plainBytes
-   * @param {string} [streamId='default']
+   * @param {string|object} [streamId='default']
+   * @param {{ privacyTier?: 'standard'|'stealth'|'paranoid', isCover?: boolean }} [opts]
    * @returns {Promise<Uint8Array>}
    */
-  async function encryptMediaFrame(mediaKey, ivPrefix, epoch, frameSeq, plainBytes, streamId) {
+  async function encryptMediaFrame(mediaKey, ivPrefix, epoch, frameSeq, plainBytes, streamId, opts) {
     const prefix = toUint8Array(ivPrefix);
     if (prefix.length !== 4) {
       throw new Error('ivPrefix must be exactly 4 bytes');
@@ -123,12 +168,55 @@
     if (!Number.isInteger(frameSeq) || frameSeq < 0 || frameSeq > 0xffffffff) {
       throw new RangeError('frameSeq must be a uint32 integer');
     }
-    const pt = toUint8Array(plainBytes);
-    const effectiveStreamId = (typeof streamId === 'string' && streamId.length > 0) ? streamId : 'default';
+    let resolvedStreamId = streamId;
+    let resolvedOpts = opts;
+    if (streamId && typeof streamId === 'object') {
+      resolvedOpts = streamId;
+      resolvedStreamId = resolvedOpts.streamId;
+    }
+    const options = (resolvedOpts && typeof resolvedOpts === 'object') ? resolvedOpts : {};
+    const isCover = Boolean(options.isCover);
+    const tier = typeof options.privacyTier === 'string'
+      ? options.privacyTier.trim().toLowerCase()
+      : 'standard';
+    const usePadded = isCover || tier === 'stealth' || tier === 'paranoid';
+
+    const rawPt = isCover
+      ? new Uint8Array(0)
+      : toUint8Array(plainBytes);
+
+    let magic = FRAME_MAGIC;
+    let ptToEncrypt = rawPt;
+    if (usePadded) {
+      magic = MEDIA_FRAME_MAGIC_PADDED;
+      const flags = PADDED_FLAG_BUCKET | (isCover ? PADDED_FLAG_COVER : 0);
+      const minWireLen = HEADER_BYTES + GCM_TAG_BYTES + PADDED_ENVELOPE_BYTES + rawPt.length;
+      const targetWireLen = Math.max(
+        STEALTH_BUCKET_BYTES,
+        Math.ceil(minWireLen / STEALTH_BUCKET_BYTES) * STEALTH_BUCKET_BYTES
+      );
+      const targetPtLen = targetWireLen - HEADER_BYTES - GCM_TAG_BYTES;
+      const envelope = new Uint8Array(targetPtLen);
+      envelope[0] = flags;
+      const envDv = new DataView(envelope.buffer);
+      envDv.setUint32(1, rawPt.length, false);
+      if (rawPt.length > 0) {
+        envelope.set(rawPt, PADDED_ENVELOPE_BYTES);
+      }
+      const padStart = PADDED_ENVELOPE_BYTES + rawPt.length;
+      if (padStart < targetPtLen) {
+        fillRandomBytes(envelope.subarray(padStart));
+      }
+      ptToEncrypt = envelope;
+    }
+
+    const effectiveStreamId = (typeof resolvedStreamId === 'string' && resolvedStreamId.length > 0)
+      ? resolvedStreamId
+      : 'default';
     const streamIdBytes = encUtf8(effectiveStreamId);
 
     const header = new Uint8Array(9);
-    header[0] = FRAME_MAGIC;
+    header[0] = magic;
     const hdrDv = new DataView(header.buffer);
     hdrDv.setUint32(1, epoch, false);
     hdrDv.setUint32(5, frameSeq, false);
@@ -144,7 +232,7 @@
     ivDv.setUint32(8, frameSeq, false);
 
     const ct = new Uint8Array(
-      await subtle().encrypt({ name: 'AES-GCM', iv, additionalData: aad }, mediaKey, pt)
+      await subtle().encrypt({ name: 'AES-GCM', iv, additionalData: aad }, mediaKey, ptToEncrypt)
     );
 
     const frame = new Uint8Array(HEADER_BYTES + ct.length);
@@ -156,13 +244,14 @@
 
   /**
    * Decrypts and authenticates a single live media frame (fail-closed on any tamper or epoch/stream mismatch).
+   * Accepts both 0x56 (standard) and 0x57 (4096B stealth padded / DAITA cover).
    *
    * @param {CryptoKey} mediaKey
    * @param {Uint8Array} ivPrefix
    * @param {Uint8Array|ArrayBuffer} frameBytes
    * @param {number} [expectedEpoch]
    * @param {string} [expectedStreamId='default']
-   * @returns {Promise<{ epoch: number, frameSeq: number, plainBytes: Uint8Array }>}
+   * @returns {Promise<{ epoch: number, frameSeq: number, plainBytes: Uint8Array, isCover: boolean, padded: boolean }>}
    */
   async function decryptMediaFrame(mediaKey, ivPrefix, frameBytes, expectedEpoch, expectedStreamId) {
     const prefix = toUint8Array(ivPrefix);
@@ -173,7 +262,8 @@
     if (frame.length < HEADER_BYTES + GCM_TAG_BYTES) {
       throw new Error('Invalid media frame: truncated');
     }
-    if (frame[0] !== FRAME_MAGIC) {
+    const magic = frame[0];
+    if (magic !== FRAME_MAGIC && magic !== MEDIA_FRAME_MAGIC_PADDED) {
       throw new Error('Invalid media frame: bad magic');
     }
 
@@ -206,7 +296,26 @@
     const pt = new Uint8Array(
       await subtle().decrypt({ name: 'AES-GCM', iv, additionalData: aad }, mediaKey, ct)
     );
-    return { epoch, frameSeq, plainBytes: pt };
+
+    if (magic === MEDIA_FRAME_MAGIC_PADDED) {
+      if (pt.length < PADDED_ENVELOPE_BYTES) {
+        throw new Error('Invalid padded media frame: truncated envelope');
+      }
+      const flags = pt[0];
+      const ptDv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+      const origLen = ptDv.getUint32(1, false);
+      if (PADDED_ENVELOPE_BYTES + origLen > pt.length) {
+        throw new Error('Invalid padded media frame: origLen exceeds plaintext');
+      }
+      const isCover = (flags & PADDED_FLAG_COVER) !== 0;
+      const padded = (flags & PADDED_FLAG_BUCKET) !== 0;
+      const plainBytes = isCover
+        ? new Uint8Array(0)
+        : pt.slice(PADDED_ENVELOPE_BYTES, PADDED_ENVELOPE_BYTES + origLen);
+      return { epoch, frameSeq, plainBytes, isCover, padded };
+    }
+
+    return { epoch, frameSeq, plainBytes: pt, isCover: false, padded: false };
   }
 
   const CODEC_LADDER = Object.freeze({
@@ -483,6 +592,7 @@
       this.mimeType = null;
       this.quality = 'balanced';
       this.preferredCodec = 'auto';
+      this.privacyTier = 'stealth';
       this.peerSupportedMimes = [];
       this.muted = false;
 
@@ -493,10 +603,13 @@
       this._localStream = null;
       this._recorder = null;
       this._epochTimer = null;
+      this._coverTimer = null;
+      this._lastTxAt = 0;
       this._sendQueue = Promise.resolve();
       this._pendingTxChunks = 0;
       this._initQueued = false;
       this.droppedTxFrames = 0;
+      this.txCoverFrames = 0;
 
       // RX state
       this.rxStreamId = null;
@@ -513,6 +626,7 @@
       this._rxHighestSeq = -1;
       this._quotaRetries = 0;
       this.droppedRxFrames = 0;
+      this.rxCoverFrames = 0;
       this._userPaused = false;
       this._internalPause = false;
       this._onRemotePause = null;
@@ -584,6 +698,9 @@
         framesReceived: this._framesReceived,
         droppedTxFrames: this.droppedTxFrames,
         droppedRxFrames: this.droppedRxFrames,
+        txCoverFrames: this.txCoverFrames,
+        rxCoverFrames: this.rxCoverFrames,
+        privacyTier: this.privacyTier,
         bytesTotal: this._bytesTotal,
         transport: (this.roomClient && this.roomClient.transport) || 'relay',
         muted: this.muted,
@@ -685,10 +802,10 @@
     }
 
     /**
-     * Encrypts and sends a single live media chunk over the room's PQ binary pipeline.
+     * Encrypts and sends a single live media chunk (or DAITA cover frame) over the room's PQ binary pipeline.
      * Used by MediaRecorder.ondataavailable and directly callable for testing.
      */
-    async sendLiveChunk(plainBytes, { isInit = null, mimeType = null, mode = null } = {}) {
+    async sendLiveChunk(plainBytes, { isInit = null, mimeType = null, mode = null, privacyTier = null, isCover = false } = {}) {
       if (!this.roomClient || this.roomClient.state !== 'connected') {
         throw new Error('Room client is not connected');
       }
@@ -699,7 +816,10 @@
         this._broadcasting = true;
         this._syncState();
       }
-      const chunk = toUint8Array(plainBytes);
+      const effectiveTier = (typeof privacyTier === 'string' && PRIVACY_TIERS[privacyTier])
+        ? privacyTier
+        : this.privacyTier;
+      const chunk = isCover ? new Uint8Array(0) : toUint8Array(plainBytes);
       const seq = this.txFrameSeq++;
       const epoch = this.txEpoch;
       const keyEntry = await this._ensureTxEpochKey(epoch);
@@ -709,7 +829,8 @@
         epoch,
         seq,
         chunk,
-        this.streamId
+        this.streamId,
+        { privacyTier: effectiveTier, isCover: Boolean(isCover) }
       );
       const meta = {
         type: 'live_media',
@@ -718,13 +839,59 @@
         mode: mode || this.mode || 'camera',
         epoch,
         seq,
-        isInit: isInit !== null ? Boolean(isInit) : seq === 0,
+        isInit: isCover ? false : (isInit !== null ? Boolean(isInit) : seq === 0),
       };
+      this._lastTxAt = Date.now();
       await this.roomClient.sendBinaryEncrypted(meta, encryptedFrame);
-      this._framesSent += 1;
+      if (isCover) {
+        this.txCoverFrames += 1;
+      } else {
+        this._framesSent += 1;
+      }
       this._recordTraffic(encryptedFrame.length);
       this._emitStats();
       return { meta, encryptedFrame };
+    }
+
+    async sendCoverFrame() {
+      return this.sendLiveChunk(new Uint8Array(0), {
+        isInit: false,
+        isCover: true,
+        privacyTier: 'paranoid',
+      });
+    }
+
+    _stopCoverTimer() {
+      if (this._coverTimer) {
+        clearInterval(this._coverTimer);
+        this._coverTimer = null;
+      }
+    }
+
+    _startCoverTimer(intervalMs = DAITA_COVER_INTERVAL_MS, idleThresholdMs = DAITA_IDLE_THRESHOLD_MS) {
+      this._stopCoverTimer();
+      this._coverTimer = setInterval(() => {
+        if (!this._broadcasting || this.privacyTier !== 'paranoid') {
+          this._stopCoverTimer();
+          return;
+        }
+        if (this._pendingTxChunks >= 4) return;
+        if (Date.now() - this._lastTxAt < idleThresholdMs) return;
+        this._lastTxAt = Date.now();
+        this._pendingTxChunks += 1;
+        this._sendQueue = this._sendQueue
+          .then(async () => {
+            if (!this._broadcasting || this.privacyTier !== 'paranoid') return;
+            await this.sendCoverFrame();
+          })
+          .catch(() => {})
+          .finally(() => {
+            this._pendingTxChunks = Math.max(0, this._pendingTxChunks - 1);
+          });
+      }, intervalMs);
+      if (typeof this._coverTimer.unref === 'function') {
+        this._coverTimer.unref();
+      }
     }
 
     /**
@@ -776,6 +943,16 @@
       const preferredCodec = (opts && typeof opts.codec === 'string' && opts.codec.trim().length > 0)
         ? opts.codec.trim().toLowerCase()
         : 'auto';
+      const rawPrivacyTier = (opts && typeof opts.privacyTier === 'string')
+        ? opts.privacyTier.trim().toLowerCase()
+        : 'stealth';
+      const privacyTier = PRIVACY_TIERS[rawPrivacyTier] ? rawPrivacyTier : 'stealth';
+      const coverIntervalMs = (opts && Number.isFinite(opts.coverIntervalMs) && opts.coverIntervalMs > 0)
+        ? opts.coverIntervalMs
+        : DAITA_COVER_INTERVAL_MS;
+      const coverIdleMs = (opts && Number.isFinite(opts.coverIdleMs) && opts.coverIdleMs >= 0)
+        ? opts.coverIdleMs
+        : DAITA_IDLE_THRESHOLD_MS;
 
       let stream;
       if (mode === 'screen') {
@@ -811,6 +988,7 @@
         this.mode = mode;
         this.quality = qualityKey;
         this.preferredCodec = preferredCodec;
+        this.privacyTier = privacyTier;
         this.streamId = this._generateStreamId();
         const hasAudio = typeof stream.getAudioTracks === 'function' && stream.getAudioTracks().length > 0;
         this.mimeType = pickRecorderMimeType(mode, hasAudio, this.peerSupportedMimes, preferredCodec);
@@ -820,6 +998,8 @@
         this._pendingTxChunks = 0;
         this._initQueued = false;
         this.droppedTxFrames = 0;
+        this.txCoverFrames = 0;
+        this._lastTxAt = Date.now();
         this.muted = false;
         this._framesSent = 0;
         this._bytesTotal = 0;
@@ -895,6 +1075,7 @@
             mode: this.mode,
             epoch: this.txEpoch,
             quality: this.quality,
+            privacyTier: this.privacyTier,
           }).catch(() => {});
         }
 
@@ -906,6 +1087,10 @@
           }, this.epochRotationMs);
         }
 
+        if (this.privacyTier === 'paranoid') {
+          this._startCoverTimer(coverIntervalMs, coverIdleMs);
+        }
+
         const codecFamily = codecFamilyFromMime(this.mimeType);
         this._startStatsTimer();
         this.onEvent({
@@ -915,15 +1100,24 @@
           mimeType: this.mimeType,
           codecFamily,
           quality: this.quality,
+          privacyTier: this.privacyTier,
           epoch: this.txEpoch,
         });
         this._emitStats();
-        return { streamId: this.streamId, mimeType: this.mimeType, codecFamily, mode, quality: this.quality };
+        return {
+          streamId: this.streamId,
+          mimeType: this.mimeType,
+          codecFamily,
+          mode,
+          quality: this.quality,
+          privacyTier: this.privacyTier,
+        };
       } catch (err) {
         if (this._epochTimer) {
           clearInterval(this._epochTimer);
           this._epochTimer = null;
         }
+        this._stopCoverTimer();
         if (!this._watching) this._stopStatsTimer();
         if (this._recorder) {
           try {
@@ -1157,6 +1351,25 @@
         effectiveStreamId
       );
 
+      // Authenticated DAITA cover/chaff frame: silently discard without polluting SourceBuffer or onDecryptedFrame
+      if (decrypted.isCover) {
+        if (streamChanged) {
+          this.rxStreamId = meta.streamId;
+          this.rxEpoch = epoch;
+          this._rxHighestSeq = -1;
+        }
+        if (decrypted.frameSeq <= this._rxHighestSeq) {
+          this.droppedRxFrames += 1;
+          return null;
+        }
+        this.rxEpoch = Math.max(this.rxEpoch, epoch);
+        this._rxHighestSeq = Math.max(this._rxHighestSeq, decrypted.frameSeq);
+        this.rxCoverFrames += 1;
+        this._recordTraffic(encryptedFrameBytes.length);
+        this._emitStats();
+        return decrypted;
+      }
+
       if (isNewStream) {
         if (streamChanged) {
           for (const [k, v] of this._rxEpochKeys.entries()) {
@@ -1164,6 +1377,7 @@
               this._rxEpochKeys.delete(k);
             }
           }
+          this.rxCoverFrames = 0;
         }
         this.rxStreamId = meta.streamId;
         this.rxEpoch = epoch;
@@ -1311,6 +1525,7 @@
         clearInterval(this._epochTimer);
         this._epochTimer = null;
       }
+      this._stopCoverTimer();
       this._stopStatsTimer();
 
       if (this._recorder) {
@@ -1369,7 +1584,10 @@
 
   return {
     FRAME_MAGIC,
+    MEDIA_FRAME_MAGIC_PADDED,
     HEADER_BYTES,
+    STEALTH_BUCKET_BYTES,
+    PRIVACY_TIERS,
     DEFAULT_EPOCH_ROTATION_MS,
     CODEC_LADDER,
     QUALITY_PRESETS,

@@ -1169,8 +1169,9 @@
     if ($('live-stage')) $('live-stage').classList.remove('hidden');
     const quality = ($('live-quality-select') && $('live-quality-select').value) || 'balanced';
     const codec = ($('live-codec-select') && $('live-codec-select').value) || 'auto';
+    const privacyTier = ($('live-privacy-select') && $('live-privacy-select').value) || 'stealth';
     try {
-      await livestream.startBroadcast(mode, { quality, codec });
+      await livestream.startBroadcast(mode, { quality, codec, privacyTier });
     } catch (err) {
       appendMsg('sys', `<span style="color:var(--err);">Could not start ${esc(mode)} stream: ${esc(err && err.message ? err.message : String(err))}</span>`);
     }

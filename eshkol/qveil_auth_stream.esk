@@ -14,6 +14,11 @@
 ;;;   3. verify-stream-ratchet(epoch, elapsed-sec, max-epoch-sec, frame-count, max-frames) -> 1 (HEALTHY) | 0 (REKEY_REQUIRED)
 ;;;      - Enforces bounded 32-bit epoch (0 <= epoch < 4294967296)
 ;;;      - Enforces mandatory SPQR re-key when elapsed-sec >= max-epoch-sec or frame-count >= max-frames
+;;;
+;;; Formal 1:N PQ-MLS + QUIC Datagram + FEC/Padding Policy Verifiers (Wave 110+111):
+;;;   4. verify-mls-group-policy(group-size, max-group-size, mls-epoch, min-epoch, is-revoked) -> 1 | 0
+;;;   5. verify-datagram-window(got-seq, highest-seq, window-size) -> 1 | 0
+;;;   6. verify-fec-and-padding-policy(data-shards, parity-shards, wire-len, pad-bucket) -> 1 | 0
 
 ;; Room lifecycle state constants (strictly monotonic: 0 -> 1 -> 2 -> 3 -> 4)
 (define STATE-IDLE 0)
@@ -71,6 +76,35 @@
                         (< frame-count max-frames))))
     (if (and epoch-ok time-ok frames-ok) 1 0)))
 
+;; 4. 1:N PQ-MLS Group Policy Verifier (RFC 9420)
+;; Returns 1 iff 1 <= group-size <= max-group-size, mls-epoch >= min-epoch, is-revoked == 0
+(define (verify-mls-group-policy group-size max-group-size mls-epoch min-epoch is-revoked)
+  (let ((size-ok (and (>= group-size 1) (<= group-size max-group-size)))
+        (epoch-ok (>= mls-epoch min-epoch))
+        (active-ok (= is-revoked 0)))
+    (if (and size-ok epoch-ok active-ok) 1 0)))
+
+;; 5. QUIC Datagram Sliding Window Verifier (1024-bit anti-replay window)
+;; Returns 1 iff got-seq >= 0 and (or (> got-seq highest-seq) (<= (- highest-seq got-seq) window-size))
+(define (verify-datagram-window got-seq highest-seq window-size)
+  (if (and (>= got-seq 0)
+           (>= window-size 0)
+           (or (> got-seq highest-seq)
+               (<= (- highest-seq got-seq) window-size)))
+      1 0))
+
+;; 6. FEC & Traffic-Analysis Padding Bucket Policy Verifier
+;; Returns 1 iff 1 <= data-shards <= 64, 0 <= parity-shards <= 32, pad-bucket > 0, and (= (modulo wire-len pad-bucket) 0)
+(define (verify-fec-and-padding-policy data-shards parity-shards wire-len pad-bucket)
+  (if (and (>= data-shards 1)
+           (<= data-shards 64)
+           (>= parity-shards 0)
+           (<= parity-shards 32)
+           (> pad-bucket 0)
+           (>= wire-len 0))
+      (if (= (modulo wire-len pad-bucket) 0) 1 0)
+      0))
+
 ;; ============================================================================
 ;; Built-in Formal Verification Vector (executed by WASM main() & JIT runner)
 ;; ============================================================================
@@ -106,6 +140,29 @@
 (define t-ratchet-deny-neg-ep   (verify-stream-ratchet -1 10 300 0 10000))
 (define t-ratchet-deny-hi-ep    (verify-stream-ratchet 4294967296 10 300 0 10000))
 
+;; 1:N PQ-MLS group policy allow & deny cases
+(define t-mls-allow-valid       (verify-mls-group-policy 10 256 6 5 0))
+(define t-mls-allow-singleton   (verify-mls-group-policy 1 64 0 0 0))
+(define t-mls-deny-empty        (verify-mls-group-policy 0 256 6 5 0))
+(define t-mls-deny-oversize     (verify-mls-group-policy 257 256 6 5 0))
+(define t-mls-deny-stale-epoch  (verify-mls-group-policy 10 256 4 5 0))
+(define t-mls-deny-revoked      (verify-mls-group-policy 10 256 6 5 1))
+
+;; QUIC datagram sliding window allow & deny cases (1024-bit window)
+(define t-dgram-allow-advance   (verify-datagram-window 2050 2000 1024))
+(define t-dgram-allow-in-win    (verify-datagram-window 976 2000 1024))
+(define t-dgram-deny-too-old    (verify-datagram-window 975 2000 1024))
+(define t-dgram-deny-negative   (verify-datagram-window -1 2000 1024))
+
+;; FEC & padding bucket policy allow & deny cases
+(define t-fec-allow-valid       (verify-fec-and-padding-policy 16 4 4096 256))
+(define t-fec-allow-zero-parity (verify-fec-and-padding-policy 64 0 1024 128))
+(define t-fec-deny-zero-data    (verify-fec-and-padding-policy 0 4 4096 256))
+(define t-fec-deny-hi-data      (verify-fec-and-padding-policy 65 4 4096 256))
+(define t-fec-deny-hi-parity    (verify-fec-and-padding-policy 16 33 4096 256))
+(define t-fec-deny-bad-bucket   (verify-fec-and-padding-policy 16 4 4096 0))
+(define t-fec-deny-unaligned    (verify-fec-and-padding-policy 16 4 4097 256))
+
 ;; Aggregate pass indicators (1 = pass, 0 = fail)
 (define room-policy-pass
   (if (and (= t-room-allow-idle-wait 1)
@@ -139,10 +196,39 @@
            (= t-ratchet-deny-hi-ep 0))
       1 0))
 
+(define mls-group-policy-pass
+  (if (and (= t-mls-allow-valid 1)
+           (= t-mls-allow-singleton 1)
+           (= t-mls-deny-empty 0)
+           (= t-mls-deny-oversize 0)
+           (= t-mls-deny-stale-epoch 0)
+           (= t-mls-deny-revoked 0))
+      1 0))
+
+(define datagram-window-policy-pass
+  (if (and (= t-dgram-allow-advance 1)
+           (= t-dgram-allow-in-win 1)
+           (= t-dgram-deny-too-old 0)
+           (= t-dgram-deny-negative 0))
+      1 0))
+
+(define fec-padding-policy-pass
+  (if (and (= t-fec-allow-valid 1)
+           (= t-fec-allow-zero-parity 1)
+           (= t-fec-deny-zero-data 0)
+           (= t-fec-deny-hi-data 0)
+           (= t-fec-deny-hi-parity 0)
+           (= t-fec-deny-bad-bucket 0)
+           (= t-fec-deny-unaligned 0))
+      1 0))
+
 (define all-pass
   (if (and (= room-policy-pass 1)
            (= chunk-policy-pass 1)
-           (= ratchet-policy-pass 1))
+           (= ratchet-policy-pass 1)
+           (= mls-group-policy-pass 1)
+           (= datagram-window-policy-pass 1)
+           (= fec-padding-policy-pass 1))
       1 0))
 
 ;; Emit structured numeric witness lines (matches eshkol_wasm_runner.js convention)
@@ -150,3 +236,6 @@
 (display chunk-policy-pass) (newline)
 (display ratchet-policy-pass) (newline)
 (display all-pass) (newline)
+(display mls-group-policy-pass) (newline)
+(display datagram-window-policy-pass) (newline)
+(display fec-padding-policy-pass) (newline)

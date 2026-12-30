@@ -10,7 +10,10 @@ const { loadMoonlabPqcWasm } = require('../public/moonlab_pqc_wasm');
 const { QVeilRoomClient } = require('../public/qveil_room');
 const {
   FRAME_MAGIC,
+  MEDIA_FRAME_MAGIC_PADDED,
   HEADER_BYTES,
+  STEALTH_BUCKET_BYTES,
+  PRIVACY_TIERS,
   QUALITY_PRESETS,
   deriveMediaEpochKey,
   peekMediaFrameHeader,
@@ -818,5 +821,158 @@ test('Livestream #12 (Wave 107A): live_caps populates peerSupportedMimes & QUALI
     else delete globalThis.MediaRecorder;
     if (origMS !== undefined) globalThis.MediaSource = origMS;
     else delete globalThis.MediaSource;
+  }
+});
+
+test('Livestream #13 (Wave 108B): Stealth 4096B bucket padding & Paranoid DAITA cover-frame pacer', async () => {
+  assert.equal(STEALTH_BUCKET_BYTES, 4096);
+  assert.equal(MEDIA_FRAME_MAGIC_PADDED, 0x57);
+  assert.ok(PRIVACY_TIERS.standard && PRIVACY_TIERS.stealth && PRIVACY_TIERS.paranoid);
+
+  const pqRawKey = new Uint8Array(crypto.randomBytes(32));
+  const streamId = 'ls-stealth-0123456789abcdef';
+  const { mediaKey, ivPrefix } = await deriveMediaEpochKey(pqRawKey, 0, streamId);
+
+  // 1) Stealth mode pads variable-size payloads (17 B, 512 B, 3900 B, 5000 B) to exact 4096B multiples
+  const sizes = [17, 512, 3900, 5000];
+  const expectedWireSizes = [4096, 4096, 4096, 8192];
+  for (let i = 0; i < sizes.length; i++) {
+    const plain = new Uint8Array(crypto.randomBytes(sizes[i]));
+    const frame = await encryptMediaFrame(mediaKey, ivPrefix, 0, i, plain, streamId, { privacyTier: 'stealth' });
+    assert.equal(frame[0], MEDIA_FRAME_MAGIC_PADDED);
+    assert.equal(frame.length % STEALTH_BUCKET_BYTES, 0);
+    assert.equal(frame.length, expectedWireSizes[i]);
+
+    const hdr = peekMediaFrameHeader(frame);
+    assert.equal(hdr.magic, 0x57);
+    assert.equal(hdr.epoch, 0);
+    assert.equal(hdr.frameSeq, i);
+    assert.equal(hdr.padded, true);
+
+    const dec = await decryptMediaFrame(mediaKey, ivPrefix, frame, 0, streamId);
+    assert.equal(dec.padded, true);
+    assert.equal(dec.isCover, false);
+    assert.deepEqual(Buffer.from(dec.plainBytes), Buffer.from(plain));
+  }
+
+  // 2) Paranoid cover frames authenticate via AES-256-GCM, are exact 4096B wire size,
+  //    and are silently discarded on receiver without polluting _appendQueue or onDecryptedFrame
+  const coverFrame = await encryptMediaFrame(mediaKey, ivPrefix, 0, 1, new Uint8Array(0), streamId, {
+    privacyTier: 'paranoid',
+    isCover: true,
+  });
+  assert.equal(coverFrame[0], MEDIA_FRAME_MAGIC_PADDED);
+  assert.equal(coverFrame.length, STEALTH_BUCKET_BYTES);
+
+  // 1-bit tamper on cover frame fails closed
+  const tamperedCover = new Uint8Array(coverFrame);
+  tamperedCover[HEADER_BYTES + 12] ^= 0x01;
+  await assert.rejects(() => decryptMediaFrame(mediaKey, ivPrefix, tamperedCover, 0, streamId));
+
+  const decCover = await decryptMediaFrame(mediaKey, ivPrefix, coverFrame, 0, streamId);
+  assert.equal(decCover.isCover, true);
+  assert.equal(decCover.padded, true);
+  assert.equal(decCover.plainBytes.length, 0);
+
+  const origMS = globalThis.MediaSource;
+  const origCreateObjUrl = globalThis.URL && globalThis.URL.createObjectURL;
+  const decryptedFrames = [];
+  const rxStats = [];
+  try {
+    globalThis.MediaSource = class MockMS {
+      static isTypeSupported() { return true; }
+      addEventListener() {}
+    };
+    if (globalThis.URL) globalThis.URL.createObjectURL = () => 'blob:mock-daita';
+
+    const fakeVideo = { play: () => Promise.resolve(), pause() {}, removeAttribute() {}, load() {} };
+    const rxCtrl = new QVeilLivestreamController({
+      roomClient: { state: 'connected', mediaSessionKey: pqRawKey },
+      remoteVideoEl: fakeVideo,
+      epochRotationMs: 0,
+      onDecryptedFrame: (f) => decryptedFrames.push(f),
+      onStats: (s) => rxStats.push(s),
+    });
+
+    const real0 = new Uint8Array(crypto.randomBytes(512));
+    const real2 = new Uint8Array(crypto.randomBytes(1200));
+    const f0 = await encryptMediaFrame(mediaKey, ivPrefix, 0, 0, real0, streamId, { privacyTier: 'paranoid' });
+    const f2 = await encryptMediaFrame(mediaKey, ivPrefix, 0, 2, real2, streamId, { privacyTier: 'paranoid' });
+
+    await rxCtrl.handleBinaryMessage({ type: 'live_media', streamId, epoch: 0, seq: 0, isInit: true }, f0);
+    await rxCtrl.handleBinaryMessage({ type: 'live_media', streamId, epoch: 0, seq: 1, isInit: false }, coverFrame);
+    await rxCtrl.handleBinaryMessage({ type: 'live_media', streamId, epoch: 0, seq: 2, isInit: false }, f2);
+
+    assert.equal(rxCtrl.rxCoverFrames, 1);
+    assert.equal(rxCtrl._appendQueue.length, 2);
+    assert.equal(decryptedFrames.length, 2);
+    assert.deepEqual(Buffer.from(decryptedFrames[0].plainBytes), Buffer.from(real0));
+    assert.deepEqual(Buffer.from(decryptedFrames[1].plainBytes), Buffer.from(real2));
+    assert.ok(rxStats.some((s) => s.rxCoverFrames === 1));
+    await rxCtrl.stop();
+  } finally {
+    if (origMS !== undefined) globalThis.MediaSource = origMS;
+    else delete globalThis.MediaSource;
+    if (globalThis.URL && origCreateObjUrl) globalThis.URL.createObjectURL = origCreateObjUrl;
+  }
+
+  // 3) Paranoid mode DAITA cover-frame timer emits 4096B cover frames during silence and cleans up in stop()
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origMR = globalThis.MediaRecorder;
+  const sentFrames = [];
+  const txStats = [];
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          async getUserMedia() {
+            const tracks = [{ kind: 'video', enabled: true, onended: null, stop() {} }];
+            return { getTracks: () => tracks, getAudioTracks: () => [] };
+          },
+        },
+      },
+    });
+    globalThis.MediaRecorder = class MockMR {
+      static isTypeSupported() { return true; }
+      constructor() {
+        this.state = 'inactive';
+        this.mimeType = 'video/webm;codecs=vp8';
+      }
+      start() { this.state = 'recording'; }
+      stop() { this.state = 'inactive'; }
+    };
+
+    const txCtrl = new QVeilLivestreamController({
+      roomClient: {
+        state: 'connected',
+        role: 'initiator',
+        mediaSessionKey: pqRawKey,
+        sendEncrypted: async () => {},
+        sendBinaryEncrypted: async (meta, frame) => { sentFrames.push({ meta, frame }); },
+      },
+      epochRotationMs: 0,
+      onStats: (s) => txStats.push(s),
+    });
+
+    await txCtrl.startBroadcast('camera', {
+      privacyTier: 'paranoid',
+      coverIntervalMs: 25,
+      coverIdleMs: 15,
+    });
+    assert.ok(txCtrl._coverTimer !== null);
+
+    await new Promise((r) => setTimeout(r, 90));
+    await txCtrl.stop();
+    assert.equal(txCtrl._coverTimer, null);
+    assert.ok(txCtrl.txCoverFrames >= 1);
+    assert.ok(sentFrames.length >= 1);
+    assert.ok(sentFrames.every((x) => x.frame.length === STEALTH_BUCKET_BYTES && x.frame[0] === MEDIA_FRAME_MAGIC_PADDED));
+    assert.ok(txStats.some((s) => s.txCoverFrames >= 1 && s.privacyTier === 'paranoid'));
+  } finally {
+    if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+    else delete globalThis.navigator;
+    if (origMR !== undefined) globalThis.MediaRecorder = origMR;
+    else delete globalThis.MediaRecorder;
   }
 });
