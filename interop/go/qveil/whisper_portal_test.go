@@ -34,7 +34,7 @@ func TestWhisperPortalHostAndPathRouting(t *testing.T) {
 		t.Fatalf("whisper host /: got %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "Q-Veil Whisper") || !strings.Contains(body, "qveil-whisper_1.6.3_amd64.deb") {
+	if !strings.Contains(body, "Q-Veil Whisper") || !strings.Contains(body, "qveil-whisper_1.6.4_amd64.deb") || !strings.Contains(body, "Q-Veil-Whisper-v1.6.4-macos-arm64.app.zip") {
 		t.Fatalf("whisper host / did not render Whisper portal")
 	}
 	if strings.Contains(strings.ToLower(body), "gcp") || strings.Contains(strings.ToLower(body), "hyperscaler") || strings.Contains(strings.ToLower(body), "computer_mesh") {

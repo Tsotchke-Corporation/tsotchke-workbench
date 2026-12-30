@@ -112,11 +112,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
-      - name: Build Q-Veil macOS .app.zip
+      - name: Build Q-Veil & Q-Veil Whisper macOS .app.zip
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.2"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.3"
           bash apps/desktop/macos/build-macos-app.sh "$VER"
+          bash apps/desktop/macos/build-whisper-macos-app.sh "$VER"
       - name: Upload macOS app bundle artifact
         uses: actions/upload-artifact@v4
         with:

@@ -49,7 +49,7 @@ func (s *IssuerHTTPServer) handleWhisperInfo(w http.ResponseWriter, r *http.Requ
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"product":          "Q-Veil Whisper",
-		"version":          "1.6.3",
+		"version":          "1.6.4",
 		"domain":           "https://whisper.tsotchke.net",
 		"vpnPortal":        "https://vpn.tsotchke.net",
 		"epoch":            epoch,
@@ -57,13 +57,14 @@ func (s *IssuerHTTPServer) handleWhisperInfo(w http.ResponseWriter, r *http.Requ
 		"deadDropEndpoint": "https://whisper.tsotchke.net/v1/whisper",
 		"shieldCities":     7,
 		"relayCount":       relayCount,
-		"cryptoSuite":      "X25519 + ML-KEM-1024 + HQC-256 · Ed25519 + ML-DSA-87 + SLH-DSA · 5-min SPQR Ratchet · Argon2id + XChaCha20-Poly1305",
+		"cryptoSuite":      "Direct P2P PQ Mesh · X25519 + ML-KEM-1024 + HQC-256 · Ed25519 + ML-DSA-87 + SLH-DSA · 5-min SPQR Ratchet · Argon2id + XChaCha20-Poly1305",
 		"downloads": map[string]string{
-			"linuxDeb":       "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.3/qveil-whisper_1.6.3_amd64.deb",
-			"linuxDebArm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.3/qveil-whisper_1.6.3_arm64.deb",
-			"windowsSetup":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.3/Q-Veil-v1.6.3-windows-amd64-setup.exe",
-			"releases":       "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.3",
-			"docker":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/tree/main/deploy/docker",
+			"macosApp":      "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-Whisper-v1.6.4-macos-arm64.app.zip",
+			"linuxDeb":      "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-whisper_1.6.4_amd64.deb",
+			"linuxDebArm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-whisper_1.6.4_arm64.deb",
+			"windowsSetup":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-v1.6.4-windows-amd64-setup.exe",
+			"releases":      "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.4",
+			"docker":        "https://github.com/Tsotchke-Corporation/tsotchke-workbench/tree/main/deploy/docker",
 		},
 	})
 }
@@ -197,7 +198,7 @@ const whisperPortalHTML = `<!doctype html>
 <body>
 <header class="nav">
   <div class="nav-inner">
-    <a class="brand" href="/"><span class="brand-orb" aria-hidden="true"></span><span>Q-Veil Whisper</span><span class="brand-tag">v1.6.3</span></a>
+    <a class="brand" href="/"><span class="brand-orb" aria-hidden="true"></span><span>Q-Veil Whisper</span><span class="brand-tag">v1.6.4</span></a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#features">Features</a>
       <a href="#downloads">Downloads</a>
@@ -218,9 +219,9 @@ const whisperPortalHTML = `<!doctype html>
       post-quantum forward secrecy and routes your dead-drops through Q-Veil's built-in multi-hop VPN across 7 global cities.
     </p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.3/qveil-whisper_1.6.3_amd64.deb">Download Linux (.deb)</a>
-      <a class="btn btn-secondary" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.3/Q-Veil-v1.6.3-windows-amd64-setup.exe">Download Windows (.exe)</a>
-      <a class="btn btn-secondary" href="#docker">Run with Docker</a>
+      <a class="btn btn-primary" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-Whisper-v1.6.4-macos-arm64.app.zip">Download macOS (.app)</a>
+      <a class="btn btn-secondary" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-whisper_1.6.4_amd64.deb">Download Linux (.deb)</a>
+      <a class="btn btn-secondary" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-v1.6.4-windows-amd64-setup.exe">Download Windows (.exe)</a>
       <a class="btn btn-secondary" href="https://vpn.tsotchke.net">Explore Q-Veil VPN &nearr;</a>
     </div>
     <div class="meta-strip">
@@ -235,55 +236,55 @@ const whisperPortalHTML = `<!doctype html>
     <p class="sec-sub">Standalone encrypted messenger with Q-Veil VPN integrated natively — zero third-party push servers, zero contact graph uploads.</p>
     <div class="grid-2">
       <div class="card">
-        <h3>Zero Accounts &amp; Shareable Invite Cards <span class="badge">Local Vault</span></h3>
-        <p>Your identity keys, contacts, and message history stay inside an encrypted local store (<code>Argon2id + XChaCha20-Poly1305</code>). Pair with contacts by exchanging a signed Invite Card — never a phone number or email.</p>
+        <h3>Direct Peer-to-Peer PQ Mesh <span class="badge badge-ok">Sub-50ms P2P</span></h3>
+        <p>Messages, typing indicators, read receipts, reactions, edits, group chats, and Merkle-DAG encrypted files flow directly peer-to-peer over post-quantum streams — falling back automatically to RAM-only dead-drops when a contact is offline.</p>
+      </div>
+      <div class="card">
+        <h3>Multi-Device Linking &amp; Encrypted Sync <span class="badge">Zero-Knowledge</span></h3>
+        <p>Link your Mac, Linux, Windows, and mobile devices onto the same Whisper account with a pairing-code-protected <code>QVEIL-LINK-V1</code> bundle. History, contacts, groups, and sessions sync encrypted end-to-end, with 1-click forward-secret device revocation.</p>
       </div>
       <div class="card">
         <h3>1-Click Built-In Q-Veil VPN Shield <span class="badge badge-ok">7 Global Cities</span></h3>
-        <p>Flip the VPN Shield switch right inside Whisper to route all dead-drop traffic over Q-Veil's multi-hop post-quantum tunnel. Even the dead-drop relay never learns your real IP address.</p>
+        <p>Flip the VPN Shield switch right inside Whisper to route traffic over Q-Veil's multi-hop post-quantum tunnel so no relay or peer ever sees your real IP address.</p>
         <div class="cities">
           <span class="city">New York</span><span class="city">San Jose</span><span class="city">Stockholm</span>
           <span class="city">Zürich</span><span class="city">Amsterdam</span><span class="city">Montréal</span><span class="city">Tokyo</span>
         </div>
       </div>
       <div class="card">
-        <h3>60-Digit Safety Numbers &amp; 5-Min SPQR Ratchet</h3>
-        <p>Verify peers out-of-band with symmetric 60-digit Safety Numbers. Every conversation rotates keys automatically on a 5-minute post-quantum SPQR ratchet with out-of-order delivery and per-thread disappearing message TTLs.</p>
-      </div>
-      <div class="card">
-        <h3>Capability-Gated Burn-on-Read Dead-Drops</h3>
-        <p>Ciphertexts wait in RAM-only dead-drop mailboxes. Destructive burn-on-read fetches require a per-mailbox cryptographic capability secret, preventing unauthenticated deletion or metadata probing.</p>
+        <h3>60-Digit Safety Numbers, Voice Notes &amp; SPQR Ratchet</h3>
+        <p>Verify peers with symmetric 60-digit Safety Numbers, send end-to-end encrypted images, files, and voice notes, set per-thread disappearing TTLs, and rotate keys continuously on a 5-minute post-quantum SPQR ratchet.</p>
       </div>
     </div>
   </section>
 
   <section id="downloads">
     <h2 class="sec-title">Install Q-Veil Whisper</h2>
-    <p class="sec-sub">Runs natively on Linux desktops, Windows, Docker containers, or directly from Go source on macOS.</p>
+    <p class="sec-sub">Native desktop apps for macOS, Linux, and Windows — plus multi-arch Docker containers.</p>
     <div class="grid-3">
       <div class="card">
+        <h3>macOS (.app) <span class="badge badge-ok">Apple Silicon</span></h3>
+        <p>Native macOS app with menu bar status, dark obsidian window, and built-in Q-Veil VPN Shield.</p>
+        <pre id="cmd-mac">curl -fsSLO https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-Whisper-v1.6.4-macos-arm64.app.zip
+unzip Q-Veil-Whisper-v1.6.4-macos-arm64.app.zip
+open "Q-Veil Whisper.app"</pre>
+        <button class="copy-btn" type="button" data-copy="cmd-mac">Copy commands</button>
+      </div>
+      <div class="card">
         <h3>Linux (.deb) <span class="badge badge-ok">amd64 · arm64</span></h3>
-        <p>Native Debian/Ubuntu package with desktop launcher and <code>systemd --user</code> background service. Opens the 3-pane Whisper UI locally.</p>
-        <pre id="cmd-deb">curl -fsSLO https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.3/qveil-whisper_1.6.3_amd64.deb
-sudo dpkg -i qveil-whisper_1.6.3_amd64.deb
+        <p>Native Debian/Ubuntu package with desktop launcher and <code>systemd --user</code> background service.</p>
+        <pre id="cmd-deb">curl -fsSLO https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-whisper_1.6.4_amd64.deb
+sudo dpkg -i qveil-whisper_1.6.4_amd64.deb
 qveil-whisper</pre>
         <button class="copy-btn" type="button" data-copy="cmd-deb">Copy commands</button>
       </div>
       <div class="card" id="docker">
-        <h3>Docker &amp; Self-Hosted <span class="badge">amd64 · arm64</span></h3>
-        <p>Run Whisper, Q-Veil VPN, a RAM-only relay, or a post-quantum mesh sidecar on any Linux server or workstation.</p>
+        <h3>Windows &amp; Docker <span class="badge">v1.6.4</span></h3>
+        <p>Install on Windows with <code>Q-Veil-v1.6.4-windows-amd64-setup.exe</code> (includes Whisper + VPN), or run via Docker on any Linux host.</p>
         <pre id="cmd-docker">git clone https://github.com/Tsotchke-Corporation/tsotchke-workbench.git
 cd tsotchke-workbench/deploy/docker
 docker compose --profile whisper up -d</pre>
         <button class="copy-btn" type="button" data-copy="cmd-docker">Copy commands</button>
-      </div>
-      <div class="card">
-        <h3>Windows &amp; macOS <span class="badge">v1.6.3</span></h3>
-        <p>Install on Windows with the native <code>Q-Veil-v1.6.3-windows-amd64-setup.exe</code> installer (includes Whisper + VPN), or run from source on macOS.</p>
-        <pre id="cmd-src">cd tsotchke-workbench/interop/go
-go run ./cmd/qveil-whisper
-# Opens UI at http://127.0.0.1:17899</pre>
-        <button class="copy-btn" type="button" data-copy="cmd-src">Copy commands</button>
       </div>
     </div>
   </section>

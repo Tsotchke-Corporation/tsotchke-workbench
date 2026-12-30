@@ -807,6 +807,87 @@ const whisperDashboardHTML = `<!doctype html>
   .modal-err.show { display: block; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
+  /* Wave 102B Telegram + Signal Parity Styles */
+  .transport-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px;
+    font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
+    background: var(--bg-2); border: 1px solid var(--border); color: var(--fg-2);
+    white-space: nowrap;
+  }
+  .transport-badge.direct { background: rgba(16,185,129,0.12); border-color: rgba(16,185,129,0.38); color: #6ee7b7; }
+  .transport-badge.onion { background: rgba(168,85,247,0.14); border-color: rgba(168,85,247,0.38); color: #d8b4fe; }
+  .typing-indicator { font-size: 11px; color: var(--accent); font-style: italic; margin-left: 6px; }
+  .sidebar-section-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 12px 4px; border-top: 1px solid var(--border);
+  }
+  .group-list { padding: 4px 8px 8px; display: flex; flex-direction: column; gap: 2px; max-height: 170px; overflow-y: auto; }
+  .search-results { padding: 6px 8px; border-bottom: 1px solid var(--border); background: rgba(6,9,15,0.6); max-height: 180px; overflow-y: auto; }
+  .search-hit {
+    width: 100%; text-align: left; padding: 6px 8px; border-radius: 8px;
+    display: flex; flex-direction: column; gap: 2px; font-size: 11.5px;
+  }
+  .search-hit:hover { background: var(--bg-hover); }
+  .search-hit-body { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .search-hit-meta { color: var(--muted); font-family: var(--font-mono); font-size: 10px; }
+
+  .msg-row { position: relative; }
+  .msg-sender { font-size: 10.5px; font-weight: 600; color: var(--accent); margin-bottom: 2px; padding: 0 4px; }
+  .reply-quote {
+    font-size: 11.5px; color: var(--fg-2); padding: 4px 8px; margin-bottom: 5px;
+    border-left: 2px solid var(--accent); background: rgba(34,211,238,0.07);
+    border-radius: 4px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .msg-bubble.deleted { font-style: italic; color: var(--muted); opacity: 0.78; }
+  .msg-actions {
+    display: none; align-items: center; gap: 2px; margin-top: 3px;
+    background: var(--bg-2); border: 1px solid var(--border); border-radius: 999px; padding: 2px 5px;
+  }
+  .msg-row:hover .msg-actions { display: inline-flex; }
+  .msg-act-btn {
+    padding: 2px 5px; border-radius: 999px; font-size: 11.5px; color: var(--fg-2);
+  }
+  .msg-act-btn:hover { background: var(--bg-3); color: var(--fg); }
+  .reactions-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  .reaction-pill {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 1px 7px; border-radius: 999px; font-size: 11px;
+    background: var(--bg-2); border: 1px solid var(--border); color: var(--fg-2);
+  }
+  .reaction-pill.mine { border-color: rgba(34,211,238,0.45); background: var(--accent-dim); color: var(--accent); }
+  .tick { font-weight: 700; margin-left: 2px; }
+  .tick.read { color: var(--accent); }
+  .att-card {
+    margin-top: 6px; padding: 7px 9px; border-radius: 8px;
+    background: rgba(6,9,15,0.45); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px; max-width: 320px;
+  }
+  .att-img { max-width: 280px; max-height: 220px; border-radius: 6px; display: block; object-fit: cover; }
+  .att-audio { width: 240px; height: 32px; }
+  .att-link { color: var(--accent); text-decoration: none; font-size: 12px; font-family: var(--font-mono); word-break: break-all; }
+  .att-link:hover { text-decoration: underline; }
+  .composer-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 10px; margin-bottom: 8px; border-radius: 8px;
+    background: var(--bg-2); border-left: 3px solid var(--accent); font-size: 12px; color: var(--fg-2);
+  }
+  .voice-btn.recording { background: var(--err-dim); border-color: rgba(239,68,68,0.5); color: #fca5a5; }
+  .device-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; max-height: 180px; overflow-y: auto; }
+  .device-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 8px; background: var(--bg-0); border: 1px solid var(--border);
+  }
+  .device-meta { min-width: 0; }
+  .device-name { font-size: 12.5px; font-weight: 600; color: var(--fg); }
+  .device-sub { font-size: 10.5px; font-family: var(--font-mono); color: var(--muted); }
+  .modal-tabs { display: flex; gap: 6px; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  .modal-tab { padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .modal-tab.active { background: var(--accent-dim); color: var(--accent); border-color: rgba(34,211,238,0.35); }
+  .member-pick-list { display: flex; flex-direction: column; gap: 4px; max-height: 160px; overflow-y: auto; padding: 6px; background: var(--bg-0); border: 1px solid var(--border); border-radius: 8px; }
+  .member-pick { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  .member-pick:hover { background: var(--bg-hover); }
+
   .toast {
     position: fixed;
     bottom: 18px;
@@ -939,17 +1020,27 @@ const whisperDashboardHTML = `<!doctype html>
 
       <div class="sidebar-controls">
         <div class="sidebar-head">
-          <span class="section-label">Contacts</span>
+          <span class="section-label">Chats</span>
           <button id="btn-add-contact" class="btn btn-ghost" style="padding:4px 9px;font-size:11.5px;">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             Add Contact
           </button>
         </div>
-        <input id="contact-search" class="search-input" type="search" placeholder="Filter contacts or ID..." autocomplete="off" />
+        <input id="contact-search" class="search-input" type="search" placeholder="Search contacts, groups, messages..." autocomplete="off" />
       </div>
+
+      <div id="search-results" class="search-results" hidden></div>
 
       <div id="contact-list" class="contact-list">
         <div class="empty-contacts">Loading encrypted contacts...</div>
+      </div>
+
+      <div class="sidebar-section-bar">
+        <span class="section-label">Groups</span>
+        <button id="btn-new-group" class="btn btn-ghost" style="padding:3px 8px;font-size:11px;">+ New Group</button>
+      </div>
+      <div id="group-list" class="group-list">
+        <div class="empty-contacts" style="padding:10px 8px;">No groups yet.</div>
       </div>
 
       <div class="sidebar-footer">
@@ -957,10 +1048,10 @@ const whisperDashboardHTML = `<!doctype html>
           <span id="sse-dot" class="status-dot warn"></span>
           <span id="sse-text">Connecting...</span>
         </div>
-        <button id="btn-poll" class="btn btn-ghost" style="padding:4px 9px;font-size:11px;">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
-          Sync
-        </button>
+        <div style="display:flex;gap:5px;">
+          <button id="btn-devices" class="btn btn-ghost" style="padding:4px 8px;font-size:11px;" title="Linked Devices &amp; Multi-Device Sync">Devices</button>
+          <button id="btn-poll" class="btn btn-ghost" style="padding:4px 8px;font-size:11px;">Sync</button>
+        </div>
       </div>
     </aside>
 
@@ -975,11 +1066,14 @@ const whisperDashboardHTML = `<!doctype html>
               <span id="peer-verified-badge" class="verified-ico" hidden title="Safety number verified">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 2L4 5v6.1c0 5 3.4 9.6 8 10.9 4.6-1.3 8-5.9 8-10.9V5l-8-3z"/><path d="M9 12l2 2 4-4" stroke-linecap="round"/></svg>
               </span>
+              <span id="typing-indicator" class="typing-indicator" hidden>typing...</span>
             </div>
             <div id="peer-id-meta" class="chat-peer-meta">—</div>
           </div>
         </div>
         <div class="chat-header-actions">
+          <span id="transport-badge" class="transport-badge">Dead-Drop Relay</span>
+          <button id="btn-header-safety" class="btn btn-ghost" style="padding:4px 8px;font-size:11px;" title="Safety Number">Safety #</button>
           <span id="peer-crypto-chip" class="chip">4112B uniform cell</span>
         </div>
       </div>
@@ -1012,6 +1106,10 @@ const whisperDashboardHTML = `<!doctype html>
       </div>
 
       <div id="composer-wrap" class="composer-wrap" hidden>
+        <div id="composer-banner" class="composer-banner" hidden>
+          <span id="composer-banner-text"></span>
+          <button id="btn-cancel-banner" class="btn-icon" style="width:22px;height:22px;" title="Cancel">&#10005;</button>
+        </div>
         <div class="composer-toolbar">
           <div class="composer-opts">
             <label class="inline-ctrl" title="Disappearing message TTL">
@@ -1026,15 +1124,18 @@ const whisperDashboardHTML = `<!doctype html>
             </label>
             <label id="ratchet-wrap" class="ratchet-toggle" title="Force a fresh X25519 + HQC-256 + ML-KEM-1024 SPQR ratchet step on send">
               <input id="force-ratchet" type="checkbox" />
-              <span>Force PQ Ratchet</span>
+              <span>SPQR Ratchet</span>
             </label>
+            <button id="btn-attach" class="btn btn-ghost" style="padding:4px 8px;font-size:11.5px;" title="Attach encrypted file or image">&#128206; Attach</button>
+            <input id="file-input" type="file" hidden />
+            <button id="btn-voice" class="btn btn-ghost voice-btn" style="padding:4px 8px;font-size:11.5px;" title="Record voice note">&#127908; Voice</button>
           </div>
           <span id="byte-meter" class="byte-meter">0 / 4092 B</span>
         </div>
         <div class="composer-row">
           <textarea id="msg-input" class="composer-input" rows="1" placeholder="Write an encrypted message... (Enter to send, Shift+Enter for newline)"></textarea>
           <button id="btn-send" class="send-btn" disabled>
-            <span>Send</span>
+            <span id="btn-send-label">Send</span>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
           </button>
         </div>
@@ -1117,6 +1218,83 @@ const whisperDashboardHTML = `<!doctype html>
   </div>
 </div>
 
+<!-- New Group Modal -->
+<div id="group-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="group-modal-title">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="group-modal-title">Create Post-Quantum Group</h3>
+      <button id="btn-group-close" class="btn-icon" aria-label="Close">&#10005;</button>
+    </div>
+    <div id="group-err" class="modal-err"></div>
+    <div class="field">
+      <label for="group-name-input">Group Name</label>
+      <input id="group-name-input" type="text" placeholder="e.g. Quantum Ops" maxlength="64" />
+    </div>
+    <div class="field">
+      <label>Select Members</label>
+      <div id="group-member-picks" class="member-pick-list"></div>
+    </div>
+    <div class="modal-actions">
+      <button id="btn-group-cancel" class="btn btn-ghost">Cancel</button>
+      <button id="btn-group-submit" class="btn btn-primary">Create Group</button>
+    </div>
+  </div>
+</div>
+
+<!-- Linked Devices Modal -->
+<div id="devices-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="devices-modal-title">
+  <div class="modal" style="max-width:560px;">
+    <div class="modal-head">
+      <h3 id="devices-modal-title">Linked Devices &amp; Multi-Device Sync</h3>
+      <button id="btn-devices-close" class="btn-icon" aria-label="Close">&#10005;</button>
+    </div>
+    <div class="kv-list" style="margin-bottom:12px;padding:10px;background:var(--bg-0);border:1px solid var(--border);border-radius:8px;">
+      <div class="kv"><span class="k">Account ID</span><span class="v" id="dev-account-id">—</span></div>
+      <div class="kv"><span class="k">Sync Epoch</span><span class="v accent" id="dev-sync-epoch">0</span></div>
+      <div class="kv"><span class="k">Sync Mailbox</span><span class="v" id="dev-mailbox-id">—</span></div>
+    </div>
+    <div class="modal-tabs">
+      <button id="tab-dev-list" class="modal-tab active" type="button">Devices</button>
+      <button id="tab-dev-link" class="modal-tab" type="button">Link New Device</button>
+      <button id="tab-dev-import" class="modal-tab" type="button">Import Existing Account</button>
+    </div>
+    <div id="devices-err" class="modal-err"></div>
+
+    <div id="pane-dev-list">
+      <div id="device-list" class="device-list"></div>
+    </div>
+
+    <div id="pane-dev-link" hidden>
+      <div class="field">
+        <label for="link-pin-input">6-Digit Pairing PIN</label>
+        <input id="link-pin-input" type="password" placeholder="Enter 6+ digit pairing PIN" minlength="6" />
+        <div class="field-hint">Protects the QVEIL-LINK-V1 bundle with Argon2id + XChaCha20-Poly1305.</div>
+      </div>
+      <button id="btn-gen-link" class="btn btn-primary" style="margin-bottom:10px;">Generate &amp; Copy Link Bundle</button>
+      <div class="field" id="link-bundle-out-wrap" hidden>
+        <label for="link-bundle-out">QVEIL-LINK-V1 Bundle</label>
+        <textarea id="link-bundle-out" readonly></textarea>
+      </div>
+    </div>
+
+    <div id="pane-dev-import" hidden>
+      <div class="field">
+        <label for="redeem-bundle-input">Paste QVEIL-LINK-V1 Bundle</label>
+        <textarea id="redeem-bundle-input" placeholder="QVEIL-LINK-V1:..."></textarea>
+      </div>
+      <div class="field">
+        <label for="redeem-pin-input">Pairing PIN</label>
+        <input id="redeem-pin-input" type="password" placeholder="Enter the 6-digit PIN from primary device" />
+      </div>
+      <div class="field">
+        <label for="redeem-name-input">This Device Name</label>
+        <input id="redeem-name-input" type="text" placeholder="e.g. MacBook Pro" />
+      </div>
+      <button id="btn-redeem-link" class="btn btn-primary">Import Account &amp; History</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -1129,8 +1307,19 @@ const whisperDashboardHTML = `<!doctype html>
   const state = {
     profile: null,
     contacts: [],
+    groups: [],
+    p2pStatus: {},
     selectedPeer: '',
+    selectedKind: 'contact', // 'contact' | 'group'
     messages: [],
+    replyTo: null, // {id, body}
+    editingMsg: null, // {id, body}
+    typingTimers: {},
+    lastTypingSent: 0,
+    mediaRecorder: null,
+    voiceChunks: [],
+    searchTimer: null,
+    devicesInfo: null,
     vpnConnected: false,
     vpnBusy: false,
     vpnExitIp: '',
@@ -1268,7 +1457,26 @@ const whisperDashboardHTML = `<!doctype html>
   }
 
   function getSelectedContact() {
+    if (state.selectedKind !== 'contact') return null;
     return state.contacts.find((c) => c.idHex === state.selectedPeer) || null;
+  }
+
+  function getSelectedGroup() {
+    if (state.selectedKind !== 'group') return null;
+    return state.groups.find((g) => g.groupId === state.selectedPeer) || null;
+  }
+
+  function hasActiveThread() {
+    return !!(getSelectedContact() || getSelectedGroup());
+  }
+
+  function contactNameById(idHex) {
+    if (!idHex) return 'Peer';
+    if (state.profile && state.profile.idHex && state.profile.idHex.toLowerCase() === idHex.toLowerCase()) {
+      return state.profile.displayName || 'You';
+    }
+    const c = state.contacts.find((x) => x.idHex.toLowerCase() === idHex.toLowerCase());
+    return c ? (c.displayName || shortHex(idHex, 10)) : shortHex(idHex, 10);
   }
 
   function renderProfile() {
@@ -1349,19 +1557,104 @@ const whisperDashboardHTML = `<!doctype html>
     }
   }
 
+  function renderGroups() {
+    const list = $('group-list');
+    const q = $('contact-search').value.trim().toLowerCase();
+    const filtered = state.groups.filter((g) => {
+      if (!q) return true;
+      return String(g.name || '').toLowerCase().includes(q) ||
+             String(g.groupId || '').toLowerCase().includes(q);
+    });
+    list.replaceChildren();
+    if (!filtered.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-contacts';
+      empty.style.padding = '10px 8px';
+      empty.textContent = state.groups.length ? 'No matching groups.' : 'No groups yet.';
+      list.appendChild(empty);
+      return;
+    }
+    for (const g of filtered) {
+      const btn = document.createElement('button');
+      const isAct = state.selectedKind === 'group' && g.groupId === state.selectedPeer;
+      btn.className = 'contact-item' + (isAct ? ' active' : '');
+      btn.type = 'button';
+
+      const av = document.createElement('div');
+      av.className = 'avatar sm';
+      av.textContent = initials(g.name, 'GR');
+      av.style.background = avatarColor(g.groupId);
+
+      const info = document.createElement('div');
+      info.className = 'contact-info';
+      const nm = document.createElement('div');
+      nm.className = 'contact-name';
+      nm.textContent = '# ' + (g.name || g.groupId);
+      const sub = document.createElement('div');
+      sub.className = 'contact-sub';
+      sub.textContent = (Array.isArray(g.members) ? g.members.length : 0) + ' members \u00b7 E' + (g.epoch || 1);
+
+      info.appendChild(nm);
+      info.appendChild(sub);
+      btn.appendChild(av);
+      btn.appendChild(info);
+      btn.addEventListener('click', () => selectGroup(g.groupId));
+      list.appendChild(btn);
+    }
+  }
+
+  function updateTransportBadge() {
+    const badge = $('transport-badge');
+    if (state.selectedKind === 'group') {
+      badge.className = 'transport-badge direct';
+      badge.textContent = 'P2P Group \u26a1';
+      return;
+    }
+    const peer = getSelectedContact();
+    if (!peer) return;
+    const pInfo = state.p2pStatus[peer.idHex];
+    let mode = (pInfo && pInfo.status) || '';
+    if (!mode || mode === 'relay') {
+      const last = state.messages.length ? state.messages[state.messages.length - 1] : null;
+      if (last && last.transport) mode = last.transport;
+    }
+    if (mode === 'p2p_onion') {
+      badge.className = 'transport-badge onion';
+      badge.textContent = 'P2P Onion \ud83e\uddc5';
+    } else if (mode === 'p2p_direct' || peer.p2pAddr) {
+      badge.className = 'transport-badge direct';
+      badge.textContent = 'P2P Direct \u26a1';
+    } else {
+      badge.className = 'transport-badge';
+      badge.textContent = 'Dead-Drop Relay';
+    }
+  }
+
   function renderPeerChrome() {
     const peer = getSelectedContact();
-    const hasPeer = !!peer;
-    $('chat-header').hidden = !hasPeer;
-    $('safety-bar').hidden = !hasPeer;
-    $('composer-wrap').hidden = !hasPeer;
-    $('inspector-peer-panel').hidden = !hasPeer;
-    if (!peer) return;
+    const grp = getSelectedGroup();
+    const hasThread = !!(peer || grp);
+    $('chat-header').hidden = !hasThread;
+    $('composer-wrap').hidden = !hasThread;
+    $('safety-bar').hidden = !peer;
+    $('inspector-peer-panel').hidden = !peer;
+    $('btn-header-safety').hidden = !peer;
+    if (!hasThread) return;
+
+    updateTransportBadge();
+    if (grp) {
+      $('peer-avatar').textContent = initials(grp.name, 'GR');
+      $('peer-avatar').style.background = avatarColor(grp.groupId);
+      $('peer-name').textContent = '# ' + (grp.name || grp.groupId);
+      $('peer-id-meta').textContent = (Array.isArray(grp.members) ? grp.members.length : 0) + ' members \u00b7 Group ' + grp.groupId;
+      $('peer-verified-badge').hidden = true;
+      return;
+    }
 
     $('peer-avatar').textContent = initials(peer.displayName, peer.idHex);
     $('peer-avatar').style.background = avatarColor(peer.idHex);
     $('peer-name').textContent = peer.displayName || shortHex(peer.idHex, 12);
-    $('peer-id-meta').textContent = 'ID ' + shortHex(peer.idHex, 24);
+    $('peer-id-meta').textContent = 'ID ' + shortHex(peer.idHex, 24) + (peer.p2pAddr ? ' \u00b7 ' + peer.p2pAddr : '');
     $('peer-verified-badge').hidden = !peer.verified;
 
     const sn = formatSafetyNumber(peer.safetyNumber);
@@ -1392,15 +1685,42 @@ const whisperDashboardHTML = `<!doctype html>
     }
   }
 
+  function renderComposerBanner() {
+    const banner = $('composer-banner');
+    const txt = $('composer-banner-text');
+    if (state.editingMsg) {
+      banner.hidden = false;
+      txt.textContent = 'Editing: ' + String(state.editingMsg.body || '').slice(0, 72);
+      $('btn-send-label').textContent = 'Save';
+    } else if (state.replyTo) {
+      banner.hidden = false;
+      txt.textContent = 'Replying to: ' + String(state.replyTo.body || '').slice(0, 72);
+      $('btn-send-label').textContent = 'Send';
+    } else {
+      banner.hidden = true;
+      txt.textContent = '';
+      $('btn-send-label').textContent = 'Send';
+    }
+  }
+
+  function clearComposerBanner() {
+    state.replyTo = null;
+    state.editingMsg = null;
+    renderComposerBanner();
+  }
+
   function renderMessages(forceScroll) {
     const stream = $('message-stream');
-    if (!getSelectedContact()) return;
+    if (!hasActiveThread()) return;
     const nearBottom = (stream.scrollHeight - stream.scrollTop - stream.clientHeight) < 84;
     const nowSec = Math.floor(Date.now() / 1000);
     const activeMsgs = state.messages.filter((m) => {
       const exp = normUnixSec(m.expiresAtUnix);
       return !exp || exp > nowSec;
     });
+    const byId = {};
+    for (const m of activeMsgs) byId[m.id] = m;
+    const selfId = state.profile ? String(state.profile.idHex || '').toLowerCase() : '';
 
     stream.replaceChildren();
     if (!activeMsgs.length) {
@@ -1409,7 +1729,7 @@ const whisperDashboardHTML = `<!doctype html>
       const h = document.createElement('h2');
       h.textContent = 'Encrypted channel ready';
       const p = document.createElement('p');
-      p.textContent = 'Messages are padded to 4112 bytes and protected by X25519 + HQC-256 + ML-KEM-1024.';
+      p.textContent = 'Messages are protected by X25519 + HQC-256 + ML-KEM-1024 over direct P2P or blinded dead-drop relays.';
       box.appendChild(h);
       box.appendChild(p);
       stream.appendChild(box);
@@ -1422,18 +1742,144 @@ const whisperDashboardHTML = `<!doctype html>
       const row = document.createElement('div');
       row.className = 'msg-row ' + (isOut ? 'out' : 'in');
 
+      if (state.selectedKind === 'group' && !isOut && m.senderIdHex) {
+        const sender = document.createElement('div');
+        sender.className = 'msg-sender';
+        sender.textContent = contactNameById(m.senderIdHex);
+        row.appendChild(sender);
+      }
+
       const bubble = document.createElement('div');
-      bubble.className = 'msg-bubble';
-      bubble.textContent = String(m.body || '');
+      bubble.className = 'msg-bubble' + (m.deleted ? ' deleted' : '');
+
+      if (!m.deleted && m.replyToId && byId[m.replyToId]) {
+        const q = document.createElement('div');
+        q.className = 'reply-quote';
+        q.textContent = byId[m.replyToId].deleted ? 'Deleted message' : String(byId[m.replyToId].body || '');
+        bubble.appendChild(q);
+      }
+
+      const bodySpan = document.createElement('span');
+      bodySpan.textContent = m.deleted ? 'Message deleted for everyone' : String(m.body || '');
+      bubble.appendChild(bodySpan);
+
+      if (!m.deleted && m.attachment && m.attachment.fileId) {
+        const att = m.attachment;
+        const card = document.createElement('div');
+        card.className = 'att-card';
+        const url = '/api/whisper/media/' + encodeURIComponent(att.fileId);
+        const mime = String(att.mimeType || '').toLowerCase();
+        if (mime.startsWith('image/')) {
+          const img = document.createElement('img');
+          img.className = 'att-img';
+          img.src = url;
+          img.alt = att.name || 'image';
+          card.appendChild(img);
+        } else if (mime.startsWith('audio/')) {
+          const aud = document.createElement('audio');
+          aud.className = 'att-audio';
+          aud.controls = true;
+          aud.src = url;
+          card.appendChild(aud);
+        }
+        const lnk = document.createElement('a');
+        lnk.className = 'att-link';
+        lnk.href = url;
+        lnk.download = att.name || 'file';
+        lnk.textContent = '\ud83d\udcce ' + (att.name || 'attachment') + (att.size ? ' (' + Math.ceil(att.size / 1024) + ' KB)' : '');
+        card.appendChild(lnk);
+        bubble.appendChild(card);
+      }
+
+      row.appendChild(bubble);
+
+      if (!m.deleted && m.reactions && Object.keys(m.reactions).length > 0) {
+        const rRow = document.createElement('div');
+        rRow.className = 'reactions-row';
+        for (const [emoji, senders] of Object.entries(m.reactions)) {
+          if (!Array.isArray(senders) || !senders.length) continue;
+          const pill = document.createElement('button');
+          pill.type = 'button';
+          const mine = selfId && senders.includes(selfId);
+          pill.className = 'reaction-pill' + (mine ? ' mine' : '');
+          pill.textContent = emoji + ' ' + senders.length;
+          pill.addEventListener('click', () => toggleReaction(m.id, emoji));
+          rRow.appendChild(pill);
+        }
+        row.appendChild(rRow);
+      }
+
+      if (!m.deleted) {
+        const acts = document.createElement('div');
+        acts.className = 'msg-actions';
+        for (const em of ['\ud83d\udc4d', '\u2764\ufe0f', '\ud83d\ude02', '\ud83d\udd25']) {
+          const eb = document.createElement('button');
+          eb.type = 'button';
+          eb.className = 'msg-act-btn';
+          eb.textContent = em;
+          eb.title = 'React ' + em;
+          eb.addEventListener('click', () => toggleReaction(m.id, em));
+          acts.appendChild(eb);
+        }
+        const repBtn = document.createElement('button');
+        repBtn.type = 'button';
+        repBtn.className = 'msg-act-btn';
+        repBtn.textContent = '\u21a9';
+        repBtn.title = 'Reply';
+        repBtn.addEventListener('click', () => {
+          state.editingMsg = null;
+          state.replyTo = { id: m.id, body: m.body };
+          renderComposerBanner();
+          $('msg-input').focus();
+        });
+        acts.appendChild(repBtn);
+
+        if (isOut) {
+          const editBtn = document.createElement('button');
+          editBtn.type = 'button';
+          editBtn.className = 'msg-act-btn';
+          editBtn.textContent = '\u270e';
+          editBtn.title = 'Edit message';
+          editBtn.addEventListener('click', () => {
+            state.replyTo = null;
+            state.editingMsg = { id: m.id, body: m.body };
+            $('msg-input').value = m.body || '';
+            resizeComposer();
+            renderComposerBanner();
+            $('msg-input').focus();
+          });
+          acts.appendChild(editBtn);
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'msg-act-btn';
+          delBtn.textContent = '\ud83d\uddd1';
+          delBtn.title = 'Delete for everyone';
+          delBtn.addEventListener('click', () => deleteMessage(m.id));
+          acts.appendChild(delBtn);
+        }
+        row.appendChild(acts);
+      }
 
       const meta = document.createElement('div');
       meta.className = 'msg-meta';
       const bits = [];
       const ts = normUnixSec(m.timestampUnix);
       if (ts) bits.push(formatClock(ts));
-      if (typeof m.epoch === 'number') bits.push('E' + m.epoch);
-      if (typeof m.msgNum === 'number') bits.push('#' + m.msgNum);
+      if (m.editedAt && !m.deleted) bits.push('edited');
+      if (typeof m.epoch === 'number' && m.epoch > 0) bits.push('E' + m.epoch);
+      if (m.transport === 'p2p_direct') bits.push('P2P');
+      else if (m.transport === 'p2p_onion') bits.push('Onion');
       meta.textContent = bits.join(' \u00b7 ');
+
+      if (isOut && !m.deleted) {
+        const tick = document.createElement('span');
+        const ds = m.deliveryState || 'sent';
+        tick.className = 'tick' + (ds === 'read' ? ' read' : '');
+        tick.textContent = (ds === 'read' || ds === 'delivered') ? '\u2713\u2713' : '\u2713';
+        tick.title = ds;
+        meta.appendChild(tick);
+      }
 
       const exp = normUnixSec(m.expiresAtUnix);
       if (exp > 0) {
@@ -1443,7 +1889,6 @@ const whisperDashboardHTML = `<!doctype html>
         meta.appendChild(ttl);
       }
 
-      row.appendChild(bubble);
       row.appendChild(meta);
       stream.appendChild(row);
     }
@@ -1451,6 +1896,7 @@ const whisperDashboardHTML = `<!doctype html>
     if (forceScroll || nearBottom) {
       stream.scrollTop = stream.scrollHeight;
     }
+    updateTransportBadge();
   }
 
   function updateVpnUi(s) {
@@ -1602,13 +2048,406 @@ const whisperDashboardHTML = `<!doctype html>
     } catch (_) {}
   }
 
+  async function loadGroups() {
+    try {
+      const data = await apiGet('/api/whisper/groups');
+      state.groups = Array.isArray(data.groups) ? data.groups : [];
+      renderGroups();
+    } catch (_) {}
+  }
+
+  async function loadP2PStatus() {
+    try {
+      const data = await apiGet('/api/whisper/p2p/status');
+      state.p2pStatus = data.contacts || {};
+      updateTransportBadge();
+    } catch (_) {}
+  }
+
   async function selectPeer(peerId) {
+    state.selectedKind = 'contact';
     state.selectedPeer = peerId;
+    clearComposerBanner();
     $('workspace').classList.remove('sidebar-open');
     renderContacts();
+    renderGroups();
     renderPeerChrome();
     await loadMessages(peerId, true);
+    apiPost('/api/whisper/read', { peerIdHex: peerId }).catch(() => {});
     $('msg-input').focus();
+  }
+
+  async function selectGroup(groupId) {
+    state.selectedKind = 'group';
+    state.selectedPeer = groupId;
+    clearComposerBanner();
+    $('workspace').classList.remove('sidebar-open');
+    renderContacts();
+    renderGroups();
+    renderPeerChrome();
+    await loadMessages(groupId, true);
+    $('msg-input').focus();
+  }
+
+  async function toggleReaction(msgId, emoji) {
+    if (!state.selectedPeer) return;
+    try {
+      const payload = state.selectedKind === 'group'
+        ? { groupId: state.selectedPeer, msgId, emoji }
+        : { peerIdHex: state.selectedPeer, msgId, emoji };
+      await apiPost('/api/whisper/react', payload);
+      await loadMessages(state.selectedPeer, false);
+    } catch (e) {
+      showToast('React failed: ' + e.message, 'err');
+    }
+  }
+
+  async function deleteMessage(msgId) {
+    if (!state.selectedPeer) return;
+    try {
+      const payload = state.selectedKind === 'group'
+        ? { groupId: state.selectedPeer, msgId }
+        : { peerIdHex: state.selectedPeer, msgId };
+      await apiPost('/api/whisper/delete', payload);
+      await loadMessages(state.selectedPeer, false);
+      showToast('Deleted for everyone', 'ok');
+    } catch (e) {
+      showToast('Delete failed: ' + e.message, 'err');
+    }
+  }
+
+  async function sendMessage() {
+    const input = $('msg-input');
+    const text = input.value;
+    if (!hasActiveThread() || !text.trim()) return;
+    if (wirePayloadBytes(text) > MAX_PLAINTEXT_BYTES) {
+      showToast('Message exceeds 4092-byte uniform cell limit', 'err');
+      return;
+    }
+    const btn = $('btn-send');
+    btn.disabled = true;
+    try {
+      if (state.editingMsg) {
+        const payload = state.selectedKind === 'group'
+          ? { groupId: state.selectedPeer, msgId: state.editingMsg.id, body: text }
+          : { peerIdHex: state.selectedPeer, msgId: state.editingMsg.id, body: text };
+        await apiPost('/api/whisper/edit', payload);
+        clearComposerBanner();
+      } else if (state.selectedKind === 'group') {
+        await apiPost('/api/whisper/groups/send', {
+          groupId: state.selectedPeer,
+          body: text,
+          replyToId: state.replyTo ? state.replyTo.id : '',
+        });
+        clearComposerBanner();
+      } else {
+        await apiPost('/api/whisper/send', {
+          peerIdHex: state.selectedPeer,
+          body: text,
+          replyToId: state.replyTo ? state.replyTo.id : '',
+          ratchet: $('force-ratchet').checked,
+          expiresInSeconds: parseInt($('ttl-select').value, 10) || 0,
+        });
+        clearComposerBanner();
+      }
+      input.value = '';
+      resizeComposer();
+      $('force-ratchet').checked = false;
+      $('ratchet-wrap').classList.remove('on');
+      await loadMessages(state.selectedPeer, true);
+    } catch (e) {
+      showToast('Send failed: ' + e.message, 'err');
+    } finally {
+      updateSendState();
+    }
+  }
+
+  async function uploadFileBlob(file, nameOverride, mimeOverride) {
+    if (!state.selectedPeer) return;
+    const fd = new FormData();
+    fd.append('peerIdHex', state.selectedPeer);
+    if (state.replyTo) fd.append('replyToId', state.replyTo.id);
+    if (mimeOverride) fd.append('mimeType', mimeOverride);
+    fd.append('file', file, nameOverride || file.name || 'attachment.bin');
+    try {
+      const res = await fetch('/api/whisper/upload', {
+        method: 'POST',
+        headers: { 'X-QVeil-Token': QVEIL_TOKEN },
+        body: fd,
+      });
+      if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
+      clearComposerBanner();
+      await loadMessages(state.selectedPeer, true);
+      showToast('Encrypted file sent', 'ok');
+    } catch (e) {
+      showToast('Upload failed: ' + e.message, 'err');
+    }
+  }
+
+  async function toggleVoiceRecord() {
+    const btn = $('btn-voice');
+    if (state.mediaRecorder && state.mediaRecorder.state === 'recording') {
+      state.mediaRecorder.stop();
+      btn.classList.remove('recording');
+      btn.textContent = '\ud83c\udfa4 Voice';
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showToast('Voice recording unavailable in this browser', 'err');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm';
+      const rec = new MediaRecorder(stream, { mimeType: mime });
+      state.voiceChunks = [];
+      rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) state.voiceChunks.push(ev.data); };
+      rec.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(state.voiceChunks, { type: 'audio/webm' });
+        state.voiceChunks = [];
+        if (blob.size > 0) {
+          await uploadFileBlob(blob, 'voice-note-' + Date.now() + '.webm', 'audio/webm');
+        }
+      };
+      state.mediaRecorder = rec;
+      rec.start();
+      btn.classList.add('recording');
+      btn.textContent = '\u23f9 Stop';
+    } catch (e) {
+      showToast('Mic error: ' + e.message, 'err');
+    }
+  }
+
+  function triggerSearch() {
+    renderContacts();
+    renderGroups();
+    const q = $('contact-search').value.trim();
+    const box = $('search-results');
+    if (state.searchTimer) clearTimeout(state.searchTimer);
+    if (q.length < 2) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    state.searchTimer = setTimeout(async () => {
+      try {
+        const res = await apiGet('/api/whisper/search?q=' + encodeURIComponent(q));
+        const hits = Array.isArray(res.messages) ? res.messages.slice(0, 8) : [];
+        box.replaceChildren();
+        if (!hits.length) {
+          box.hidden = true;
+          return;
+        }
+        box.hidden = false;
+        for (const h of hits) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'search-hit';
+          const b = document.createElement('div');
+          b.className = 'search-hit-body';
+          b.textContent = h.body || h.attachmentName || '';
+          const m = document.createElement('div');
+          m.className = 'search-hit-meta';
+          m.textContent = contactNameById(h.peerIdHex) + ' \u00b7 ' + formatClock(normUnixSec(h.timestampUnix));
+          btn.appendChild(b);
+          btn.appendChild(m);
+          btn.addEventListener('click', () => {
+            const isGrp = state.groups.some((g) => g.groupId.toLowerCase() === String(h.peerIdHex || '').toLowerCase());
+            if (isGrp) selectGroup(h.peerIdHex);
+            else selectPeer(h.peerIdHex);
+            box.hidden = true;
+          });
+          box.appendChild(btn);
+        }
+      } catch (_) {}
+    }, 180);
+  }
+
+  function openGroupModal() {
+    $('group-err').className = 'modal-err';
+    $('group-name-input').value = '';
+    const picks = $('group-member-picks');
+    picks.replaceChildren();
+    if (!state.contacts.length) {
+      picks.textContent = 'Add contacts first to invite them to a group.';
+    } else {
+      for (const c of state.contacts) {
+        const lbl = document.createElement('label');
+        lbl.className = 'member-pick';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.value = c.idHex;
+        const sp = document.createElement('span');
+        sp.textContent = (c.displayName || shortHex(c.idHex, 10)) + ' (' + shortHex(c.idHex, 8) + ')';
+        lbl.appendChild(cb);
+        lbl.appendChild(sp);
+        picks.appendChild(lbl);
+      }
+    }
+    $('group-modal').classList.add('open');
+    $('group-name-input').focus();
+  }
+
+  function closeGroupModal() { $('group-modal').classList.remove('open'); }
+
+  async function submitNewGroup() {
+    const errEl = $('group-err');
+    errEl.className = 'modal-err';
+    const name = $('group-name-input').value.trim();
+    if (!name) {
+      errEl.textContent = 'Group name is required.';
+      errEl.className = 'modal-err show';
+      return;
+    }
+    const members = Array.from($('group-member-picks').querySelectorAll('input:checked')).map((x) => x.value);
+    try {
+      const res = await apiPost('/api/whisper/groups', { name, members });
+      closeGroupModal();
+      await loadGroups();
+      if (res && res.group && res.group.groupId) await selectGroup(res.group.groupId);
+      showToast('Created group ' + name, 'ok');
+    } catch (e) {
+      errEl.textContent = e.message;
+      errEl.className = 'modal-err show';
+    }
+  }
+
+  function switchDeviceTab(tab) {
+    $('tab-dev-list').classList.toggle('active', tab === 'list');
+    $('tab-dev-link').classList.toggle('active', tab === 'link');
+    $('tab-dev-import').classList.toggle('active', tab === 'import');
+    $('pane-dev-list').hidden = tab !== 'list';
+    $('pane-dev-link').hidden = tab !== 'link';
+    $('pane-dev-import').hidden = tab !== 'import';
+    $('devices-err').className = 'modal-err';
+  }
+
+  async function loadDevicesModal() {
+    try {
+      const d = await apiGet('/api/whisper/devices');
+      state.devicesInfo = d;
+      $('dev-account-id').textContent = shortHex(d.accountId, 20);
+      $('dev-sync-epoch').textContent = String(d.syncEpoch || 0);
+      $('dev-mailbox-id').textContent = shortHex(d.syncMailboxId, 20);
+      const list = $('device-list');
+      list.replaceChildren();
+      const devs = Array.isArray(d.devices) ? d.devices : [];
+      for (const dev of devs) {
+        const row = document.createElement('div');
+        row.className = 'device-row';
+        const meta = document.createElement('div');
+        meta.className = 'device-meta';
+        const nm = document.createElement('div');
+        nm.className = 'device-name';
+        nm.textContent = dev.name + (dev.deviceId === d.deviceId ? ' (This device)' : '');
+        const sub = document.createElement('div');
+        sub.className = 'device-sub';
+        sub.textContent = dev.platform + ' \u00b7 ' + dev.deviceId + (dev.revoked ? ' \u00b7 REVOKED' : '');
+        meta.appendChild(nm);
+        meta.appendChild(sub);
+        row.appendChild(meta);
+        if (!dev.revoked && dev.deviceId !== d.deviceId) {
+          const revBtn = document.createElement('button');
+          revBtn.type = 'button';
+          revBtn.className = 'btn btn-ghost';
+          revBtn.style.color = '#fca5a5';
+          revBtn.style.padding = '3px 8px';
+          revBtn.style.fontSize = '11px';
+          revBtn.textContent = 'Revoke';
+          revBtn.addEventListener('click', async () => {
+            try {
+              await apiPost('/api/whisper/devices/revoke', { deviceId: dev.deviceId });
+              await loadDevicesModal();
+              showToast('Device revoked & SyncEpoch ratcheted', 'ok');
+            } catch (e) {
+              $('devices-err').textContent = e.message;
+              $('devices-err').className = 'modal-err show';
+            }
+          });
+          row.appendChild(revBtn);
+        }
+        list.appendChild(row);
+      }
+    } catch (e) {
+      $('devices-err').textContent = e.message;
+      $('devices-err').className = 'modal-err show';
+    }
+  }
+
+  async function openDevicesModal() {
+    switchDeviceTab('list');
+    $('link-bundle-out-wrap').hidden = true;
+    $('link-pin-input').value = '';
+    $('redeem-bundle-input').value = '';
+    $('redeem-pin-input').value = '';
+    $('devices-modal').classList.add('open');
+    await loadDevicesModal();
+  }
+
+  function closeDevicesModal() { $('devices-modal').classList.remove('open'); }
+
+  async function generateLinkBundle() {
+    const errEl = $('devices-err');
+    errEl.className = 'modal-err';
+    const passcode = $('link-pin-input').value.trim();
+    if (passcode.length < 6) {
+      errEl.textContent = 'Pairing PIN must be at least 6 characters.';
+      errEl.className = 'modal-err show';
+      return;
+    }
+    try {
+      const res = await apiPost('/api/whisper/devices/link', { passcode });
+      $('link-bundle-out').value = res.linkBundle || '';
+      $('link-bundle-out-wrap').hidden = false;
+      copyText(res.linkBundle || '', 'QVEIL-LINK-V1 bundle');
+    } catch (e) {
+      errEl.textContent = e.message;
+      errEl.className = 'modal-err show';
+    }
+  }
+
+  async function redeemLinkBundle() {
+    const errEl = $('devices-err');
+    errEl.className = 'modal-err';
+    const linkBundle = $('redeem-bundle-input').value.trim();
+    const passcode = $('redeem-pin-input').value.trim();
+    const deviceName = $('redeem-name-input').value.trim();
+    if (!linkBundle || passcode.length < 6) {
+      errEl.textContent = 'Provide a QVEIL-LINK-V1 bundle and 6+ digit PIN.';
+      errEl.className = 'modal-err show';
+      return;
+    }
+    try {
+      await apiPost('/api/whisper/devices/redeem', { linkBundle, passcode, deviceName });
+      await Promise.all([loadContacts(), loadGroups(), loadP2PStatus(), loadDevicesModal()]);
+      switchDeviceTab('list');
+      showToast('Account & history imported!', 'ok');
+    } catch (e) {
+      errEl.textContent = e.message;
+      errEl.className = 'modal-err show';
+    }
+  }
+
+  async function pollInbox(manual) {
+    if (state.pollInFlight) return;
+    state.pollInFlight = true;
+    try {
+      await apiPost('/api/whisper/poll', {});
+      await loadContacts();
+      if (manual) showToast('Dead-drop inbox synced', 'ok');
+    } catch (e) {
+      if (manual) showToast('Sync failed: ' + e.message, 'err');
+    } finally {
+      state.pollInFlight = false;
+    }
+  }
+
+  function resizeComposer() {
+    const el = $('msg-input');
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 140) + 'px';
+    updateSendState();
   }
 
   async function verifyCurrentPeer() {
@@ -1637,64 +2476,13 @@ const whisperDashboardHTML = `<!doctype html>
     return encoder.encode(JSON.stringify(wire)).length;
   }
 
-  async function sendMessage() {
-    const peer = getSelectedContact();
-    const input = $('msg-input');
-    const text = input.value;
-    if (!peer || !text.trim()) return;
-    if (wirePayloadBytes(text) > MAX_PLAINTEXT_BYTES) {
-      showToast('Message exceeds 4092-byte uniform cell limit', 'err');
-      return;
-    }
-    const btn = $('btn-send');
-    btn.disabled = true;
-    try {
-      await apiPost('/api/whisper/send', {
-        peerIdHex: peer.idHex,
-        body: text,
-        ratchet: $('force-ratchet').checked,
-        expiresInSeconds: parseInt($('ttl-select').value, 10) || 0,
-      });
-      input.value = '';
-      resizeComposer();
-      $('force-ratchet').checked = false;
-      $('ratchet-wrap').classList.remove('on');
-      await loadMessages(peer.idHex, true);
-    } catch (e) {
-      showToast('Send failed: ' + e.message, 'err');
-    } finally {
-      updateSendState();
-    }
-  }
-
-  async function pollInbox(manual) {
-    if (state.pollInFlight) return;
-    state.pollInFlight = true;
-    try {
-      await apiPost('/api/whisper/poll', {});
-      await loadContacts();
-      if (manual) showToast('Dead-drop inbox synced', 'ok');
-    } catch (e) {
-      if (manual) showToast('Sync failed: ' + e.message, 'err');
-    } finally {
-      state.pollInFlight = false;
-    }
-  }
-
-  function resizeComposer() {
-    const el = $('msg-input');
-    el.style.height = 'auto';
-    el.style.height = Math.min(el.scrollHeight, 140) + 'px';
-    updateSendState();
-  }
-
   function updateSendState() {
     const text = $('msg-input').value;
     const bytes = text ? wirePayloadBytes(text) : 0;
     const meter = $('byte-meter');
     meter.textContent = bytes + ' / ' + MAX_PLAINTEXT_BYTES + ' B';
     meter.className = 'byte-meter' + (bytes > MAX_PLAINTEXT_BYTES ? ' over' : '');
-    $('btn-send').disabled = !getSelectedContact() || !text.trim() || bytes > MAX_PLAINTEXT_BYTES;
+    $('btn-send').disabled = !hasActiveThread() || !text.trim() || bytes > MAX_PLAINTEXT_BYTES;
   }
 
   function openAddModal() {
@@ -1728,11 +2516,15 @@ const whisperDashboardHTML = `<!doctype html>
       return;
     }
     let displayName = $('add-display-name').value.trim();
+    let p2pAddr = '';
     let bundle = parsed;
     if (parsed && typeof parsed === 'object' && parsed.bundle && typeof parsed.bundle === 'object') {
       bundle = parsed.bundle;
       if (!displayName && typeof parsed.displayName === 'string') {
         displayName = parsed.displayName.trim();
+      }
+      if (typeof parsed.p2pAddr === 'string') {
+        p2pAddr = parsed.p2pAddr.trim();
       }
     }
     if (!displayName) {
@@ -1743,11 +2535,11 @@ const whisperDashboardHTML = `<!doctype html>
     const submitBtn = $('btn-modal-submit');
     submitBtn.disabled = true;
     try {
-      const res = await apiPost('/api/whisper/contacts', { displayName, bundle });
+      const res = await apiPost('/api/whisper/contacts', { displayName, p2pAddr, bundle });
       closeAddModal();
       const targetId = (res && (res.idHex || (res.contact && res.contact.idHex))) ||
                        (bundle && bundle.identity && bundle.identity.idHex) || '';
-      await loadContacts();
+      await Promise.all([loadContacts(), loadP2PStatus()]);
       if (targetId && state.contacts.some((c) => c.idHex === targetId)) {
         await selectPeer(targetId);
       }
@@ -1772,6 +2564,7 @@ const whisperDashboardHTML = `<!doctype html>
     const card = {
       displayName: state.profile.displayName || 'Q-Veil User',
       idHex: state.profile.idHex,
+      p2pAddr: state.profile.p2pAddr || '',
       bundle: state.profile.bundle,
     };
     if (state.profile.relayUrl) card.relayUrl = state.profile.relayUrl;
@@ -1795,6 +2588,8 @@ const whisperDashboardHTML = `<!doctype html>
     state.eventSource = es;
     const handleStreamEvent = () => {
       loadContacts();
+      loadGroups();
+      loadP2PStatus();
       if (state.selectedPeer) loadMessages(state.selectedPeer, false);
     };
     es.onopen = () => {
@@ -1802,9 +2597,21 @@ const whisperDashboardHTML = `<!doctype html>
       txt.textContent = 'Live SSE';
     };
     es.onmessage = handleStreamEvent;
-    for (const evName of ['message', 'messages', 'contact', 'contacts', 'contact_verified', 'verified', 'pruned', 'poll', 'update']) {
+    for (const evName of ['message', 'messages', 'contact', 'contacts', 'contact_verified', 'verified', 'pruned', 'poll', 'update', 'receipt', 'reaction', 'edit', 'delete', 'group', 'devices']) {
       es.addEventListener(evName, handleStreamEvent);
     }
+    es.addEventListener('typing', (ev) => {
+      try {
+        const data = JSON.parse(ev.data || '{}');
+        const target = data.groupId || data.peerIdHex || '';
+        if (target && (target === state.selectedPeer || data.peerIdHex === state.selectedPeer)) {
+          const el = $('typing-indicator');
+          el.hidden = false;
+          if (state.typingTimers[target]) clearTimeout(state.typingTimers[target]);
+          state.typingTimers[target] = setTimeout(() => { el.hidden = true; }, 3500);
+        }
+      } catch (_) {}
+    });
     const handleVpnEvent = (ev) => {
       try {
         const data = JSON.parse(ev.data || '{}');
@@ -1839,10 +2646,49 @@ const whisperDashboardHTML = `<!doctype html>
     $('btn-poll').addEventListener('click', () => pollInbox(true));
     $('btn-verify-peer').addEventListener('click', verifyCurrentPeer);
     $('btn-insp-verify').addEventListener('click', verifyCurrentPeer);
+    $('btn-header-safety').addEventListener('click', () => {
+      const ws = $('workspace');
+      if (window.innerWidth <= 1180) ws.classList.add('inspector-open-overlay');
+      else { state.inspectorClosed = false; ws.classList.remove('inspector-closed'); }
+    });
     $('btn-audit').addEventListener('click', runVpnAudit);
     $('btn-send').addEventListener('click', sendMessage);
-    $('contact-search').addEventListener('input', renderContacts);
-    $('msg-input').addEventListener('input', resizeComposer);
+    $('btn-cancel-banner').addEventListener('click', () => {
+      if (state.editingMsg) { $('msg-input').value = ''; resizeComposer(); }
+      clearComposerBanner();
+    });
+    $('btn-attach').addEventListener('click', () => $('file-input').click());
+    $('file-input').addEventListener('change', async (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (f) await uploadFileBlob(f);
+      ev.target.value = '';
+    });
+    $('btn-voice').addEventListener('click', toggleVoiceRecord);
+    $('btn-new-group').addEventListener('click', openGroupModal);
+    $('btn-group-close').addEventListener('click', closeGroupModal);
+    $('btn-group-cancel').addEventListener('click', closeGroupModal);
+    $('btn-group-submit').addEventListener('click', submitNewGroup);
+    $('group-modal').addEventListener('click', (ev) => { if (ev.target === $('group-modal')) closeGroupModal(); });
+    $('btn-devices').addEventListener('click', openDevicesModal);
+    $('btn-devices-close').addEventListener('click', closeDevicesModal);
+    $('devices-modal').addEventListener('click', (ev) => { if (ev.target === $('devices-modal')) closeDevicesModal(); });
+    $('tab-dev-list').addEventListener('click', () => switchDeviceTab('list'));
+    $('tab-dev-link').addEventListener('click', () => switchDeviceTab('link'));
+    $('tab-dev-import').addEventListener('click', () => switchDeviceTab('import'));
+    $('btn-gen-link').addEventListener('click', generateLinkBundle);
+    $('btn-redeem-link').addEventListener('click', redeemLinkBundle);
+    $('contact-search').addEventListener('input', triggerSearch);
+    $('msg-input').addEventListener('input', () => {
+      resizeComposer();
+      const now = Date.now();
+      if (state.selectedPeer && now - state.lastTypingSent > 2500) {
+        state.lastTypingSent = now;
+        const payload = state.selectedKind === 'group'
+          ? { groupId: state.selectedPeer }
+          : { peerIdHex: state.selectedPeer };
+        apiPost('/api/whisper/typing', payload).catch(() => {});
+      }
+    });
     $('ttl-select').addEventListener('change', updateSendState);
     $('msg-input').addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter' && !ev.shiftKey) {
@@ -1871,6 +2717,8 @@ const whisperDashboardHTML = `<!doctype html>
     document.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
         closeAddModal();
+        closeGroupModal();
+        closeDevicesModal();
         $('workspace').classList.remove('sidebar-open', 'inspector-open-overlay');
       }
     });
@@ -1878,7 +2726,7 @@ const whisperDashboardHTML = `<!doctype html>
 
   async function init() {
     bindEvents();
-    await Promise.all([loadProfile(), loadContacts(), refreshVpnStatus(true)]);
+    await Promise.all([loadProfile(), loadContacts(), loadGroups(), loadP2PStatus(), refreshVpnStatus(true)]);
     connectEvents();
     setInterval(() => {
       if (!document.hidden) pollInbox(false);

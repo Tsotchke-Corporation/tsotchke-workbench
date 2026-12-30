@@ -41,10 +41,21 @@ const (
 	maxWhisperSeenDeadDropIDs = 4096
 )
 
+// WhisperAttachment represents an encrypted/verified file, image, or voice note attached to a message.
+type WhisperAttachment struct {
+	FileID        string `json:"fileId"`
+	Name          string `json:"name"`
+	MimeType      string `json:"mimeType,omitempty"`
+	Size          int64  `json:"size"`
+	MerkleRootHex string `json:"merkleRootHex,omitempty"`
+	DataB64       string `json:"dataB64,omitempty"`
+}
+
 // WhisperContact represents a stored peer identity, verified PreKeyBundle, and human-verifiable safety number.
 type WhisperContact struct {
 	IDHex        string              `json:"idHex"`
 	DisplayName  string              `json:"displayName"`
+	P2PAddr      string              `json:"p2pAddr,omitempty"`
 	Bundle       WhisperPreKeyBundle `json:"bundle"`
 	SafetyNumber string              `json:"safetyNumber"`
 	Verified     bool                `json:"verified"`
@@ -53,24 +64,41 @@ type WhisperContact struct {
 
 // WhisperMessageRecord is a decrypted local chat message stored inside the encrypted WhisperStore.
 type WhisperMessageRecord struct {
-	ID                string `json:"id"`
-	PeerIDHex         string `json:"peerIdHex"`
-	Direction         string `json:"direction"` // "in" | "out"
-	Body              string `json:"body"`
-	AttachmentRootHex string `json:"attachmentRootHex,omitempty"`
-	AttachmentName    string `json:"attachmentName,omitempty"`
-	Epoch             uint64 `json:"epoch"`
-	MsgNum            uint64 `json:"msgNum"`
-	TimestampUnix     int64  `json:"timestampUnix"`
-	ExpiresAtUnix     int64  `json:"expiresAtUnix,omitempty"` // 0 means persistent; >0 auto-pruned at/after Unix timestamp
+	ID                string              `json:"id"`
+	PeerIDHex         string              `json:"peerIdHex"`
+	SenderIDHex       string              `json:"senderIdHex,omitempty"`
+	Direction         string              `json:"direction"` // "in" | "out"
+	Body              string              `json:"body"`
+	AttachmentRootHex string              `json:"attachmentRootHex,omitempty"`
+	AttachmentName    string              `json:"attachmentName,omitempty"`
+	Epoch             uint64              `json:"epoch"`
+	MsgNum            uint64              `json:"msgNum"`
+	TimestampUnix     int64               `json:"timestampUnix"`
+	ExpiresAtUnix     int64               `json:"expiresAtUnix,omitempty"` // 0 means persistent; >0 auto-pruned at/after Unix timestamp
+	ReplyToID         string              `json:"replyToId,omitempty"`
+	Reactions         map[string][]string `json:"reactions,omitempty"`
+	EditedAt          int64               `json:"editedAt,omitempty"`
+	Deleted           bool                `json:"deleted,omitempty"`
+	DeliveryState     string              `json:"deliveryState,omitempty"` // "sending" | "sent" | "delivered" | "read"
+	Transport         string              `json:"transport,omitempty"`     // "p2p_direct" | "p2p_onion" | "relay"
+	Attachment        *WhisperAttachment  `json:"attachment,omitempty"`
 }
+
+// WhisperStoredMessage is an alias for WhisperMessageRecord for v3 callers.
+type WhisperStoredMessage = WhisperMessageRecord
 
 // WhisperGroupRecord stores local metadata for a Whisper post-quantum group channel.
 type WhisperGroupRecord struct {
-	GroupID string   `json:"groupId"`
-	Name    string   `json:"name"`
-	Members []string `json:"members"`
+	GroupID     string   `json:"groupId"`
+	Name        string   `json:"name"`
+	Members     []string `json:"members"`
+	CreatedAt   int64    `json:"createdAt,omitempty"`
+	Epoch       uint64   `json:"epoch,omitempty"`
+	GroupKeyHex string   `json:"groupKeyHex,omitempty"`
 }
+
+// WhisperGroup is an alias for WhisperGroupRecord for v3 callers.
+type WhisperGroup = WhisperGroupRecord
 
 type whisperStoreDiskState struct {
 	Version         string                            `json:"version"`
@@ -78,6 +106,8 @@ type whisperStoreDiskState struct {
 	Contacts        map[string]WhisperContact         `json:"contacts"`
 	Messages        map[string][]WhisperMessageRecord `json:"messages"`
 	Groups          map[string]WhisperGroupRecord     `json:"groups"`
+	Media           map[string]WhisperAttachment      `json:"media,omitempty"`
+	SyncState       []byte                            `json:"syncState,omitempty"`
 	SeenDeadDropIDs map[string]int64                  `json:"seenDeadDropIds,omitempty"`
 }
 
@@ -104,6 +134,7 @@ func newEmptyWhisperStoreState() whisperStoreDiskState {
 		Contacts:        make(map[string]WhisperContact),
 		Messages:        make(map[string][]WhisperMessageRecord),
 		Groups:          make(map[string]WhisperGroupRecord),
+		Media:           make(map[string]WhisperAttachment),
 		SeenDeadDropIDs: make(map[string]int64),
 	}
 }
@@ -120,6 +151,9 @@ func normalizeWhisperStoreState(st *whisperStoreDiskState) {
 	}
 	if st.Groups == nil {
 		st.Groups = make(map[string]WhisperGroupRecord)
+	}
+	if st.Media == nil {
+		st.Media = make(map[string]WhisperAttachment)
 	}
 	if st.SeenDeadDropIDs == nil {
 		st.SeenDeadDropIDs = make(map[string]int64)
@@ -398,6 +432,21 @@ func cloneWhisperGroup(g WhisperGroupRecord) WhisperGroupRecord {
 	return g
 }
 
+func cloneWhisperMessage(m WhisperMessageRecord) WhisperMessageRecord {
+	if len(m.Reactions) > 0 {
+		rc := make(map[string][]string, len(m.Reactions))
+		for emoji, senders := range m.Reactions {
+			rc[emoji] = append([]string(nil), senders...)
+		}
+		m.Reactions = rc
+	}
+	if m.Attachment != nil {
+		att := *m.Attachment
+		m.Attachment = &att
+	}
+	return m
+}
+
 func (s *WhisperStore) DisplayName() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -500,7 +549,7 @@ func (s *WhisperStore) AppendMessage(msg WhisperMessageRecord) error {
 			return nil
 		}
 	}
-	s.state.Messages[peer] = append(thread, msg)
+	s.state.Messages[peer] = append(thread, cloneWhisperMessage(msg))
 	s.mu.Unlock()
 	return nil
 }
@@ -518,8 +567,309 @@ func (s *WhisperStore) Messages(peerIDHex string, now time.Time) ([]WhisperMessa
 		return []WhisperMessageRecord{}, pruned
 	}
 	out := make([]WhisperMessageRecord, len(thread))
-	copy(out, thread)
+	for i := range thread {
+		out[i] = cloneWhisperMessage(thread[i])
+	}
 	return out, pruned
+}
+
+// GetMessage returns a single message by thread key (peer or group ID) and message ID.
+func (s *WhisperStore) GetMessage(peerOrGroupID, msgID string) (WhisperMessageRecord, bool) {
+	peer := strings.ToLower(strings.TrimSpace(peerOrGroupID))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.state.Messages[peer] {
+		if m.ID == msgID {
+			return cloneWhisperMessage(m), true
+		}
+	}
+	return WhisperMessageRecord{}, false
+}
+
+// EditMessage updates a message's body and edited timestamp.
+func (s *WhisperStore) EditMessage(peerOrGroupID, msgID, newBody string, editedAt int64) (WhisperMessageRecord, bool) {
+	peer := strings.ToLower(strings.TrimSpace(peerOrGroupID))
+	if editedAt == 0 {
+		editedAt = time.Now().UTC().Unix()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	thread := s.state.Messages[peer]
+	for i := range thread {
+		if thread[i].ID == msgID {
+			if thread[i].Deleted {
+				return WhisperMessageRecord{}, false
+			}
+			thread[i].Body = newBody
+			thread[i].EditedAt = editedAt
+			return cloneWhisperMessage(thread[i]), true
+		}
+	}
+	return WhisperMessageRecord{}, false
+}
+
+// DeleteMessage tombstones a message for everyone, scrubbing its body and attachment reference.
+func (s *WhisperStore) DeleteMessage(peerOrGroupID, msgID string) (WhisperMessageRecord, bool) {
+	peer := strings.ToLower(strings.TrimSpace(peerOrGroupID))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	thread := s.state.Messages[peer]
+	for i := range thread {
+		if thread[i].ID == msgID {
+			thread[i].Deleted = true
+			thread[i].Body = ""
+			thread[i].Attachment = nil
+			thread[i].AttachmentName = ""
+			thread[i].AttachmentRootHex = ""
+			return cloneWhisperMessage(thread[i]), true
+		}
+	}
+	return WhisperMessageRecord{}, false
+}
+
+// ToggleReaction adds or removes senderID under emoji on a message.
+func (s *WhisperStore) ToggleReaction(peerOrGroupID, msgID, emoji, senderID string) (WhisperMessageRecord, bool) {
+	peer := strings.ToLower(strings.TrimSpace(peerOrGroupID))
+	emoji = strings.TrimSpace(emoji)
+	sender := strings.ToLower(strings.TrimSpace(senderID))
+	if emoji == "" || sender == "" {
+		return WhisperMessageRecord{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	thread := s.state.Messages[peer]
+	for i := range thread {
+		if thread[i].ID == msgID {
+			if thread[i].Reactions == nil {
+				thread[i].Reactions = make(map[string][]string)
+			}
+			list := thread[i].Reactions[emoji]
+			found := -1
+			for idx, id := range list {
+				if id == sender {
+					found = idx
+					break
+				}
+			}
+			if found >= 0 {
+				list = append(list[:found], list[found+1:]...)
+				if len(list) == 0 {
+					delete(thread[i].Reactions, emoji)
+				} else {
+					thread[i].Reactions[emoji] = list
+				}
+			} else {
+				thread[i].Reactions[emoji] = append(list, sender)
+			}
+			return cloneWhisperMessage(thread[i]), true
+		}
+	}
+	return WhisperMessageRecord{}, false
+}
+
+// SetDeliveryState updates the delivery/read state ("sending", "sent", "delivered", "read") of a message.
+func (s *WhisperStore) SetDeliveryState(peerOrGroupID, msgID, state string) (WhisperMessageRecord, bool) {
+	peer := strings.ToLower(strings.TrimSpace(peerOrGroupID))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	thread := s.state.Messages[peer]
+	for i := range thread {
+		if thread[i].ID == msgID {
+			// Do not downgrade "read" back to "delivered" or "sent".
+			if thread[i].DeliveryState == "read" && state != "read" {
+				return cloneWhisperMessage(thread[i]), true
+			}
+			thread[i].DeliveryState = state
+			return cloneWhisperMessage(thread[i]), true
+		}
+	}
+	return WhisperMessageRecord{}, false
+}
+
+// MarkThreadRead marks all outgoing or incoming messages in a thread up to msgID (or all if msgID is empty) as read.
+func (s *WhisperStore) MarkThreadRead(peerOrGroupID, msgID string) int {
+	peer := strings.ToLower(strings.TrimSpace(peerOrGroupID))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	thread := s.state.Messages[peer]
+	updated := 0
+	for i := range thread {
+		if msgID != "" && thread[i].ID == msgID {
+			if thread[i].DeliveryState != "read" {
+				thread[i].DeliveryState = "read"
+				updated++
+			}
+			return updated
+		}
+		if msgID == "" && thread[i].DeliveryState != "read" {
+			thread[i].DeliveryState = "read"
+			updated++
+		}
+	}
+	return updated
+}
+
+// SearchMessages performs case-insensitive local full-text search across all non-deleted, non-expired threads.
+func (s *WhisperStore) SearchMessages(query string) []WhisperMessageRecord {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return []WhisperMessageRecord{}
+	}
+	nowUnix := time.Now().UTC().Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var matches []WhisperMessageRecord
+	for _, thread := range s.state.Messages {
+		for _, m := range thread {
+			if m.Deleted || (m.ExpiresAtUnix > 0 && nowUnix >= m.ExpiresAtUnix) {
+				continue
+			}
+			if strings.Contains(strings.ToLower(m.Body), q) ||
+				strings.Contains(strings.ToLower(m.AttachmentName), q) ||
+				(m.Attachment != nil && strings.Contains(strings.ToLower(m.Attachment.Name), q)) {
+				matches = append(matches, cloneWhisperMessage(m))
+			}
+		}
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].TimestampUnix != matches[j].TimestampUnix {
+			return matches[i].TimestampUnix > matches[j].TimestampUnix
+		}
+		return matches[i].ID < matches[j].ID
+	})
+	return matches
+}
+
+// SaveSyncState stores serialized WhisperSyncEngine state inside the encrypted WhisperStore.
+func (s *WhisperStore) SaveSyncState(data []byte) {
+	s.mu.Lock()
+	s.state.SyncState = append([]byte(nil), data...)
+	s.mu.Unlock()
+}
+
+// LoadSyncState returns a copy of the stored WhisperSyncEngine state bytes.
+func (s *WhisperStore) LoadSyncState() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.state.SyncState) == 0 {
+		return nil
+	}
+	return append([]byte(nil), s.state.SyncState...)
+}
+
+// PutMedia stores an encrypted attachment payload indexed by FileID inside the WhisperStore.
+func (s *WhisperStore) PutMedia(att WhisperAttachment) {
+	if strings.TrimSpace(att.FileID) == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.state.Media == nil {
+		s.state.Media = make(map[string]WhisperAttachment)
+	}
+	s.state.Media[att.FileID] = att
+	s.mu.Unlock()
+}
+
+// GetMedia retrieves a stored attachment by FileID.
+func (s *WhisperStore) GetMedia(fileID string) (WhisperAttachment, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	att, ok := s.state.Media[fileID]
+	return att, ok
+}
+
+// ExportSnapshotJSON exports contacts, messages, and groups for a multi-device WhisperSyncSnapshot.
+func (s *WhisperStore) ExportSnapshotJSON() (contactsJSON, messagesJSON, groupsJSON json.RawMessage, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	contactsJSON, err = json.Marshal(s.state.Contacts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	messagesJSON, err = json.Marshal(s.state.Messages)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	groupsJSON, err = json.Marshal(s.state.Groups)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return contactsJSON, messagesJSON, groupsJSON, nil
+}
+
+// ImportSnapshotJSON merges contacts, messages, and groups from a redeemed WhisperSyncSnapshot.
+func (s *WhisperStore) ImportSnapshotJSON(contactsJSON, messagesJSON, groupsJSON json.RawMessage) (int, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	contactsAdded := 0
+	if len(contactsJSON) > 0 {
+		var contacts map[string]WhisperContact
+		if err := json.Unmarshal(contactsJSON, &contacts); err != nil {
+			return 0, 0, fmt.Errorf("import snapshot contacts: %w", err)
+		}
+		for k, c := range contacts {
+			id := strings.ToLower(strings.TrimSpace(k))
+			if id == "" {
+				id = strings.ToLower(strings.TrimSpace(c.IDHex))
+			}
+			if id == "" {
+				continue
+			}
+			c.IDHex = id
+			s.state.Contacts[id] = cloneWhisperContact(c)
+			contactsAdded++
+		}
+	}
+
+	if len(messagesJSON) > 0 {
+		var messages map[string][]WhisperMessageRecord
+		if err := json.Unmarshal(messagesJSON, &messages); err != nil {
+			return contactsAdded, 0, fmt.Errorf("import snapshot messages: %w", err)
+		}
+		for threadKey, thread := range messages {
+			key := strings.ToLower(strings.TrimSpace(threadKey))
+			if key == "" {
+				continue
+			}
+			existing := s.state.Messages[key]
+			seen := make(map[string]struct{}, len(existing))
+			for _, m := range existing {
+				seen[m.ID] = struct{}{}
+			}
+			for _, m := range thread {
+				if _, dup := seen[m.ID]; dup {
+					continue
+				}
+				seen[m.ID] = struct{}{}
+				existing = append(existing, cloneWhisperMessage(m))
+			}
+			s.state.Messages[key] = existing
+		}
+	}
+
+	groupsAdded := 0
+	if len(groupsJSON) > 0 {
+		var groups map[string]WhisperGroupRecord
+		if err := json.Unmarshal(groupsJSON, &groups); err != nil {
+			return contactsAdded, 0, fmt.Errorf("import snapshot groups: %w", err)
+		}
+		for k, g := range groups {
+			id := strings.TrimSpace(k)
+			if id == "" {
+				id = strings.TrimSpace(g.GroupID)
+			}
+			if id == "" {
+				continue
+			}
+			g.GroupID = id
+			s.state.Groups[id] = cloneWhisperGroup(g)
+			groupsAdded++
+		}
+	}
+
+	return contactsAdded, groupsAdded, nil
 }
 
 // PruneExpired purges all disappearing messages whose ExpiresAtUnix is > 0 and <= now.Unix().
@@ -564,10 +914,24 @@ func (s *WhisperStore) UpsertGroup(g WhisperGroupRecord) error {
 		return errors.New("groupId is required")
 	}
 	g.GroupID = id
+	if g.CreatedAt == 0 {
+		g.CreatedAt = time.Now().UTC().Unix()
+	}
 	s.mu.Lock()
 	s.state.Groups[id] = cloneWhisperGroup(g)
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *WhisperStore) GetGroup(groupID string) (WhisperGroupRecord, bool) {
+	id := strings.TrimSpace(groupID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.state.Groups[id]
+	if !ok {
+		return WhisperGroupRecord{}, false
+	}
+	return cloneWhisperGroup(g), true
 }
 
 func (s *WhisperStore) ListGroups() []WhisperGroupRecord {
