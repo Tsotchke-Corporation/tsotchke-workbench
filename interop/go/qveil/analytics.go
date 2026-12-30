@@ -172,18 +172,18 @@ func (a *PrivacyAnalytics) Snapshot() map[string]any {
 }
 
 var downloadReleaseTargets = map[string]string{
-	"macos-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/Q-Veil-v1.6.5-macos-arm64.app.zip",
-	"darwin-arm64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/Q-Veil-v1.6.5-macos-arm64.app.zip",
-	"darwin-amd64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/qveil-ui-darwin-amd64",
-	"android-arm64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/Q-Veil-v1.6.5-android-arm64.apk",
-	"windows-amd64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/Q-Veil-v1.6.5-windows-amd64-setup.exe",
-	"linux-amd64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/qveil-vpn_1.6.5_amd64.deb",
-	"linux-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/qveil-vpn_1.6.5_arm64.deb",
-	"whisper-macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/Q-Veil-Whisper-v1.6.5-macos-arm64.app.zip",
-	"whisper-macos-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/qveil-whisper-darwin-amd64",
-	"whisper-windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/Q-Veil-v1.6.5-windows-amd64-setup.exe",
-	"whisper-linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/qveil-whisper_1.6.5_amd64.deb",
-	"whisper-linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/qveil-whisper_1.6.5_arm64.deb",
+	"macos-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-macos-arm64.app.zip",
+	"darwin-arm64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-macos-arm64.app.zip",
+	"darwin-amd64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-ui-darwin-amd64",
+	"android-arm64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-android-arm64.apk",
+	"windows-amd64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-windows-amd64-setup.exe",
+	"linux-amd64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-vpn_1.6.6_amd64.deb",
+	"linux-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-vpn_1.6.6_arm64.deb",
+	"whisper-macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-Whisper-v1.6.6-macos-arm64.app.zip",
+	"whisper-macos-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-whisper-darwin-amd64",
+	"whisper-windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-windows-amd64-setup.exe",
+	"whisper-linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-whisper_1.6.6_amd64.deb",
+	"whisper-linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-whisper_1.6.6_arm64.deb",
 }
 
 func (s *IssuerHTTPServer) handleDownloadRedirect(w http.ResponseWriter, r *http.Request) {
@@ -292,7 +292,7 @@ const analyticsPageHTML = `<!doctype html>
   <div class="grid" id="kpis"></div>
 
   <div class="card">
-    <h2 style="margin:0 0 .4rem;font-size:1.1rem;">Downloads by Platform (v1.6.5)</h2>
+    <h2 style="margin:0 0 .4rem;font-size:1.1rem;">Downloads by Platform (v1.6.6)</h2>
     <div id="platforms" style="color:var(--muted);font-size:.92rem;">Loading...</div>
   </div>
 

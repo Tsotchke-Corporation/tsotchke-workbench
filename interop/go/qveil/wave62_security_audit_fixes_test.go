@@ -115,10 +115,10 @@ func TestWave62SecurityAuditFixes(t *testing.T) {
 		t.Fatalf("expected prepaid funded task (using Boot #1 persisted blind credit) HTTP 200, got %d: %s", recFunded.Code, recFunded.Body.String())
 	}
 
-	// Check D: /download/darwin-arm64 & /download/android-arm64 redirect to v1.6.5
+	// Check D: /download/darwin-arm64 & /download/android-arm64 redirect to v1.6.6
 	for path, wantSub := range map[string]string{
-		"/download/darwin-arm64":  "v1.6.5/Q-Veil-v1.6.5-macos-arm64.app.zip",
-		"/download/android-arm64": "v1.6.5/Q-Veil-v1.6.5-android-arm64.apk",
+		"/download/darwin-arm64":  "v1.6.6/Q-Veil-v1.6.6-macos-arm64.app.zip",
+		"/download/android-arm64": "v1.6.6/Q-Veil-v1.6.6-android-arm64.apk",
 	} {
 		recDL := httptest.NewRecorder()
 		h.ServeHTTP(recDL, httptest.NewRequest(http.MethodGet, path, nil))

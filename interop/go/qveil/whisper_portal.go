@@ -49,7 +49,7 @@ func (s *IssuerHTTPServer) handleWhisperInfo(w http.ResponseWriter, r *http.Requ
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"product":          "Q-Veil Whisper",
-		"version":          "1.6.5",
+		"version":          "1.6.6",
 		"domain":           "https://whisper.tsotchke.net",
 		"vpnPortal":        "https://vpn.tsotchke.net",
 		"epoch":            epoch,
@@ -59,11 +59,11 @@ func (s *IssuerHTTPServer) handleWhisperInfo(w http.ResponseWriter, r *http.Requ
 		"relayCount":       relayCount,
 		"cryptoSuite":      "Direct P2P PQ Mesh · X25519 + ML-KEM-1024 + HQC-256 · Ed25519 + ML-DSA-87 + SLH-DSA · 5-min SPQR Ratchet · Argon2id + XChaCha20-Poly1305",
 		"downloads": map[string]string{
-			"macosApp":      "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/Q-Veil-Whisper-v1.6.5-macos-arm64.app.zip",
-			"linuxDeb":      "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/qveil-whisper_1.6.5_amd64.deb",
-			"linuxDebArm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/qveil-whisper_1.6.5_arm64.deb",
-			"windowsSetup":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/Q-Veil-v1.6.5-windows-amd64-setup.exe",
-			"releases":      "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.5",
+			"macosApp":      "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-Whisper-v1.6.6-macos-arm64.app.zip",
+			"linuxDeb":      "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-whisper_1.6.6_amd64.deb",
+			"linuxDebArm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-whisper_1.6.6_arm64.deb",
+			"windowsSetup":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-windows-amd64-setup.exe",
+			"releases":      "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.6",
 			"docker":        "https://github.com/Tsotchke-Corporation/tsotchke-workbench/tree/main/deploy/docker",
 		},
 	})
@@ -207,7 +207,7 @@ const whisperPortalHTML = `<!doctype html>
 <body>
 <header class="nav">
   <div class="nav-inner">
-    <a class="brand" href="/"><span class="brand-orb" aria-hidden="true"></span><span>Q-Veil Whisper</span><span class="brand-tag">v1.6.5</span></a>
+    <a class="brand" href="/"><span class="brand-orb" aria-hidden="true"></span><span>Q-Veil Whisper</span><span class="brand-tag">v1.6.6</span></a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#features">Features</a>
       <a href="#downloads">Downloads</a>
@@ -275,8 +275,8 @@ const whisperPortalHTML = `<!doctype html>
         <h3>macOS (.app) <span class="badge badge-ok">Apple Silicon</span><span class="rec-tag">Your Device</span></h3>
         <p>Native macOS app with menu bar status, dark obsidian window, and built-in Q-Veil VPN Shield.</p>
         <p style="margin-top:.75rem;"><a class="btn btn-secondary" style="padding:.5rem .95rem;font-size:.86rem;" href="/download/whisper-macos-arm64">Download Q-Veil Whisper (.app.zip)</a></p>
-        <pre id="cmd-mac">curl -fsSLO https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/Q-Veil-Whisper-v1.6.5-macos-arm64.app.zip
-unzip Q-Veil-Whisper-v1.6.5-macos-arm64.app.zip
+        <pre id="cmd-mac">curl -fsSLO https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-Whisper-v1.6.6-macos-arm64.app.zip
+unzip Q-Veil-Whisper-v1.6.6-macos-arm64.app.zip
 open "Q-Veil Whisper.app"</pre>
         <button class="copy-btn" type="button" data-copy="cmd-mac">Copy commands</button>
       </div>
@@ -287,13 +287,13 @@ open "Q-Veil Whisper.app"</pre>
           <a class="btn btn-secondary" style="padding:.5rem .85rem;font-size:.84rem;" href="/download/whisper-linux-amd64">Download amd64 .deb</a>
           <a class="btn btn-secondary" style="padding:.5rem .85rem;font-size:.84rem;" href="/download/whisper-linux-arm64">Download arm64 .deb</a>
         </p>
-        <pre id="cmd-deb">curl -fsSLO https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.5/qveil-whisper_1.6.5_amd64.deb
-sudo dpkg -i qveil-whisper_1.6.5_amd64.deb
+        <pre id="cmd-deb">curl -fsSLO https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-whisper_1.6.6_amd64.deb
+sudo dpkg -i qveil-whisper_1.6.6_amd64.deb
 qveil-whisper</pre>
         <button class="copy-btn" type="button" data-copy="cmd-deb">Copy commands</button>
       </div>
       <div class="card" id="card-windows">
-        <h3>Windows &amp; Docker <span class="badge">v1.6.5</span><span class="rec-tag">Your Device</span></h3>
+        <h3>Windows &amp; Docker <span class="badge">v1.6.6</span><span class="rec-tag">Your Device</span></h3>
         <p>Install on Windows with the native setup wizard (includes Q-Veil Whisper + Q-Veil VPN), or run via Docker on any Linux host.</p>
         <p style="margin-top:.75rem;"><a class="btn btn-secondary" style="padding:.5rem .95rem;font-size:.86rem;" href="/download/whisper-windows-amd64">Download Windows Installer (.exe)</a></p>
         <pre id="cmd-docker">git clone https://github.com/Tsotchke-Corporation/tsotchke-workbench.git
