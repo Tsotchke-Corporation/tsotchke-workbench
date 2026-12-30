@@ -9,6 +9,7 @@ VERSION="${VERSION#v}"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 OUT="${2:-$REPO/interop/go/dist}"
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
 APP="$OUT/Q-Veil VPN.app"
 rm -rf "${APP:?}"

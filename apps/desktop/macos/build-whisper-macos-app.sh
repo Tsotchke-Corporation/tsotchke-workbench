@@ -26,6 +26,7 @@ case "$RAW_ARCH" in
 esac
 
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
 APP="$OUT/Q-Veil Whisper.app"
 rm -rf "${APP:?}"
