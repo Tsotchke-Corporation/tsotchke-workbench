@@ -135,6 +135,7 @@ func TestWave49CreditsMintAndCrossEndpointConservation(t *testing.T) {
 // TestWave49CircleSTARKFRISpendHTTP verifies the full post-quantum Circle-STARK FRI
 // spend proof over M31 wired live into POST /v1/puc/shielded/spend-m31 with zero plaintext witness.
 func TestWave49CircleSTARKFRISpendHTTP(t *testing.T) {
+	t.Setenv("QVEIL_ALLOW_UNAUDITED_M31_PROTOTYPE", "1")
 	// Verify all 64 domain points lie on x^2 + y^2 == 1 (mod M31) and have non-zero X
 	dom := M31CircleDomain64()
 	if len(dom) != M31FRIDomainSize {

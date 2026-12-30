@@ -28,15 +28,22 @@ import (
 //   - POST /v1/compute/commit         (deterministic reducer COMMIT + credit settlement)
 // ============================================================================
 
+type leaseReservationState struct {
+	reservationID string
+	lease         ComputeLeasePayload
+	tendered      uint64
+}
+
 type ComputeHTTPServer struct {
 	Coord              *ComputeCoordinator
 	Market             *ComputeMarketplace
 	CreditKeys         *DenominatedKeyDirectory
 	Credits            *BlindCreditLedger // Optional: if non-nil, enforces prepaid credit reservation on leases
 	RequireTaskFunding bool               // Production anti-counterfeiting gate: paid tasks require prepaid fundingNotes
+	MeterFunc          func(lease ComputeLeasePayload, commit *ComputeCommitPayload) uint64
 
 	resMu             sync.Mutex
-	leaseReservations map[string]string // leaseID -> reservationID
+	leaseReservations map[string]leaseReservationState // leaseID -> server-side billing state
 }
 
 func NewComputeHTTPServer(coord *ComputeCoordinator, credits *BlindCreditLedger) *ComputeHTTPServer {
@@ -47,7 +54,7 @@ func NewComputeHTTPServer(coord *ComputeCoordinator, credits *BlindCreditLedger)
 		Coord:             coord,
 		Market:            NewComputeMarketplace(),
 		Credits:           credits,
-		leaseReservations: make(map[string]string),
+		leaseReservations: make(map[string]leaseReservationState),
 	}
 }
 
@@ -209,12 +216,19 @@ func (s *ComputeHTTPServer) handleLease(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := s.Coord.RegisterLease(&env); err != nil {
+		if resID != "" && s.Credits != nil {
+			_, _ = s.Credits.AbortAndRefund(resID, nil)
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if resID != "" {
 		s.resMu.Lock()
-		s.leaseReservations[env.LeaseID] = resID
+		s.leaseReservations[env.LeaseID] = leaseReservationState{
+			reservationID: resID,
+			lease:         leasePayload,
+			tendered:      tendered,
+		}
 		s.resMu.Unlock()
 	}
 
@@ -275,12 +289,9 @@ func (s *ComputeHTTPServer) handleCommit(w http.ResponseWriter, r *http.Request)
 	var settlement any
 	if s.Credits != nil && req.LeaseID != "" {
 		s.resMu.Lock()
-		resID, ok := s.leaseReservations[req.LeaseID]
-		if ok {
-			delete(s.leaseReservations, req.LeaseID)
-		}
+		state, ok := s.leaseReservations[req.LeaseID]
 		s.resMu.Unlock()
-		if ok && resID != "" {
+		if ok && state.reservationID != "" {
 			decoded := make(map[uint64][][]byte, len(req.BlindedChangeBase64))
 			for k, list := range req.BlindedChangeBase64 {
 				d, err := strconv.ParseUint(k, 10, 64)
@@ -297,11 +308,23 @@ func (s *ComputeHTTPServer) handleCommit(w http.ResponseWriter, r *http.Request)
 					decoded[d] = append(decoded[d], raw)
 				}
 			}
-			settled, sErr := s.Credits.Settle(resID, req.ActualDebitMicros, decoded)
+			// Never trust caller-supplied actual_debit_microcredits (prevents 0-debit 100% refund theft).
+			// Compute debit strictly from server-side metering or the lease's reservation ceiling.
+			actualDebit := state.lease.BudgetMicros
+			if s.MeterFunc != nil {
+				actualDebit = s.MeterFunc(state.lease, commit)
+			}
+			if actualDebit > state.tendered {
+				actualDebit = state.tendered
+			}
+			settled, sErr := s.Credits.Settle(state.reservationID, actualDebit, decoded)
 			if sErr != nil {
 				http.Error(w, "credit settlement failed: "+sErr.Error(), http.StatusConflict)
 				return
 			}
+			s.resMu.Lock()
+			delete(s.leaseReservations, req.LeaseID)
+			s.resMu.Unlock()
 			settlement = settled
 		}
 	}

@@ -13,6 +13,7 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:8090", "HTTP listen address for qveil-compute coordinator & WebGPU worker portal")
 	maxNorm := flag.Float64("max-delta-norm", 100.0, "Maximum accepted L2 norm per DiLoCo delta fragment")
 	enableCredits := flag.Bool("enable-blind-credits", false, "Enable denominated RFC 9474 BlindCreditLedger metering")
+	requireFunding := flag.Bool("require-funding", true, "Require prepaid blind-credit fundingNotes for paid compute tasks")
 	creditWAL := flag.String("credit-wal", "", "Path to crash-safe fsync WAL for BlindCreditLedger")
 	marketWAL := flag.String("market-wal", "", "Path to crash-safe fsync WAL for ComputeMarketplace worker payouts")
 	epoch := flag.String("epoch", time.Now().UTC().Format("2006-01"), "Blind-credit denomination epoch")
@@ -37,6 +38,7 @@ func main() {
 
 	srv := qveil.NewComputeHTTPServer(coord, credits)
 	srv.CreditKeys = creditKeys
+	srv.RequireTaskFunding = *requireFunding
 	if *marketWAL != "" {
 		if err := srv.Market.AttachWAL(*marketWAL); err != nil {
 			log.Fatalf("[qveil-compute] attach marketplace WAL failed: %v", err)
@@ -48,8 +50,8 @@ func main() {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	log.Printf("[qveil-compute] listening on %s (WebGPU UI: http://%s/worker | blindCredits=%v | maxDeltaL2Norm=%.1f)",
-		*listen, *listen, *enableCredits, *maxNorm)
+	log.Printf("[qveil-compute] listening on %s (WebGPU UI: http://%s/worker | blindCredits=%v | requireFunding=%v | maxDeltaL2Norm=%.1f)",
+		*listen, *listen, *enableCredits, *requireFunding, *maxNorm)
 	if err := httpSrv.ListenAndServe(); err != nil {
 		log.Fatalf("[qveil-compute] fatal: %v", err)
 	}

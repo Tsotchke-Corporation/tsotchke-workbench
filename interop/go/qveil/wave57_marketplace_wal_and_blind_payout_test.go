@@ -43,8 +43,13 @@ func TestWave57CircularComputeToBlindCreditEconomy(t *testing.T) {
 	}
 
 	// 2. Worker earns $1.00 via Freivalds-verified 4x4 MatMul
+	workerID, err := GenerateScopedIdentity("compute_worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerPub := workerID.Public()
 	w, err := srv.Market.RegisterWorker(&ComputeWorker{
-		Class: ParticipantBrowserWebGPU, Accelerator: "WebGPU", VRAMGB: 8,
+		Class: ParticipantBrowserWebGPU, Accelerator: "WebGPU", VRAMGB: 8, Identity: &workerPub,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -94,9 +99,12 @@ func TestWave57CircularComputeToBlindCreditEconomy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wdSig := workerID.DualSign(WorkerWithdrawSignBytes(w.WorkerID, Denom1Dollar, "wave57-nonce-1"))
 	wdBody, _ := json.Marshal(map[string]any{
 		"workerId":       w.WorkerID,
 		"blindedByDenom": map[string][]string{strconv.FormatUint(Denom1Dollar, 10): {base64.StdEncoding.EncodeToString(bReq)}},
+		"nonce":          "wave57-nonce-1",
+		"sig":            wdSig,
 	})
 	rec := httptest.NewRecorder()
 	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/compute/workers/withdraw-credits", bytes.NewReader(wdBody)))
@@ -124,9 +132,16 @@ func TestWave57CircularComputeToBlindCreditEconomy(t *testing.T) {
 		t.Fatalf("failed to spend compute-earned blind credit on Private Selene: %+v err=%v", res, err)
 	}
 
-	// 6. Second withdrawal MUST fail closed (409 — balance is now 0)
+	// 6. Second withdrawal with a fresh nonce MUST fail closed (409 — balance is now 0)
+	wdSig2 := workerID.DualSign(WorkerWithdrawSignBytes(w.WorkerID, Denom1Dollar, "wave57-nonce-2"))
+	wdBody2, _ := json.Marshal(map[string]any{
+		"workerId":       w.WorkerID,
+		"blindedByDenom": map[string][]string{strconv.FormatUint(Denom1Dollar, 10): {base64.StdEncoding.EncodeToString(bReq)}},
+		"nonce":          "wave57-nonce-2",
+		"sig":            wdSig2,
+	})
 	rec2 := httptest.NewRecorder()
-	h2.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/compute/workers/withdraw-credits", bytes.NewReader(wdBody)))
+	h2.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/compute/workers/withdraw-credits", bytes.NewReader(wdBody2)))
 	if rec2.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on over-withdrawal, got %d", rec2.Code)
 	}

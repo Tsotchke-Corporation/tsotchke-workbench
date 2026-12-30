@@ -17,7 +17,16 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 		guardAddr == middleAddr || middleAddr == exitAddr || guardAddr == exitAddr {
 		return nil, errors.New("FAIL-CLOSED: 3-hop QUIC Q-Veil requires 3 distinct relay addresses")
 	}
-	id, err := GenerateScopedIdentity("vpn_client_3hop_quic")
+	// Distinct ephemeral identity per hop so colluding Guard/Middle/Exit cannot link client InitIDs.
+	guardID, err := GenerateScopedIdentity("client_guard")
+	if err != nil {
+		return nil, err
+	}
+	middleID, err := GenerateScopedIdentity("client_middle")
+	if err != nil {
+		return nil, err
+	}
+	exitID, err := GenerateScopedIdentity("client_exit")
 	if err != nil {
 		return nil, err
 	}
@@ -26,7 +35,7 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 	defer cancel()
 
 	// Hop 1: Client <-> Guard over migration-capable native QUIC/UDP (ALPN=h3)
-	mob, err := DialQuicMobileSession(dialCtx, guardAddr, id, opts.PadCells)
+	mob, err := DialQuicMobileSession(dialCtx, guardAddr, guardID, opts.PadCells)
 	if err != nil {
 		return nil, fmt.Errorf("3-hop QUIC dial guard: %w", err)
 	}
@@ -63,7 +72,7 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 
 	// Hop 2: Client <-> Middle (nested inside QUIC Guard)
 	guardPipe := &sessionPipe{sess: guardSess}
-	middleSess, err := HandshakeInitiator(guardPipe, id, opts.PadCells)
+	middleSess, err := HandshakeInitiator(guardPipe, middleID, opts.PadCells)
 	if err != nil {
 		_ = guardSess.Close()
 		return nil, fmt.Errorf("3-hop QUIC middle handshake: %w", err)
@@ -90,7 +99,7 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 
 	// Hop 3: Client <-> Exit (nested inside Middle -> QUIC Guard)
 	middlePipe := &sessionPipe{sess: middleSess}
-	exitSess, err := HandshakeInitiator(middlePipe, id, opts.PadCells)
+	exitSess, err := HandshakeInitiator(middlePipe, exitID, opts.PadCells)
 	if err != nil {
 		_ = middleSess.Close()
 		_ = guardSess.Close()
@@ -114,7 +123,7 @@ func StartClient3HopSOCKS5Quic(ctx context.Context, socksListen, guardAddr, midd
 		return nil, err
 	}
 	c := &ClientVPN{
-		Identity:   id,
+		Identity:   exitID,
 		SOCKSAddr:  ln.Addr().String(),
 		Listener:   ln,
 		innerSess:  exitSess,

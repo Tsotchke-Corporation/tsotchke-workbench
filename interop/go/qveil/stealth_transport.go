@@ -583,7 +583,12 @@ func DialStealthGuardWithProfile(guardAddr, serverName string, bridgeSecret []by
 // StartStealthClientSOCKS5 opens a full 2-hop Zero-Lattice-SPOF Q-Veil SOCKS5 VPN tunnel
 // disguised inside TLS 1.3 + active-probe-resistant WebSocket stealth transport!
 func StartStealthClientSOCKS5(socksAddr, guardAddr, serverName, exitAddr string, bridgeSecret []byte, voucher *AccessVoucher, insecureSkipVerify bool) (*ClientVPN, error) {
-	clientID, err := GenerateScopedIdentity("vpn_client")
+	// Distinct ephemeral identity per hop so colluding Guard and Exit cannot correlate client InitID.
+	guardID, err := GenerateScopedIdentity("client_guard")
+	if err != nil {
+		return nil, err
+	}
+	exitID, err := GenerateScopedIdentity("client_exit")
 	if err != nil {
 		return nil, err
 	}
@@ -591,7 +596,7 @@ func StartStealthClientSOCKS5(socksAddr, guardAddr, serverName, exitAddr string,
 	if err != nil {
 		return nil, err
 	}
-	outerSess, err := HandshakeInitiator(guardConn, clientID, true)
+	outerSess, err := HandshakeInitiator(guardConn, guardID, true)
 	if err != nil {
 		_ = guardConn.Close()
 		return nil, fmt.Errorf("stealth outer PQ handshake: %w", err)
@@ -619,7 +624,7 @@ func StartStealthClientSOCKS5(socksAddr, guardAddr, serverName, exitAddr string,
 	}
 
 	pipe := &sessionPipe{sess: outerSess}
-	innerSess, err := HandshakeInitiator(pipe, clientID, true)
+	innerSess, err := HandshakeInitiator(pipe, exitID, true)
 	if err != nil {
 		_ = outerSess.Close()
 		return nil, fmt.Errorf("stealth inner PQ handshake: %w", err)
@@ -631,7 +636,7 @@ func StartStealthClientSOCKS5(socksAddr, guardAddr, serverName, exitAddr string,
 		return nil, err
 	}
 	c := &ClientVPN{
-		Identity:  clientID,
+		Identity:  exitID,
 		SOCKSAddr: ln.Addr().String(),
 		Listener:  ln,
 		outerSess: outerSess,
@@ -656,7 +661,16 @@ func StartStealth3HopClientSOCKS5(socksAddr, guardAddr, serverName, middleAddr, 
 		guardAddr == middleAddr || middleAddr == exitAddr || guardAddr == exitAddr {
 		return nil, errors.New("FAIL-CLOSED: 3-hop Stealth Q-Veil requires 3 distinct relay addresses")
 	}
-	clientID, err := GenerateScopedIdentity("vpn_client_stealth_3hop")
+	// Distinct ephemeral identity per hop so colluding Guard/Middle/Exit cannot link client InitIDs.
+	guardID, err := GenerateScopedIdentity("client_guard")
+	if err != nil {
+		return nil, err
+	}
+	middleID, err := GenerateScopedIdentity("client_middle")
+	if err != nil {
+		return nil, err
+	}
+	exitID, err := GenerateScopedIdentity("client_exit")
 	if err != nil {
 		return nil, err
 	}
@@ -666,7 +680,7 @@ func StartStealth3HopClientSOCKS5(socksAddr, guardAddr, serverName, middleAddr, 
 	if err != nil {
 		return nil, err
 	}
-	guardSess, err := HandshakeInitiator(guardConn, clientID, true)
+	guardSess, err := HandshakeInitiator(guardConn, guardID, true)
 	if err != nil {
 		_ = guardConn.Close()
 		return nil, fmt.Errorf("stealth 3-hop guard handshake: %w", err)
@@ -695,7 +709,7 @@ func StartStealth3HopClientSOCKS5(socksAddr, guardAddr, serverName, middleAddr, 
 
 	// Hop 2: Client <-> Middle (nested inside Stealth Guard!)
 	guardPipe := &sessionPipe{sess: guardSess}
-	middleSess, err := HandshakeInitiator(guardPipe, clientID, true)
+	middleSess, err := HandshakeInitiator(guardPipe, middleID, true)
 	if err != nil {
 		_ = guardSess.Close()
 		return nil, fmt.Errorf("stealth 3-hop middle handshake: %w", err)
@@ -714,7 +728,7 @@ func StartStealth3HopClientSOCKS5(socksAddr, guardAddr, serverName, middleAddr, 
 
 	// Hop 3: Client <-> Exit (nested inside Middle -> Stealth Guard!)
 	middlePipe := &sessionPipe{sess: middleSess}
-	exitSess, err := HandshakeInitiator(middlePipe, clientID, true)
+	exitSess, err := HandshakeInitiator(middlePipe, exitID, true)
 	if err != nil {
 		_ = middleSess.Close()
 		_ = guardSess.Close()
@@ -729,7 +743,7 @@ func StartStealth3HopClientSOCKS5(socksAddr, guardAddr, serverName, middleAddr, 
 		return nil, err
 	}
 	c := &ClientVPN{
-		Identity:  clientID,
+		Identity:  exitID,
 		SOCKSAddr: ln.Addr().String(),
 		Listener:  ln,
 		outerSess: guardSess,

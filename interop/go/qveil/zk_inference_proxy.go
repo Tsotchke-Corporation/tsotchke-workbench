@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path"
 	"strconv"
@@ -317,8 +318,50 @@ func (p *ZKInferenceProxy) handleInference(w http.ResponseWriter, r *http.Reques
 	const jsonPadBlock = 4096
 	rawResp, readErr := io.ReadAll(io.LimitReader(upResp.Body, 16*1024*1024))
 	if readErr != nil {
+		if creditRes != nil {
+			// Upstream response failed before delivery: settle 0 debit for full blind change refund.
+			_, _ = p.CreditLedger.Settle(creditRes.ID, 0, blindedChange)
+		}
 		http.Error(w, "upstream response read failed", http.StatusBadGateway)
 		return
+	}
+	if creditRes != nil {
+		var actualDebit uint64
+		if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+			var usageWrap struct {
+				Usage struct {
+					PromptTokens     uint64 `json:"prompt_tokens"`
+					CompletionTokens uint64 `json:"completion_tokens"`
+					TotalTokens      uint64 `json:"total_tokens"`
+				} `json:"usage"`
+			}
+			var tokens uint64
+			if json.Unmarshal(rawResp, &usageWrap) == nil {
+				if usageWrap.Usage.TotalTokens > 0 {
+					tokens = usageWrap.Usage.TotalTokens
+				} else if usageWrap.Usage.PromptTokens > math.MaxUint64-usageWrap.Usage.CompletionTokens {
+					tokens = math.MaxUint64
+				} else {
+					tokens = usageWrap.Usage.PromptTokens + usageWrap.Usage.CompletionTokens
+				}
+			}
+			if tokens == 0 {
+				tokens = 1
+			}
+			if pricePerTok > 0 && tokens > math.MaxUint64/pricePerTok {
+				actualDebit = creditRes.Tendered
+			} else {
+				actualDebit = tokens * pricePerTok
+			}
+			if actualDebit > creditRes.Tendered {
+				actualDebit = creditRes.Tendered
+			}
+		}
+		if settled, sErr := p.CreditLedger.Settle(creditRes.ID, actualDebit, blindedChange); sErr == nil {
+			if metaBytes, mErr := json.Marshal(settled); mErr == nil {
+				w.Header().Set("X-QVeil-Settlement", base64.StdEncoding.EncodeToString(metaBytes))
+			}
+		}
 	}
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)

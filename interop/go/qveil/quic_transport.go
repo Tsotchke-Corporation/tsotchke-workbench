@@ -91,6 +91,7 @@ func (q *quicStreamConn) Close() error {
 type QuicListener struct {
 	Addr     string
 	Identity *ScopedIdentity
+	pc       *net.UDPConn
 	ln       *quic.Listener
 	padCells bool
 }
@@ -116,14 +117,26 @@ func ListenQuic(listenUDPAddr string, id *ScopedIdentity, padCells bool) (*QuicL
 	if err != nil {
 		return nil, err
 	}
-	qCfg := defaultQuicConfig()
-	ln, err := quic.ListenAddr(listenUDPAddr, tlsCfg, qCfg)
+	udpAddr, err := net.ResolveUDPAddr("udp", listenUDPAddr)
 	if err != nil {
+		return nil, fmt.Errorf("quic resolve %s: %w", listenUDPAddr, err)
+	}
+	pc, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return nil, fmt.Errorf("quic listen udp %s: %w", listenUDPAddr, err)
+	}
+	_ = pc.SetReadBuffer(8 << 20)
+	_ = pc.SetWriteBuffer(8 << 20)
+	qCfg := defaultQuicConfig()
+	ln, err := quic.Listen(pc, tlsCfg, qCfg)
+	if err != nil {
+		_ = pc.Close()
 		return nil, fmt.Errorf("quic listen %s: %w", listenUDPAddr, err)
 	}
 	return &QuicListener{
 		Addr:     ln.Addr().String(),
 		Identity: id,
+		pc:       pc,
 		ln:       ln,
 		padCells: padCells,
 	}, nil
@@ -150,7 +163,15 @@ func (q *QuicListener) AcceptSession(ctx context.Context) (*Session, error) {
 }
 
 func (q *QuicListener) Close() error {
-	return q.ln.Close()
+	lnErr := q.ln.Close()
+	var pcErr error
+	if q.pc != nil {
+		pcErr = q.pc.Close()
+	}
+	if lnErr != nil {
+		return lnErr
+	}
+	return pcErr
 }
 
 func quicClientSNI(addr string) string {

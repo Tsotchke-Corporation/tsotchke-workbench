@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -818,6 +819,83 @@ func (s *IssuerHTTPServer) handleThresholdDirectory(w http.ResponseWriter, r *ht
 	_ = json.NewEncoder(w).Encode(tsd)
 }
 
+// clientIPFromRequest extracts the client IP for rate limiting. When behind a
+// loopback or private reverse proxy (e.g. cloudflared/nginx/load balancer), it
+// respects CF-Connecting-IP and then the rightmost untrusted X-Forwarded-For IP.
+// Direct public connections cannot spoof proxy headers.
+func clientIPFromRequest(r *http.Request) string {
+	remoteHost := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		remoteHost = host
+	}
+	remoteIP := net.ParseIP(remoteHost)
+	if remoteIP != nil && !IsPrivateOrMetadataIP(remoteIP) {
+		return r.RemoteAddr
+	}
+	if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+		if ip := net.ParseIP(cfIP); ip != nil {
+			return ip.String()
+		}
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		var fallbackValid string
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			ip := net.ParseIP(cand)
+			if ip == nil {
+				continue
+			}
+			if fallbackValid == "" {
+				fallbackValid = ip.String()
+			}
+			if !IsPrivateOrMetadataIP(ip) {
+				return ip.String()
+			}
+		}
+		if fallbackValid != "" {
+			return fallbackValid
+		}
+	}
+	return r.RemoteAddr
+}
+
+func candidateReceiptKeys(rawReceipt string) []string {
+	var ids []string
+	switch {
+	case strings.HasPrefix(rawReceipt, "stripe:"):
+		parts := strings.Split(rawReceipt, ":")
+		if len(parts) >= 2 && parts[1] != "" {
+			ids = append(ids, "stripe:"+parts[1])
+		}
+	case strings.HasPrefix(rawReceipt, "solclaim:"):
+		parts := strings.SplitN(rawReceipt, ":", 3)
+		if len(parts) >= 2 && parts[1] != "" {
+			ids = append(ids, "solana:"+parts[1])
+		}
+	case strings.HasPrefix(rawReceipt, "stealthclaim:"):
+		parts := strings.SplitN(rawReceipt, ":", 4)
+		if len(parts) >= 3 && parts[2] != "" {
+			ids = append(ids, "solana:"+parts[2])
+		}
+	case strings.HasPrefix(rawReceipt, "pow:"):
+		parts := strings.Split(rawReceipt, ":")
+		if len(parts) >= 3 && parts[1] != "" && parts[2] != "" {
+			ids = append(ids, "pow:"+parts[1]+":"+parts[2])
+		}
+	default:
+		if rawReceipt != "" {
+			ids = append(ids, rawReceipt, "solana:"+rawReceipt)
+		}
+	}
+	keys := make([]string, 0, len(ids))
+	for _, id := range ids {
+		rh := sha3.Sum256([]byte(id))
+		keys = append(keys, hex.EncodeToString(rh[:]))
+	}
+	return keys
+}
+
 func (s *IssuerHTTPServer) handleBridgeClaim(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -827,7 +905,7 @@ func (s *IssuerHTTPServer) handleBridgeClaim(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "stealth bridge distributor not configured", http.StatusNotFound)
 		return
 	}
-	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(r.RemoteAddr) {
+	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(clientIPFromRequest(r)) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
@@ -870,7 +948,7 @@ func (s *IssuerHTTPServer) handlePoWChallenge(w http.ResponseWriter, r *http.Req
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(r.RemoteAddr) {
+	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(clientIPFromRequest(r)) {
 		http.Error(w, "too many PoW challenge requests", http.StatusTooManyRequests)
 		return
 	}
@@ -911,7 +989,7 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.billingRateLimiter != nil && !s.billingRateLimiter.Allow(r.RemoteAddr) {
+	if s.billingRateLimiter != nil && !s.billingRateLimiter.Allow(clientIPFromRequest(r)) {
 		http.Error(w, "too many blind-sign requests — please wait a moment", http.StatusTooManyRequests)
 		return
 	}
@@ -925,6 +1003,47 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Pre-decode blinded messages BEFORE calling external payment verifiers or burning receipts.
+	decodedMsgs := make([][]byte, 0, len(req.BlindedMessages))
+	for _, b64 := range req.BlindedMessages {
+		blinded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			http.Error(w, "invalid base64 blindedMessage", http.StatusBadRequest)
+			return
+		}
+		decodedMsgs = append(decodedMsgs, blinded)
+	}
+	batchDigest := ComputeBlindBatchDigest(decodedMsgs)
+	idemHeader := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	idemComposite := ""
+	if idemHeader != "" {
+		idemComposite = idemHeader + ":" + batchDigest
+	}
+	lookupIdem := idemComposite
+	if lookupIdem == "" {
+		lookupIdem = "auto:" + batchDigest
+	}
+
+	// Fast-reject already-spent receipts BEFORE calling external s.Verifier.VerifyPayment
+	// to stop replayed-receipt RPC amplification (while still letting exact idempotent
+	// retries on paid receipts proceed to verification).
+	isRawPoW := strings.HasPrefix(req.PaymentReceipt, "pow:")
+	for _, candKey := range candidateReceiptKeys(req.PaymentReceipt) {
+		s.mu.RLock()
+		_, alreadyUsed := s.usedReceipt[candKey]
+		s.mu.RUnlock()
+		if !alreadyUsed {
+			continue
+		}
+		if !isRawPoW && s.entitlements != nil {
+			if _, ok := s.entitlements.LookupIdempotent(candKey, lookupIdem); ok {
+				continue
+			}
+		}
+		http.Error(w, "payment receipt already redeemed", http.StatusConflict)
+		return
+	}
+
 	quota, receiptID, err := s.Verifier.VerifyPayment(r.Context(), req.PaymentReceipt)
 	if err != nil {
 		http.Error(w, "payment verification failed: "+err.Error(), http.StatusPaymentRequired)
@@ -935,26 +1054,8 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Pre-decode all blinded messages BEFORE burning the payment receipt so a malformed request
-	// never destroys a user's valid Stripe/Solana payment!
-	decodedMsgs := make([][]byte, 0, len(req.BlindedMessages))
-	for _, b64 := range req.BlindedMessages {
-		blinded, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			http.Error(w, "invalid base64 blindedMessage", http.StatusBadRequest)
-			return
-		}
-		decodedMsgs = append(decodedMsgs, blinded)
-	}
-
 	rh := sha3.Sum256([]byte(receiptID))
 	receiptKey := hex.EncodeToString(rh[:])
-	batchDigest := ComputeBlindBatchDigest(decodedMsgs)
-	idemHeader := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	idemComposite := ""
-	if idemHeader != "" {
-		idemComposite = idemHeader + ":" + batchDigest
-	}
 	allowPartial := idemHeader != "" || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-QVeil-Partial-Claim")), "true")
 	isSingleShotPoW := strings.HasPrefix(receiptID, "pow:")
 	if isSingleShotPoW {
@@ -965,7 +1066,7 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		// desktop app, or AutoConnect), preventing both lost replies and stranded passes!
 		allowPartial = true
 		if idemComposite == "" {
-			idemComposite = "auto:" + ComputeBlindBatchDigest(decodedMsgs)
+			idemComposite = "auto:" + batchDigest
 		}
 	}
 

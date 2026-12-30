@@ -112,7 +112,15 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session, clie
 		}
 		switch mt {
 		case MsgVoucherResume:
-			if g.Resumption == nil || g.Resumption.Verify(string(payload)) != nil {
+			g.VoucherVerifier.mu.Lock()
+			activeEpoch := g.VoucherVerifier.Epoch
+			graceEpoch := g.VoucherVerifier.graceEpoch
+			g.VoucherVerifier.mu.Unlock()
+			if g.Resumption == nil {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
+				return
+			}
+			if _, err := g.Resumption.VerifyForEpochs(string(payload), activeEpoch, graceEpoch); err != nil {
 				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
 				return
 			}
@@ -275,6 +283,27 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session, clie
 		buf := make([]byte, readCap)
 		for {
 			n, err := exitRWC.Read(buf)
+			// In padded mode, coalesce fragmented QUIC stream packets into a full aligned inner
+			// cell (up to readCap) so a 4046B/4088B inner cell is not sliced into 2+ outer cells.
+			// A short deadline guarantees handshake tails and small control frames flush promptly;
+			// non-padded mode bypasses coalescing completely.
+			if sess.padCells && err == nil && n > 0 && n < readCap {
+				_ = exitRWC.stream.SetReadDeadline(time.Now().Add(time.Millisecond))
+				for n < readCap {
+					m, rErr := exitRWC.Read(buf[n:])
+					n += m
+					if rErr != nil {
+						if ne, ok := rErr.(net.Error); ok && ne.Timeout() {
+							break
+						}
+						err = rErr
+						break
+					}
+				}
+				if err == nil {
+					_ = exitRWC.stream.SetReadDeadline(time.Time{})
+				}
+			}
 			if n > 0 {
 				if wErr := sess.SendFrame(MsgGuardTunnelRaw, 0, buf[:n]); wErr != nil {
 					return
@@ -294,8 +323,10 @@ type QuicExitServer struct {
 	Addr         string
 	Policy       ExitPolicy
 	PadCells     bool
+	RateLimiter  *IPRateLimiter
 	KernelRouter *ExitKernelTUNRouter // Optional Linux kernel qveil0 TUN + nftables MASQUERADE router!
 	UDPFastPath  *ExitUDPFastPath     // Optional raw-UDP L3 fast-path (zero HoL, zero 32-dgram cap!)
+	connSem      chan struct{}
 	ql           *QuicListener
 	cancel       context.CancelFunc
 }
@@ -318,12 +349,14 @@ func StartExitQuicWithIdentity(listenUDPAddr string, policy ExitPolicy, padCells
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &QuicExitServer{
-		Identity: id,
-		Addr:     ql.Addr,
-		Policy:   policy,
-		PadCells: padCells,
-		ql:       ql,
-		cancel:   cancel,
+		Identity:    id,
+		Addr:        ql.Addr,
+		Policy:      policy,
+		PadCells:    padCells,
+		RateLimiter: NewIPRateLimiter(30, 60),
+		connSem:     make(chan struct{}, 4096),
+		ql:          ql,
+		cancel:      cancel,
 	}
 	go e.serve(ctx)
 	return e, nil
@@ -343,7 +376,22 @@ func (e *QuicExitServer) serve(ctx context.Context) {
 			}
 			continue
 		}
+		if e.RateLimiter != nil && !e.RateLimiter.Allow(conn.RemoteAddr().String()) {
+			_ = conn.CloseWithError(0x100, "")
+			continue
+		}
+		if e.connSem != nil {
+			select {
+			case e.connSem <- struct{}{}:
+			default:
+				_ = conn.CloseWithError(0x100, "")
+				continue
+			}
+		}
 		go func(c *quic.Conn) {
+			if e.connSem != nil {
+				defer func() { <-e.connSem }()
+			}
 			stream, err := c.AcceptStream(ctx)
 			if err != nil {
 				_ = c.CloseWithError(0x100, "")
@@ -668,12 +716,17 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 	if guardUDPAddr == "" || exitUDPAddr == "" || guardUDPAddr == exitUDPAddr {
 		return nil, errors.New("FAIL-CLOSED: Q-Veil 2-hop QUIC VPN requires distinct guardUDPAddr and exitUDPAddr")
 	}
-	id, err := GenerateScopedIdentity("vpn_client")
+	// Distinct ephemeral identity per hop so colluding Guard and Exit cannot correlate client InitID.
+	guardID, err := GenerateScopedIdentity("client_guard")
+	if err != nil {
+		return nil, err
+	}
+	exitID, err := GenerateScopedIdentity("client_exit")
 	if err != nil {
 		return nil, err
 	}
 
-	mob, err := DialQuicMobileSession(ctx, guardUDPAddr, id, opts.PadCells)
+	mob, err := DialQuicMobileSession(ctx, guardUDPAddr, guardID, opts.PadCells)
 	if err != nil {
 		return nil, fmt.Errorf("quic dial guard: %w", err)
 	}
@@ -728,9 +781,9 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 	pipe := &sessionPipe{sess: outerSess}
 	var innerSess *Session
 	if opts.PureNonLattice {
-		innerSess, err = HandshakeInitiatorPureNonLattice(pipe, id, opts.PadCells)
+		innerSess, err = HandshakeInitiatorPureNonLattice(pipe, exitID, opts.PadCells)
 	} else {
-		innerSess, err = HandshakeInitiator(pipe, id, opts.PadCells)
+		innerSess, err = HandshakeInitiator(pipe, exitID, opts.PadCells)
 	}
 	if err != nil {
 		_ = mob.Close()
@@ -752,7 +805,7 @@ func StartClientSOCKS5Quic(ctx context.Context, socksListen, guardUDPAddr, exitU
 		return nil, err
 	}
 	c := &ClientVPN{
-		Identity:     id,
+		Identity:     exitID,
 		SOCKSAddr:    ln.Addr().String(),
 		Listener:     ln,
 		ResumeTicket: grantedTicket,

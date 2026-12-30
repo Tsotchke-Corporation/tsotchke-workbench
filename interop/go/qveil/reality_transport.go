@@ -494,12 +494,18 @@ func DialRealityStealth(guardAddr, sni, exitAddr string, bridgeSecret []byte, fp
 		return nil, nil, fmt.Errorf("uTLS REALITY handshake: %w", err)
 	}
 
-	clientID, err := GenerateScopedIdentity("vpn_client_reality")
+	// Distinct ephemeral identity per hop so colluding Guard and Exit cannot correlate client InitID.
+	guardID, err := GenerateScopedIdentity("client_guard")
 	if err != nil {
 		_ = uConn.Close()
 		return nil, nil, err
 	}
-	outerSess, err = HandshakeInitiator(&jitteredConn{Conn: uConn}, clientID, true)
+	exitID, err := GenerateScopedIdentity("client_exit")
+	if err != nil {
+		_ = uConn.Close()
+		return nil, nil, err
+	}
+	outerSess, err = HandshakeInitiator(&jitteredConn{Conn: uConn}, guardID, true)
 	if err != nil {
 		_ = uConn.Close()
 		return nil, nil, fmt.Errorf("QIP-01 outer handshake over REALITY: %w", err)
@@ -528,7 +534,7 @@ func DialRealityStealth(guardAddr, sni, exitAddr string, bridgeSecret []byte, fp
 		return nil, nil, errors.New("REALITY guard failed to dial exit")
 	}
 
-	innerSess, err = HandshakeInitiator(&sessionPipe{sess: outerSess}, clientID, true)
+	innerSess, err = HandshakeInitiator(&sessionPipe{sess: outerSess}, exitID, true)
 	if err != nil {
 		_ = outerSess.Close()
 		return nil, nil, fmt.Errorf("QIP-01 inner handshake over REALITY: %w", err)
@@ -562,7 +568,7 @@ func StartClientSOCKS5Reality(socksListen, guardAddr, sni, exitAddr string, brid
 		_ = outerSess.Close()
 		return nil, err
 	}
-	id, err := GenerateScopedIdentity("vpn_client_reality")
+	id, err := GenerateScopedIdentity("client_exit")
 	if err != nil {
 		_ = ln.Close()
 		_ = innerSess.Close()

@@ -16,6 +16,7 @@ import (
 //   2. Live HTTP POST /v1/puc/shielded/spend-m31 accepting `deepAliProof`, minting RFC 9474 blind vouchers
 //      with tier="paid_shielded_m31_deep_ali", and rejecting nullifier replay with HTTP 409.
 func TestWave60DeepAliCircleStarkAndLiveHTTPSpend(t *testing.T) {
+	t.Setenv("QVEIL_ALLOW_UNAUDITED_M31_PROTOTYPE", "1")
 	sk := [4]M31{11, 22, 33, 44}
 	rho := [4]M31{55, 66, 77, 88}
 	sib0 := [4]M31{99, 100, 101, 102}

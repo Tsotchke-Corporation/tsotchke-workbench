@@ -53,8 +53,9 @@ func TestQVeilWhisperEndToEndRatchetDeadDropAndAdversarial(t *testing.T) {
 		t.Fatalf("SIDE-CHANNEL FAILURE: non-uniform ciphertext lengths %d vs %d", len(env1.Ciphertext), len(env2.Ciphertext))
 	}
 
-	// 4. Route env1 through a Zero-Metadata RAM-only Dead-Drop Mailbox (burn-on-fetch)
+	// 4. Route env1 through a Zero-Metadata RAM-only Dead-Drop Mailbox (authenticated burn-on-fetch)
 	dd := NewWhisperDeadDropServer(time.Hour)
+	dd.BurnSecret = []byte("test-whisper-burn-secret")
 	ts := httptest.NewServer(dd.Handler())
 	defer ts.Close()
 
@@ -66,7 +67,9 @@ func TestQVeilWhisperEndToEndRatchetDeadDropAndAdversarial(t *testing.T) {
 	}
 	dropResp.Body.Close()
 
-	fetchResp, err := http.Get(ts.URL + "/v1/whisper/fetch/" + boxTag + "?burn=1")
+	fetchReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/whisper/fetch/"+boxTag+"?burn=1", nil)
+	fetchReq.Header.Set("X-QVeil-Burn-Secret", string(dd.BurnSecret))
+	fetchResp, err := http.DefaultClient.Do(fetchReq)
 	if err != nil || fetchResp.StatusCode != http.StatusOK {
 		t.Fatalf("dead-drop fetch failed: err=%v status=%v", err, fetchResp)
 	}

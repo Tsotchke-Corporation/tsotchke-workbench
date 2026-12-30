@@ -23,7 +23,8 @@ type ResumptionTicketIssuer struct {
 	ttl time.Duration
 }
 
-type resumptionTicketClaims struct {
+// ResumptionClaims holds the verified claims of a RAM-only AEAD resumption ticket.
+type ResumptionClaims struct {
 	Epoch     string `json:"epoch"`
 	IssuedAt  int64  `json:"iat"`
 	ExpiresAt int64  `json:"exp"`
@@ -51,7 +52,7 @@ func (r *ResumptionTicketIssuer) Mint(epoch string) (string, error) {
 		return "", err
 	}
 	now := time.Now()
-	claims, err := json.Marshal(resumptionTicketClaims{
+	claims, err := json.Marshal(ResumptionClaims{
 		Epoch:     epoch,
 		IssuedAt:  now.Unix(),
 		ExpiresAt: now.Add(r.ttl).Unix(),
@@ -67,34 +68,48 @@ func (r *ResumptionTicketIssuer) Mint(epoch string) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(ct), nil
 }
 
-func (r *ResumptionTicketIssuer) Verify(ticketB64 string) error {
+// VerifyForEpochs authenticates ticketB64, enforces expiration, and verifies that claims.Epoch
+// matches activeEpoch or graceEpoch when either is non-empty.
+func (r *ResumptionTicketIssuer) VerifyForEpochs(ticketB64, activeEpoch, graceEpoch string) (*ResumptionClaims, error) {
 	if r == nil || len(r.key) != chacha20poly1305.KeySize {
-		return errors.New("resumption issuer not initialized")
+		return nil, errors.New("resumption issuer not initialized")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(ticketB64)
 	if err != nil {
-		return errors.New("malformed resumption ticket")
+		return nil, errors.New("malformed resumption ticket")
 	}
 	aead, err := chacha20poly1305.New(r.key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ns := aead.NonceSize()
 	if len(raw) < ns+aead.Overhead() {
-		return errors.New("truncated resumption ticket")
+		return nil, errors.New("truncated resumption ticket")
 	}
 	pt, err := aead.Open(nil, raw[:ns], raw[ns:], []byte("qveil-resume-v1"))
 	if err != nil {
-		return errors.New("invalid or rotated resumption ticket")
+		return nil, errors.New("invalid or rotated resumption ticket")
 	}
-	var claims resumptionTicketClaims
+	var claims ResumptionClaims
 	if err := json.Unmarshal(pt, &claims); err != nil {
-		return errors.New("corrupt resumption ticket claims")
+		return nil, errors.New("corrupt resumption ticket claims")
 	}
 	if time.Now().Unix() > claims.ExpiresAt {
-		return errors.New("resumption ticket expired")
+		return nil, errors.New("resumption ticket expired")
 	}
-	return nil
+	if activeEpoch != "" || graceEpoch != "" {
+		matchesActive := activeEpoch != "" && claims.Epoch == activeEpoch
+		matchesGrace := graceEpoch != "" && claims.Epoch == graceEpoch
+		if !matchesActive && !matchesGrace {
+			return nil, errors.New("resumption ticket epoch mismatch")
+		}
+	}
+	return &claims, nil
+}
+
+func (r *ResumptionTicketIssuer) Verify(ticketB64 string) error {
+	_, err := r.VerifyForEpochs(ticketB64, "", "")
+	return err
 }
 
 func encodeVoucherAccepted(ticket string) []byte {

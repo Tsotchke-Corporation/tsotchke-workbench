@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -45,6 +46,7 @@ type ComputeWorker struct {
 	VRAMGB              float64          `json:"vramGb"`
 	SupportedTaskKinds  []string         `json:"supportedTaskKinds"`
 	PQCPubKeyHex        string           `json:"pqcPubKeyHex,omitempty"`
+	Identity            *PublicIdentity  `json:"identity,omitempty"`
 	RegisteredAtUnix    int64            `json:"registeredAtUnix"`
 	LastHeartbeatUnix   int64            `json:"lastHeartbeatUnix"`
 	VerifiedJobs        uint64           `json:"verifiedJobs"`
@@ -52,6 +54,14 @@ type ComputeWorker struct {
 	EarnedMicrocredits  uint64           `json:"earnedMicrocredits"`
 	SlashedMicrocredits uint64           `json:"slashedMicrocredits"`
 	Banned              bool             `json:"banned"`
+}
+
+var errWithdrawUnauthorized = errors.New("unauthorized worker withdrawal")
+
+// WorkerWithdrawSignBytes returns the canonical domain-separated message a worker
+// must sign with DualSig (Ed25519 + SLH-DSA + ML-DSA-87) to withdraw blind credits.
+func WorkerWithdrawSignBytes(workerID string, amount uint64, nonce string) []byte {
+	return []byte("qveil-worker-withdraw:" + workerID + ":" + strconv.FormatUint(amount, 10) + ":" + nonce)
 }
 
 type VerifiedTaskKind string
@@ -78,22 +88,25 @@ type MarketplaceTask struct {
 }
 
 type ComputeMarketplace struct {
-	mu      sync.Mutex
-	workers map[string]*ComputeWorker
-	tasks   map[string]*MarketplaceTask
-	order   []string
-	walPath string
+	mu                 sync.Mutex
+	workers            map[string]*ComputeWorker
+	tasks              map[string]*MarketplaceTask
+	usedWithdrawNonces map[string]struct{}
+	order              []string
+	walPath            string
 }
 
 type marketplaceWALRecord struct {
-	Kind   string         `json:"kind"` // "worker_state"
-	Worker *ComputeWorker `json:"worker"`
+	Kind          string         `json:"kind"` // "worker_state" | "withdraw_nonce"
+	Worker        *ComputeWorker `json:"worker,omitempty"`
+	WithdrawNonce string         `json:"withdrawNonce,omitempty"`
 }
 
 func NewComputeMarketplace() *ComputeMarketplace {
 	return &ComputeMarketplace{
-		workers: make(map[string]*ComputeWorker),
-		tasks:   make(map[string]*MarketplaceTask),
+		workers:            make(map[string]*ComputeWorker),
+		tasks:              make(map[string]*MarketplaceTask),
+		usedWithdrawNonces: make(map[string]struct{}),
 	}
 }
 
@@ -137,6 +150,12 @@ func (m *ComputeMarketplace) AttachWAL(path string) error {
 				cp := *rec.Worker
 				m.workers[cp.WorkerID] = &cp
 			}
+			if rec.WithdrawNonce != "" {
+				if m.usedWithdrawNonces == nil {
+					m.usedWithdrawNonces = make(map[string]struct{})
+				}
+				m.usedWithdrawNonces[rec.WithdrawNonce] = struct{}{}
+			}
 		}
 		if isLast {
 			validEnd = int64(len(raw))
@@ -152,11 +171,11 @@ func (m *ComputeMarketplace) AttachWAL(path string) error {
 	return nil
 }
 
-func (m *ComputeMarketplace) persistWorkerLocked(w *ComputeWorker) {
-	if m.walPath == "" || w == nil {
+func (m *ComputeMarketplace) persistRecordLocked(rec marketplaceWALRecord) {
+	if m.walPath == "" {
 		return
 	}
-	b, err := json.Marshal(marketplaceWALRecord{Kind: "worker_state", Worker: w})
+	b, err := json.Marshal(rec)
 	if err != nil {
 		return
 	}
@@ -169,6 +188,13 @@ func (m *ComputeMarketplace) persistWorkerLocked(w *ComputeWorker) {
 	_ = f.Close()
 }
 
+func (m *ComputeMarketplace) persistWorkerLocked(w *ComputeWorker) {
+	if w == nil {
+		return
+	}
+	m.persistRecordLocked(marketplaceWALRecord{Kind: "worker_state", Worker: w})
+}
+
 func randHexID(prefix string) string {
 	var b [8]byte
 	_, _ = io.ReadFull(rand.Reader, b[:])
@@ -178,6 +204,19 @@ func randHexID(prefix string) string {
 func (m *ComputeMarketplace) RegisterWorker(w *ComputeWorker) (*ComputeWorker, error) {
 	if w == nil || w.Class == "" {
 		return nil, errors.New("participantClass is required")
+	}
+	var clonedID *PublicIdentity
+	if w.Identity != nil {
+		if err := w.Identity.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid worker public identity: %w", err)
+		}
+		clonedID = &PublicIdentity{
+			Role:   w.Identity.Role,
+			IDHex:  w.Identity.IDHex,
+			EdPub:  append([]byte(nil), w.Identity.EdPub...),
+			SlhPub: append([]byte(nil), w.Identity.SlhPub...),
+			DsaPub: append([]byte(nil), w.Identity.DsaPub...),
+		}
 	}
 	now := time.Now().Unix()
 	m.mu.Lock()
@@ -192,13 +231,20 @@ func (m *ComputeMarketplace) RegisterWorker(w *ComputeWorker) (*ComputeWorker, e
 		if len(w.SupportedTaskKinds) > 0 {
 			existing.SupportedTaskKinds = w.SupportedTaskKinds
 		}
+		// Never overwrite or attach an Identity on re-registration (prevents worker takeover).
 		cp := *existing
 		return &cp, nil
 	}
-	w.RegisteredAtUnix = now
-	w.LastHeartbeatUnix = now
 	cp := *w
-	m.workers[w.WorkerID] = &cp
+	cp.Identity = clonedID
+	cp.VerifiedJobs = 0
+	cp.SlashedCount = 0
+	cp.EarnedMicrocredits = 0
+	cp.SlashedMicrocredits = 0
+	cp.Banned = false
+	cp.RegisteredAtUnix = now
+	cp.LastHeartbeatUnix = now
+	m.workers[cp.WorkerID] = &cp
 	m.persistWorkerLocked(&cp)
 	out := cp
 	return &out, nil
@@ -380,6 +426,126 @@ func (m *ComputeMarketplace) SubmitAndVerify(req VerifiedSubmissionReq) (*Verifi
 	}, nil
 }
 
+func sumBlindedDenomTotal(blindedByDenom map[uint64][][]byte, keys *DenominatedKeyDirectory) (uint64, error) {
+	if keys == nil {
+		return 0, errors.New("denominated blind-credit keys not enabled")
+	}
+	if len(blindedByDenom) == 0 {
+		return 0, errors.New("blindedByDenom required")
+	}
+	var totalReq uint64
+	for d, msgs := range blindedByDenom {
+		if _, ok := keys.Issuers[d]; !ok {
+			return 0, fmt.Errorf("unsupported denomination %d", d)
+		}
+		for range msgs {
+			if totalReq > math.MaxUint64-d {
+				return 0, errors.New("withdrawal amount overflow")
+			}
+			totalReq += d
+		}
+	}
+	if totalReq == 0 {
+		return 0, errors.New("zero withdrawal requested")
+	}
+	return totalReq, nil
+}
+
+// WithdrawBlindCreditsAuthorized verifies a worker's DualSig over
+// "qveil-worker-withdraw:<workerID>:<amount>:<nonce>" and replay-checks nonce before
+// blind-signing or debiting earned microcredits.
+func (m *ComputeMarketplace) WithdrawBlindCreditsAuthorized(
+	workerID string,
+	blindedByDenom map[uint64][][]byte,
+	keys *DenominatedKeyDirectory,
+	nonce string,
+	sig *DualSig,
+) (withdrawn uint64, remaining uint64, sigsByDenom map[string][]string, err error) {
+	if nonce == "" || sig == nil {
+		return 0, 0, nil, fmt.Errorf("%w: nonce and DualSig required", errWithdrawUnauthorized)
+	}
+	totalReq, err := sumBlindedDenomTotal(blindedByDenom, keys)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	nonceKey := workerID + ":" + nonce
+
+	m.mu.Lock()
+	w, ok := m.workers[workerID]
+	if !ok {
+		m.mu.Unlock()
+		return 0, 0, nil, errors.New("unknown workerId")
+	}
+	if w.Banned {
+		m.mu.Unlock()
+		return 0, 0, nil, errors.New("banned worker cannot withdraw")
+	}
+	if w.Identity == nil {
+		m.mu.Unlock()
+		return 0, 0, nil, fmt.Errorf("%w: worker has no registered PublicIdentity", errWithdrawUnauthorized)
+	}
+	if m.usedWithdrawNonces == nil {
+		m.usedWithdrawNonces = make(map[string]struct{})
+	}
+	if _, reused := m.usedWithdrawNonces[nonceKey]; reused {
+		m.mu.Unlock()
+		return 0, w.EarnedMicrocredits, nil, errors.New("withdrawal nonce already used")
+	}
+	if w.EarnedMicrocredits < totalReq {
+		bal := w.EarnedMicrocredits
+		m.mu.Unlock()
+		return 0, bal, nil, fmt.Errorf("insufficient earned balance (%d < %d)", bal, totalReq)
+	}
+	pub := *w.Identity
+	m.mu.Unlock()
+
+	if vErr := DualVerify(pub, WorkerWithdrawSignBytes(workerID, totalReq, nonce), *sig); vErr != nil {
+		return 0, 0, nil, fmt.Errorf("%w: %v", errWithdrawUnauthorized, vErr)
+	}
+
+	sigsByDenom, err = signBlindedByDenom(blindedByDenom, keys)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w, ok = m.workers[workerID]
+	if !ok {
+		return 0, 0, nil, errors.New("unknown workerId")
+	}
+	if w.Banned {
+		return 0, 0, nil, errors.New("banned worker cannot withdraw")
+	}
+	if _, reused := m.usedWithdrawNonces[nonceKey]; reused {
+		return 0, w.EarnedMicrocredits, nil, errors.New("withdrawal nonce already used")
+	}
+	if w.EarnedMicrocredits < totalReq {
+		return 0, w.EarnedMicrocredits, nil, fmt.Errorf("insufficient earned balance (%d < %d)", w.EarnedMicrocredits, totalReq)
+	}
+	w.EarnedMicrocredits -= totalReq
+	m.usedWithdrawNonces[nonceKey] = struct{}{}
+	m.persistWorkerLocked(w)
+	m.persistRecordLocked(marketplaceWALRecord{Kind: "withdraw_nonce", WithdrawNonce: nonceKey})
+	return totalReq, w.EarnedMicrocredits, sigsByDenom, nil
+}
+
+func signBlindedByDenom(blindedByDenom map[uint64][][]byte, keys *DenominatedKeyDirectory) (map[string][]string, error) {
+	sigsByDenom := make(map[string][]string, len(blindedByDenom))
+	for d, msgs := range blindedByDenom {
+		iss := keys.Issuers[d]
+		keyStr := strconv.FormatUint(d, 10)
+		for _, msg := range msgs {
+			sig, sErr := iss.BlindSign(msg)
+			if sErr != nil {
+				return nil, fmt.Errorf("blind sign failed: %w", sErr)
+			}
+			sigsByDenom[keyStr] = append(sigsByDenom[keyStr], base64.StdEncoding.EncodeToString(sig))
+		}
+	}
+	return sigsByDenom, nil
+}
+
 // WithdrawBlindCredits converts a verified worker's earned microcredits into real
 // denominated RFC 9474 blind-credit notes (immediately spendable on Q-Veil VPN or Private Selene!).
 func (m *ComputeMarketplace) WithdrawBlindCredits(
@@ -387,42 +553,36 @@ func (m *ComputeMarketplace) WithdrawBlindCredits(
 	blindedByDenom map[uint64][][]byte,
 	keys *DenominatedKeyDirectory,
 ) (withdrawn uint64, remaining uint64, sigsByDenom map[string][]string, err error) {
-	if keys == nil {
-		return 0, 0, nil, errors.New("denominated blind-credit keys not enabled")
-	}
-	if len(blindedByDenom) == 0 {
-		return 0, 0, nil, errors.New("blindedByDenom required")
-	}
-	var totalReq uint64
-	for d, msgs := range blindedByDenom {
-		if _, ok := keys.Issuers[d]; !ok {
-			return 0, 0, nil, fmt.Errorf("unsupported denomination %d", d)
-		}
-		for range msgs {
-			totalReq += d
-		}
-	}
-	if totalReq == 0 {
-		return 0, 0, nil, errors.New("zero withdrawal requested")
+	totalReq, err := sumBlindedDenomTotal(blindedByDenom, keys)
+	if err != nil {
+		return 0, 0, nil, err
 	}
 
-	// Pre-sign before debiting so malformed blinded payloads never lose worker balance.
-	sigsByDenom = make(map[string][]string, len(blindedByDenom))
-	for d, msgs := range blindedByDenom {
-		iss := keys.Issuers[d]
-		keyStr := strconv.FormatUint(d, 10)
-		for _, msg := range msgs {
-			sig, sErr := iss.BlindSign(msg)
-			if sErr != nil {
-				return 0, 0, nil, fmt.Errorf("blind sign failed: %w", sErr)
-			}
-			sigsByDenom[keyStr] = append(sigsByDenom[keyStr], base64.StdEncoding.EncodeToString(sig))
-		}
+	m.mu.Lock()
+	w, ok := m.workers[workerID]
+	if !ok {
+		m.mu.Unlock()
+		return 0, 0, nil, errors.New("unknown workerId")
+	}
+	if w.Banned {
+		m.mu.Unlock()
+		return 0, 0, nil, errors.New("banned worker cannot withdraw")
+	}
+	if w.EarnedMicrocredits < totalReq {
+		bal := w.EarnedMicrocredits
+		m.mu.Unlock()
+		return 0, bal, nil, fmt.Errorf("insufficient earned balance (%d < %d)", bal, totalReq)
+	}
+	m.mu.Unlock()
+
+	sigsByDenom, err = signBlindedByDenom(blindedByDenom, keys)
+	if err != nil {
+		return 0, 0, nil, err
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	w, ok := m.workers[workerID]
+	w, ok = m.workers[workerID]
 	if !ok {
 		return 0, 0, nil, errors.New("unknown workerId")
 	}
@@ -559,9 +719,15 @@ func (s *ComputeHTTPServer) handleWorkerWithdrawCredits(w http.ResponseWriter, r
 	var req struct {
 		WorkerID       string              `json:"workerId"`
 		BlindedByDenom map[string][]string `json:"blindedByDenom"`
+		Nonce          string              `json:"nonce"`
+		Sig            *DualSig            `json:"sig"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.Nonce == "" || req.Sig == nil {
+		http.Error(w, "worker withdrawal requires nonce and DualSig over qveil-worker-withdraw:<workerId>:<amount>:<nonce>", http.StatusUnauthorized)
 		return
 	}
 	decoded := make(map[uint64][][]byte, len(req.BlindedByDenom))
@@ -580,8 +746,12 @@ func (s *ComputeHTTPServer) handleWorkerWithdrawCredits(w http.ResponseWriter, r
 			decoded[d] = append(decoded[d], raw)
 		}
 	}
-	withdrawn, rem, sigs, err := s.Market.WithdrawBlindCredits(req.WorkerID, decoded, s.CreditKeys)
+	withdrawn, rem, sigs, err := s.Market.WithdrawBlindCreditsAuthorized(req.WorkerID, decoded, s.CreditKeys, req.Nonce, req.Sig)
 	if err != nil {
+		if errors.Is(err, errWithdrawUnauthorized) {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}

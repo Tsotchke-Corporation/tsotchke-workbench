@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -231,8 +232,17 @@ func (s *IssuerHTTPServer) handleShieldedSpend(w http.ResponseWriter, r *http.Re
 		decodedMsgs = append(decodedMsgs, b)
 	}
 
-	// Pre-sign blinded messages BEFORE burning the shielded nullifier so malformed RSA inputs
-	// never destroy a valid unspent shielded note.
+	// Verify spend proof and burn nullifier BEFORE calling BlindSign so unverified
+	// or replayed spends can never obtain blind signatures from the issuer key.
+	var rho32, sk32 [32]byte
+	copy(rho32[:], rhoRaw)
+	copy(sk32[:], skRaw)
+	nullifier, err := s.ShieldedPool.VerifyAndSpend(req.Amount, rho32, sk32, req.Proof, s.ShieldedPool.CurrentSlot())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+
 	s.mu.RLock()
 	activeIssuer := s.Issuer
 	s.mu.RUnlock()
@@ -244,15 +254,6 @@ func (s *IssuerHTTPServer) handleShieldedSpend(w http.ResponseWriter, r *http.Re
 			return
 		}
 		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
-	}
-
-	var rho32, sk32 [32]byte
-	copy(rho32[:], rhoRaw)
-	copy(sk32[:], skRaw)
-	nullifier, err := s.ShieldedPool.VerifyAndSpend(req.Amount, rho32, sk32, req.Proof, s.ShieldedPool.CurrentSlot())
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
 	}
 	if s.Analytics != nil {
 		s.Analytics.RecordBlindMint("puc_shielded", len(sigs))
@@ -273,6 +274,10 @@ func (s *IssuerHTTPServer) handleShieldedSpend(w http.ResponseWriter, r *http.Re
 func (s *IssuerHTTPServer) handleShieldedSpendM31(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if os.Getenv("QVEIL_ALLOW_UNAUDITED_M31_PROTOTYPE") != "1" {
+		http.Error(w, "M31 prototype disabled in production pending Stwo/Plonky3 audit", http.StatusNotImplemented)
 		return
 	}
 	if s.ShieldedPool == nil {
@@ -341,6 +346,11 @@ func (s *IssuerHTTPServer) handleShieldedSpendM31(w http.ResponseWriter, r *http
 		}
 		decodedMsgs = append(decodedMsgs, b)
 	}
+	nfHex, err := s.ShieldedPool.SpendM31Nullifier(nullifier)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	s.mu.RLock()
 	activeIssuer := s.Issuer
 	s.mu.RUnlock()
@@ -352,12 +362,6 @@ func (s *IssuerHTTPServer) handleShieldedSpendM31(w http.ResponseWriter, r *http
 			return
 		}
 		sigs = append(sigs, base64.StdEncoding.EncodeToString(sig))
-	}
-
-	nfHex, err := s.ShieldedPool.SpendM31Nullifier(nullifier)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
 	}
 	if s.Analytics != nil {
 		s.Analytics.RecordBlindMint(analyticsKind, len(sigs))

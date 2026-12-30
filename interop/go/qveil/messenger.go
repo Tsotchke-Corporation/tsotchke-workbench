@@ -3,8 +3,10 @@ package qveil
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/hmac"
 	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/sha3"
 	"crypto/subtle"
 	"encoding/binary"
@@ -14,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,10 +44,11 @@ import (
 // ============================================================================
 
 const (
-	WhisperCellSize      = 4096 // Uniform padded plaintext size (defeats length-correlation attacks)
-	WhisperMaxPlaintext  = WhisperCellSize - 4
-	WhisperDefaultBoxTTL = 24 * time.Hour
-	WhisperMaxBoxMsgs    = 256
+	WhisperCellSize       = 4096 // Uniform padded plaintext size (defeats length-correlation attacks)
+	WhisperMaxPlaintext   = WhisperCellSize - 4
+	WhisperDefaultBoxTTL  = 24 * time.Hour
+	WhisperMaxBoxMsgs     = 256
+	maxWhisperSkippedKeys = 64 // Bounded out-of-order skipped-message-key cache per epoch
 )
 
 // HybridKEMPublic holds the triple-family Zero-Lattice-SPOF KEM public keys:
@@ -255,8 +259,17 @@ type WhisperRatchetSession struct {
 	recvChainKey [32]byte
 	epoch        uint64
 	sendMsgNum   uint64
+	recvMsgNum   uint64
 	seenRecv     map[uint64]struct{}
+	skippedKeys  map[uint64][]byte
 	initialized  bool
+}
+
+func clearSkippedKeysLocked(m map[uint64][]byte) {
+	for k, v := range m {
+		zeroBytes(v)
+		delete(m, k)
+	}
 }
 
 func kdfWhisper32(domain string, parts ...[]byte) [32]byte {
@@ -322,11 +335,12 @@ func NewWhisperInitiatorSession(local *WhisperProfile, peerBundle WhisperPreKeyB
 		return nil, err
 	}
 	return &WhisperRatchetSession{
-		local:      local,
-		peerIDHex:  peerBundle.Identity.IDHex,
-		peerKEMPub: peerBundle.KEMPub,
-		activeKEM:  local.KEM,
-		seenRecv:   make(map[uint64]struct{}),
+		local:       local,
+		peerIDHex:   peerBundle.Identity.IDHex,
+		peerKEMPub:  peerBundle.KEMPub,
+		activeKEM:   local.KEM,
+		seenRecv:    make(map[uint64]struct{}),
+		skippedKeys: make(map[uint64][]byte),
 	}, nil
 }
 
@@ -336,10 +350,11 @@ func NewWhisperResponderSession(local *WhisperProfile, peerIDHex string) (*Whisp
 		return nil, errors.New("local profile and peerIDHex required")
 	}
 	return &WhisperRatchetSession{
-		local:     local,
-		peerIDHex: peerIDHex,
-		activeKEM: local.KEM,
-		seenRecv:  make(map[uint64]struct{}),
+		local:       local,
+		peerIDHex:   peerIDHex,
+		activeKEM:   local.KEM,
+		seenRecv:    make(map[uint64]struct{}),
+		skippedKeys: make(map[uint64][]byte),
 	}, nil
 }
 
@@ -370,7 +385,10 @@ func (s *WhisperRatchetSession) Encrypt(plaintext []byte, forcePQRatchet bool) (
 		s.sendChainKey = kdfWhisper32("qveil-whisper-chain-v1", s.rootKey[:], []byte("send"), []byte(s.local.Identity.IDHex))
 		s.recvChainKey = kdfWhisper32("qveil-whisper-chain-v1", s.rootKey[:], []byte("recv"), []byte(s.peerIDHex))
 		s.sendMsgNum = 0
+		s.recvMsgNum = 0
 		s.seenRecv = make(map[uint64]struct{})
+		clearSkippedKeysLocked(s.skippedKeys)
+		s.skippedKeys = make(map[uint64][]byte)
 		s.initialized = true
 
 		// Rotate our own ephemeral PQ KEM keypair so peer can ratchet back with fresh break-in recovery!
@@ -429,8 +447,18 @@ func (s *WhisperRatchetSession) Decrypt(env *WhisperEnvelope) ([]byte, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.seenRecv == nil {
+		s.seenRecv = make(map[uint64]struct{})
+	}
+	if s.skippedKeys == nil {
+		s.skippedKeys = make(map[uint64][]byte)
+	}
 
-	if env.KEMCT != nil {
+	isRatchet := env.KEMCT != nil
+	var nextRoot, nextSendChain, nextRecvChain [32]byte
+	var recvChain [32]byte
+	var startMsgNum uint64
+	if isRatchet {
 		if env.SenderPub == nil || env.SenderSig == nil || env.NextKEMPub == nil {
 			return nil, errors.New("FAIL-CLOSED: PQ ratchet envelope missing authenticated header")
 		}
@@ -453,43 +481,119 @@ func (s *WhisperRatchetSession) Decrypt(env *WhisperEnvelope) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("FAIL-CLOSED: PQ hybrid decapsulate failed: %w", err)
 		}
-		s.rootKey = kdfWhisper32("qveil-whisper-root-v1", s.rootKey[:], shared)
+		nextRoot = kdfWhisper32("qveil-whisper-root-v1", s.rootKey[:], shared)
 		// Note: peer's "send" chain is our "recv" chain!
-		s.recvChainKey = kdfWhisper32("qveil-whisper-chain-v1", s.rootKey[:], []byte("send"), []byte(s.peerIDHex))
-		s.sendChainKey = kdfWhisper32("qveil-whisper-chain-v1", s.rootKey[:], []byte("recv"), []byte(s.local.Identity.IDHex))
-		s.peerKEMPub = *env.NextKEMPub
-		s.epoch = env.Epoch
-		s.sendMsgNum = 0
-		s.seenRecv = make(map[uint64]struct{})
-		s.initialized = true
+		nextRecvChain = kdfWhisper32("qveil-whisper-chain-v1", nextRoot[:], []byte("send"), []byte(s.peerIDHex))
+		nextSendChain = kdfWhisper32("qveil-whisper-chain-v1", nextRoot[:], []byte("recv"), []byte(s.local.Identity.IDHex))
+		recvChain = nextRecvChain
+		startMsgNum = 0
 	} else {
 		if !s.initialized || env.Epoch != s.epoch {
 			return nil, errors.New("FAIL-CLOSED: unexpected whisper epoch")
 		}
+		if _, dup := s.seenRecv[env.MsgNum]; dup {
+			return nil, errors.New("FAIL-CLOSED: replayed whisper message number")
+		}
+		// Out-of-order message whose key was previously cached in skippedKeys
+		if sk, ok := s.skippedKeys[env.MsgNum]; ok {
+			aead, err := chacha20poly1305.NewX(sk)
+			if err != nil {
+				return nil, err
+			}
+			aad := whisperAAD(env.Epoch, env.MsgNum, s.peerIDHex, s.local.Identity.IDHex)
+			cell, err := aead.Open(nil, env.Nonce, env.Ciphertext, aad)
+			if err != nil {
+				return nil, errors.New("FAIL-CLOSED: whisper AEAD authentication failed")
+			}
+			pt, err := unpadWhisperCell(cell)
+			if err != nil {
+				return nil, err
+			}
+			zeroBytes(sk)
+			delete(s.skippedKeys, env.MsgNum)
+			s.seenRecv[env.MsgNum] = struct{}{}
+			return pt, nil
+		}
+		recvChain = s.recvChainKey
+		startMsgNum = s.recvMsgNum
 	}
 
-	if _, dup := s.seenRecv[env.MsgNum]; dup {
-		return nil, errors.New("FAIL-CLOSED: replayed whisper message number")
+	if env.MsgNum < startMsgNum {
+		return nil, errors.New("FAIL-CLOSED: whisper message number out of window or already seen")
+	}
+	if env.MsgNum-startMsgNum > maxWhisperSkippedKeys {
+		return nil, errors.New("FAIL-CLOSED: whisper message gap exceeds skipped-key window")
 	}
 
-	// Derive message key and advance recvChainKey
-	msgKey := kdfWhisper32("qveil-whisper-msgkey-v1", s.recvChainKey[:])
-	nextChain := kdfWhisper32("qveil-whisper-chainstep-v1", s.recvChainKey[:])
+	// Derive any skipped keys and the target message key in locals first so a tampered
+	// ciphertext never corrupts recvChainKey, epoch, or skippedKeys.
+	tempChain := recvChain
+	var pendingSkipped map[uint64][]byte
+	if env.MsgNum > startMsgNum {
+		pendingSkipped = make(map[uint64][]byte, int(env.MsgNum-startMsgNum))
+		for i := startMsgNum; i < env.MsgNum; i++ {
+			sk := kdfWhisper32("qveil-whisper-msgkey-v1", tempChain[:])
+			kCopy := make([]byte, 32)
+			copy(kCopy, sk[:])
+			pendingSkipped[i] = kCopy
+			tempChain = kdfWhisper32("qveil-whisper-chainstep-v1", tempChain[:])
+		}
+	}
+	msgKey := kdfWhisper32("qveil-whisper-msgkey-v1", tempChain[:])
+	nextChain := kdfWhisper32("qveil-whisper-chainstep-v1", tempChain[:])
 
 	aead, err := chacha20poly1305.NewX(msgKey[:])
 	if err != nil {
+		for _, v := range pendingSkipped {
+			zeroBytes(v)
+		}
 		return nil, err
 	}
 	aad := whisperAAD(env.Epoch, env.MsgNum, s.peerIDHex, s.local.Identity.IDHex)
 	cell, err := aead.Open(nil, env.Nonce, env.Ciphertext, aad)
 	if err != nil {
+		for _, v := range pendingSkipped {
+			zeroBytes(v)
+		}
 		return nil, errors.New("FAIL-CLOSED: whisper AEAD authentication failed")
 	}
 	pt, err := unpadWhisperCell(cell)
 	if err != nil {
+		for _, v := range pendingSkipped {
+			zeroBytes(v)
+		}
 		return nil, err
 	}
+
+	if isRatchet {
+		s.rootKey = nextRoot
+		s.sendChainKey = nextSendChain
+		s.peerKEMPub = *env.NextKEMPub
+		s.epoch = env.Epoch
+		s.sendMsgNum = 0
+		s.seenRecv = make(map[uint64]struct{})
+		clearSkippedKeysLocked(s.skippedKeys)
+		s.skippedKeys = make(map[uint64][]byte)
+		s.initialized = true
+	}
+	for k, v := range pendingSkipped {
+		s.skippedKeys[k] = v
+	}
+	// Enforce hard upper bound of maxWhisperSkippedKeys (evict lowest msgNum first).
+	for len(s.skippedKeys) > maxWhisperSkippedKeys {
+		var oldest uint64
+		first := true
+		for k := range s.skippedKeys {
+			if first || k < oldest {
+				oldest = k
+				first = false
+			}
+		}
+		zeroBytes(s.skippedKeys[oldest])
+		delete(s.skippedKeys, oldest)
+	}
 	s.recvChainKey = nextChain
+	s.recvMsgNum = env.MsgNum + 1
 	s.seenRecv[env.MsgNum] = struct{}{}
 	return pt, nil
 }
@@ -513,9 +617,13 @@ type deadDropItem struct {
 
 // WhisperDeadDropServer is a zero-knowledge, RAM-only async mailbox relay.
 type WhisperDeadDropServer struct {
-	mu    sync.Mutex
-	ttl   time.Duration
-	boxes map[string][]deadDropItem
+	mu              sync.Mutex
+	ttl             time.Duration
+	boxes           map[string][]deadDropItem
+	rateLimiter     *IPRateLimiter
+	BurnSecret      []byte   // Optional secret authorizing ?burn=1 via X-QVeil-Burn-Secret (raw or HMAC-SHA256 hex of "whisper-burn:"+tag)
+	AllowPublicBurn bool     // Default false: unauthenticated ?burn=1 returns 403 Forbidden
+	AllowedOrigins  []string // Optional strict CORS origin allowlist (never emits wildcard '*')
 }
 
 func NewWhisperDeadDropServer(ttl time.Duration) *WhisperDeadDropServer {
@@ -523,9 +631,42 @@ func NewWhisperDeadDropServer(ttl time.Duration) *WhisperDeadDropServer {
 		ttl = WhisperDefaultBoxTTL
 	}
 	return &WhisperDeadDropServer{
-		ttl:   ttl,
-		boxes: make(map[string][]deadDropItem),
+		ttl:         ttl,
+		boxes:       make(map[string][]deadDropItem),
+		rateLimiter: NewIPRateLimiter(20, 40),
 	}
+}
+
+func (d *WhisperDeadDropServer) isOriginAllowed(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	for _, allowed := range d.AllowedOrigins {
+		if origin == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *WhisperDeadDropServer) isBurnAuthorized(r *http.Request, tag string) bool {
+	if d.AllowPublicBurn {
+		return true
+	}
+	if len(d.BurnSecret) == 0 {
+		return false
+	}
+	hdr := strings.TrimSpace(r.Header.Get("X-QVeil-Burn-Secret"))
+	if hdr == "" {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(hdr), d.BurnSecret) == 1 {
+		return true
+	}
+	mac := hmac.New(sha256.New, d.BurnSecret)
+	mac.Write([]byte("whisper-burn:" + tag))
+	expectedHex := hex.EncodeToString(mac.Sum(nil))
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(hdr)), []byte(expectedHex)) == 1
 }
 
 func (d *WhisperDeadDropServer) Handler() http.Handler {
@@ -533,11 +674,19 @@ func (d *WhisperDeadDropServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/whisper/drop/", d.handleDrop)
 	mux.HandleFunc("/v1/whisper/fetch/", d.handleFetch)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		origin := r.Header.Get("Origin")
+		if d.isOriginAllowed(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-QVeil-Burn-Secret")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if d.rateLimiter != nil && !d.rateLimiter.Allow(clientIPFromRequest(r)) {
+			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
 		}
 		mux.ServeHTTP(w, r)
@@ -625,12 +774,17 @@ func (d *WhisperDeadDropServer) handleFetch(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "mailbox tag must be 64-char hex", http.StatusBadRequest)
 		return
 	}
+	wantBurn := r.URL.Query().Get("burn") == "1"
+	if wantBurn && !d.isBurnAuthorized(r, tag) {
+		http.Error(w, "burn requires valid X-QVeil-Burn-Secret", http.StatusForbidden)
+		return
+	}
 	now := time.Now().UTC()
 	d.mu.Lock()
 	d.purgeLocked(tag, now)
 	items := append([]deadDropItem(nil), d.boxes[tag]...)
-	// Burn-on-fetch option (?burn=1) leaves zero trace in RAM once retrieved!
-	if r.URL.Query().Get("burn") == "1" {
+	// Authenticated burn-on-fetch (?burn=1) leaves zero trace in RAM once retrieved!
+	if wantBurn {
 		delete(d.boxes, tag)
 	}
 	d.mu.Unlock()

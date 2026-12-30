@@ -106,6 +106,17 @@ jobs:
           go build -o /tmp/qveil-issuer ./cmd/qveil-issuer
           go build -o /tmp/qveil-zk-proxy ./cmd/qveil-zk-proxy
           go build -o /tmp/qveil-compute ./cmd/qveil-compute
+      - name: Wave 98 Q-Veil native fuzz-smoke gate (3s per target)
+        working-directory: interop/go
+        run: |
+          for target in \
+            FuzzRealityClientHelloParser \
+            FuzzL3UDPInfoCodec \
+            FuzzOpenVoucherVaultCodec \
+            FuzzVerifyDirectoryJSON \
+            FuzzValidateExitTarget; do
+            go test ./qveil -run=^$ -fuzz="^${target}$" -fuzztime=3s
+          done
 
   rust-stark:
     name: Rust Circle-STARK M31 — DEEP-ALI AIR Prover & Verifier

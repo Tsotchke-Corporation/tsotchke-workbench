@@ -160,10 +160,11 @@ func TestComputeHTTPServerMeteredBlindCreditsAndChangeReissuance(t *testing.T) {
 	}
 	rResp.Body.Close()
 
-	// 4. COMMIT with actual_debit = $0.40 (400,000 uC) and request $0.60 (6 x $0.10) blind change!
+	// 4. COMMIT settles server-side reservation ceiling (BudgetMicros = $0.50, NOT caller-supplied $0.40)
+	// and reissues $0.50 (5 x $0.10) blind change!
 	pub10c, _ := keys.PublicKey(Denom10Cents)
-	changeReqs := make([]string, 6)
-	for i := 0; i < 6; i++ {
+	changeReqs := make([]string, 5)
+	for i := 0; i < 5; i++ {
 		bm, _, err := NewBlindedVoucherRequest("2026-12", pub10c)
 		if err != nil {
 			t.Fatal(err)
@@ -175,7 +176,7 @@ func TestComputeHTTPServerMeteredBlindCreditsAndChangeReissuance(t *testing.T) {
 		"lease_id":                  "lease-m1",
 		"generation":                0,
 		"reducer":                   ReducerQuantumShots,
-		"actual_debit_microcredits": 400_000,
+		"actual_debit_microcredits": 0, // Must be ignored in favor of server-side budget ceiling
 		"blinded_change_base64":     map[string][]string{"100000": changeReqs},
 	})
 	cResp, err := http.Post(ts.URL+"/v1/compute/commit", "application/json", bytes.NewReader(commitBody))
@@ -188,10 +189,10 @@ func TestComputeHTTPServerMeteredBlindCreditsAndChangeReissuance(t *testing.T) {
 	_ = json.NewDecoder(cResp.Body).Decode(&out)
 	cResp.Body.Close()
 
-	if out.Settlement.ActualDebit != 400_000 || out.Settlement.ReissuedChange != 600_000 {
+	if out.Settlement.ActualDebit != 500_000 || out.Settlement.ReissuedChange != 500_000 {
 		t.Fatalf("unexpected settlement totals: %+v", out.Settlement)
 	}
-	if len(out.Settlement.ChangeSignatures[Denom10Cents]) != 6 {
-		t.Fatalf("expected 6 signed $0.10 change notes, got %d", len(out.Settlement.ChangeSignatures[Denom10Cents]))
+	if len(out.Settlement.ChangeSignatures[Denom10Cents]) != 5 {
+		t.Fatalf("expected 5 signed $0.10 change notes, got %d", len(out.Settlement.ChangeSignatures[Denom10Cents]))
 	}
 }

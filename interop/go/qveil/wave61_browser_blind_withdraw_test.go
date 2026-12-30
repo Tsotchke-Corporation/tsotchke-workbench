@@ -65,12 +65,29 @@ func TestWave61BrowserWorkerEarnWithdrawAndSpendBlindCreditE2E(t *testing.T) {
 	}
 
 	// Execute full browser flow in real Node using the exact BrowserRFC9474JS engine
+	workerID, err := GenerateScopedIdentity("compute_worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerPub := workerID.Public()
+	workerPubJSON, _ := json.Marshal(workerPub)
+	const fixedWorkerID = "browser-wave61-worker"
+	const withdrawNonce = "wave61-nonce-1"
+	withdrawSigJSON, _ := json.Marshal(workerID.DualSign(WorkerWithdrawSignBytes(fixedWorkerID, 10_000, withdrawNonce)))
+
 	jsScript := BrowserRFC9474JS + `
 (async () => {
   const base = process.env.BASE_URL;
   const reg = await (await fetch(base + '/v1/compute/workers/register', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ participantClass: 'browser_webgpu', accelerator: 'WebGPU', vramGb: 4, supportedTaskKinds: ['freivalds_matmul'] })
+    body: JSON.stringify({
+      workerId: process.env.WORKER_ID,
+      participantClass: 'browser_webgpu',
+      accelerator: 'WebGPU',
+      vramGb: 4,
+      supportedTaskKinds: ['freivalds_matmul'],
+      identity: JSON.parse(process.env.WORKER_PUB_JSON)
+    })
   })).json();
   const n = 8;
   const A = Array.from({length: n*n}, (_, i) => ((i * 7 + 3) % 11) * 0.25);
@@ -99,7 +116,12 @@ func TestWave61BrowserWorkerEarnWithdrawAndSpendBlindCreditE2E(t *testing.T) {
   const pending = await QVeilRFC9474.blindVoucher(dir.denominationPubKeys['10000']);
   const wResp = await fetch(base + '/v1/compute/workers/withdraw-credits', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ workerId: reg.workerId, blindedByDenom: { '10000': [pending.blindedMessageB64] } })
+    body: JSON.stringify({
+      workerId: reg.workerId,
+      blindedByDenom: { '10000': [pending.blindedMessageB64] },
+      nonce: process.env.WITHDRAW_NONCE,
+      sig: JSON.parse(process.env.WITHDRAW_SIG_JSON)
+    })
   });
   if (!wResp.ok) throw new Error('withdraw failed: ' + await wResp.text());
   const wOut = await wResp.json();
@@ -108,7 +130,13 @@ func TestWave61BrowserWorkerEarnWithdrawAndSpendBlindCreditE2E(t *testing.T) {
 })().catch(e => { console.error(e); process.exit(1); });
 `
 	cmd := exec.Command(nodeBin, "-e", jsScript)
-	cmd.Env = append(cmd.Env, "BASE_URL="+ts.URL)
+	cmd.Env = append(cmd.Env,
+		"BASE_URL="+ts.URL,
+		"WORKER_ID="+fixedWorkerID,
+		"WORKER_PUB_JSON="+string(workerPubJSON),
+		"WITHDRAW_NONCE="+withdrawNonce,
+		"WITHDRAW_SIG_JSON="+string(withdrawSigJSON),
+	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("Node browser E2E failed: %v\nOutput:\n%s", err, string(out))

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,7 +40,7 @@ const (
 
 // ScopedIdentity holds a triple-family node identity:
 // 1. Classical Ed25519
-// 2. Pure Hash-Based NIST FIPS-205 SLH-DSA-SHAKE-128f (ZERO lattice assumptions!)
+// 2. Pure Hash-Based NIST FIPS-205 SLH-DSA-SHA2-128f (ZERO lattice assumptions!)
 // 3. Lattice Defense-in-Depth NIST FIPS-204 ML-DSA-87
 type ScopedIdentity struct {
 	Role    string
@@ -113,7 +114,7 @@ func (id *ScopedIdentity) Public() PublicIdentity {
 
 type DualSig struct {
 	EdSig  []byte `json:"edSig"`
-	SlhSig []byte `json:"slhSig"` // FIPS-205 SLH-DSA-SHAKE-128f pure hash-based signature (zero lattice assumptions)
+	SlhSig []byte `json:"slhSig"` // FIPS-205 SLH-DSA-SHA2-128f pure hash-based signature (zero lattice assumptions)
 	DsaSig []byte `json:"dsaSig"`
 }
 
@@ -337,8 +338,10 @@ type Session struct {
 	rxCtBuf   []byte        // Reusable ciphertext scratch buffer (guarded by rxMu)
 	rxAEAD    cipher.AEAD
 	rxPrefix  [4]byte
-	rxEpoch   uint32
-	rxHighest int64
+	rxEpoch      uint32
+	rxHighest    int64 // Legacy mirror (clamped to math.MaxInt64) for existing white-box tests; replay check uses rxHighestU64/rxHighestSet.
+	rxHighestU64 uint64
+	rxHighestSet bool
 
 	// RFC 9221 QUIC DATAGRAM & Raw-UDP L3 E2E PQ fast-path (lock-free atomic key swap,
 	// previous-epoch grace key for zero-drop 5-min SPQR rekey, and 2048-pkt RFC 6479 replay window!)
@@ -1320,6 +1323,8 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 		}
 		s.rxEpoch = nextEpoch
 		s.rxHighest = -1
+		s.rxHighestU64 = 0
+		s.rxHighestSet = false
 		s.rxAEAD = nextRxAEAD
 		s.rxPrefix = nextRxPref
 		s.publishDgramRx(nextRxAEAD, nextRxPref)
@@ -1405,6 +1410,8 @@ func (s *Session) handleRekeyRespLocked(pt []byte) error {
 	// Responder switched its TX immediately after sending MsgRekeyResp, so switch RX now
 	s.rxEpoch = nextEpoch
 	s.rxHighest = -1
+	s.rxHighestU64 = 0
+	s.rxHighestSet = false
 	s.rxAEAD = nextRxAEAD
 	s.rxPrefix = nextRxPref
 	s.publishDgramRx(nextRxAEAD, nextRxPref)
@@ -1464,8 +1471,12 @@ func (s *Session) RecvFrame() (msgType byte, streamID uint32, payload []byte, wi
 		var usePrefix [4]byte
 		promoting := false
 		if epoch == s.rxEpoch {
-			if int64(seq) <= s.rxHighest {
-				return 0, 0, nil, 0, fmt.Errorf("replay rejected: seq=%d highest=%d", seq, s.rxHighest)
+			if s.rxHighestSet {
+				if seq <= s.rxHighestU64 {
+					return 0, 0, nil, 0, fmt.Errorf("replay rejected: seq=%d highest=%d", seq, s.rxHighestU64)
+				}
+			} else if s.rxHighest >= 0 && seq <= uint64(s.rxHighest) {
+				return 0, 0, nil, 0, fmt.Errorf("replay rejected: seq=%d highest=%d", seq, uint64(s.rxHighest))
 			}
 			useAEAD = s.rxAEAD
 			usePrefix = s.rxPrefix
@@ -1509,11 +1520,20 @@ func (s *Session) RecvFrame() (msgType byte, streamID uint32, payload []byte, wi
 				zeroBytes(s.rootKey)
 				s.rootKey = s.nextRx.rootKey
 				s.nextRx = nil
+				s.rxHighest = -1
+				s.rxHighestU64 = 0
+				s.rxHighestSet = false
 				s.rekeyCount.Add(1)
 			}
 			s.rkMu.Unlock()
 		}
-		s.rxHighest = int64(seq)
+		s.rxHighestU64 = seq
+		s.rxHighestSet = true
+		if seq > math.MaxInt64 {
+			s.rxHighest = math.MaxInt64
+		} else {
+			s.rxHighest = int64(seq)
+		}
 
 		if flags == 1 {
 			if len(pt) < 4 {
