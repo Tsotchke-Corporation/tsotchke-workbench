@@ -8,7 +8,10 @@
 
 const http = require('node:http');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
+const { loadMoonlabPqcWasm } = require('./public/moonlab_pqc_wasm');
 const { MAX_QUBITS, MAX_OPS, ALLOWED_GATES } = require('./src/quantum_preflight');
 const { parseOpenQasm } = require('./src/openqasm');
 const { SCHEMA_VERSION, canonicalJson, planJob, executeAndBuildCard, verifyCardOffline, forkCard } = require('./src/card');
@@ -125,10 +128,691 @@ const COMPUTE_RL_BURST = 60;
 const COMPUTE_RL_REFILL_PER_SEC = 10;
 const COMPUTE_RATE_BUCKETS = new Map();
 const QVEIL_PUC_JOB_CLASSES = ['quantum_sim', 'georefine_quant', 'inference_verify', 'merkle_relay'];
-const QVEIL_PUC_MAX_SEEN_NONCES = 16384;
-const QVEIL_PUC_SEEN_NONCES = new Set();
+const QVEIL_PUC_SEEN_NONCES = new Set(); // Retained export mirror for diagnostics; live enforcement uses durable append-only WAL with ZERO FIFO eviction.
 const QVEIL_PUC_WASM_MODULE = '/wasm/eshkol_qveil_puc_verify.wasm';
+const QVEIL_PUC_DEFAULT_WASM_PATH = path.join(PUBLIC_DIR, 'wasm', 'eshkol_qveil_puc_verify.wasm');
+const QVEIL_PUC_DEFAULT_PQC_WASM_PATH = path.join(PUBLIC_DIR, 'wasm', 'moonlab_pqc.wasm');
+const QVEIL_PUC_DEFAULT_TIMESTAMP_WINDOW_SEC = 24 * 60 * 60; // ±24h strict freshness window
+const QVEIL_PUC_MIN_NONCE_BYTES = 16;
+const QVEIL_PUC_MAX_NONCE_BYTES = 64;
+const QVEIL_PUC_MAX_BODY_BYTES = 256 * 1024; // Accommodates Triple-Family PQ worker + quorum attestations (bounded anti-OOM)
+const QVEIL_PUC_DEFAULT_WAL_PATH = path.join(os.tmpdir(), 'tsotchke-workbench-puc-nonces.wal.jsonl');
 let qveilGlobalBytes = 0;
+
+// ============================================================================
+// WAVE 122C (C-3a): REAL CRYPTOGRAPHIC PQ + ESHKOL WASM PUC VERIFICATION & WAL
+// ============================================================================
+
+const BLAKE2B_IV = [
+  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn,
+  0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn,
+  0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+];
+const BLAKE2B_SIGMA = [
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+  [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+  [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+  [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+  [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+  [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+  [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+  [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+  [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+];
+const MASK64 = 0xffffffffffffffffn;
+
+function blake2bRotr64(x, n) {
+  return ((x >> n) | ((x << (64n - n)) & MASK64)) & MASK64;
+}
+
+// RFC 7693 BLAKE2b-256 (bit-exact with Go golang.org/x/crypto/blake2b.New256(nil)).
+function blake2b256(input) {
+  const data = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  const h = BLAKE2B_IV.slice();
+  h[0] ^= 0x01010020n; // fanout=1, depth=1, keylen=0, digest_length=32
+
+  const m = new Array(16);
+  const v = new Array(16);
+  const compress = (block, t, isLast) => {
+    for (let i = 0; i < 16; i++) {
+      m[i] = block.readBigUInt64LE(i * 8);
+    }
+    for (let i = 0; i < 8; i++) {
+      v[i] = h[i];
+      v[i + 8] = BLAKE2B_IV[i];
+    }
+    v[12] ^= t & MASK64;
+    v[13] ^= (t >> 64n) & MASK64;
+    if (isLast) v[14] ^= MASK64;
+
+    const G = (a, b, c, d, x, y) => {
+      v[a] = (v[a] + v[b] + x) & MASK64;
+      v[d] = blake2bRotr64(v[d] ^ v[a], 32n);
+      v[c] = (v[c] + v[d]) & MASK64;
+      v[b] = blake2bRotr64(v[b] ^ v[c], 24n);
+      v[a] = (v[a] + v[b] + y) & MASK64;
+      v[d] = blake2bRotr64(v[d] ^ v[a], 16n);
+      v[c] = (v[c] + v[d]) & MASK64;
+      v[b] = blake2bRotr64(v[b] ^ v[c], 63n);
+    };
+
+    for (let r = 0; r < 12; r++) {
+      const s = BLAKE2B_SIGMA[r];
+      G(0, 4, 8, 12, m[s[0]], m[s[1]]);
+      G(1, 5, 9, 13, m[s[2]], m[s[3]]);
+      G(2, 6, 10, 14, m[s[4]], m[s[5]]);
+      G(3, 7, 11, 15, m[s[6]], m[s[7]]);
+      G(0, 5, 10, 15, m[s[8]], m[s[9]]);
+      G(1, 6, 11, 12, m[s[10]], m[s[11]]);
+      G(2, 7, 8, 13, m[s[12]], m[s[13]]);
+      G(3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    for (let i = 0; i < 8; i++) {
+      h[i] = (h[i] ^ v[i] ^ v[i + 8]) & MASK64;
+    }
+  };
+
+  const block = Buffer.alloc(128);
+  let offset = 0;
+  while (data.length - offset > 128) {
+    data.copy(block, 0, offset, offset + 128);
+    offset += 128;
+    compress(block, BigInt(offset), false);
+  }
+  block.fill(0);
+  const rem = data.length - offset;
+  if (rem > 0) data.copy(block, 0, offset, data.length);
+  compress(block, BigInt(data.length), true);
+
+  const out = Buffer.alloc(32);
+  for (let i = 0; i < 4; i++) {
+    out.writeBigUInt64LE(h[i], i * 8);
+  }
+  return out;
+}
+
+// FIPS-205 SLH-DSA-SHA2-128f pure verifier (empty context, bit-exact with Go circl slhdsa.SHA2_128f).
+const SLHDSA_SHA2_128F_ZERO_PAD = Buffer.alloc(48);
+function slhSha2_128fHash(pkSeed, adrsC, payload) {
+  return crypto.createHash('sha256')
+    .update(pkSeed)
+    .update(SLHDSA_SHA2_128F_ZERO_PAD)
+    .update(adrsC)
+    .update(payload)
+    .digest()
+    .subarray(0, 16);
+}
+function slhBase2b(bytes, b, outLen) {
+  const out = new Array(outLen);
+  let inIdx = 0;
+  let bits = 0;
+  let total = 0;
+  const mask = (1 << b) - 1;
+  for (let i = 0; i < outLen; i++) {
+    while (bits < b) {
+      total = (total << 8) | bytes[inIdx++];
+      bits += 8;
+    }
+    bits -= b;
+    out[i] = (total >>> bits) & mask;
+  }
+  return out;
+}
+function verifySlhDsaSha2_128f(pkBytes, msgBytes, sigBytes) {
+  if (!pkBytes || pkBytes.length !== 32 || !sigBytes || sigBytes.length !== 17088) return false;
+  const pk = Buffer.from(pkBytes);
+  const sig = Buffer.from(sigBytes);
+  const msg = Buffer.from(msgBytes);
+  const pkSeed = pk.subarray(0, 16);
+  const pkRoot = pk.subarray(16, 32);
+
+  // FIPS-205 pure domain prefix M' = 0x00 || len(ctx=0) || M
+  const R = sig.subarray(0, 16);
+  const inner = crypto.createHash('sha256')
+    .update(R)
+    .update(pkSeed)
+    .update(pkRoot)
+    .update(Buffer.from([0x00, 0x00]))
+    .update(msg)
+    .digest();
+  const mgfSeed = Buffer.concat([R, pkSeed, inner]);
+  const h0 = crypto.createHash('sha256').update(mgfSeed).update(Buffer.from([0, 0, 0, 0])).digest();
+  const h1 = crypto.createHash('sha256').update(mgfSeed).update(Buffer.from([0, 0, 0, 1])).digest();
+  const digest = Buffer.concat([h0, h1.subarray(0, 2)]); // m = 34 bytes
+
+  const md = digest.subarray(0, 25);
+  let idxTree = digest.readBigUInt64BE(25) & ((1n << 63n) - 1n);
+  let idxLeaf = digest[33] & 0x07;
+
+  // Compressed 22-byte ADRS^c: [0]=layer(1B), [1..8]=tree(8B BE), [9]=type(1B), [10..13]=w5, [14..17]=w6, [18..21]=w7
+  const makeAdrs = (layer, tree, type) => {
+    const a = Buffer.alloc(22);
+    a[0] = layer & 0xff;
+    a.writeBigUInt64BE(tree, 1);
+    a[9] = type & 0xff;
+    return a;
+  };
+
+  // 1. FORS verification (k=33, a=6, n=16 -> 3696 bytes starting at offset 16)
+  const indices = slhBase2b(md, 6, 33);
+  const forsRoots = Buffer.alloc(33 * 16);
+  let sigOff = 16;
+  const forsAdrs = makeAdrs(0, idxTree, 3); // FORS_TREE = 3
+  forsAdrs.writeUInt32BE(idxLeaf, 10);
+  const pairBuf = Buffer.alloc(32);
+
+  for (let i = 0; i < 33; i++) {
+    const sk = sig.subarray(sigOff, sigOff + 16);
+    sigOff += 16;
+    let treeIdx = (i << 6) + indices[i];
+    forsAdrs.writeUInt32BE(0, 14);
+    forsAdrs.writeUInt32BE(treeIdx >>> 0, 18);
+    let node = slhSha2_128fHash(pkSeed, forsAdrs, sk);
+    for (let j = 0; j < 6; j++) {
+      const auth = sig.subarray(sigOff, sigOff + 16);
+      sigOff += 16;
+      forsAdrs.writeUInt32BE(j + 1, 14);
+      if (((indices[i] >>> j) & 1) === 0) {
+        treeIdx = treeIdx >>> 1;
+        forsAdrs.writeUInt32BE(treeIdx >>> 0, 18);
+        node.copy(pairBuf, 0);
+        auth.copy(pairBuf, 16);
+      } else {
+        treeIdx = (treeIdx - 1) >>> 1;
+        forsAdrs.writeUInt32BE(treeIdx >>> 0, 18);
+        auth.copy(pairBuf, 0);
+        node.copy(pairBuf, 16);
+      }
+      node = slhSha2_128fHash(pkSeed, forsAdrs, pairBuf);
+    }
+    node.copy(forsRoots, i * 16);
+  }
+  const forsPkAdrs = makeAdrs(0, idxTree, 4); // FORS_ROOTS = 4
+  forsPkAdrs.writeUInt32BE(idxLeaf, 10);
+  let node = slhSha2_128fHash(pkSeed, forsPkAdrs, forsRoots);
+
+  // 2. Hypertree XMSS verification (d=22 layers, hp=3, WOTS+ len=35)
+  const wotsTmp = Buffer.alloc(35 * 16);
+  for (let layer = 0; layer < 22; layer++) {
+    const nibbles = slhBase2b(node, 4, 32);
+    let csum = 0;
+    for (let i = 0; i < 32; i++) csum += 15 - nibbles[i];
+    nibbles.push((csum >>> 8) & 0xf, (csum >>> 4) & 0xf, csum & 0xf);
+
+    const wotsAdrs = makeAdrs(layer, idxTree, 0); // WOTS_HASH = 0
+    wotsAdrs.writeUInt32BE(idxLeaf, 10);
+    for (let i = 0; i < 35; i++) {
+      let tmp = sig.subarray(sigOff, sigOff + 16);
+      sigOff += 16;
+      wotsAdrs.writeUInt32BE(i, 14);
+      for (let step = nibbles[i]; step < 15; step++) {
+        wotsAdrs.writeUInt32BE(step, 18);
+        tmp = slhSha2_128fHash(pkSeed, wotsAdrs, tmp);
+      }
+      tmp.copy(wotsTmp, i * 16);
+    }
+    const wotsPkAdrs = makeAdrs(layer, idxTree, 1); // WOTS_PK = 1
+    wotsPkAdrs.writeUInt32BE(idxLeaf, 10);
+    node = slhSha2_128fHash(pkSeed, wotsPkAdrs, wotsTmp);
+
+    const treeAdrs = makeAdrs(layer, idxTree, 2); // TREE = 2
+    let tIdx = idxLeaf;
+    for (let j = 0; j < 3; j++) {
+      const auth = sig.subarray(sigOff, sigOff + 16);
+      sigOff += 16;
+      treeAdrs.writeUInt32BE(j + 1, 14);
+      if (((idxLeaf >>> j) & 1) === 0) {
+        tIdx = tIdx >>> 1;
+        treeAdrs.writeUInt32BE(tIdx >>> 0, 18);
+        node.copy(pairBuf, 0);
+        auth.copy(pairBuf, 16);
+      } else {
+        tIdx = (tIdx - 1) >>> 1;
+        treeAdrs.writeUInt32BE(tIdx >>> 0, 18);
+        auth.copy(pairBuf, 0);
+        node.copy(pairBuf, 16);
+      }
+      node = slhSha2_128fHash(pkSeed, treeAdrs, pairBuf);
+    }
+    if (layer < 21) {
+      idxLeaf = Number(idxTree & 7n);
+      idxTree >>= 3n;
+    }
+  }
+  return crypto.timingSafeEqual(node, pkRoot);
+}
+
+// Isolated EshkolRuntime sandbox + compiled WASM module cache (zero global console mutation).
+let eshkolSandbox = null;
+const eshkolCompiledCache = new Map();
+const moonlabPqcCache = new Map();
+
+function getEshkolRuntimeSandbox() {
+  if (eshkolSandbox) return eshkolSandbox;
+  const rtPath = path.join(PUBLIC_DIR, 'vendor', 'eshkol-runtime.js');
+  const src = fs.readFileSync(rtPath, 'utf8');
+  let activeSink = null;
+  const isolatedConsole = {
+    log: (...args) => {
+      if (!activeSink) return;
+      const s = args.map((a) => String(a)).join(' ').trim();
+      if (!s) return;
+      for (const part of s.split(/\r?\n/)) {
+        const trimmed = part.trim();
+        if (trimmed) activeSink.push(trimmed);
+      }
+    },
+    warn: () => {},
+    error: () => {},
+  };
+  const ctx = {
+    console: isolatedConsole,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Int32Array,
+    Uint32Array,
+    Float64Array,
+    BigInt64Array,
+    BigUint64Array,
+    DataView,
+    ArrayBuffer,
+    Math,
+    Date,
+    performance,
+    WebAssembly,
+    Map,
+    Set,
+    Error,
+    document: {
+      getElementById: () => null,
+      createElement: () => ({}),
+      querySelector: () => null,
+    },
+    navigator: { userAgent: 'tsotchke-workbench-server' },
+  };
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
+  vm.runInNewContext(`${src}\nthis.__EshkolRuntime = EshkolRuntime;`, ctx);
+  if (typeof ctx.__EshkolRuntime !== 'function') {
+    throw new Error('EshkolRuntime failed to initialize from public/vendor/eshkol-runtime.js');
+  }
+  eshkolSandbox = {
+    RuntimeCtor: ctx.__EshkolRuntime,
+    setSink(arr) {
+      activeSink = arr;
+    },
+  };
+  return eshkolSandbox;
+}
+
+// Instantiates and executes the REAL compiled Eshkol WASM policy verifier (`eshkol_qveil_puc_verify.wasm`)
+// via Node's WebAssembly.instantiate and validates all 4 formal witness lines [1, 1, 1, 1].
+// Fails CLOSED on missing file, invalid WASM, instantiation error, or witness failure.
+async function executeEshkolPucPolicyWasm(wasmPath) {
+  const targetPath = wasmPath || QVEIL_PUC_DEFAULT_WASM_PATH;
+  const st = fs.statSync(targetPath);
+  const cacheKey = `${targetPath}:${st.size}:${st.mtimeMs}`;
+  let entry = eshkolCompiledCache.get(cacheKey);
+  if (!entry) {
+    const bytes = new Uint8Array(fs.readFileSync(targetPath));
+    const wasmMod = await WebAssembly.compile(bytes);
+    const importsList = WebAssembly.Module.imports(wasmMod);
+    entry = { bytes, wasmMod, importsList };
+    if (eshkolCompiledCache.size >= 8) eshkolCompiledCache.clear();
+    eshkolCompiledCache.set(cacheKey, entry);
+  }
+  const sandbox = getEshkolRuntimeSandbox();
+  const rt = new sandbox.RuntimeCtor();
+  rt.prepareWasm(entry.bytes);
+  const imps = rt.createImports();
+  if (imps && imps.env) {
+    for (const imp of entry.importsList) {
+      if (imp.module === 'env' && imp.kind === 'function' && typeof imps.env[imp.name] !== 'function') {
+        imps.env[imp.name] = () => {
+          throw new Error(`Unexpected call to unlinked Eshkol WASM symbol env.${imp.name}`);
+        };
+      }
+    }
+  }
+  const instance = await WebAssembly.instantiate(entry.wasmMod, imps);
+  rt.setInstance(instance);
+  if (typeof instance.exports.main !== 'function') {
+    throw new Error('Eshkol PUC WASM module does not export main()');
+  }
+  const lines = [];
+  sandbox.setSink(lines);
+  try {
+    instance.exports.main(0, 0);
+  } finally {
+    sandbox.setSink(null);
+  }
+  const nums = lines.map((l) => Number(l));
+  const passed = (
+    nums.length === 4 &&
+    nums[0] === 1 &&
+    nums[1] === 1 &&
+    nums[2] === 1 &&
+    nums[3] === 1
+  );
+  if (!passed) {
+    throw new Error(`Eshkol PUC WASM witness verification failed: ${JSON.stringify(lines)}`);
+  }
+  return {
+    passed: true,
+    witnessLines: nums,
+    wasmBytes: entry.bytes.byteLength,
+  };
+}
+
+async function getMoonlabPqcVerifier(pqcWasmPath) {
+  const targetPath = pqcWasmPath || QVEIL_PUC_DEFAULT_PQC_WASM_PATH;
+  const st = fs.statSync(targetPath);
+  const cacheKey = `${targetPath}:${st.size}:${st.mtimeMs}`;
+  let pqcPromise = moonlabPqcCache.get(cacheKey);
+  if (!pqcPromise) {
+    const bytes = new Uint8Array(fs.readFileSync(targetPath));
+    pqcPromise = loadMoonlabPqcWasm(bytes);
+    if (moonlabPqcCache.size >= 8) moonlabPqcCache.clear();
+    moonlabPqcCache.set(cacheKey, pqcPromise);
+  }
+  return pqcPromise;
+}
+
+// Durable append-only JSONL Nonce WAL with ZERO FIFO eviction of valid unexpired nonces.
+function createPucNonceWAL(walPath, windowSec, mirrorSet = null) {
+  const seen = new Map(); // normNonce -> completedAtUnix
+  const resolvedPath = typeof walPath === 'string' && walPath.trim() ? walPath.trim() : '';
+  const dir = resolvedPath ? path.dirname(resolvedPath) : '';
+  if (dir) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (resolvedPath && fs.existsSync(resolvedPath)) {
+    const raw = fs.readFileSync(resolvedPath, 'utf8');
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let rec;
+      try {
+        rec = JSON.parse(trimmed);
+      } catch {
+        throw new Error(`Corrupt PUC nonce WAL line in ${resolvedPath}`);
+      }
+      if (rec && typeof rec.nonce === 'string' && rec.nonce.length > 0) {
+        const ts = Number.isSafeInteger(rec.completedAt) ? rec.completedAt : 0;
+        seen.set(rec.nonce, ts);
+        if (mirrorSet) mirrorSet.add(rec.nonce);
+      }
+    }
+  }
+
+  function pruneExpired(nowSec) {
+    if (!(windowSec > 0)) return;
+    // ONLY prune nonces whose completedAt is strictly older than the freshness window;
+    // any replay of such a receipt is guaranteed rejected by the timestamp window check first!
+    // ZERO FIFO eviction of valid unexpired nonces!
+    const cutoff = nowSec - windowSec;
+    for (const [nonceKey, completedAt] of seen.entries()) {
+      if (completedAt > 0 && completedAt < cutoff) {
+        seen.delete(nonceKey);
+        if (mirrorSet) mirrorSet.delete(nonceKey);
+      }
+    }
+  }
+
+  return {
+    walPath: resolvedPath,
+    has(normNonce) {
+      return seen.has(normNonce);
+    },
+    size() {
+      return seen.size;
+    },
+    pruneExpired,
+    commit(normNonce, completedAt, jobId, nowSec) {
+      if (seen.has(normNonce)) return false;
+      if (resolvedPath) {
+        const entry = JSON.stringify({
+          nonce: normNonce,
+          completedAt,
+          jobId,
+          recordedAt: nowSec,
+        }) + '\n';
+        const fd = fs.openSync(resolvedPath, 'a', 0o600);
+        try {
+          fs.writeSync(fd, entry, null, 'utf8');
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+      seen.set(normNonce, completedAt);
+      if (mirrorSet) mirrorSet.add(normNonce);
+      return true;
+    },
+  };
+}
+
+function decodePucFixedBytes(raw, expectedLen) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.length === expectedLen * 2 && /^[0-9a-fA-F]+$/.test(trimmed)) {
+      return Buffer.from(trimmed, 'hex');
+    }
+    const b64 = Buffer.from(trimmed, 'base64');
+    if (b64.length === expectedLen) return b64;
+    return null;
+  }
+  if (Array.isArray(raw) && raw.length === expectedLen) {
+    const out = Buffer.alloc(expectedLen);
+    for (let i = 0; i < expectedLen; i++) {
+      const v = raw[i];
+      if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+      out[i] = v;
+    }
+    return out;
+  }
+  if (raw instanceof Uint8Array && raw.length === expectedLen) {
+    return Buffer.from(raw);
+  }
+  return null;
+}
+
+function decodePucVarBytes(raw) {
+  if (raw === undefined || raw === null || raw === '') return Buffer.alloc(0);
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return Buffer.alloc(0);
+    // Prefer standard base64 (Go json.Marshal for []byte) unless strictly hex-only when prefixed or unambiguous
+    if (trimmed.startsWith('0x') && /^[0-9a-fA-F]+$/.test(trimmed.slice(2)) && trimmed.length % 2 === 0) {
+      return Buffer.from(trimmed.slice(2), 'hex');
+    }
+    const b64 = Buffer.from(trimmed, 'base64');
+    if (b64.length > 0 && b64.toString('base64').replace(/=+$/, '') === trimmed.replace(/=+$/, '')) {
+      return b64;
+    }
+    if (trimmed.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(trimmed)) {
+      return Buffer.from(trimmed, 'hex');
+    }
+    return null;
+  }
+  if (Array.isArray(raw)) {
+    const out = Buffer.alloc(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      const v = raw[i];
+      if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+      out[i] = v;
+    }
+    return out;
+  }
+  return null;
+}
+
+function writeU32LenPrefixed(chunks, str) {
+  const utf8 = Buffer.from(str, 'utf8');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(utf8.length, 0);
+  chunks.push(lenBuf, utf8);
+}
+
+// Exact Go `PUCReceiptDigest` BLAKE2b-256 signing transcript (`interop/go/qveil/puc_compute_verifier.go`).
+function computePucReceiptDigest(fields) {
+  const chunks = [Buffer.from('qveil-puc-receipt-v1:', 'utf8')];
+  writeU32LenPrefixed(chunks, fields.jobId);
+  writeU32LenPrefixed(chunks, fields.workerId);
+  chunks.push(Buffer.from([fields.jobClass & 0xff]));
+  chunks.push(fields.inputMerkleRootBuf);
+  chunks.push(fields.outputMerkleRootBuf);
+  const numBuf = Buffer.alloc(24);
+  numBuf.writeBigUInt64BE(BigInt(fields.computeUnits), 0);
+  numBuf.writeBigUInt64BE(BigInt(fields.completedAt), 8);
+  numBuf.writeBigUInt64BE(BigInt(fields.deadlineAt), 16);
+  chunks.push(numBuf);
+  writeU32LenPrefixed(chunks, fields.normNonce);
+  return blake2b256(Buffer.concat(chunks));
+}
+
+// Exact Go `pucVerifierAttestDigest` BLAKE2b-256 transcript.
+function computePucVerifierAttestDigest(receiptDigestBuf, verifierId) {
+  const chunks = [
+    Buffer.from('qveil-puc-verifier-attest-v1:', 'utf8'),
+    receiptDigestBuf,
+  ];
+  writeU32LenPrefixed(chunks, verifierId);
+  return blake2b256(Buffer.concat(chunks));
+}
+
+// Exact Go `PublicIdentity.Validate()` pin verification: sha3-256("qveil-id:" + role + ":" || edPub || slhPub || dsaPub).
+function parseAndValidatePucPublicIdentity(pubObj) {
+  if (!pubObj || typeof pubObj !== 'object' || Array.isArray(pubObj)) {
+    return { ok: false, error: 'Missing or malformed PublicIdentity' };
+  }
+  const role = typeof pubObj.role === 'string' ? pubObj.role.trim() : '';
+  const idHex = typeof pubObj.idHex === 'string' ? pubObj.idHex.trim().toLowerCase() : '';
+  if (!role || !/^[0-9a-f]{64}$/.test(idHex)) {
+    return { ok: false, error: 'PublicIdentity requires non-empty role and 64-hex idHex' };
+  }
+  const edPub = decodePucFixedBytes(pubObj.edPub, 32);
+  if (!edPub) return { ok: false, error: 'PublicIdentity edPub must be 32 bytes' };
+  const dsaPub = decodePucFixedBytes(pubObj.dsaPub, 2592);
+  if (!dsaPub) return { ok: false, error: 'PublicIdentity dsaPub must be 2592 bytes (FIPS-204 ML-DSA-87)' };
+  const slhPub = decodePucVarBytes(pubObj.slhPub);
+  if (slhPub === null || (slhPub.length !== 0 && slhPub.length !== 32)) {
+    return { ok: false, error: 'PublicIdentity slhPub must be empty or 32 bytes (FIPS-205 SLH-DSA-128f)' };
+  }
+  const slhAlg = typeof pubObj.slhAlg === 'string' ? pubObj.slhAlg.trim().toLowerCase() : '';
+
+  const computedId = crypto.createHash('sha3-256')
+    .update(`qveil-id:${role}:`)
+    .update(edPub)
+    .update(slhPub)
+    .update(dsaPub)
+    .digest('hex');
+  if (!crypto.timingSafeEqual(Buffer.from(computedId, 'utf8'), Buffer.from(idHex, 'utf8'))) {
+    return { ok: false, error: 'PublicIdentity idHex does not match cryptographic public keys (forged pin rejected)' };
+  }
+  return { ok: true, role, idHex, edPub, slhPub, dsaPub, slhAlg };
+}
+
+function verifyPucDualSignature(pub, digestBuf, sigObj, pqcWasm) {
+  if (!sigObj || typeof sigObj !== 'object' || Array.isArray(sigObj)) {
+    return { ok: false, error: 'Missing cryptographic PQ signature object' };
+  }
+  const edSig = decodePucFixedBytes(sigObj.edSig, 64);
+  if (!edSig) return { ok: false, error: 'Invalid or missing 64-byte Ed25519 signature' };
+  const dsaSig = decodePucFixedBytes(sigObj.dsaSig, 4627);
+  if (!dsaSig) return { ok: false, error: 'Invalid or missing 4627-byte FIPS-204 ML-DSA-87 signature' };
+
+  // 1. Classical Ed25519 verification via Node crypto
+  try {
+    const edKeyObj = crypto.createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, pub.edPub]),
+      format: 'der',
+      type: 'spki',
+    });
+    if (!crypto.verify(null, digestBuf, edKeyObj, edSig)) {
+      return { ok: false, error: 'Ed25519 signature verification failed' };
+    }
+  } catch {
+    return { ok: false, error: 'Ed25519 signature verification error' };
+  }
+
+  // 2. Post-Quantum FIPS-204 ML-DSA-87 verification via Moonlab PQC WASM
+  const dsaOk = pqcWasm.mldsa87Verify(
+    new Uint8Array(pub.dsaPub),
+    new Uint8Array(digestBuf),
+    new Uint8Array(dsaSig)
+  );
+  if (!dsaOk) {
+    return { ok: false, error: 'FIPS-204 ML-DSA-87 signature verification failed' };
+  }
+
+  const algorithms = ['ed25519', 'ml-dsa-87'];
+
+  // 3. Post-Quantum FIPS-205 SLH-DSA verification (mandatory whenever slhPub or slhSig is present)
+  const hasSlhSig = sigObj.slhSig !== undefined && sigObj.slhSig !== null && sigObj.slhSig !== '';
+  if (pub.slhPub.length === 32 || hasSlhSig) {
+    if (pub.slhPub.length !== 32) {
+      return { ok: false, error: 'SLH-DSA signature supplied without 32-byte slhPub' };
+    }
+    const slhSig = decodePucFixedBytes(sigObj.slhSig, 17088);
+    if (!slhSig) {
+      return { ok: false, error: 'Invalid or missing 17088-byte FIPS-205 SLH-DSA-128f signature' };
+    }
+    const alg = (typeof sigObj.slhAlg === 'string' && sigObj.slhAlg.trim().toLowerCase()) || pub.slhAlg || 'slh-dsa-sha2-128f';
+    if (alg === 'slh-dsa-shake-128f') {
+      const shakeOk = pqcWasm.slhdsaShake128fVerify(
+        new Uint8Array(pub.slhPub),
+        new Uint8Array(digestBuf),
+        new Uint8Array(slhSig)
+      );
+      if (!shakeOk) {
+        return { ok: false, error: 'FIPS-205 SLH-DSA-SHAKE-128f signature verification failed' };
+      }
+      algorithms.push('slh-dsa-shake-128f');
+    } else if (alg === 'slh-dsa-sha2-128f') {
+      if (!verifySlhDsaSha2_128f(pub.slhPub, digestBuf, slhSig)) {
+        return { ok: false, error: 'FIPS-205 SLH-DSA-SHA2-128f signature verification failed' };
+      }
+      algorithms.push('slh-dsa-sha2-128f');
+    } else {
+      return { ok: false, error: `Unsupported SLH-DSA parameter set: ${alg}` };
+    }
+  }
+
+  return { ok: true, algorithms };
+}
+
+function parseTrustedVerifierSet(optTrusted) {
+  const set = new Set();
+  if (optTrusted instanceof Set) {
+    for (const id of optTrusted) {
+      if (typeof id === 'string' && /^[0-9a-fA-F]{64}$/.test(id.trim())) set.add(id.trim().toLowerCase());
+    }
+  } else if (Array.isArray(optTrusted)) {
+    for (const id of optTrusted) {
+      if (typeof id === 'string' && /^[0-9a-fA-F]{64}$/.test(id.trim())) set.add(id.trim().toLowerCase());
+    }
+  } else if (optTrusted && typeof optTrusted === 'object') {
+    for (const key of Object.keys(optTrusted)) {
+      if (/^[0-9a-fA-F]{64}$/.test(key.trim())) set.add(key.trim().toLowerCase());
+    }
+  }
+  const envVal = String(process.env.QVEIL_PUC_TRUSTED_VERIFIERS || '').trim();
+  if (envVal && !optTrusted) {
+    for (const part of envVal.split(',')) {
+      const id = part.trim().toLowerCase();
+      if (/^[0-9a-f]{64}$/.test(id)) set.add(id);
+    }
+  }
+  return set;
+}
 
 function trustCfProxy() {
   return process.env.TRUST_CF_PROXY === '1' || Boolean(process.env.RAILWAY_ENVIRONMENT);
@@ -277,8 +961,83 @@ function deleteQveilRoom(roomId) {
     }
     room.sseClients.clear();
   }
+  if (room.pinned) {
+    room.pinned.clear();
+  }
   qveilGlobalBytes = Math.max(0, qveilGlobalBytes - (room.bytes || 0));
   QVEIL_ROOMS.delete(roomId);
+}
+
+const QVEIL_VALID_PINS = new Set(['announce', 'init', 'keyframe']);
+
+function parseQveilPin(rawPin, opaqueEnvelope = null) {
+  const normalized = typeof rawPin === 'string' ? rawPin.trim().toLowerCase() : '';
+  if (QVEIL_VALID_PINS.has(normalized)) return normalized;
+  if (opaqueEnvelope && typeof opaqueEnvelope === 'object') {
+    const envPin = typeof opaqueEnvelope.pin === 'string' ? opaqueEnvelope.pin.trim().toLowerCase() : '';
+    if (QVEIL_VALID_PINS.has(envPin)) return envPin;
+    if (opaqueEnvelope.kind === 'broadcast_announce' || opaqueEnvelope.type === 'broadcast_announce') {
+      return 'announce';
+    }
+  }
+  return '';
+}
+
+function releaseQveilMsgBytesIfUnused(room, msg) {
+  if (!room || !msg || msg._inRing || msg._pinned || msg._bytesReleased) return;
+  msg._bytesReleased = true;
+  const b = msg.approxBytes || 0;
+  room.bytes = Math.max(0, (room.bytes || 0) - b);
+  qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
+}
+
+function applyQveilBroadcastPin(room, msg, pinType) {
+  if (!room || room.mode !== 'broadcast' || !QVEIL_VALID_PINS.has(pinType)) return;
+  if (!room.pinned) room.pinned = new Map();
+  const slot = pinType === 'init' ? (msg.isBinary ? 'init_bin' : 'init_json') : pinType;
+  const prev = room.pinned.get(slot);
+  if (prev && prev !== msg) {
+    prev._pinned = false;
+    releaseQveilMsgBytesIfUnused(room, prev);
+  }
+  msg.pin = pinType;
+  msg._pinned = true;
+  room.pinned.set(slot, msg);
+}
+
+function findQveilBinaryMessage(room, seq) {
+  if (!room) return null;
+  if (room.pinned) {
+    for (const m of room.pinned.values()) {
+      if (m && m.seq === seq && m.isBinary && m.binBuf) return m;
+    }
+  }
+  return room.messages.find((m) => m.seq === seq && m.isBinary && m.binBuf) || null;
+}
+
+function getQveilMessagesSince(room, since) {
+  if (!room) return [];
+  const bySeq = new Map();
+  const lateJoinBroadcastKeyframe = (
+    room.mode === 'broadcast' &&
+    since === 0 &&
+    room.pinned &&
+    room.pinned.has('keyframe')
+  );
+  if (room.pinned) {
+    for (const m of room.pinned.values()) {
+      if (m && m.seq > since) {
+        bySeq.set(m.seq, m);
+      }
+    }
+  }
+  const minRingSeq = lateJoinBroadcastKeyframe ? room.pinned.get('keyframe').seq : (since + 1);
+  for (const m of room.messages) {
+    if (m.seq > since && m.seq >= minRingSeq) {
+      bySeq.set(m.seq, m);
+    }
+  }
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
 }
 
 function countActiveRoomsForIp(ip) {
@@ -298,7 +1057,9 @@ function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROO
     if (QVEIL_ROOMS.size >= maxRooms) {
       return { error: 'Relay at capacity — retry shortly', statusCode: 503 };
     }
-    const mode = opts && opts.mode === 'broadcast' ? 'broadcast' : 'p2p';
+    const mode = opts && opts.mode === 'broadcast'
+      ? 'broadcast'
+      : (opts && opts.mode === 'pending' ? 'pending' : 'p2p');
     const broadcasterId = mode === 'broadcast' && typeof opts.broadcasterId === 'string' ? opts.broadcasterId : '';
     QVEIL_ROOMS.set(roomId, {
       nextSeq: 1,
@@ -309,6 +1070,7 @@ function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROO
       broadcasterId,
       participants: new Set(),
       sseClients: new Set(),
+      pinned: new Map(),
       messages: [],
     });
   }
@@ -317,15 +1079,19 @@ function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROO
 
 function formatQveilWireMessage(m) {
   if (m.isBinary) {
-    return {
+    const out = {
       seq: m.seq,
       ts: m.ts,
       isBinary: true,
       byteSize: m.byteSize,
       senderRole: m.senderRole || '',
     };
+    if (m.pin) out.pin = m.pin;
+    return out;
   }
-  return { seq: m.seq, ts: m.ts, opaqueEnvelope: m.opaqueEnvelope };
+  const out = { seq: m.seq, ts: m.ts, opaqueEnvelope: m.opaqueEnvelope };
+  if (m.pin) out.pin = m.pin;
+  return out;
 }
 
 function broadcastQveilSse(room, payloadObj) {
@@ -364,32 +1130,29 @@ function pruneQveilAckedMessages(room, ackSeq, senderId) {
   if (!room || ackSeq <= 2) return;
   if (room.mode === 'broadcast') return;
   if (hasActiveAgentListener(room)) return;
-  let prunedBytes = 0;
   const kept = [];
   for (const m of room.messages) {
     const shouldPrune = m.seq > 2 && m.seq <= ackSeq && (!senderId || !m.senderId || m.senderId !== senderId);
     if (shouldPrune) {
-      prunedBytes += m.approxBytes || 0;
+      m._inRing = false;
+      releaseQveilMsgBytesIfUnused(room, m);
     } else {
       kept.push(m);
     }
   }
   room.messages = kept;
-  if (prunedBytes > 0) {
-    room.bytes = Math.max(0, room.bytes - prunedBytes);
-    qveilGlobalBytes = Math.max(0, qveilGlobalBytes - prunedBytes);
-  }
 }
 
 function enforceQveilRoomCap(room, maxBytesPerRoom = QVEIL_MAX_BYTES_PER_ROOM) {
   if (!room) return;
   while (room.bytes > maxBytesPerRoom && room.messages.length > 1) {
-    const dropIdx = room.messages.findIndex((m) => m.seq > 2);
+    const dropIdx = room.messages.findIndex((m) => (room.mode === 'broadcast' ? !m._pinned : m.seq > 2));
     if (dropIdx === -1 || dropIdx === room.messages.length - 1) break;
     const [dropped] = room.messages.splice(dropIdx, 1);
-    const b = dropped ? dropped.approxBytes || 0 : 0;
-    room.bytes = Math.max(0, (room.bytes || 0) - b);
-    qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
+    if (dropped) {
+      dropped._inRing = false;
+      releaseQveilMsgBytesIfUnused(room, dropped);
+    }
   }
 }
 
@@ -423,20 +1186,16 @@ function readRawBody(req, maxBytes = 4 * 1024 * 1024) {
 
 function pruneQveilRooms(now = Date.now()) {
   for (const [roomId, room] of QVEIL_ROOMS.entries()) {
-    let removedBytes = 0;
     const kept = [];
     for (const m of room.messages) {
       if (now - m.ts <= QVEIL_TTL_MS) {
         kept.push(m);
       } else {
-        removedBytes += m.approxBytes || 0;
+        m._inRing = false;
+        releaseQveilMsgBytesIfUnused(room, m);
       }
     }
     room.messages = kept;
-    if (removedBytes > 0) {
-      room.bytes = Math.max(0, (room.bytes || 0) - removedBytes);
-      qveilGlobalBytes = Math.max(0, qveilGlobalBytes - removedBytes);
-    }
     if (room.messages.length === 0 && now - room.updatedAt > QVEIL_TTL_MS) {
       deleteQveilRoom(roomId);
     }
@@ -458,10 +1217,15 @@ function enforceQveilGlobalCap(protectedRoomId) {
   if (qveilGlobalBytes > QVEIL_MAX_GLOBAL_BYTES && protectedRoomId && QVEIL_ROOMS.has(protectedRoomId)) {
     const room = QVEIL_ROOMS.get(protectedRoomId);
     while (qveilGlobalBytes > QVEIL_MAX_GLOBAL_BYTES && room.messages.length > 1) {
-      const dropped = room.messages.shift();
-      const b = dropped ? dropped.approxBytes || 0 : 0;
-      room.bytes = Math.max(0, (room.bytes || 0) - b);
-      qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
+      const dropIdx = room.mode === 'broadcast'
+        ? room.messages.findIndex((m) => !m._pinned)
+        : 0;
+      if (dropIdx === -1) break;
+      const [dropped] = room.messages.splice(dropIdx, 1);
+      if (dropped) {
+        dropped._inRing = false;
+        releaseQveilMsgBytesIfUnused(room, dropped);
+      }
     }
   }
 }
@@ -523,6 +1287,31 @@ function createWorkbenchServer(options = {}) {
   const maxQveilBytesPerRoom = Number.isInteger(options.maxQveilBytesPerRoom) && options.maxQveilBytesPerRoom > 0
     ? options.maxQveilBytesPerRoom
     : QVEIL_MAX_BYTES_PER_ROOM;
+  const pucWasmPath = typeof options.pucWasmPath === 'string' && options.pucWasmPath.trim()
+    ? options.pucWasmPath.trim()
+    : (String(process.env.QVEIL_PUC_WASM_PATH || '').trim() || QVEIL_PUC_DEFAULT_WASM_PATH);
+  const pqcWasmPath = typeof options.pqcWasmPath === 'string' && options.pqcWasmPath.trim()
+    ? options.pqcWasmPath.trim()
+    : QVEIL_PUC_DEFAULT_PQC_WASM_PATH;
+  const pucTimestampWindowSec = Number.isSafeInteger(options.pucTimestampWindowSec) && options.pucTimestampWindowSec > 0
+    ? options.pucTimestampWindowSec
+    : (Number.isSafeInteger(Number(process.env.QVEIL_PUC_TIMESTAMP_WINDOW_SEC)) && Number(process.env.QVEIL_PUC_TIMESTAMP_WINDOW_SEC) > 0
+      ? Number(process.env.QVEIL_PUC_TIMESTAMP_WINDOW_SEC)
+      : QVEIL_PUC_DEFAULT_TIMESTAMP_WINDOW_SEC);
+  const pucNowSec = typeof options.pucNowSec === 'function'
+    ? options.pucNowSec
+    : () => Math.floor(Date.now() / 1000);
+  const pucTrustedVerifiers = parseTrustedVerifierSet(options.pucTrustedVerifiers);
+  const hasExplicitWalPath = (typeof options.pucNonceWalPath === 'string' && options.pucNonceWalPath.trim().length > 0)
+    || Boolean(String(process.env.QVEIL_PUC_NONCE_WAL || '').trim());
+  const pucNonceWalPath = typeof options.pucNonceWalPath === 'string' && options.pucNonceWalPath.trim()
+    ? options.pucNonceWalPath.trim()
+    : (String(process.env.QVEIL_PUC_NONCE_WAL || '').trim() || QVEIL_PUC_DEFAULT_WAL_PATH);
+  const pucNonceWAL = createPucNonceWAL(
+    pucNonceWalPath,
+    pucTimestampWindowSec,
+    hasExplicitWalPath ? null : QVEIL_PUC_SEEN_NONCES
+  );
   return http.createServer(async (req, res) => {
     try {
       const urlObj = new URL(req.url || '/', 'http://workbench.local');
@@ -624,24 +1413,38 @@ function createWorkbenchServer(options = {}) {
         if (!rl.allowed) {
           return sendJson(res, 429, { ok: false, error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
         }
-        const body = await readJsonBody(req, 64 * 1024);
+        const body = await readJsonBody(req, QVEIL_PUC_MAX_BODY_BYTES);
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           return sendJson(res, 400, { ok: false, error: 'PUC receipt JSON object required' });
         }
-        const {
-          jobClass,
-          computeUnits,
-          unitRate,
-          maxReward,
-          verifierCount,
-          minQuorum,
-          completedAt,
-          deadlineAt,
-          nonce,
-          inputMerkleRoot,
-          outputMerkleRoot,
-        } = body;
 
+        // Accept both flat payloads and Go `{ receipt: <PUCJobReceipt>, unitRate, maxReward, minQuorum, attestations }` wrappers.
+        const src = (body.receipt && typeof body.receipt === 'object' && !Array.isArray(body.receipt))
+          ? { ...body.receipt, ...body }
+          : body;
+
+        const jobId = typeof src.jobId === 'string' ? src.jobId.trim() : '';
+        const workerId = typeof src.workerId === 'string' ? src.workerId.trim().toLowerCase() : '';
+        const jobClass = src.jobClass;
+        const computeUnits = src.computeUnits;
+        const unitRate = src.unitRate;
+        const maxReward = src.maxReward;
+        const minQuorum = src.minQuorum;
+        const attestations = Array.isArray(src.attestations) ? src.attestations : null;
+        const verifierCount = Number.isSafeInteger(src.verifierCount)
+          ? src.verifierCount
+          : (attestations ? attestations.length : NaN);
+        const completedAt = Number.isSafeInteger(src.completedAtUnix) ? src.completedAtUnix : src.completedAt;
+        const deadlineAt = Number.isSafeInteger(src.deadlineUnix) ? src.deadlineUnix : src.deadlineAt;
+        const rawNonce = typeof src.nonceHex === 'string' ? src.nonceHex : src.nonce;
+
+        // 1. Cheap scalar & structural schema validation (zero crypto cost).
+        if (!jobId || jobId.length > 256) {
+          return sendJson(res, 400, { ok: false, error: 'jobId must be a non-empty string (<= 256 chars)' });
+        }
+        if (!/^[0-9a-f]{64}$/.test(workerId)) {
+          return sendJson(res, 400, { ok: false, error: 'workerId must be a 64-hex PQ identity pin' });
+        }
         if (!Number.isInteger(jobClass) || jobClass < 0 || jobClass > 3) {
           return sendJson(res, 400, { ok: false, error: 'Invalid PUC jobClass (expected integer 0..3)' });
         }
@@ -663,28 +1466,143 @@ function createWorkbenchServer(options = {}) {
         if (completedAt > deadlineAt) {
           return sendJson(res, 400, { ok: false, error: 'PUC receipt expired (completedAt > deadlineAt)' });
         }
-        const normNonce = typeof nonce === 'string' ? nonce.trim() : '';
-        if (!normNonce || normNonce.length > 256) {
-          return sendJson(res, 400, { ok: false, error: 'nonce must be a non-empty string (<= 256 chars)' });
+        const trimmedNonce = typeof rawNonce === 'string' ? rawNonce.trim() : '';
+        if (
+          trimmedNonce.length < QVEIL_PUC_MIN_NONCE_BYTES * 2 ||
+          trimmedNonce.length > QVEIL_PUC_MAX_NONCE_BYTES * 2 ||
+          trimmedNonce.length % 2 !== 0 ||
+          !/^[0-9a-fA-F]+$/.test(trimmedNonce)
+        ) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `nonceHex must be ${QVEIL_PUC_MIN_NONCE_BYTES}..${QVEIL_PUC_MAX_NONCE_BYTES} hex-encoded bytes`,
+          });
         }
-        if (typeof inputMerkleRoot !== 'string' || !/^[0-9a-fA-F]{64}$/.test(inputMerkleRoot)) {
-          return sendJson(res, 400, { ok: false, error: 'inputMerkleRoot must be 64 hex characters' });
+        const normNonce = trimmedNonce.toLowerCase();
+
+        const inputMerkleRootBuf = decodePucFixedBytes(src.inputMerkleRoot, 32);
+        const outputMerkleRootBuf = decodePucFixedBytes(src.outputMerkleRoot, 32);
+        if (!inputMerkleRootBuf || inputMerkleRootBuf.every((b) => b === 0)) {
+          return sendJson(res, 400, { ok: false, error: 'inputMerkleRoot must be a non-zero 32-byte digest (64 hex or 32-byte array)' });
         }
-        if (typeof outputMerkleRoot !== 'string' || !/^[0-9a-fA-F]{64}$/.test(outputMerkleRoot)) {
-          return sendJson(res, 400, { ok: false, error: 'outputMerkleRoot must be 64 hex characters' });
+        if (!outputMerkleRootBuf || outputMerkleRootBuf.every((b) => b === 0)) {
+          return sendJson(res, 400, { ok: false, error: 'outputMerkleRoot must be a non-zero 32-byte digest (64 hex or 32-byte array)' });
         }
+
         // Overflow-safe reward check matching eshkol/qveil_puc_verify.esk
         if (computeUnits > Math.floor(maxReward / unitRate)) {
           return sendJson(res, 400, { ok: false, error: 'PUC reward exceeds safe bound (computeUnits > floor(maxReward / unitRate))' });
         }
-        if (QVEIL_PUC_SEEN_NONCES.has(normNonce)) {
+
+        // 2. Strict timestamp freshness window (±24h) BEFORE nonce check or PQ signature verification.
+        //    Eliminates ancient-receipt replay forever without ever FIFO-evicting unexpired nonces.
+        const nowSec = pucNowSec();
+        if (completedAt < nowSec - pucTimestampWindowSec || completedAt > nowSec + pucTimestampWindowSec) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `PUC receipt timestamp outside ±${pucTimestampWindowSec}s freshness window`,
+          });
+        }
+        pucNonceWAL.pruneExpired(nowSec);
+
+        // 3. Replay check BEFORE expensive Eshkol WASM & PQ signature verification (anti-CPU DoS).
+        if (pucNonceWAL.has(normNonce)) {
           return sendJson(res, 409, { ok: false, error: 'PUC receipt nonce replay' });
         }
-        if (QVEIL_PUC_SEEN_NONCES.size >= QVEIL_PUC_MAX_SEEN_NONCES) {
-          const oldestNonce = QVEIL_PUC_SEEN_NONCES.values().next().value;
-          QVEIL_PUC_SEEN_NONCES.delete(oldestNonce);
+
+        // 4. Execute REAL compiled Eshkol WASM verifier (public/wasm/eshkol_qveil_puc_verify.wasm).
+        //    Fail CLOSED (HTTP 503) if WASM cannot compile/instantiate or fails its formal witness check!
+        let eshkolWitness;
+        try {
+          eshkolWitness = await executeEshkolPucPolicyWasm(pucWasmPath);
+        } catch (wasmErr) {
+          return sendJson(res, 503, {
+            ok: false,
+            error: `Eshkol PUC policy WASM verifier unavailable (fail-closed): ${wasmErr.message}`,
+          });
         }
-        QVEIL_PUC_SEEN_NONCES.add(normNonce);
+
+        // 5. Load REAL Moonlab PQC WASM (FIPS-204 ML-DSA-87 + FIPS-205 SLH-DSA-SHAKE-128f).
+        //    Fail CLOSED (HTTP 503) if PQC WASM cannot instantiate!
+        let pqcWasm;
+        try {
+          pqcWasm = await getMoonlabPqcVerifier(pqcWasmPath);
+        } catch (pqcErr) {
+          return sendJson(res, 503, {
+            ok: false,
+            error: `Moonlab PQC WASM verifier unavailable (fail-closed): ${pqcErr.message}`,
+          });
+        }
+
+        // 6. Real cryptographic signature verification over Go's exact BLAKE2b-256 `PUCReceiptDigest`
+        //    (Node crypto Ed25519 + Moonlab WASM FIPS-204 ML-DSA-87 + FIPS-205 SLH-DSA).
+        const parsedWorkerPub = parseAndValidatePucPublicIdentity(src.workerPub);
+        if (!parsedWorkerPub.ok) {
+          return sendJson(res, 403, { ok: false, error: `Invalid workerPub: ${parsedWorkerPub.error}` });
+        }
+        if (!crypto.timingSafeEqual(Buffer.from(parsedWorkerPub.idHex, 'utf8'), Buffer.from(workerId, 'utf8'))) {
+          return sendJson(res, 403, { ok: false, error: 'workerPub.idHex does not match workerId' });
+        }
+        const receiptDigestBuf = computePucReceiptDigest({
+          jobId,
+          workerId,
+          jobClass,
+          inputMerkleRootBuf,
+          outputMerkleRootBuf,
+          computeUnits,
+          completedAt,
+          deadlineAt,
+          normNonce,
+        });
+        const workerSigResult = verifyPucDualSignature(parsedWorkerPub, receiptDigestBuf, src.workerSig, pqcWasm);
+        if (!workerSigResult.ok) {
+          return sendJson(res, 403, { ok: false, error: `Worker PQ signature rejected: ${workerSigResult.error}` });
+        }
+
+        // 7. If independent verifier attestations are provided (or trustedVerifiers is configured),
+        //    verify every attestation's PQ signature & enforce quorum without self-attestation.
+        let verifiedAttestationCount = 0;
+        if (attestations !== null || pucTrustedVerifiers.size > 0) {
+          if (!attestations || attestations.length < minQuorum) {
+            return sendJson(res, 403, { ok: false, error: 'Missing required independent verifier PQ attestations' });
+          }
+          const seenVerifierIds = new Set();
+          for (const att of attestations) {
+            if (!att || typeof att !== 'object' || Array.isArray(att)) continue;
+            const vId = typeof att.verifierId === 'string' ? att.verifierId.trim().toLowerCase() : '';
+            if (!/^[0-9a-f]{64}$/.test(vId)) continue;
+            if (vId === workerId) continue; // Worker cannot self-attest
+            if (seenVerifierIds.has(vId)) continue;
+            if (pucTrustedVerifiers.size > 0 && !pucTrustedVerifiers.has(vId)) continue;
+            const vPub = parseAndValidatePucPublicIdentity(att.verifierPub);
+            if (!vPub.ok || vPub.idHex !== vId) continue;
+            const attDigest = computePucVerifierAttestDigest(receiptDigestBuf, vId);
+            const attSigCheck = verifyPucDualSignature(vPub, attDigest, att.signature, pqcWasm);
+            if (!attSigCheck.ok) continue;
+            seenVerifierIds.add(vId);
+            verifiedAttestationCount++;
+          }
+          if (verifiedAttestationCount < minQuorum) {
+            return sendJson(res, 403, {
+              ok: false,
+              error: `Insufficient verified independent PQ verifier quorum (${verifiedAttestationCount}/${minQuorum})`,
+            });
+          }
+        }
+
+        // 8. Re-check replay (TOCTOU guard) and durably flush nonce to append-only WAL (O_APPEND + fsync).
+        if (pucNonceWAL.has(normNonce)) {
+          return sendJson(res, 409, { ok: false, error: 'PUC receipt nonce replay' });
+        }
+        try {
+          const committed = pucNonceWAL.commit(normNonce, completedAt, jobId, nowSec);
+          if (!committed) {
+            return sendJson(res, 409, { ok: false, error: 'PUC receipt nonce replay' });
+          }
+        } catch (walErr) {
+          return sendJson(res, 503, { ok: false, error: `PUC nonce WAL persistence failed (fail-closed): ${walErr.message}` });
+        }
+
         const reward = computeUnits * unitRate;
         const jobClassName = QVEIL_PUC_JOB_CLASSES[jobClass];
         return sendJson(res, 200, {
@@ -692,6 +1610,10 @@ function createWorkbenchServer(options = {}) {
           reward,
           jobClassName,
           wasmPolicyModule: QVEIL_PUC_WASM_MODULE,
+          wasmWitnessPassed: eshkolWitness.passed,
+          digestHex: receiptDigestBuf.toString('hex'),
+          verifiedAlgorithms: workerSigResult.algorithms,
+          verifiedAttestations: verifiedAttestationCount,
         });
       }
 
@@ -747,23 +1669,42 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, roomRes.statusCode, { error: roomRes.error });
         }
         const room = roomRes.room;
-        if (requestedMode === 'broadcast' && room.mode !== 'broadcast' && room.participants.size === 0 && room.messages.length === 0 && !room.broadcasterId) {
-          room.mode = 'broadcast';
-          room.broadcasterId = rawSenderId;
+        if (room.mode === 'pending' || (requestedMode === 'broadcast' && room.mode !== 'broadcast' && room.participants.size === 0 && room.messages.length === 0 && !room.broadcasterId)) {
+          room.mode = requestedMode;
+          if (requestedMode === 'broadcast') {
+            room.broadcasterId = rawSenderId;
+          }
         }
         room.participants.add(rawSenderId);
         const approxBytes = Buffer.byteLength(JSON.stringify(body.opaqueEnvelope), 'utf8');
         const seq = room.nextSeq++;
         room.updatedAt = now;
-        const msg = { seq, ts: now, approxBytes, senderId: rawSenderId, opaqueEnvelope: body.opaqueEnvelope };
+        const pinType = parseQveilPin(
+          urlObj.searchParams.get('pin') || (typeof body.pin === 'string' ? body.pin : '') || (req.headers && req.headers['x-qveil-pin']),
+          body.opaqueEnvelope
+        );
+        const msg = {
+          seq,
+          ts: now,
+          approxBytes,
+          senderId: rawSenderId,
+          opaqueEnvelope: body.opaqueEnvelope,
+          _inRing: true,
+          _pinned: false,
+          _bytesReleased: false,
+        };
+        if (room.mode === 'broadcast' && pinType) {
+          applyQveilBroadcastPin(room, msg, pinType);
+        }
         room.messages.push(msg);
         room.bytes += approxBytes;
         qveilGlobalBytes += approxBytes;
         if (room.messages.length > QVEIL_MAX_MSGS_PER_ROOM) {
           const dropped = room.messages.shift();
-          const b = dropped ? dropped.approxBytes || 0 : 0;
-          room.bytes = Math.max(0, room.bytes - b);
-          qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
+          if (dropped) {
+            dropped._inRing = false;
+            releaseQveilMsgBytesIfUnused(room, dropped);
+          }
         }
         enforceQveilRoomCap(room, maxQveilBytesPerRoom);
         enforceQveilGlobalCap(roomId);
@@ -772,6 +1713,7 @@ function createWorkbenchServer(options = {}) {
           accepted: true,
           roomId,
           seq,
+          ...(msg.pin ? { pin: msg.pin } : {}),
           ttlSeconds: QVEIL_TTL_MS / 1000,
           honestScope: 'Zero-knowledge opaque relay: server stores ciphertext in bounded RAM and never holds E2E keys.',
         });
@@ -828,13 +1770,18 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, roomRes.statusCode, { error: roomRes.error });
         }
         const room = roomRes.room;
-        if (requestedMode === 'broadcast' && room.mode !== 'broadcast' && room.participants.size === 0 && room.messages.length === 0 && !room.broadcasterId) {
-          room.mode = 'broadcast';
-          room.broadcasterId = rawSenderId;
+        if (room.mode === 'pending' || (requestedMode === 'broadcast' && room.mode !== 'broadcast' && room.participants.size === 0 && room.messages.length === 0 && !room.broadcasterId)) {
+          room.mode = requestedMode;
+          if (requestedMode === 'broadcast') {
+            room.broadcasterId = rawSenderId;
+          }
         }
         room.participants.add(rawSenderId);
         const seq = room.nextSeq++;
         room.updatedAt = now;
+        const pinType = parseQveilPin(
+          urlObj.searchParams.get('pin') || (req.headers && req.headers['x-qveil-pin'])
+        );
         const msg = {
           seq,
           ts: now,
@@ -844,15 +1791,22 @@ function createWorkbenchServer(options = {}) {
           binBuf: buf,
           byteSize: buf.length,
           approxBytes: buf.length,
+          _inRing: true,
+          _pinned: false,
+          _bytesReleased: false,
         };
+        if (room.mode === 'broadcast' && pinType) {
+          applyQveilBroadcastPin(room, msg, pinType);
+        }
         room.messages.push(msg);
         room.bytes += buf.length;
         qveilGlobalBytes += buf.length;
         if (room.messages.length > QVEIL_MAX_MSGS_PER_ROOM) {
           const dropped = room.messages.shift();
-          const b = dropped ? dropped.approxBytes || 0 : 0;
-          room.bytes = Math.max(0, room.bytes - b);
-          qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
+          if (dropped) {
+            dropped._inRing = false;
+            releaseQveilMsgBytesIfUnused(room, dropped);
+          }
         }
         enforceQveilRoomCap(room, maxQveilBytesPerRoom);
         enforceQveilGlobalCap(roomId);
@@ -862,6 +1816,7 @@ function createWorkbenchServer(options = {}) {
           roomId,
           seq,
           byteSize: buf.length,
+          ...(msg.pin ? { pin: msg.pin } : {}),
         });
       }
 
@@ -883,7 +1838,7 @@ function createWorkbenchServer(options = {}) {
         const chunkSenderId = String(urlObj.searchParams.get('senderId') || '').trim().slice(0, 128);
         pruneQveilRooms();
         const room = QVEIL_ROOMS.get(roomId);
-        const found = room ? room.messages.find((m) => m.seq === rawSeq && m.isBinary && m.binBuf) : null;
+        const found = findQveilBinaryMessage(room, rawSeq);
         const binBuf = found ? found.binBuf : null;
         if (room && ackSeq > 2 && chunkSenderId && room.participants.has(chunkSenderId)) {
           pruneQveilAckedMessages(room, ackSeq, chunkSenderId);
@@ -900,14 +1855,24 @@ function createWorkbenchServer(options = {}) {
         return res.end(binBuf);
       }
 
-      if (req.method === 'GET' && pathname === '/api/qveil/stream') {
+      const roomStreamMatch = req.method === 'GET' ? pathname.match(/^\/api\/qveil\/rooms\/([^/]+)\/stream$/) : null;
+      if (req.method === 'GET' && (pathname === '/api/qveil/stream' || roomStreamMatch)) {
         const clientIp = getClientIp(req);
         const loopback = isRequestLoopback(req);
         const rl = checkQveilRateLimit(clientIp, Date.now(), loopback);
         if (!rl.allowed) {
           return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
         }
-        const roomId = String(urlObj.searchParams.get('roomId') || '').trim();
+        let roomId = '';
+        if (roomStreamMatch) {
+          try {
+            roomId = decodeURIComponent(roomStreamMatch[1]).trim();
+          } catch {
+            return sendJson(res, 400, { error: 'Invalid roomId' });
+          }
+        } else {
+          roomId = String(urlObj.searchParams.get('roomId') || '').trim();
+        }
         if (!/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
           return sendJson(res, 400, { error: 'Invalid roomId' });
         }
@@ -925,11 +1890,24 @@ function createWorkbenchServer(options = {}) {
         const since = Math.max(sinceQuery, lastEventId);
         const now = Date.now();
         pruneQveilRooms(now);
-        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback);
-        if (roomRes.error) {
-          return sendJson(res, roomRes.statusCode, { error: roomRes.error });
+        let room = QVEIL_ROOMS.get(roomId);
+        if (!room) {
+          if (!loopback && clientIp && countActiveRoomsForIp(clientIp) >= QVEIL_MAX_ROOMS_PER_IP) {
+            return sendJson(res, 429, { error: 'Too many active rooms for this IP' });
+          }
+          if (role === 'agent_listener') {
+            // Cert-authenticated agent_listener may wait on a pending non-mode-locking room;
+            // first authenticated POST sets mode ('p2p' or 'broadcast') so viewers can never hijack mode!
+            const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback, { mode: 'pending' });
+            if (roomRes.error) {
+              return sendJson(res, roomRes.statusCode, { error: roomRes.error });
+            }
+            room = roomRes.room;
+          } else {
+            // Never auto-create a 'p2p' room on GET /stream before broadcaster/initiator POSTs
+            return sendJson(res, 404, { error: 'Room not found — waiting for broadcaster or creator' });
+          }
         }
-        const room = roomRes.room;
         const maxSseForRoom = room.mode === 'broadcast' ? QVEIL_MAX_BROADCAST_SSE : QVEIL_MAX_SSE_PER_ROOM;
         if (room.sseClients.size >= maxSseForRoom) {
           return sendJson(res, 429, { error: 'Too many active SSE streams for this room' });
@@ -943,11 +1921,9 @@ function createWorkbenchServer(options = {}) {
         });
         if (typeof res.flushHeaders === 'function') res.flushHeaders();
         res.write(': connected\n\n');
-        for (const m of room.messages) {
-          if (m.seq > since) {
-            const wire = formatQveilWireMessage(m);
-            res.write(`id: ${wire.seq}\ndata: ${JSON.stringify(wire)}\n\n`);
-          }
+        for (const m of getQveilMessagesSince(room, since)) {
+          const wire = formatQveilWireMessage(m);
+          res.write(`id: ${wire.seq}\ndata: ${JSON.stringify(wire)}\n\n`);
         }
         res._qveilRole = role;
         room.sseClients.add(res);
@@ -980,12 +1956,22 @@ function createWorkbenchServer(options = {}) {
         return;
       }
 
-      if (req.method === 'GET' && pathname === '/api/qveil/poll') {
+      const roomPollMatch = req.method === 'GET' ? pathname.match(/^\/api\/qveil\/rooms\/([^/]+)\/poll$/) : null;
+      if (req.method === 'GET' && (pathname === '/api/qveil/poll' || roomPollMatch)) {
         const rl = checkQveilRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req), 0.25);
         if (!rl.allowed) {
           return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
         }
-        const roomId = String(urlObj.searchParams.get('roomId') || '').trim();
+        let roomId = '';
+        if (roomPollMatch) {
+          try {
+            roomId = decodeURIComponent(roomPollMatch[1]).trim();
+          } catch {
+            return sendJson(res, 400, { error: 'Invalid roomId' });
+          }
+        } else {
+          roomId = String(urlObj.searchParams.get('roomId') || '').trim();
+        }
         const role = String(urlObj.searchParams.get('role') || '').trim();
         const rawSince = Number(urlObj.searchParams.get('since') || '0');
         const since = Number.isFinite(rawSince) && rawSince >= 0 ? rawSince : 0;
@@ -1007,9 +1993,7 @@ function createWorkbenchServer(options = {}) {
           pruneQveilAckedMessages(room, ackSeq, pollSenderId);
         }
         const msgs = room
-          ? room.messages
-            .filter((m) => m.seq > since)
-            .map(formatQveilWireMessage)
+          ? getQveilMessagesSince(room, since).map(formatQveilWireMessage)
           : [];
         return sendJson(res, 200, { roomId, messages: msgs });
       }
@@ -1061,13 +2045,17 @@ function createWorkbenchServer(options = {}) {
           fileStream.destroy();
           return;
         }
+        const isWhisperPage = safePath === '/whisper.html';
+        const cspHeader = isWhisperPage
+          ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' https://vpn.tsotchke.net https://whisper.tsotchke.net https://workbench.tsotchke.net; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+          : "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'";
         res.writeHead(200, {
           'Content-Type': MIME[ext] || 'application/octet-stream',
           'Cache-Control': 'no-cache',
           'X-Content-Type-Options': 'nosniff',
           'X-Frame-Options': 'DENY',
           'Referrer-Policy': 'no-referrer',
-          'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'",
+          'Content-Security-Policy': cspHeader,
         });
         fileStream.pipe(res);
       });
@@ -1098,6 +2086,10 @@ module.exports = {
   QVEIL_MAX_BROADCAST_SSE,
   QVEIL_MAX_BYTES_PER_ROOM,
   QVEIL_PUC_SEEN_NONCES,
+  blake2b256,
+  computePucReceiptDigest,
+  verifySlhDsaSha2_128f,
+  executeEshkolPucPolicyWasm,
   deleteQveilRoom,
   checkQveilRateLimit,
   checkComputeRateLimit,

@@ -1,10 +1,13 @@
 /*
  * Q-Veil Whisper — Native Linux Desktop Shell (GTK3 + WebKit2GTK)
  *
- * Spawns `qveil-whisper -no-open -listen 127.0.0.1:9098` (unless already
- * listening), polls 127.0.0.1:9098 until ready, opens a dedicated 1120x760
- * native window titled "Q-Veil Whisper", and terminates the child daemon
- * cleanly on window close or termination signal.
+ * Picks an ephemeral free loopback port, generates a 256-bit random auth token
+ * from /dev/urandom, spawns `qveil-whisper -no-open -listen 127.0.0.1:<port>`
+ * with QVEIL_WHISPER_TOKEN=<token>, polls until listening, loads
+ * `http://127.0.0.1:<port>/?token=<token>` in a native GTK3/WebKit2GTK window,
+ * handles microphone permission (localhost-only), attachment downloads into
+ * ~/Downloads without overwriting, and external link routing via xdg-open /
+ * gtk_show_uri_on_window. Terminates the child daemon cleanly on exit.
  *
  * Build:
  *   cc -O2 -Wall -Wextra -o qveil-whisper-gtk qveil-whisper-gtk.c \
@@ -15,10 +18,13 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,17 +44,21 @@
 #include <webkit2/webkit2.h>
 
 #define WHISPER_HOST        "127.0.0.1"
-#define WHISPER_PORT        9098
-#define WHISPER_LISTEN_ADDR "127.0.0.1:9098"
-#define WHISPER_URL         "http://127.0.0.1:9098"
+#define WHISPER_DEFAULT_PORT 9098
 #define WINDOW_TITLE        "Q-Veil Whisper"
 #define WINDOW_WIDTH        1120
 #define WINDOW_HEIGHT       760
 #define POLL_INTERVAL_MS    60
 #define POLL_MAX_ATTEMPTS   200 /* 12 seconds */
+#define TOKEN_BYTES         32
 
 static pid_t g_child_pid = -1;
 static volatile sig_atomic_t g_terminating = 0;
+static GtkWidget *g_window = NULL;
+static uint16_t g_listen_port = WHISPER_DEFAULT_PORT;
+static char g_listen_addr[32] = "127.0.0.1:9098";
+static char g_whisper_token[TOKEN_BYTES * 2 + 1];
+static char g_bootstrap_url[192];
 
 typedef struct {
     WebKitWebView *web_view;
@@ -64,6 +74,149 @@ static void sleep_ms(long ms) {
     }
 }
 
+static bool ascii_contains_ci(const char *haystack, const char *needle) {
+    if (haystack == NULL || needle == NULL || needle[0] == '\0') {
+        return false;
+    }
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p != '\0'; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0' &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint16_t find_free_loopback_port(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return WHISPER_DEFAULT_PORT;
+    }
+
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(0);
+    if (inet_pton(AF_INET, WHISPER_HOST, &addr.sin_addr) != 1) {
+        close(fd);
+        return WHISPER_DEFAULT_PORT;
+    }
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return WHISPER_DEFAULT_PORT;
+    }
+
+    struct sockaddr_in bound;
+    socklen_t len = sizeof(bound);
+    memset(&bound, 0, sizeof(bound));
+    if (getsockname(fd, (struct sockaddr *)&bound, &len) != 0) {
+        close(fd);
+        return WHISPER_DEFAULT_PORT;
+    }
+
+    uint16_t port = ntohs(bound.sin_port);
+    close(fd);
+    return port != 0 ? port : WHISPER_DEFAULT_PORT;
+}
+
+static bool generate_hex_token(char *out_hex, size_t byte_len) {
+    unsigned char buf[TOKEN_BYTES];
+    if (byte_len > sizeof(buf)) {
+        return false;
+    }
+
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+
+    size_t got = 0;
+    while (got < byte_len) {
+        ssize_t n = read(fd, buf + got, byte_len - got);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return false;
+        }
+        if (n == 0) {
+            close(fd);
+            return false;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+
+    static const char hex_chars[] = "0123456789abcdef";
+    for (size_t i = 0; i < byte_len; i++) {
+        out_hex[i * 2] = hex_chars[(buf[i] >> 4) & 0x0f];
+        out_hex[i * 2 + 1] = hex_chars[buf[i] & 0x0f];
+    }
+    out_hex[byte_len * 2] = '\0';
+    return true;
+}
+
+static bool has_origin_prefix(const char *uri, const char *prefix) {
+    size_t len = strlen(prefix);
+    if (strncmp(uri, prefix, len) != 0) {
+        return false;
+    }
+    char next = uri[len];
+    return next == '\0' || next == '/' || next == '?' || next == '#';
+}
+
+static bool is_local_whisper_uri(const char *uri) {
+    if (uri == NULL || uri[0] == '\0') {
+        return false;
+    }
+    if (strncmp(uri, "about:", 6) == 0 ||
+        strncmp(uri, "data:", 5) == 0 ||
+        strncmp(uri, "blob:", 5) == 0) {
+        return true;
+    }
+
+    char p1[64], p2[64], p3[64];
+    snprintf(p1, sizeof(p1), "http://127.0.0.1:%u", (unsigned)g_listen_port);
+    snprintf(p2, sizeof(p2), "http://localhost:%u", (unsigned)g_listen_port);
+    snprintf(p3, sizeof(p3), "http://[::1]:%u", (unsigned)g_listen_port);
+    return has_origin_prefix(uri, p1) ||
+           has_origin_prefix(uri, p2) ||
+           has_origin_prefix(uri, p3);
+}
+
+static void open_external_url(const char *uri) {
+    if (uri == NULL) {
+        return;
+    }
+    if (strncmp(uri, "https://", 8) != 0 &&
+        strncmp(uri, "http://", 7) != 0 &&
+        strncmp(uri, "mailto:", 7) != 0) {
+        return;
+    }
+
+    GError *err = NULL;
+    GtkWindow *parent = g_window != NULL ? GTK_WINDOW(g_window) : NULL;
+    if (gtk_show_uri_on_window(parent, uri, GDK_CURRENT_TIME, &err)) {
+        return;
+    }
+    if (err != NULL) {
+        g_error_free(err);
+    }
+
+    gchar *argv[] = { (gchar *)"xdg-open", (gchar *)uri, NULL };
+    g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+}
+
 static bool is_server_ready(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -73,7 +226,7 @@ static bool is_server_ready(void) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(WHISPER_PORT);
+    addr.sin_port = htons(g_listen_port);
     if (inet_pton(AF_INET, WHISPER_HOST, &addr.sin_addr) != 1) {
         close(fd);
         return false;
@@ -137,11 +290,7 @@ static const char *resolve_whisper_bin(void) {
     return "qveil-whisper";
 }
 
-static bool spawn_daemon_if_needed(void) {
-    if (is_server_ready()) {
-        return true;
-    }
-
+static bool spawn_daemon(void) {
     const char *bin = resolve_whisper_bin();
     pid_t pid = fork();
     if (pid < 0) {
@@ -153,11 +302,14 @@ static bool spawn_daemon_if_needed(void) {
 #ifdef __linux__
         prctl(PR_SET_PDEATHSIG, SIGTERM);
 #endif
+        if (g_whisper_token[0] != '\0') {
+            setenv("QVEIL_WHISPER_TOKEN", g_whisper_token, 1);
+        }
         char *argv[] = {
             (char *)bin,
             "-no-open",
             "-listen",
-            WHISPER_LISTEN_ADDR,
+            g_listen_addr,
             NULL
         };
         execvp(bin, argv);
@@ -170,7 +322,8 @@ static bool spawn_daemon_if_needed(void) {
 }
 
 static void show_error_page(WebKitWebView *web_view, const char *detail) {
-    char html[1024];
+    gchar *escaped = g_markup_escape_text(detail != NULL ? detail : "", -1);
+    char html[1536];
     snprintf(
         html,
         sizeof(html),
@@ -184,9 +337,169 @@ static void show_error_page(WebKitWebView *web_view, const char *detail) {
         "p{margin:0;font-size:14px;line-height:1.5;color:#cbd5e1;}</style></head>"
         "<body><div class='card'><h1>Q-Veil Whisper failed to start</h1>"
         "<p>%s</p></div></body></html>",
-        detail
+        escaped
     );
+    g_free(escaped);
     webkit_web_view_load_html(web_view, html, NULL);
+}
+
+static gboolean on_permission_request(
+    WebKitWebView *web_view,
+    WebKitPermissionRequest *request,
+    gpointer user_data
+) {
+    (void)user_data;
+    if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
+        const gchar *uri = webkit_web_view_get_uri(web_view);
+        WebKitUserMediaPermissionRequest *um = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
+        bool local_origin = is_local_whisper_uri(uri);
+        bool audio_only = webkit_user_media_permission_is_for_audio_device(um) &&
+                          !webkit_user_media_permission_is_for_video_device(um);
+        if (local_origin && audio_only) {
+            webkit_permission_request_allow(request);
+            return TRUE;
+        }
+    }
+    webkit_permission_request_deny(request);
+    return TRUE;
+}
+
+static gchar *sanitize_filename(const gchar *suggested) {
+    if (suggested == NULL || suggested[0] == '\0') {
+        return g_strdup("whisper-attachment");
+    }
+    gchar *base = g_path_get_basename(suggested);
+    if (base == NULL || base[0] == '\0' || strcmp(base, ".") == 0 ||
+        strcmp(base, "..") == 0 || base[0] == '.') {
+        g_free(base);
+        return g_strdup("whisper-attachment");
+    }
+    for (gchar *p = base; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\' || (unsigned char)*p < 0x20) {
+            *p = '_';
+        }
+    }
+    return base;
+}
+
+static gboolean on_download_decide_destination(
+    WebKitDownload *download,
+    const gchar *suggested_filename,
+    gpointer user_data
+) {
+    (void)user_data;
+    const gchar *xdg_dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    gchar *dl_dir = NULL;
+    if (xdg_dl != NULL && xdg_dl[0] != '\0') {
+        dl_dir = g_strdup(xdg_dl);
+    } else {
+        dl_dir = g_build_filename(g_get_home_dir(), "Downloads", NULL);
+    }
+    g_mkdir_with_parents(dl_dir, 0755);
+
+    gchar *clean_name = sanitize_filename(suggested_filename);
+    gchar *dest_path = g_build_filename(dl_dir, clean_name, NULL);
+
+    if (g_file_test(dest_path, G_FILE_TEST_EXISTS)) {
+        const gchar *dot = strrchr(clean_name, '.');
+        gchar *stem = NULL;
+        const gchar *ext = "";
+        if (dot != NULL && dot != clean_name) {
+            stem = g_strndup(clean_name, (gsize)(dot - clean_name));
+            ext = dot;
+        } else {
+            stem = g_strdup(clean_name);
+        }
+
+        for (int i = 1; i <= 9999; i++) {
+            gchar *candidate_name = g_strdup_printf("%s (%d)%s", stem, i, ext);
+            gchar *candidate_path = g_build_filename(dl_dir, candidate_name, NULL);
+            g_free(candidate_name);
+            if (!g_file_test(candidate_path, G_FILE_TEST_EXISTS)) {
+                g_free(dest_path);
+                dest_path = candidate_path;
+                break;
+            }
+            g_free(candidate_path);
+        }
+        g_free(stem);
+    }
+
+    webkit_download_set_allow_overwrite(download, FALSE);
+    gchar *dest_uri = g_filename_to_uri(dest_path, NULL, NULL);
+    if (dest_uri != NULL) {
+        webkit_download_set_destination(download, dest_uri);
+        g_free(dest_uri);
+    }
+
+    g_free(dest_path);
+    g_free(clean_name);
+    g_free(dl_dir);
+    return TRUE;
+}
+
+static void on_download_started(
+    WebKitWebContext *context,
+    WebKitDownload *download,
+    gpointer user_data
+) {
+    (void)context;
+    (void)user_data;
+    g_signal_connect(download, "decide-destination", G_CALLBACK(on_download_decide_destination), NULL);
+}
+
+static gboolean on_decide_policy(
+    WebKitWebView *web_view,
+    WebKitPolicyDecision *decision,
+    WebKitPolicyDecisionType decision_type,
+    gpointer user_data
+) {
+    (void)user_data;
+
+    switch (decision_type) {
+    case WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION:
+    case WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION: {
+        WebKitNavigationPolicyDecision *nav_dec = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav_dec);
+        WebKitURIRequest *req = webkit_navigation_action_get_request(action);
+        const gchar *uri = req != NULL ? webkit_uri_request_get_uri(req) : NULL;
+
+        if (uri != NULL && !is_local_whisper_uri(uri)) {
+            open_external_url(uri);
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION && uri != NULL) {
+            webkit_web_view_load_uri(web_view, uri);
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    case WEBKIT_POLICY_DECISION_TYPE_RESPONSE: {
+        WebKitResponsePolicyDecision *resp_dec = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+        WebKitURIResponse *resp = webkit_response_policy_decision_get_response(resp_dec);
+        bool is_attachment = false;
+        if (resp != NULL) {
+            SoupMessageHeaders *hdrs = webkit_uri_response_get_http_headers(resp);
+            if (hdrs != NULL) {
+                const char *disp = soup_message_headers_get_one(hdrs, "Content-Disposition");
+                if (disp != NULL && ascii_contains_ci(disp, "attachment")) {
+                    is_attachment = true;
+                }
+            }
+        }
+        if (is_attachment || !webkit_response_policy_decision_is_mime_type_supported(resp_dec)) {
+            webkit_policy_decision_download(decision);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    default:
+        return FALSE;
+    }
 }
 
 static gboolean poll_server_ready(gpointer user_data) {
@@ -198,7 +511,7 @@ static gboolean poll_server_ready(gpointer user_data) {
     }
 
     if (is_server_ready()) {
-        webkit_web_view_load_uri(state->web_view, WHISPER_URL);
+        webkit_web_view_load_uri(state->web_view, g_bootstrap_url);
         g_free(state);
         return G_SOURCE_REMOVE;
     }
@@ -208,10 +521,14 @@ static gboolean poll_server_ready(gpointer user_data) {
         pid_t rc = waitpid(g_child_pid, &status, WNOHANG);
         if (rc == g_child_pid) {
             g_child_pid = -1;
-            show_error_page(
-                state->web_view,
-                "The local qveil-whisper daemon exited before listening on 127.0.0.1:9098."
+            char msg[256];
+            snprintf(
+                msg,
+                sizeof(msg),
+                "The local qveil-whisper daemon exited before listening on %s.",
+                g_listen_addr
             );
+            show_error_page(state->web_view, msg);
             g_free(state);
             return G_SOURCE_REMOVE;
         }
@@ -219,10 +536,14 @@ static gboolean poll_server_ready(gpointer user_data) {
 
     state->attempts++;
     if (state->attempts >= POLL_MAX_ATTEMPTS) {
-        show_error_page(
-            state->web_view,
-            "Timed out waiting for qveil-whisper on http://127.0.0.1:9098."
+        char msg[256];
+        snprintf(
+            msg,
+            sizeof(msg),
+            "Timed out waiting for qveil-whisper on http://%s.",
+            g_listen_addr
         );
+        show_error_page(state->web_view, msg);
         g_free(state);
         return G_SOURCE_REMOVE;
     }
@@ -246,12 +567,29 @@ int main(int argc, char **argv) {
     g_unix_signal_add(SIGINT, on_unix_signal, NULL);
     g_unix_signal_add(SIGTERM, on_unix_signal, NULL);
 
-    bool spawned = spawn_daemon_if_needed();
+    g_listen_port = find_free_loopback_port();
+    snprintf(g_listen_addr, sizeof(g_listen_addr), "%s:%u", WHISPER_HOST, (unsigned)g_listen_port);
 
-    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(window), WINDOW_TITLE);
-    gtk_window_set_default_size(GTK_WINDOW(window), WINDOW_WIDTH, WINDOW_HEIGHT);
-    gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER);
+    bool token_ok = generate_hex_token(g_whisper_token, TOKEN_BYTES);
+    if (token_ok) {
+        snprintf(
+            g_bootstrap_url,
+            sizeof(g_bootstrap_url),
+            "http://%s/?token=%s",
+            g_listen_addr,
+            g_whisper_token
+        );
+    } else {
+        g_whisper_token[0] = '\0';
+        snprintf(g_bootstrap_url, sizeof(g_bootstrap_url), "http://%s/", g_listen_addr);
+    }
+
+    bool spawned = token_ok && spawn_daemon();
+
+    g_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(g_window), WINDOW_TITLE);
+    gtk_window_set_default_size(GTK_WINDOW(g_window), WINDOW_WIDTH, WINDOW_HEIGHT);
+    gtk_window_set_position(GTK_WINDOW(g_window), GTK_WIN_POS_CENTER);
 
     GtkWidget *web_view_widget = webkit_web_view_new();
     WebKitWebView *web_view = WEBKIT_WEB_VIEW(web_view_widget);
@@ -259,21 +597,33 @@ int main(int argc, char **argv) {
     WebKitSettings *settings = webkit_web_view_get_settings(web_view);
     webkit_settings_set_enable_javascript(settings, TRUE);
     webkit_settings_set_enable_smooth_scrolling(settings, TRUE);
-    const char *devtools = getenv("QVEIL_DEVTOOLS");
-    if (devtools != NULL && strcmp(devtools, "1") == 0) {
-        webkit_settings_set_enable_developer_extras(settings, TRUE);
-    }
+    webkit_settings_set_enable_media_stream(settings, TRUE);
+    const char *debug_env = getenv("QVEIL_DEBUG");
+    const char *devtools_env = getenv("QVEIL_DEVTOOLS");
+    bool enable_dev = (debug_env != NULL && strcmp(debug_env, "1") == 0) ||
+                      (devtools_env != NULL && strcmp(devtools_env, "1") == 0);
+    webkit_settings_set_enable_developer_extras(settings, enable_dev ? TRUE : FALSE);
 
-    gtk_container_add(GTK_CONTAINER(window), web_view_widget);
-    g_signal_connect(window, "destroy", G_CALLBACK(on_window_destroy), NULL);
+    WebKitWebContext *ctx = webkit_web_view_get_context(web_view);
+    g_signal_connect(ctx, "download-started", G_CALLBACK(on_download_started), NULL);
+    g_signal_connect(web_view, "permission-request", G_CALLBACK(on_permission_request), NULL);
+    g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
 
-    if (!spawned) {
+    gtk_container_add(GTK_CONTAINER(g_window), web_view_widget);
+    g_signal_connect(g_window, "destroy", G_CALLBACK(on_window_destroy), NULL);
+
+    if (!token_ok) {
+        show_error_page(
+            web_view,
+            "Failed to generate a secure local session token from /dev/urandom."
+        );
+    } else if (!spawned) {
         show_error_page(
             web_view,
             "Unable to spawn the qveil-whisper daemon. Verify /usr/local/bin/qveil-whisper is installed."
         );
     } else if (is_server_ready()) {
-        webkit_web_view_load_uri(web_view, WHISPER_URL);
+        webkit_web_view_load_uri(web_view, g_bootstrap_url);
     } else {
         webkit_web_view_load_html(
             web_view,
@@ -290,7 +640,7 @@ int main(int argc, char **argv) {
         g_timeout_add(POLL_INTERVAL_MS, poll_server_ready, state);
     }
 
-    gtk_widget_show_all(window);
+    gtk_widget_show_all(g_window);
     gtk_main();
 
     stop_daemon();

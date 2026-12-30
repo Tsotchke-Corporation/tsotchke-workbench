@@ -120,5 +120,8 @@ else
   iptables -t nat -I QVEIL_EGRESS_SNAT 1 -s 10.77.0.0/16 -o "${WAN_IF}" -j SNAT --to-source "${SELECTED_IP}"
 fi
 
-echo "${SELECTED_IDX}" > "${STATE_FILE}"
+STATE_DIR="$(dirname "${STATE_FILE:?}")"
+STATE_TMP="$(mktemp "${STATE_DIR:?}/.egress-index.XXXXXX")"
+printf '%s\n' "${SELECTED_IDX}" > "${STATE_TMP:?}"
+mv -f -- "${STATE_TMP:?}" "${STATE_FILE:?}"
 echo "OK: Atomically rotated new-flow egress SNAT on ${WAN_IF} -> ${SELECTED_IP} (pool ${SELECTED_IDX}/${COUNT}; active flows preserved)"

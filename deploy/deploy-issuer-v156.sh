@@ -8,7 +8,12 @@ SSH_TARGET="${1:?Usage: $0 <user@host> [amd64|arm64]}"
 ARCH="${2:-amd64}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STAGE="$(mktemp -d)"
-trap 'rm -rf "${STAGE:?}"' EXIT
+cleanup_stage() {
+  if [[ -n "${STAGE:-}" && "$STAGE" != "/" && -d "$STAGE" ]]; then
+    rm -rf -- "${STAGE:?}"
+  fi
+}
+trap cleanup_stage EXIT
 
 echo "==> Building static Linux/${ARCH} binaries (qveil-issuer, qveil-zk-proxy, qveil-compute)..."
 (

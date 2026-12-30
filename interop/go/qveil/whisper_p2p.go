@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,8 +64,16 @@ var ErrWhisperP2PFallback = errors.New("whisper p2p: peer unreachable, fallback 
 // WhisperP2PConfig configures a WhisperP2PNode.
 type WhisperP2PConfig struct {
 	// ListenAddr is the local TCP address to listen on for direct PQ P2P streams.
-	// Defaults to "127.0.0.1:0".
+	// If empty, checks QVEIL_WHISPER_P2P_LISTEN, then defaults to "0.0.0.0:0"
+	// (or "127.0.0.1:0" if LoopbackOnly is true or external bind fails).
 	ListenAddr string
+
+	// AdvertiseAddr optionally overrides the externally dialable host:port reported by Addr().
+	// If empty, checks QVEIL_WHISPER_P2P_ADVERTISE, then derives a reachable local IP:port.
+	AdvertiseAddr string
+
+	// LoopbackOnly forces loopback-only P2P binding ("127.0.0.1:0") when ListenAddr is empty.
+	LoopbackOnly bool
 
 	// Identity is the node's Triple-Family PQ identity. If nil, a fresh
 	// "whisper_user" ScopedIdentity is generated automatically.
@@ -102,13 +111,20 @@ type WhisperP2PGroupMessage struct {
 
 // WhisperP2PFileMeta describes a BLAKE2b-256 Merkle-DAG verified file transfer.
 type WhisperP2PFileMeta struct {
-	FileID        string `json:"fileId"`
-	MsgID         string `json:"msgId,omitempty"`
-	Name          string `json:"name"`
-	MimeType      string `json:"mimeType,omitempty"`
-	Size          int64  `json:"size"`
-	MerkleRootHex string `json:"merkleRootHex"`
-	ChunkCount    int    `json:"chunkCount"`
+	FileID                 string `json:"fileId"`
+	MsgID                  string `json:"msgId,omitempty"`
+	GroupID                string `json:"groupId,omitempty"`
+	GroupEpoch             uint64 `json:"groupEpoch,omitempty"`
+	GroupNonce             []byte `json:"groupNonce,omitempty"`
+	Caption                string `json:"caption,omitempty"`
+	ReplyToID              string `json:"replyToId,omitempty"`
+	Name                   string `json:"name"`
+	MimeType               string `json:"mimeType,omitempty"`
+	Size                   int64  `json:"size"`
+	PlaintextSize          int64  `json:"plaintextSize,omitempty"`
+	MerkleRootHex          string `json:"merkleRootHex"`
+	PlaintextMerkleRootHex string `json:"plaintextMerkleRootHex,omitempty"`
+	ChunkCount             int    `json:"chunkCount"`
 }
 
 // WhisperP2PFrame is the wire frame exchanged over direct PQ P2P or MeshFabric streams.
@@ -289,10 +305,10 @@ type WhisperP2PNode struct {
 	sem    chan struct{}
 
 	mu       sync.RWMutex
-	peers    map[string]string                // peerID -> dialable addr (host:port or <id>.qveil)
-	conns    map[string]*p2pPeerConn          // peerID -> active pooled connection
-	allConns map[*p2pPeerConn]struct{}        // all live connections for clean Close()
-	dialMu   map[string]*sync.Mutex           // per-peer dial serialization
+	peers    map[string]string         // peerID -> dialable addr (host:port or <id>.qveil)
+	conns    map[string]*p2pPeerConn   // peerID -> active pooled connection
+	allConns map[*p2pPeerConn]struct{} // all live connections for clean Close()
+	dialMu   map[string]*sync.Mutex    // per-peer dial serialization
 
 	cbMu        sync.RWMutex
 	frameCBs    []func(peerID string, f WhisperP2PFrame)
@@ -301,6 +317,69 @@ type WhisperP2PNode struct {
 	fileMu         sync.Mutex
 	incomingFiles  map[string]*incomingFileTransfer // "peerID:fileID" -> transfer state
 	fileAckWaiters map[string]chan fileAckResult    // fileID -> waiter channel
+}
+
+func detectAdvertisableIPv4() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	var fallback string
+	for _, iface := range ifaces {
+		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 || (iface.Flags&net.FlagPointToPoint) != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
+				continue
+			}
+			if ip4.IsPrivate() {
+				return ip4.String()
+			}
+			if fallback == "" {
+				fallback = ip4.String()
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "127.0.0.1"
+}
+
+func resolveP2PAdvertiseAddr(boundAddr, explicit string) string {
+	_, boundPort, err := net.SplitHostPort(boundAddr)
+	if err != nil {
+		return boundAddr
+	}
+	adv := strings.TrimSpace(explicit)
+	if adv == "" {
+		adv = strings.TrimSpace(os.Getenv("QVEIL_WHISPER_P2P_ADVERTISE"))
+	}
+	if adv != "" {
+		if h, p, splitErr := net.SplitHostPort(adv); splitErr == nil {
+			if p == "" || p == "0" {
+				return net.JoinHostPort(h, boundPort)
+			}
+			return adv
+		}
+		return net.JoinHostPort(adv, boundPort)
+	}
+	boundHost, _, _ := net.SplitHostPort(boundAddr)
+	ip := net.ParseIP(strings.Trim(boundHost, "[]"))
+	if ip != nil && ip.IsUnspecified() {
+		return net.JoinHostPort(detectAdvertisableIPv4(), boundPort)
+	}
+	return boundAddr
 }
 
 // NewWhisperP2PNode starts a direct PQ P2P listener and returns a ready WhisperP2PNode.
@@ -320,9 +399,20 @@ func NewWhisperP2PNode(cfg WhisperP2PConfig) (*WhisperP2PNode, error) {
 
 	listenAddr := strings.TrimSpace(cfg.ListenAddr)
 	if listenAddr == "" {
-		listenAddr = "127.0.0.1:0"
+		listenAddr = strings.TrimSpace(os.Getenv("QVEIL_WHISPER_P2P_LISTEN"))
+	}
+	if listenAddr == "" {
+		if cfg.LoopbackOnly {
+			listenAddr = "127.0.0.1:0"
+		} else {
+			listenAddr = "0.0.0.0:0"
+		}
 	}
 	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil && listenAddr != "127.0.0.1:0" {
+		// Safe fallback to ephemeral loopback if external interface/port bind is unavailable.
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("whisper p2p: listen %s: %w", listenAddr, err)
 	}
@@ -351,7 +441,7 @@ func NewWhisperP2PNode(cfg WhisperP2PConfig) (*WhisperP2PNode, error) {
 		dialTimeout:    dialTimeout,
 		writeTimeout:   writeTimeout,
 		ln:             ln,
-		addr:           ln.Addr().String(),
+		addr:           resolveP2PAdvertiseAddr(ln.Addr().String(), cfg.AdvertiseAddr),
 		ctx:            ctx,
 		cancel:         cancel,
 		sem:            make(chan struct{}, whisperP2PMaxIncomingConns),
@@ -374,8 +464,16 @@ func NewWhisperP2PNode(cfg WhisperP2PConfig) (*WhisperP2PNode, error) {
 	return node, nil
 }
 
-// Addr returns the local direct P2P listener address (host:port).
+// Addr returns the local direct P2P dialable/advertised address (host:port).
 func (n *WhisperP2PNode) Addr() string { return n.addr }
+
+// ListenAddr returns the raw local socket bind address (e.g. "0.0.0.0:54321" or "127.0.0.1:54321").
+func (n *WhisperP2PNode) ListenAddr() string {
+	if n.ln == nil {
+		return ""
+	}
+	return n.ln.Addr().String()
+}
 
 // PeerID returns this node's normalized 64-hex Triple-Family PQ identity.
 func (n *WhisperP2PNode) PeerID() string { return n.peerID }
@@ -760,38 +858,49 @@ func (n *WhisperP2PNode) SendGroupFrame(ctx context.Context, peerIDs []string, f
 // using swarm_dag.go, streams the offer + chunks + proofs over the PQ-encrypted P2P stream,
 // and waits for the receiver's Merkle-verified file_ack.
 func (n *WhisperP2PNode) SendEncryptedFile(ctx context.Context, peerID, msgID, fileName, mimeType string, plaintext []byte) (*WhisperP2PFileMeta, error) {
+	return n.SendEncryptedFileWithMeta(ctx, peerID, WhisperP2PFileMeta{
+		MsgID:    msgID,
+		Name:     fileName,
+		MimeType: mimeType,
+	}, plaintext)
+}
+
+// SendEncryptedFileWithMeta streams payload with caller-supplied file/group metadata,
+// computing a BLAKE2b-256 Merkle DAG over payload and waiting for the receiver's file_ack.
+func (n *WhisperP2PNode) SendEncryptedFileWithMeta(ctx context.Context, peerID string, baseMeta WhisperP2PFileMeta, payload []byte) (*WhisperP2PFileMeta, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if n.closed.Load() {
 		return nil, net.ErrClosed
 	}
-	if len(plaintext) == 0 {
+	if len(payload) == 0 {
 		return nil, errors.New("whisper p2p: file plaintext must be non-empty")
 	}
-	if int64(len(plaintext)) > n.maxFileBytes {
-		return nil, fmt.Errorf("whisper p2p: file size %d exceeds max %d bytes", len(plaintext), n.maxFileBytes)
+	if int64(len(payload)) > n.maxFileBytes {
+		return nil, fmt.Errorf("whisper p2p: file size %d exceeds max %d bytes", len(payload), n.maxFileBytes)
 	}
 
-	dag, err := BuildSwarmDAG(plaintext)
+	dag, err := BuildSwarmDAG(payload)
 	if err != nil {
 		return nil, fmt.Errorf("whisper p2p: build Merkle DAG: %w", err)
 	}
 
-	var idBytes [16]byte
-	if _, err := io.ReadFull(rand.Reader, idBytes[:]); err != nil {
-		return nil, fmt.Errorf("whisper p2p: generate fileID: %w", err)
+	fileID := strings.TrimSpace(baseMeta.FileID)
+	if fileID == "" {
+		var idBytes [16]byte
+		if _, err := io.ReadFull(rand.Reader, idBytes[:]); err != nil {
+			return nil, fmt.Errorf("whisper p2p: generate fileID: %w", err)
+		}
+		fileID = hex.EncodeToString(idBytes[:])
 	}
-	fileID := hex.EncodeToString(idBytes[:])
-	meta := WhisperP2PFileMeta{
-		FileID:        fileID,
-		MsgID:         msgID,
-		Name:          fileName,
-		MimeType:      mimeType,
-		Size:          int64(len(plaintext)),
-		MerkleRootHex: dag.RootHex,
-		ChunkCount:    dag.ChunkCount,
-	}
+	meta := baseMeta
+	meta.FileID = fileID
+	meta.Size = int64(len(payload))
+	meta.MerkleRootHex = dag.RootHex
+	meta.ChunkCount = dag.ChunkCount
+	msgID := meta.MsgID
+	plaintext := payload
 
 	ackCh := make(chan fileAckResult, 1)
 	n.fileMu.Lock()

@@ -38,10 +38,17 @@ python3 bin/handoff_drill.py --inspect path/to/checkpoint.pt --json
 Served directly from `/wasm/` with `Content-Type: application/wasm` and `wasm-unsafe-eval` CSP:
 - `public/wasm/eshkol_qgt_ad.wasm` (361 KB) — Eshkol v1.4.0 forward-mode dual AD for `Q2` QGT verification.
 - `public/wasm/eshkol_quantum_witness.wasm` (345 KB) — Eshkol v1.4.0 `Q0` + `Q1` witness verifier.
-- `public/wasm/moonlab_pqc.wasm` (**69 KB**) — Moonlab C **FIPS-203 `ML-KEM-1024`** + **FIPS-204 `ML-DSA-87`** + **FIPS-202 `SHA3-256`** verified bit-for-bit against Go (`github.com/cloudflare/circl`).
+- `public/wasm/eshkol_qveil_puc_verify.wasm` (354 KB) — Eshkol Proof-of-Useful-Compute (`PUC`) verifier backing `/api/qveil/puc/verify`.
+- `public/wasm/eshkol_qveil_auth_stream.wasm` (415 KB), `eshkol_qveil_agent_auth.wasm` (377 KB), `eshkol_qveil_policy.wasm` (322 KB), `eshkol_cptp_channel.wasm` (337 KB), `eshkol_routing_oracle.wasm` (325 KB), `eshkol_circuit_optimizer.wasm` (301 KB) — compiled Eshkol policy, stream-auth, channel, routing, and circuit-optimization engines.
+- `public/wasm/moonlab_pqc.wasm` (**101 KB**) — Moonlab C **FIPS-203 `ML-KEM-1024`** + **FIPS-204 `ML-DSA-87`** + **FIPS-202 `SHA3-256`** verified bit-for-bit against Go (`github.com/cloudflare/circl`).
 
-### 4. `QIP-01` & `Q-Veil` Post-Quantum P2P Layer
-- **Wire Spec:** [`docs/QIP-01.md`](docs/QIP-01.md) (mutual ephemeral `X25519 + ML-KEM-1024`, dual `Ed25519 + ML-DSA-87`, SPQR epoch ratchet, optional ETSI GS QKD 014 combiner slot, 3 fail-closed overlay lanes).
+### 4. `QIP-01` & `Q-Veil` (`v1.6.7`) Post-Quantum VPN, Whisper & Broadcast Stack
+- **Wire Spec:** [`docs/QIP-01.md`](docs/QIP-01.md) (mutual ephemeral `X25519 + ML-KEM-1024 + HQC-256`, dual `Ed25519 + ML-DSA-87`, SPQR epoch ratchet, optional ETSI GS QKD 014 combiner slot, 3 fail-closed overlay lanes).
+- **Whisper v3 Post-Quantum Messenger (`v1.6.7`):** Persistent encrypted local identity and ratchet store (`0600`), zero-knowledge relay fallback, multi-device sync, and native desktop/mobile shells for macOS (`.app`), Linux (`.deb` + GTK3/WebKit2GTK), Windows (Inno Setup), and unified Android APK.
+- **1:N Broadcast & Cross-Browser Media:** Host-pinned 1:N encrypted Broadcast rooms with Reed-Solomon FEC, iOS Safari `ManagedMediaSource` live playback, and a dedicated Safari OPFS Web Worker (`public/qveil_opfs_worker.js`) for large encrypted transfers.
+- **HTTP/3 WebTransport UFT v2:** Rotating 13-day WebTransport certificates with fail-closed SHA-256 `serverCertificateHashes` pinning and multiplexed UFT v2 streams/datagrams.
+- **Signed PQ-MLS & SFrame Anti-Replay:** Dual-signed (`ML-DSA-87 + Ed25519`) PQ-MLS group commits/welcomes with explicit `epochSecrets` zeroization and 1024-bit sliding SFrame anti-replay windows in both Go and browser JS.
+- **Proof-of-Useful-Compute (`PUC`) & L1 Bridge:** Real compiled Eshkol WASM (`eshkol_qveil_puc_verify.wasm`) paired with post-quantum `/api/qveil/puc/verify` verification, write-ahead-log anti-replay, and a canonical L1 settlement bridge.
 - **Live 2-Device Browser Room:** Open [https://workbench.tsotchke.net](https://workbench.tsotchke.net) on two devices/tabs, enter the same room code, and connect as **Initiator** and **Responder** over the zero-knowledge opaque relay (`/api/qveil/relay` & `/poll`).
 - **Standalone Multi-Process Daemon:** `node bin/qip01_node.js --role relay|provider --port 0`
 - **Deterministic Wire Test Vectors & Go Interop:** `vectors/qip01_test_vectors.json` + `interop/go/qip01_vectors_test.go`

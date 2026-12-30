@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import Security
 @preconcurrency import WebKit
 
 private func findFreeLoopbackPort() -> UInt16 {
@@ -35,14 +36,32 @@ private func findFreeLoopbackPort() -> UInt16 {
     return UInt16(bigEndian: boundAddr.sin_port)
 }
 
-final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+private func generateWhisperAuthToken(byteCount: Int = 32) -> String {
+    var bytes = [UInt8](repeating: 0, count: byteCount)
+    let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+    if status != errSecSuccess {
+        for i in 0..<bytes.count {
+            bytes[i] = UInt8.random(in: 0...255)
+        }
+    }
+    return bytes.map { String(format: "%02x", $0) }.joined()
+}
+
+final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var statusItem: NSStatusItem!
     private var daemonProcess: Process?
     private var listenPort: UInt16 = 9098
-    private var appURL: URL!
+    private var whisperToken: String = ""
+    private var healthProbeURL: URL!
+    private var bootstrapURL: URL!
     private var isShuttingDown = false
+    private var daemonGeneration: UInt64 = 0
+    private var restartAttempts: Int = 0
+    private let maxRestartAttempts: Int = 5
+    private var lastDaemonStartTime: Date = .distantPast
+    private var downloadDestinations: [ObjectIdentifier: URL] = [:]
 
     private let obsidianBg = NSColor(red: 0.027, green: 0.043, blue: 0.071, alpha: 1.0)
 
@@ -50,14 +69,20 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         NSApp.setActivationPolicy(.regular)
         NSApp.appearance = NSAppearance(named: .darkAqua)
 
-        listenPort = findFreeLoopbackPort()
-        appURL = URL(string: "http://127.0.0.1:\(listenPort)/")!
+        prepareDaemonSession()
 
         setupMainMenu()
         setupStatusBar()
         setupMainWindow()
         startWhisperDaemon()
-        waitForServerAndLoad()
+        waitForServerAndLoad(generation: daemonGeneration)
+    }
+
+    private func prepareDaemonSession() {
+        listenPort = findFreeLoopbackPort()
+        whisperToken = generateWhisperAuthToken(byteCount: 32)
+        healthProbeURL = URL(string: "http://127.0.0.1:\(listenPort)/")!
+        bootstrapURL = URL(string: "http://127.0.0.1:\(listenPort)/?token=\(whisperToken)")!
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -94,6 +119,10 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             return
         }
 
+        daemonGeneration &+= 1
+        let gen = daemonGeneration
+        lastDaemonStartTime = Date()
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binPath)
         proc.arguments = [
@@ -101,11 +130,19 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             "-no-open",
             "-store", whisperStorePath()
         ]
+        var env = ProcessInfo.processInfo.environment
+        env["QVEIL_WHISPER_TOKEN"] = whisperToken
+        proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         proc.terminationHandler = { [weak self] p in
-            guard let self = self, !self.isShuttingDown else { return }
-            NSLog("qveil-whisper exited unexpectedly with status %d", p.terminationStatus)
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                guard !self.isShuttingDown, self.daemonGeneration == gen else { return }
+                NSLog("qveil-whisper exited unexpectedly (status=%d, reason=%ld)", p.terminationStatus, p.terminationReason.rawValue)
+                self.daemonProcess = nil
+                self.handleUnexpectedDaemonExit(exitStatus: p.terminationStatus)
+            }
         }
 
         do {
@@ -113,6 +150,30 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             daemonProcess = proc
         } catch {
             showStartupError("Failed to start qveil-whisper daemon:\n\(error.localizedDescription)")
+        }
+    }
+
+    private func handleUnexpectedDaemonExit(exitStatus: Int32) {
+        if Date().timeIntervalSince(lastDaemonStartTime) >= 60.0 {
+            restartAttempts = 0
+        }
+        restartAttempts += 1
+        if restartAttempts > maxRestartAttempts {
+            showStartupError(
+                "Q-Veil Whisper local engine crashed repeatedly (last exit status \(exitStatus)) " +
+                "after \(maxRestartAttempts) restart attempts.\nPlease quit and relaunch Q-Veil Whisper."
+            )
+            return
+        }
+
+        let backoffSeconds = min(0.5 * pow(2.0, Double(restartAttempts - 1)), 8.0)
+        NSLog("Restarting qveil-whisper (attempt %d/%d) in %.1fs", restartAttempts, maxRestartAttempts, backoffSeconds)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + backoffSeconds) { [weak self] in
+            guard let self = self, !self.isShuttingDown else { return }
+            self.prepareDaemonSession()
+            self.startWhisperDaemon()
+            self.waitForServerAndLoad(generation: self.daemonGeneration)
         }
     }
 
@@ -131,8 +192,10 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         }
     }
 
-    private func waitForServerAndLoad() {
-        let targetURL = appURL!
+    private func waitForServerAndLoad(generation: UInt64) {
+        let probeURL = healthProbeURL!
+        let targetURL = bootstrapURL!
+        let expectedPort = listenPort
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 0.5
         config.timeoutIntervalForResource = 0.5
@@ -142,9 +205,14 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             let deadline = Date().addingTimeInterval(15.0)
             while Date() < deadline {
                 guard let self = self, !self.isShuttingDown else { return }
+                let stillCurrent: Bool = DispatchQueue.main.sync {
+                    return !self.isShuttingDown && self.daemonGeneration == generation
+                }
+                if !stillCurrent { return }
+
                 let sem = DispatchSemaphore(value: 0)
                 var ready = false
-                var req = URLRequest(url: targetURL)
+                var req = URLRequest(url: probeURL)
                 req.httpMethod = "GET"
                 session.dataTask(with: req) { _, resp, _ in
                     if let http = resp as? HTTPURLResponse, (200...499).contains(http.statusCode) {
@@ -155,6 +223,7 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 _ = sem.wait(timeout: .now() + 0.6)
                 if ready {
                     DispatchQueue.main.async {
+                        guard !self.isShuttingDown, self.daemonGeneration == generation else { return }
                         self.webView.load(URLRequest(url: targetURL))
                     }
                     return
@@ -162,7 +231,8 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 Thread.sleep(forTimeInterval: 0.08)
             }
             DispatchQueue.main.async {
-                self?.showStartupError("Timed out waiting for Q-Veil Whisper local engine on 127.0.0.1:\(self?.listenPort ?? 0).")
+                guard let self = self, !self.isShuttingDown, self.daemonGeneration == generation else { return }
+                self.showStartupError("Timed out waiting for Q-Veil Whisper local engine on 127.0.0.1:\(expectedPort).")
             }
         }
     }
@@ -209,7 +279,8 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         window.center()
 
         let webConfig = WKWebViewConfiguration()
-        webConfig.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        let debugEnabled = ProcessInfo.processInfo.environment["QVEIL_DEBUG"] == "1"
+        webConfig.preferences.setValue(debugEnabled, forKey: "developerExtrasEnabled")
         webView = WKWebView(frame: window.contentView?.bounds ?? rect, configuration: webConfig)
         webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
@@ -366,7 +437,11 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     @objc private func reloadWebView() {
-        webView?.reload()
+        if let current = webView?.url, isLocalAppURL(current), current.scheme?.lowercased() == "http" {
+            webView?.reload()
+        } else if let target = bootstrapURL {
+            webView?.load(URLRequest(url: target))
+        }
     }
 
     @objc private func quitApp() {
@@ -397,7 +472,11 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             return
         }
         if isLocalAppURL(url) {
-            decisionHandler(.allow)
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.allow)
+            }
             return
         }
         if let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http" || scheme == "mailto") {
@@ -406,6 +485,101 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             return
         }
         decisionHandler(.cancel)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        var isAttachment = false
+        if let httpResp = navigationResponse.response as? HTTPURLResponse,
+           let disp = httpResp.value(forHTTPHeaderField: "Content-Disposition") {
+            isAttachment = disp.lowercased().contains("attachment")
+        }
+        if isAttachment || !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    // MARK: - WKDownloadDelegate
+
+    private func sanitizeDownloadFilename(_ raw: String) -> String {
+        let base = URL(fileURLWithPath: raw).lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        if base.isEmpty || base == "." || base == ".." || base.hasPrefix(".") {
+            return "whisper-attachment"
+        }
+        return base
+    }
+
+    private func uniqueDownloadDestination(for suggestedFilename: String) -> URL {
+        let fm = FileManager.default
+        let downloadsDir = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+        try? fm.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+
+        let cleanName = sanitizeDownloadFilename(suggestedFilename)
+        let direct = downloadsDir.appendingPathComponent(cleanName)
+        if !fm.fileExists(atPath: direct.path) {
+            return direct
+        }
+
+        let ext = direct.pathExtension
+        let stem = direct.deletingPathExtension().lastPathComponent
+        for i in 1...9999 {
+            let candidateName = ext.isEmpty ? "\(stem) (\(i))" : "\(stem) (\(i)).\(ext)"
+            let candidate = downloadsDir.appendingPathComponent(candidateName)
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return downloadsDir.appendingPathComponent("\(UUID().uuidString)-\(cleanName)")
+    }
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        let dest = uniqueDownloadDestination(for: suggestedFilename)
+        downloadDestinations[ObjectIdentifier(download)] = dest
+        completionHandler(dest)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        guard let dest = downloadDestinations.removeValue(forKey: key) else { return }
+        DispatchQueue.main.async {
+            NSWorkspace.shared.activateFileViewerSelecting([dest])
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        NSLog("Q-Veil Whisper download failed: %@", error.localizedDescription)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let win = self.window else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Download Failed"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "OK")
+            alert.beginSheetModal(for: win) { _ in }
+        }
     }
 
     // MARK: - WKUIDelegate
@@ -503,7 +677,11 @@ final class QVeilWhisperAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
         let host = origin.host.lowercased()
-        if (host == "127.0.0.1" || host == "localhost") && type == .microphone {
+        let proto = origin.protocol.lowercased()
+        let isLocal = proto == "http"
+            && (host == "127.0.0.1" || host == "localhost" || host == "::1")
+            && (origin.port == Int(listenPort) || origin.port == 0)
+        if isLocal && type == .microphone {
             decisionHandler(.grant)
         } else {
             decisionHandler(.deny)

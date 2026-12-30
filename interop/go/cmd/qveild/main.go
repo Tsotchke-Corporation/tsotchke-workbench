@@ -32,44 +32,200 @@ func deriveUDPFastPathAddr(listenAddr string) string {
 	return net.JoinHostPort(host, strconv.Itoa(p+1))
 }
 
-func startUFTQUICLifecycle(listenAddr string) func() {
-	if listenAddr == "" {
-		return func() {}
+func splitCommaTrim(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
 	}
-	type startResult struct {
-		srv *qveil.UFTQUICServer
-		err error
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
 	}
-	started := make(chan startResult, 1)
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
+	return out
+}
 
-	go func() {
-		defer close(doneCh)
-		uftSrv, err := qveil.ListenUFTQUICServer(listenAddr, qveil.UFTQUICServerConfig{})
-		started <- startResult{srv: uftSrv, err: err}
+func parseWebTransportIPList(raw string) ([]net.IP, error) {
+	items := splitCommaTrim(raw)
+	if len(items) == 0 {
+		return nil, nil
+	}
+	ips := make([]net.IP, 0, len(items))
+	for _, item := range items {
+		ip := net.ParseIP(item)
+		if ip == nil {
+			return nil, fmt.Errorf("invalid -uft-webtransport-ip entry %q", item)
+		}
+		ips = append(ips, ip)
+	}
+	return ips, nil
+}
+
+func writeWebTransportCertHashHTTP(wtSrv *qveil.UFTWebTransportServer, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := wtSrv.CertHashManifestJSON()
+	if err != nil {
+		http.Error(w, "marshal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+}
+
+func writeWebTransportHealthHTTP(wtSrv *qveil.UFTWebTransportServer, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	payload := map[string]any{
+		"ok":                           true,
+		"uft_webtransport_listen":      wtSrv.Addr().String(),
+		"uft_webtransport_cert_hashes": wtSrv.CertManager().CertHashManifest(),
+		"active_sessions":              wtSrv.ActiveSessions(),
+		"rooms":                        wtSrv.RoomCount(),
+		"stats":                        wtSrv.Stats(),
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		http.Error(w, "marshal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+}
+
+type uftTransportsConfig struct {
+	QUICListen         string
+	WebTransportListen string
+	WebTransportHosts  string
+	WebTransportIPs    string
+	CertHTTPListen     string
+}
+
+func startUFTTransportsLifecycle(cfg uftTransportsConfig) (stop func(), wtSrv *qveil.UFTWebTransportServer) {
+	if cfg.QUICListen == "" && cfg.WebTransportListen == "" {
+		return func() {}, nil
+	}
+
+	sharedRelay := qveil.NewBlindMeshRelay()
+	var quicSrv *qveil.UFTQUICServer
+	var certHTTP *http.Server
+	var certHTTPDone chan struct{}
+
+	if cfg.QUICListen != "" {
+		var err error
+		quicSrv, err = qveil.ListenUFTQUICServerWithRelay(cfg.QUICListen, sharedRelay, qveil.UFTQUICServerConfig{})
 		if err != nil {
-			return
+			log.Fatalf("uft-quic server start failed on %s: %v", cfg.QUICListen, err)
 		}
 		fmt.Printf("qveild [uft-quic] listening on udp://%s | alpn=%s | zero-knowledge blind relay\n",
-			uftSrv.Addr(), qveil.UFTv2QuicALPN)
-		<-stopCh
-		if err := uftSrv.Close(); err != nil {
-			log.Printf("qveild [uft-quic] close error: %v", err)
-		} else {
-			log.Printf("qveild [uft-quic] shut down cleanly")
-		}
-	}()
+			quicSrv.Addr(), qveil.UFTv2QuicALPN)
+	}
 
-	res := <-started
-	if res.err != nil {
-		<-doneCh
-		log.Fatalf("uft-quic server start failed on %s: %v", listenAddr, res.err)
+	if cfg.WebTransportListen != "" {
+		dnsNames := splitCommaTrim(cfg.WebTransportHosts)
+		ipAddrs, err := parseWebTransportIPList(cfg.WebTransportIPs)
+		if err != nil {
+			if quicSrv != nil {
+				_ = quicSrv.Close()
+			}
+			log.Fatalf("uft-webtransport config error: %v", err)
+		}
+		wtSrv, err = qveil.ListenUFTWebTransportServerWithRelay(cfg.WebTransportListen, sharedRelay, qveil.UFTQUICServerConfig{
+			CertDNSNames:    dnsNames,
+			CertIPAddresses: ipAddrs,
+		})
+		if err != nil {
+			if quicSrv != nil {
+				_ = quicSrv.Close()
+			}
+			log.Fatalf("uft-webtransport server start failed on %s: %v", cfg.WebTransportListen, err)
+		}
+		manifest := wtSrv.CertManager().CertHashManifest()
+		fmt.Printf("qveild [uft-webtransport] listening on https://%s%s | alpn=h3 | certSha256=%s | dns=%v | ips=%v | auto-rotate=7d\n",
+			wtSrv.Addr(), qveil.UFTWebTransportPath, manifest.CertSHA256Base64, manifest.DNSNames, manifest.IPAddresses)
+
+		if cfg.CertHTTPListen != "" {
+			ln, err := net.Listen("tcp", cfg.CertHTTPListen)
+			if err != nil {
+				_ = wtSrv.Close()
+				if quicSrv != nil {
+					_ = quicSrv.Close()
+				}
+				log.Fatalf("uft-webtransport cert-http bind failed on %s: %v", cfg.CertHTTPListen, err)
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc(qveil.UFTWebTransportCertHashPath, func(w http.ResponseWriter, r *http.Request) {
+				writeWebTransportCertHashHTTP(wtSrv, w, r)
+			})
+			mux.HandleFunc(qveil.UFTWebTransportAltCertHashPath, func(w http.ResponseWriter, r *http.Request) {
+				writeWebTransportCertHashHTTP(wtSrv, w, r)
+			})
+			mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+				writeWebTransportHealthHTTP(wtSrv, w, r)
+			})
+			mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+				writeWebTransportHealthHTTP(wtSrv, w, r)
+			})
+			certHTTP = &http.Server{
+				Handler:           mux,
+				ReadHeaderTimeout: 5 * time.Second,
+				IdleTimeout:       30 * time.Second,
+			}
+			certHTTPDone = make(chan struct{})
+			go func() {
+				defer close(certHTTPDone)
+				if sErr := certHTTP.Serve(ln); sErr != nil && sErr != http.ErrServerClosed {
+					log.Printf("qveild [uft-webtransport-cert-http] serve error: %v", sErr)
+				}
+			}()
+			fmt.Printf("qveild [uft-webtransport-cert-http] listening on http://%s (paths: %s, /healthz, /status)\n",
+				ln.Addr(), qveil.UFTWebTransportCertHashPath)
+		}
 	}
+
 	return func() {
-		close(stopCh)
-		<-doneCh
-	}
+		if certHTTP != nil {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = certHTTP.Shutdown(shutCtx)
+			shutCancel()
+			<-certHTTPDone
+			log.Printf("qveild [uft-webtransport-cert-http] shut down cleanly")
+		}
+		if wtSrv != nil {
+			if err := wtSrv.Close(); err != nil {
+				log.Printf("qveild [uft-webtransport] close error: %v", err)
+			} else {
+				log.Printf("qveild [uft-webtransport] shut down cleanly")
+			}
+		}
+		if quicSrv != nil {
+			if err := quicSrv.Close(); err != nil {
+				log.Printf("qveild [uft-quic] close error: %v", err)
+			} else {
+				log.Printf("qveild [uft-quic] shut down cleanly")
+			}
+		}
+	}, wtSrv
 }
 
 func main() {
@@ -115,7 +271,11 @@ func main() {
 	overlayVoucherFile := flag.String("overlay-voucher", "", "Optional path to AccessVoucher JSON for autonomous /v1/overlay/announce heartbeat")
 	requireVoucher := flag.Bool("require-voucher", false, "Enforce paid RFC 9474 blind voucher admission on Guard using verified -issuer-url directory RSA key")
 	nullifierWAL := flag.String("nullifier-wal", "", "Optional crash-safe SHA3-256 nullifier WAL path for paid Guard admission")
-	uftQuicListen := flag.String("uft-quic-listen", "", "Optional QVEIL-UFT v2 QUIC datagram blind relay listen address (e.g. :4443; or set QVEIL_UFT_QUIC_LISTEN env)")
+	uftQuicListen := flag.String("uft-quic-listen", "", "Optional QVEIL-UFT v2 QUIC datagram+stream blind relay listen address (e.g. :4442; or set QVEIL_UFT_QUIC_LISTEN env)")
+	uftWebTransportListen := flag.String("uft-webtransport-listen", "", "Optional QVEIL-UFT v2 HTTP/3 WebTransport blind relay listen address (e.g. :4443; or set QVEIL_UFT_WEBTRANSPORT_LISTEN env)")
+	uftWebTransportHost := flag.String("uft-webtransport-host", "", "Comma-separated DNS hostname SAN(s) for auto-rotating WebTransport TLS cert (or set QVEIL_UFT_WEBTRANSPORT_HOST env)")
+	uftWebTransportIP := flag.String("uft-webtransport-ip", "", "Comma-separated public/bind IP SAN(s) for auto-rotating WebTransport TLS cert (or set QVEIL_UFT_WEBTRANSPORT_IP env)")
+	uftWebTransportCertHTTP := flag.String("uft-webtransport-cert-http", "", "Optional HTTP status/cert-hash bind address (e.g. 127.0.0.1:4444) serving cert hashes & healthz (or set QVEIL_UFT_WEBTRANSPORT_CERT_HTTP env)")
 	flag.Parse()
 	if *stealthSecret == "" {
 		*stealthSecret = os.Getenv("QVEIL_STEALTH_SECRET")
@@ -124,6 +284,22 @@ func main() {
 		*uftQuicListen = os.Getenv("QVEIL_UFT_QUIC_LISTEN")
 	}
 	*uftQuicListen = strings.TrimSpace(*uftQuicListen)
+	if *uftWebTransportListen == "" {
+		*uftWebTransportListen = os.Getenv("QVEIL_UFT_WEBTRANSPORT_LISTEN")
+	}
+	*uftWebTransportListen = strings.TrimSpace(*uftWebTransportListen)
+	if *uftWebTransportHost == "" {
+		*uftWebTransportHost = os.Getenv("QVEIL_UFT_WEBTRANSPORT_HOST")
+	}
+	*uftWebTransportHost = strings.TrimSpace(*uftWebTransportHost)
+	if *uftWebTransportIP == "" {
+		*uftWebTransportIP = os.Getenv("QVEIL_UFT_WEBTRANSPORT_IP")
+	}
+	*uftWebTransportIP = strings.TrimSpace(*uftWebTransportIP)
+	if *uftWebTransportCertHTTP == "" {
+		*uftWebTransportCertHTTP = os.Getenv("QVEIL_UFT_WEBTRANSPORT_CERT_HTTP")
+	}
+	*uftWebTransportCertHTTP = strings.TrimSpace(*uftWebTransportCertHTTP)
 
 	writeDescriptor := func(role, listenAddr string, id qveil.PublicIdentity) {
 		if *descriptorOut == "" {
@@ -188,7 +364,13 @@ func main() {
 		os.Exit(2)
 	}
 
-	stopUFT := startUFTQUICLifecycle(*uftQuicListen)
+	stopUFT, wtSrv := startUFTTransportsLifecycle(uftTransportsConfig{
+		QUICListen:         *uftQuicListen,
+		WebTransportListen: *uftWebTransportListen,
+		WebTransportHosts:  *uftWebTransportHost,
+		WebTransportIPs:    *uftWebTransportIP,
+		CertHTTPListen:     *uftWebTransportCertHTTP,
+	})
 	defer stopUFT()
 
 	switch *mode {
@@ -516,9 +698,24 @@ func main() {
 		}
 		defer ac.Close()
 		if *statusListen != "" {
+			statusHandler := ac.StatusHandler()
+			if wtSrv != nil {
+				mux := http.NewServeMux()
+				mux.HandleFunc(qveil.UFTWebTransportCertHashPath, func(w http.ResponseWriter, r *http.Request) {
+					writeWebTransportCertHashHTTP(wtSrv, w, r)
+				})
+				mux.HandleFunc(qveil.UFTWebTransportAltCertHashPath, func(w http.ResponseWriter, r *http.Request) {
+					writeWebTransportCertHashHTTP(wtSrv, w, r)
+				})
+				mux.HandleFunc("/uft/status", func(w http.ResponseWriter, r *http.Request) {
+					writeWebTransportHealthHTTP(wtSrv, w, r)
+				})
+				mux.Handle("/", statusHandler)
+				statusHandler = mux
+			}
 			go func() {
 				log.Printf("qveild [status] telemetry on http://%s/status", *statusListen)
-				_ = http.ListenAndServe(*statusListen, ac.StatusHandler())
+				_ = http.ListenAndServe(*statusListen, statusHandler)
 			}()
 		}
 		if *tunName != "" && ac.VPN != nil {

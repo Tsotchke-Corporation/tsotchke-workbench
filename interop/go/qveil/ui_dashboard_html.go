@@ -15,6 +15,9 @@ const desktopDashboardHTML = `<!doctype html>
   .hero { text-align:center; padding:28px 22px; }
   .badge { display:inline-block; font-size:12px; padding:5px 12px; border-radius:999px; font-weight:700; background:#1a2438; color:var(--muted); margin-bottom:14px; }
   .badge.on { background:rgba(16,185,129,.16); color:var(--ok); border:1px solid rgba(16,185,129,.45); }
+  .badge.warn { background:rgba(245,158,11,.16); color:#fbbf24; border:1px solid rgba(245,158,11,.45); }
+  .l3-toggle { display:flex; align-items:center; justify-content:center; gap:8px; margin-top:12px; padding:9px 12px; border-radius:10px; background:#0b1120; border:1px solid var(--border); font-size:12px; color:var(--fg); cursor:pointer; }
+  .l3-toggle input { width:auto; margin:0; accent-color:var(--accent); }
   .power-btn { width:156px; height:156px; border-radius:999px; border:3px solid var(--accent); background:radial-gradient(circle at 35% 30%, #164e63, #082f49); color:#fff; font-size:17px; font-weight:700; cursor:pointer; box-shadow:0 0 42px rgba(34,211,238,.28); transition:transform .15s, box-shadow .15s; display:inline-flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; }
   .power-btn:hover { transform:scale(1.03); box-shadow:0 0 52px rgba(34,211,238,.42); }
   .power-btn.on { border-color:var(--ok); background:radial-gradient(circle at 35% 30%, #065f46, #022c22); box-shadow:0 0 44px rgba(16,185,129,.38); }
@@ -52,10 +55,18 @@ const desktopDashboardHTML = `<!doctype html>
       <small id="power-sub" style="font-size:11px;opacity:.8;">Tap for 1-Click Protection</small>
     </button>
     <div id="connect-msg" style="font-size:12px;margin-top:12px;min-height:18px;color:#38bdf8;">Post-Quantum · Undetectable · Zero Logs</div>
+    <div style="margin-top:8px;">
+      <span id="tunnel-mode-badge" class="badge" style="margin:0;">Tunnel Mode: Standby</span>
+    </div>
+
+    <label class="l3-toggle" for="fullL3Tun">
+      <input id="fullL3Tun" type="checkbox" />
+      <span>Full System Tunnel (L3 TUN — Wintun / utun / qveil0; requires Admin/root)</span>
+    </label>
 
     <div class="countries" id="country-pills">
       <button class="pill-btn active" onclick="pickRoute('', '', this)">🌍 Fastest Auto</button>
-      <button class="pill-btn" onclick="pickRoute('SE', 'US-NY', this)">🇺🇸 New York (Rotating)</button>
+      <button class="pill-btn" onclick="pickRoute('SE', 'US-NY', this)">🇺🇸 New York</button>
       <button class="pill-btn" onclick="pickRoute('SE', 'US-WEST', this)">🇺🇸 San Jose</button>
       <button class="pill-btn" onclick="pickRoute('US-WEST', 'SE', this)">🇸🇪 Stockholm</button>
       <button class="pill-btn" onclick="pickRoute('SE', 'CH', this)">🇨🇭 Zurich</button>
@@ -189,18 +200,37 @@ async function refresh() {
   const r = await fetch('/api/status');
   const s = await r.json();
   isConnected = !!s.connected;
-  if (s.guard && s.guard.addr) lastGuardAddr = s.guard.addr;
+  const resolvedGuardAddr = (s.guard && (s.guard.address || s.guard.addr)) || '';
+  lastGuardAddr = isConnected ? resolvedGuardAddr : '';
   const b = document.getElementById('state-badge');
   const p = document.getElementById('power-btn');
   const lbl = document.getElementById('power-label');
   const sub = document.getElementById('power-sub');
   const stRoute = document.getElementById('stat-route');
   const stUp = document.getElementById('stat-uptime');
+  const tunBadge = document.getElementById('tunnel-mode-badge');
   b.textContent = isConnected ? 'PROTECTED' : (s.reconnecting ? 'RECONNECTING...' : 'UNPROTECTED');
   b.className = 'badge' + (isConnected ? ' on' : '');
   p.className = 'power-btn' + (isConnected ? ' on' : '');
   lbl.textContent = isConnected ? 'DISCONNECT' : 'CONNECT';
   if (sub) sub.textContent = isConnected ? 'Post-Quantum Shield Active' : 'Tap for 1-Click Protection';
+  if (tunBadge) {
+    if (isConnected) {
+      if (s.l3TunActive || s.l3TunDevice) {
+        const devSuffix = s.l3TunDevice ? ' · ' + s.l3TunDevice : '';
+        tunBadge.textContent = 'Full System Tunnel (L3 TUN Active)' + devSuffix;
+        tunBadge.className = 'badge on';
+      } else {
+        const socksLabel = s.socks5 || '127.0.0.1:1080';
+        tunBadge.textContent = 'SOCKS5 Only (' + socksLabel + ')';
+        tunBadge.className = 'badge warn';
+      }
+    } else {
+      const l3Box = document.getElementById('fullL3Tun');
+      tunBadge.textContent = (l3Box && l3Box.checked) ? 'Ready: Full System Tunnel (L3 TUN)' : 'Ready: SOCKS5 Only (127.0.0.1:1080)';
+      tunBadge.className = 'badge';
+    }
+  }
   if (stRoute) {
     if (isConnected && s.guard && s.exit) {
       stRoute.textContent = (s.guard.jurisdiction || 'Guard') + ' → ' + (s.exit.jurisdiction || 'Exit');
@@ -244,7 +274,8 @@ async function doConnect() {
     voucherJson: document.getElementById('voucherJson').value,
     padCells: true,
     pureNonLattice: document.getElementById('pureNonLattice').value === 'true',
-    daitaMs: parseInt(document.getElementById('daitaMs').value || '0', 10)
+    daitaMs: parseInt(document.getElementById('daitaMs').value || '0', 10),
+    fullL3Tun: !!(document.getElementById('fullL3Tun') && document.getElementById('fullL3Tun').checked)
   };
   try {
     const r = await fetch('/api/connect', { method:'POST', headers:{'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN}, body:JSON.stringify(body) });
@@ -252,6 +283,7 @@ async function doConnect() {
       const errText = await r.text();
       if (msg) { msg.style.color = '#f87171'; msg.textContent = 'Connect failed: ' + errText; }
     } else {
+      const statusObj = await r.json().catch(() => ({}));
       if (body.voucherJson && voucherWallet.length > 0) {
         const used = voucherWallet.shift();
         updateWalletBadge();
@@ -261,7 +293,18 @@ async function doConnect() {
           body: JSON.stringify({ voucher: used })
         }).catch(() => {});
       }
-      if (msg) { msg.style.color = '#10b981'; msg.textContent = 'Connected — Post-Quantum 2-Hop Circuit Active! (' + voucherWallet.length + ' passes remaining)'; }
+      if (msg) {
+        if (body.fullL3Tun && statusObj.l3Error) {
+          msg.style.color = '#fbbf24';
+          msg.textContent = 'Connected in SOCKS5 mode (L3 TUN unavailable: ' + statusObj.l3Error + ')';
+        } else if (statusObj.l3TunActive) {
+          msg.style.color = '#10b981';
+          msg.textContent = 'Connected — Full System Tunnel (L3 TUN Active)! (' + voucherWallet.length + ' passes remaining)';
+        } else {
+          msg.style.color = '#10b981';
+          msg.textContent = 'Connected — Post-Quantum 2-Hop Circuit Active! (' + voucherWallet.length + ' passes remaining)';
+        }
+      }
     }
   } catch (e) {
     if (msg) { msg.style.color = '#f87171'; msg.textContent = 'Connect error: ' + e.message; }
@@ -284,23 +327,42 @@ async function toggleKillSwitch() {
   const msg = document.getElementById('connect-msg');
   const btn = document.getElementById('ks-toggle-btn');
   if (ksArmed) {
-    const r = await fetch('/api/killswitch/remove', { method: 'POST', headers: {'X-QVeil-Token': QVEIL_TOKEN} });
+    const r = await fetch('/api/killswitch/release', { method: 'POST', headers: {'X-QVeil-Token': QVEIL_TOKEN} });
+    if (!r.ok) {
+      const errText = await r.text();
+      if (msg) { msg.style.color = '#f87171'; msg.textContent = 'Kill-Switch disarm failed: ' + errText; }
+      return;
+    }
     const d = await r.json();
-    ksArmed = !d.removed;
+    const disarmed = !!(d.released || d.removed);
+    ksArmed = !disarmed;
     if (btn) btn.textContent = ksArmed ? 'Disarm OS Kill-Switch' : 'Arm OS Kill-Switch';
-    if (msg) { msg.style.color = d.removed ? '#10b981' : '#f87171'; msg.textContent = d.removed ? 'OS Kill-Switch disarmed.' : ('Disarm requires qveil-killswitch daemon or root: ' + d.error); }
+    if (msg) { msg.style.color = disarmed ? '#10b981' : '#f87171'; msg.textContent = disarmed ? 'OS Kill-Switch disarmed.' : ('Disarm requires qveil-killswitch daemon or root: ' + (d.error || '')); }
     return;
   }
-  const rawAddr = lastGuardAddr || document.getElementById('guardAddr').value || '';
+  const modeVal = document.getElementById('mode').value;
+  const manualAddr = modeVal !== 'auto' ? (document.getElementById('guardAddr').value || '').trim() : '';
+  const rawAddr = lastGuardAddr || manualAddr;
   const parts = rawAddr.split(':');
-  const guardIp = parts[0] || '';
+  const guardIp = (parts[0] || '').trim();
   const guardPort = parseInt(parts[1] || '8443', 10);
-  if (!guardIp) { alert('Connect first (or enter a Guard IP) before arming the OS Kill-Switch.'); return; }
+  if (!guardIp || guardIp === '127.0.0.1' || guardIp === 'localhost' || guardIp === '::1') {
+    if (msg) {
+      msg.style.color = '#f87171';
+      msg.textContent = 'Connect to a live non-loopback Q-Veil Guard relay first before arming the OS Kill-Switch.';
+    }
+    return;
+  }
   const r = await fetch('/api/killswitch/apply', {
     method: 'POST',
     headers: {'Content-Type':'application/json', 'X-QVeil-Token': QVEIL_TOKEN},
     body: JSON.stringify({ guardIp, guardPort })
   });
+  if (!r.ok) {
+    const errText = await r.text();
+    if (msg) { msg.style.color = '#f87171'; msg.textContent = 'Kill-Switch rejected: ' + errText; }
+    return;
+  }
   const d = await r.json();
   ksArmed = !!d.applied;
   if (btn) btn.textContent = ksArmed ? 'Disarm OS Kill-Switch' : 'Arm OS Kill-Switch';

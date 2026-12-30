@@ -1,6 +1,7 @@
 package qveil
 
 import (
+	"crypto/sha3"
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
@@ -30,9 +31,10 @@ type PrivacyAnalytics struct {
 	VouchersMinted   atomic.Uint64
 	VouchersVerified atomic.Uint64
 
-	mu        sync.RWMutex
-	downloads map[string]uint64
-	daily     map[string]*dailyCounters
+	mu                      sync.RWMutex
+	downloads               map[string]uint64
+	daily                   map[string]*dailyCounters
+	completedStripeSessions map[[32]byte]struct{}
 }
 
 type dailyCounters struct {
@@ -112,6 +114,32 @@ func (a *PrivacyAnalytics) RecordStripeCompleted() {
 	a.mu.Unlock()
 }
 
+// RecordStripeCompletedOnce records a confirmed Stripe checkout completion at most once
+// per checkout session ID using an irreversible SHA3-256 hash (zero raw session IDs in RAM).
+func (a *PrivacyAnalytics) RecordStripeCompletedOnce(sessionID string) bool {
+	if sessionID == "" {
+		a.RecordStripeCompleted()
+		return true
+	}
+	h := sha3.Sum256([]byte("qveil-stripe-completed-v1:" + sessionID))
+	a.mu.Lock()
+	if a.completedStripeSessions == nil {
+		a.completedStripeSessions = make(map[[32]byte]struct{})
+	}
+	if _, seen := a.completedStripeSessions[h]; seen {
+		a.mu.Unlock()
+		return false
+	}
+	if len(a.completedStripeSessions) >= 10000 {
+		clear(a.completedStripeSessions)
+	}
+	a.completedStripeSessions[h] = struct{}{}
+	a.StripeCompleted.Add(1)
+	a.todayLocked().StripeCompleted++
+	a.mu.Unlock()
+	return true
+}
+
 func (a *PrivacyAnalytics) RecordBlindMint(receiptID string, count int) {
 	if count <= 0 {
 		count = 1
@@ -172,18 +200,18 @@ func (a *PrivacyAnalytics) Snapshot() map[string]any {
 }
 
 var downloadReleaseTargets = map[string]string{
-	"macos-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-macos-arm64.app.zip",
-	"darwin-arm64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-macos-arm64.app.zip",
-	"darwin-amd64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-ui-darwin-amd64",
-	"android-arm64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-android-arm64.apk",
-	"windows-amd64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-windows-amd64-setup.exe",
-	"linux-amd64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-vpn_1.6.6_amd64.deb",
-	"linux-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-vpn_1.6.6_arm64.deb",
-	"whisper-macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-Whisper-v1.6.6-macos-arm64.app.zip",
-	"whisper-macos-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-whisper-darwin-amd64",
-	"whisper-windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/Q-Veil-v1.6.6-windows-amd64-setup.exe",
-	"whisper-linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-whisper_1.6.6_amd64.deb",
-	"whisper-linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.6/qveil-whisper_1.6.6_arm64.deb",
+	"macos-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/Q-Veil-v1.6.7-macos-arm64.app.zip",
+	"darwin-arm64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/Q-Veil-v1.6.7-macos-arm64.app.zip",
+	"darwin-amd64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/qveil-ui-darwin-amd64",
+	"android-arm64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/Q-Veil-v1.6.7-android-arm64.apk",
+	"windows-amd64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/Q-Veil-v1.6.7-windows-amd64-setup.exe",
+	"linux-amd64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/qveil-vpn_1.6.7_amd64.deb",
+	"linux-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/qveil-vpn_1.6.7_arm64.deb",
+	"whisper-macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/Q-Veil-Whisper-v1.6.7-macos-arm64.app.zip",
+	"whisper-macos-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/qveil-whisper-darwin-amd64",
+	"whisper-windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/Q-Veil-v1.6.7-windows-amd64-setup.exe",
+	"whisper-linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/qveil-whisper_1.6.7_amd64.deb",
+	"whisper-linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.7/qveil-whisper_1.6.7_arm64.deb",
 }
 
 func (s *IssuerHTTPServer) handleDownloadRedirect(w http.ResponseWriter, r *http.Request) {
@@ -292,7 +320,7 @@ const analyticsPageHTML = `<!doctype html>
   <div class="grid" id="kpis"></div>
 
   <div class="card">
-    <h2 style="margin:0 0 .4rem;font-size:1.1rem;">Downloads by Platform (v1.6.6)</h2>
+    <h2 style="margin:0 0 .4rem;font-size:1.1rem;">Downloads by Platform (v1.6.7)</h2>
     <div id="platforms" style="color:var(--muted);font-size:.92rem;">Loading...</div>
   </div>
 

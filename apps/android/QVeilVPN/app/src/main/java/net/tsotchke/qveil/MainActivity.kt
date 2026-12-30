@@ -10,6 +10,10 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -114,6 +118,8 @@ private val SubtleBorder = Color(0xFF1E293B)
 
 class MainActivity : ComponentActivity() {
     private var pendingConnectPreset: CircuitPreset? = null
+    private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingAudioPermissionRequest: Pair<PermissionRequest, Array<String>>? = null
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -129,6 +135,37 @@ class MainActivity : ComponentActivity() {
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    private val openDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val cb = pendingFilePathCallback
+        pendingFilePathCallback = null
+        cb?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+    }
+
+    private val openMultipleDocumentsLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        val cb = pendingFilePathCallback
+        pendingFilePathCallback = null
+        cb?.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+    }
+
+    private val recordAudioPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingAudioPermissionRequest
+        pendingAudioPermissionRequest = null
+        if (pending != null) {
+            val (req, resources) = pending
+            runOnUiThread {
+                try {
+                    if (granted) req.grant(resources) else req.deny()
+                } catch (_: Exception) {}
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -165,6 +202,10 @@ class MainActivity : ComponentActivity() {
                     onResumeCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_RESUME_CAPTIVE) },
                     onRebuildTun = { dispatchServiceAction(QVeilVpnService.ACTION_REBUILD_TUN) },
                     onEnsureWhisperRunning = { dispatchServiceAction(QVeilVpnService.ACTION_START) },
+                    onRestartWhisper = { dispatchServiceAction(QVeilVpnService.ACTION_RESTART_WHISPER) },
+                    onShowFileChooser = { cb, params -> handleWebFileChooser(cb, params) },
+                    onRequestAudioPermission = { req, resources -> handleWebAudioPermissionRequest(req, resources) },
+                    onCancelPermissionRequest = { req -> handleWebPermissionCanceled(req) },
                     onOpenSystemVpnSettings = {
                         try {
                             startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
@@ -172,6 +213,71 @@ class MainActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+    }
+
+    override fun onDestroy() {
+        pendingFilePathCallback?.onReceiveValue(null)
+        pendingFilePathCallback = null
+        try {
+            pendingAudioPermissionRequest?.first?.deny()
+        } catch (_: Exception) {}
+        pendingAudioPermissionRequest = null
+        super.onDestroy()
+    }
+
+    private fun handleWebFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        fileChooserParams: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        // Always cancel any stale callback cleanly so <input type="file"> never locks up.
+        pendingFilePathCallback?.onReceiveValue(null)
+        pendingFilePathCallback = null
+        if (filePathCallback == null) return false
+
+        pendingFilePathCallback = filePathCallback
+        val mimeTypes = WhisperWebSecurity.normalizeAcceptMimeTypes(fileChooserParams?.acceptTypes)
+        val allowMultiple = fileChooserParams?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        return try {
+            if (allowMultiple) {
+                openMultipleDocumentsLauncher.launch(mimeTypes)
+            } else {
+                openDocumentLauncher.launch(mimeTypes)
+            }
+            true
+        } catch (_: Exception) {
+            pendingFilePathCallback?.onReceiveValue(null)
+            pendingFilePathCallback = null
+            false
+        }
+    }
+
+    private fun handleWebAudioPermissionRequest(
+        request: PermissionRequest,
+        resources: Array<String>
+    ) {
+        runOnUiThread {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                try {
+                    request.grant(resources)
+                } catch (_: Exception) {}
+            } else {
+                try {
+                    pendingAudioPermissionRequest?.first?.deny()
+                } catch (_: Exception) {}
+                pendingAudioPermissionRequest = request to resources
+                recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
+    private fun handleWebPermissionCanceled(request: PermissionRequest?) {
+        if (request != null && pendingAudioPermissionRequest?.first === request) {
+            pendingAudioPermissionRequest = null
         }
     }
 
@@ -204,6 +310,10 @@ private fun QVeilRootApp(
     onResumeCaptive: () -> Unit,
     onRebuildTun: () -> Unit,
     onEnsureWhisperRunning: () -> Unit,
+    onRestartWhisper: () -> Unit,
+    onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean,
+    onRequestAudioPermission: (PermissionRequest, Array<String>) -> Unit,
+    onCancelPermissionRequest: (PermissionRequest?) -> Unit,
     onOpenSystemVpnSettings: () -> Unit
 ) {
     val state by QVeilStateBus.state.collectAsState()
@@ -294,7 +404,11 @@ private fun QVeilRootApp(
                 )
                 1 -> WhisperWebViewScreen(
                     state = state,
-                    onEnsureWhisperRunning = onEnsureWhisperRunning
+                    onEnsureWhisperRunning = onEnsureWhisperRunning,
+                    onRestartWhisper = onRestartWhisper,
+                    onShowFileChooser = onShowFileChooser,
+                    onRequestAudioPermission = onRequestAudioPermission,
+                    onCancelPermissionRequest = onCancelPermissionRequest
                 )
                 2 -> PrivacyAndDnsScreen(
                     state = state,
@@ -309,37 +423,34 @@ private fun QVeilRootApp(
     }
 }
 
-private fun isAllowedWhisperNavigationUri(uri: Uri?): Boolean {
-    if (uri == null) return false
-    val scheme = uri.scheme?.lowercase() ?: return false
-    if (scheme != "http") return false
-    val host = uri.host?.lowercase() ?: return false
-    return (host == "127.0.0.1" || host == "localhost") && uri.port == QVeilEngineClient.WHISPER_PORT
-}
-
-private fun isAllowedWhisperSubresourceUri(uri: Uri?): Boolean {
-    if (isAllowedWhisperNavigationUri(uri)) return true
-    val scheme = uri?.scheme?.lowercase() ?: return false
-    return scheme == "data" || scheme == "blob"
-}
-
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun WhisperWebViewScreen(
     state: QVeilUiState,
-    onEnsureWhisperRunning: () -> Unit
+    onEnsureWhisperRunning: () -> Unit,
+    onRestartWhisper: () -> Unit,
+    onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean,
+    onRequestAudioPermission: (PermissionRequest, Array<String>) -> Unit,
+    onCancelPermissionRequest: (PermissionRequest?) -> Unit
 ) {
     var ready by remember { mutableStateOf(state.whisperReady) }
     var probeAttempt by remember { mutableIntStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var downloadBridgeRef by remember { mutableStateOf<WhisperDownloadBridge?>(null) }
+    var lastLoadedGeneration by remember { mutableLongStateOf(-1L) }
 
     LaunchedEffect(state.whisperReady, probeAttempt) {
         if (state.whisperReady) {
             ready = true
             return@LaunchedEffect
         }
-        onEnsureWhisperRunning()
-        for (i in 0 until 30) {
+        ready = false
+        if (probeAttempt == 0) {
+            onEnsureWhisperRunning()
+        } else {
+            onRestartWhisper()
+        }
+        for (i in 0 until 40) {
             val ok = withContext(Dispatchers.IO) { QVeilEngineClient.isWhisperReady() }
             if (ok) {
                 QVeilStateBus.update { it.copy(whisperReady = true) }
@@ -347,6 +458,20 @@ private fun WhisperWebViewScreen(
                 return@LaunchedEffect
             }
             delay(250)
+        }
+    }
+
+    // Automatically reload the Whisper WebView whenever the watchdog restarts Whisper or VPN
+    // connect/disconnect switches QVEIL_UPSTREAM_SOCKS5 with a rotated session token.
+    LaunchedEffect(state.whisperGeneration, ready, webViewRef) {
+        val wv = webViewRef
+        if (ready && wv != null && lastLoadedGeneration != -1L && state.whisperGeneration != lastLoadedGeneration) {
+            lastLoadedGeneration = state.whisperGeneration
+            val tok = QVeilStateBus.whisperToken
+            wv.loadUrl(
+                QVeilEngineClient.whisperBootstrapUrl(tok),
+                mapOf("X-QVeil-Token" to tok)
+            )
         }
     }
 
@@ -376,7 +501,7 @@ private fun WhisperWebViewScreen(
                     letterSpacing = 1.2.sp
                 )
                 Text(
-                    text = "Local Loopback 127.0.0.1:${QVeilEngineClient.WHISPER_PORT} • Post-Quantum E2EE",
+                    text = "Loopback 127.0.0.1:${QVeilEngineClient.WHISPER_PORT} • ${if (state.whisperViaVpn) "via Q-Veil VPN" else "Direct"} • PQ E2EE",
                     color = MutedSlate,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace
@@ -386,9 +511,10 @@ private fun WhisperWebViewScreen(
                 onClick = {
                     val wv = webViewRef
                     if (wv != null && ready) {
+                        val tok = QVeilStateBus.whisperToken
                         wv.loadUrl(
-                            QVeilEngineClient.WHISPER_URL,
-                            mapOf("X-QVeil-Token" to QVeilStateBus.authToken)
+                            QVeilEngineClient.whisperBootstrapUrl(tok),
+                            mapOf("X-QVeil-Token" to tok)
                         )
                     } else {
                         probeAttempt++
@@ -435,28 +561,98 @@ private fun WhisperWebViewScreen(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { context ->
-                    val origin = "http://127.0.0.1:${QVeilEngineClient.WHISPER_PORT}"
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(true)
-                    cm.setCookie(origin, "qveil_token=${QVeilStateBus.authToken}; Path=/; SameSite=Strict")
-                    cm.flush()
-
                     WebView(context).apply {
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(true)
+                        cm.setAcceptThirdPartyCookies(this, false)
+
+                        val downloadBridge = WhisperDownloadBridge(context, this)
+                        downloadBridgeRef = downloadBridge
+                        addJavascriptInterface(downloadBridge, WhisperDownloadBridge.JS_INTERFACE_NAME)
+
                         setBackgroundColor(android.graphics.Color.parseColor("#070B12"))
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
+                        settings.mediaPlaybackRequiresUserGesture = false
                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         settings.setSupportMultipleWindows(false)
+
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onShowFileChooser(
+                                webView: WebView?,
+                                filePathCallback: ValueCallback<Array<Uri>>?,
+                                fileChooserParams: FileChooserParams?
+                            ): Boolean {
+                                return onShowFileChooser(filePathCallback, fileChooserParams)
+                            }
+
+                            override fun onPermissionRequest(request: PermissionRequest?) {
+                                if (request == null) return
+                                if (!WhisperWebSecurity.isAllowedPermissionOriginUri(request.origin)) {
+                                    request.deny()
+                                    return
+                                }
+                                val requested = request.resources ?: emptyArray()
+                                if (!requested.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                                    request.deny()
+                                    return
+                                }
+                                onRequestAudioPermission(
+                                    request,
+                                    arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                                )
+                            }
+
+                            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                                onCancelPermissionRequest(request)
+                            }
+                        }
+
                         webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(
+                                view: WebView?,
+                                url: String?,
+                                favicon: android.graphics.Bitmap?
+                            ) {
+                                downloadBridge.updateVerifiedPageUrl(url)
+                                super.onPageStarted(view, url, favicon)
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                downloadBridge.updateVerifiedPageUrl(url)
+                                if (WhisperWebSecurity.isAllowedWhisperNavigationUrl(url)) {
+                                    try {
+                                        CookieManager.getInstance().flush()
+                                    } catch (_: Exception) {}
+                                    view?.evaluateJavascript(WhisperDownloadBridge.PAGE_HELPER_JS, null)
+                                }
+                                super.onPageFinished(view, url)
+                            }
+
                             override fun shouldOverrideUrlLoading(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
                                 val uri = request?.url
-                                // Strictly allow loopback Whisper engine only; block all external URLs.
-                                return !isAllowedWhisperNavigationUri(uri)
+                                val isMainFrame = request?.isForMainFrame ?: true
+                                return when (WhisperWebSecurity.classifyNavigationUri(uri, isMainFrame)) {
+                                    WhisperWebSecurity.NavigationAction.ALLOW_IN_WEBVIEW -> false
+                                    WhisperWebSecurity.NavigationAction.OPEN_EXTERNAL_BROWSER -> {
+                                        if (uri != null) {
+                                            try {
+                                                val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                                    addCategory(Intent.CATEGORY_BROWSABLE)
+                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                }
+                                                context.startActivity(browserIntent)
+                                            } catch (_: Exception) {}
+                                        }
+                                        true
+                                    }
+                                    WhisperWebSecurity.NavigationAction.BLOCK -> true
+                                }
                             }
 
                             override fun shouldInterceptRequest(
@@ -464,7 +660,7 @@ private fun WhisperWebViewScreen(
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val uri = request?.url
-                                if (!isAllowedWhisperSubresourceUri(uri)) {
+                                if (!WhisperWebSecurity.isAllowedWhisperSubresourceUri(uri)) {
                                     return WebResourceResponse(
                                         "text/plain",
                                         "utf-8",
@@ -477,15 +673,47 @@ private fun WhisperWebViewScreen(
                                 return null
                             }
                         }
+
+                        setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+                            if (url.isNullOrBlank()) return@setDownloadListener
+                            if (WhisperWebSecurity.isAllowedBlobUrl(url)) {
+                                val guessed = WhisperWebSecurity.sanitizeDownloadFileName(
+                                    URLUtil.guessFileName(url, contentDisposition, mimeType),
+                                    "whisper-file"
+                                )
+                                evaluateJavascript(
+                                    WhisperDownloadBridge.buildBlobDownloadEvalJs(url, guessed, mimeType),
+                                    null
+                                )
+                            } else if (WhisperWebSecurity.isAllowedWhisperNavigationUrl(url)) {
+                                WhisperDownloadManager.downloadLoopbackUrl(
+                                    context = context,
+                                    rawUrl = url,
+                                    suggestedFilename = null,
+                                    contentDisposition = contentDisposition,
+                                    mimeType = mimeType
+                                )
+                            } else {
+                                WhisperDownloadManager.showToast(context, "Blocked non-local download")
+                            }
+                        }
+
+                        val tok = QVeilStateBus.whisperToken
+                        lastLoadedGeneration = state.whisperGeneration
                         loadUrl(
-                            QVeilEngineClient.WHISPER_URL,
-                            mapOf("X-QVeil-Token" to QVeilStateBus.authToken)
+                            QVeilEngineClient.whisperBootstrapUrl(tok),
+                            mapOf("X-QVeil-Token" to tok)
                         )
                         webViewRef = this
                     }
                 },
                 onRelease = { view ->
                     if (webViewRef === view) webViewRef = null
+                    downloadBridgeRef?.close()
+                    downloadBridgeRef = null
+                    try {
+                        view.removeJavascriptInterface(WhisperDownloadBridge.JS_INTERFACE_NAME)
+                    } catch (_: Exception) {}
                     view.stopLoading()
                     view.destroy()
                 }

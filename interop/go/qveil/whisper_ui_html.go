@@ -1342,18 +1342,24 @@ const whisperDashboardHTML = `<!doctype html>
   }
 
   async function apiGet(path) {
-    const res = await fetch(path, { headers: { 'Accept': 'application/json' }, cache: 'no-store' });
+    const headers = { 'Accept': 'application/json' };
+    if (QVEIL_TOKEN && QVEIL_TOKEN !== '__QVEIL_CSRF_TOKEN__') {
+      headers['X-QVeil-Token'] = QVEIL_TOKEN;
+    }
+    const res = await fetch(path, { credentials: 'same-origin', headers, cache: 'no-store' });
     if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
     return res.json();
   }
 
   async function apiPost(path, body) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (QVEIL_TOKEN && QVEIL_TOKEN !== '__QVEIL_CSRF_TOKEN__') {
+      headers['X-QVeil-Token'] = QVEIL_TOKEN;
+    }
     const res = await fetch(path, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-QVeil-Token': QVEIL_TOKEN,
-      },
+      credentials: 'same-origin',
+      headers,
       body: JSON.stringify(body || {}),
     });
     if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
@@ -1997,6 +2003,7 @@ const whisperDashboardHTML = `<!doctype html>
           preferGuard: parts[0] || '',
           preferExit: parts[1] || '',
           padCells: true,
+          socksListen: '127.0.0.1:0',
         };
         const s = await apiPost('/api/connect', req);
         state.vpnBusy = false;
@@ -2165,20 +2172,39 @@ const whisperDashboardHTML = `<!doctype html>
   async function uploadFileBlob(file, nameOverride, mimeOverride) {
     if (!state.selectedPeer) return;
     const fd = new FormData();
-    fd.append('peerIdHex', state.selectedPeer);
+    if (state.selectedKind === 'group') {
+      fd.append('groupId', state.selectedPeer);
+    } else {
+      fd.append('peerIdHex', state.selectedPeer);
+    }
     if (state.replyTo) fd.append('replyToId', state.replyTo.id);
     if (mimeOverride) fd.append('mimeType', mimeOverride);
     fd.append('file', file, nameOverride || file.name || 'attachment.bin');
     try {
+      const headers = {};
+      if (QVEIL_TOKEN && QVEIL_TOKEN !== '__QVEIL_CSRF_TOKEN__') {
+        headers['X-QVeil-Token'] = QVEIL_TOKEN;
+      }
       const res = await fetch('/api/whisper/upload', {
         method: 'POST',
-        headers: { 'X-QVeil-Token': QVEIL_TOKEN },
+        credentials: 'same-origin',
+        headers,
         body: fd,
       });
-      if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
+      const ct = res.headers.get('content-type') || '';
+      const data = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+      if (!res.ok) {
+        if (data && data.delivery === 'queued_offline') {
+          clearComposerBanner();
+          await loadMessages(state.selectedPeer, true);
+          showToast('Offline: encrypted file queued for retry', 'warn');
+          return;
+        }
+        throw new Error((data && data.error) || ('HTTP ' + res.status));
+      }
       clearComposerBanner();
       await loadMessages(state.selectedPeer, true);
-      showToast('Encrypted file sent', 'ok');
+      showToast(data && data.delivered === false ? 'Partially delivered (offline peers queued)' : 'Encrypted file sent', data && data.delivered === false ? 'warn' : 'ok');
     } catch (e) {
       showToast('Upload failed: ' + e.message, 'err');
     }
@@ -2198,16 +2224,39 @@ const whisperDashboardHTML = `<!doctype html>
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm';
-      const rec = new MediaRecorder(stream, { mimeType: mime });
+      const candidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4;codecs=mp4a.40.2',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      let chosenMime = '';
+      if (typeof MediaRecorder.isTypeSupported === 'function') {
+        for (const candidate of candidates) {
+          if (MediaRecorder.isTypeSupported(candidate)) {
+            chosenMime = candidate;
+            break;
+          }
+        }
+      }
+      const rec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream, {});
       state.voiceChunks = [];
       rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) state.voiceChunks.push(ev.data); };
       rec.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(state.voiceChunks, { type: 'audio/webm' });
+        const rawType = (rec.mimeType || chosenMime || 'audio/mp4').toLowerCase();
+        const baseMime = rawType.split(';')[0].trim() || 'audio/mp4';
+        let ext = '.webm';
+        if (baseMime.includes('mp4') || baseMime.includes('aac') || baseMime.includes('m4a')) {
+          ext = '.m4a';
+        } else if (baseMime.includes('ogg')) {
+          ext = '.ogg';
+        }
+        const blob = new Blob(state.voiceChunks, { type: baseMime });
         state.voiceChunks = [];
         if (blob.size > 0) {
-          await uploadFileBlob(blob, 'voice-note-' + Date.now() + '.webm', 'audio/webm');
+          await uploadFileBlob(blob, 'voice-note-' + Date.now() + ext, baseMime);
         }
       };
       state.mediaRecorder = rec;
@@ -2579,7 +2628,7 @@ const whisperDashboardHTML = `<!doctype html>
     const txt = $('sse-text');
     let es;
     try {
-      es = new EventSource('/api/whisper/events');
+      es = new EventSource('/api/whisper/events', { withCredentials: true });
     } catch (_) {
       dot.className = 'status-dot err';
       txt.textContent = 'Polling mode';

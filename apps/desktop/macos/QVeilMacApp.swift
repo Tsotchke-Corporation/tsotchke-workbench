@@ -11,13 +11,13 @@ struct MacCircuitPreset: Identifiable, Equatable {
 
     static let all: [MacCircuitPreset] = [
         MacCircuitPreset(id: "auto", label: "Fastest Auto", subtitle: "Parallel RTT-probed 2-hop", preferGuard: "", preferExit: ""),
-        MacCircuitPreset(id: "us_ny", label: "New York (Rotating)", subtitle: "Stockholm Guard -> NY Dual-IP Exit", preferGuard: "SE", preferExit: "US-NY"),
+        MacCircuitPreset(id: "us_ny", label: "New York (US East)", subtitle: "Stockholm Guard -> New York Exit", preferGuard: "SE", preferExit: "US-NY"),
         MacCircuitPreset(id: "us_west", label: "San Jose (US West)", subtitle: "Stockholm Guard -> San Jose Exit", preferGuard: "SE", preferExit: "US-WEST"),
         MacCircuitPreset(id: "se_sto", label: "Stockholm (Sweden)", subtitle: "San Jose Guard -> Stockholm Exit", preferGuard: "US-WEST", preferExit: "SE"),
-        MacCircuitPreset(id: "se_ch", label: "Zurich (Switzerland)", subtitle: "Stockholm Guard -> Zurich EDIS Exit", preferGuard: "SE", preferExit: "CH"),
+        MacCircuitPreset(id: "se_ch", label: "Zurich (Switzerland)", subtitle: "Stockholm Guard -> Zurich Exit", preferGuard: "SE", preferExit: "CH"),
         MacCircuitPreset(id: "nl_ams", label: "Amsterdam (NL)", subtitle: "San Jose Guard -> Amsterdam Exit", preferGuard: "US-WEST", preferExit: "NL"),
-        MacCircuitPreset(id: "ca_ymq", label: "Montreal (Canada)", subtitle: "San Jose Guard -> Montreal EDIS Exit", preferGuard: "US-WEST", preferExit: "CA"),
-        MacCircuitPreset(id: "jp_tyo", label: "Tokyo (Japan)", subtitle: "San Jose Guard -> Tokyo EDIS Exit", preferGuard: "US-WEST", preferExit: "JP")
+        MacCircuitPreset(id: "ca_ymq", label: "Montreal (Canada)", subtitle: "San Jose Guard -> Montreal Exit", preferGuard: "US-WEST", preferExit: "CA"),
+        MacCircuitPreset(id: "jp_tyo", label: "Tokyo (Japan)", subtitle: "San Jose Guard -> Tokyo Exit", preferGuard: "US-WEST", preferExit: "JP")
     ]
 }
 
@@ -34,7 +34,10 @@ final class MacVpnModel: ObservableObject {
     @Published var fullL3Tun = false
     @Published var l3TunDevice = ""
     @Published var autoRoute = true
+    @Published var killSwitchArmed = false
+    @Published var guardAddress = ""
     @Published var statusMessage = ""
+    @Published var statusIsError = false
     @Published var relayRttMs: [String: Int] = [:]
     @Published var updateAvailableVersion: String = ""
     @Published var updateReleaseURL: String = ""
@@ -48,6 +51,8 @@ final class MacVpnModel: ObservableObject {
     var onImportVault: (() -> Void)?
     var onElevateL3: (() -> Void)?
     var onToggleAutoRoute: ((Bool) -> Void)?
+    var onToggleFullL3: ((Bool) -> Void)?
+    var onToggleKillSwitch: ((Bool) -> Void)?
 }
 
 struct QVeilMacDashboardView: View {
@@ -58,6 +63,7 @@ struct QVeilMacDashboardView: View {
     private let cyan = Color(red: 0.0, green: 0.898, blue: 1.0)
     private let emerald = Color(red: 0.063, green: 0.725, blue: 0.506)
     private let amber = Color(red: 0.961, green: 0.620, blue: 0.043)
+    private let crimson = Color(red: 0.973, green: 0.443, blue: 0.443)
 
     private var accent: Color {
         if model.connected { return emerald }
@@ -215,8 +221,26 @@ struct QVeilMacDashboardView: View {
                         .foregroundColor(.white)
                         Toggle("Anti-DPI Stealth Padding (DAITA)", isOn: $model.daitaStealth)
                             .foregroundColor(.white)
-                        Toggle("Full-Device L3 Tunnel (utun, requires admin)", isOn: $model.fullL3Tun)
+                        Toggle("Full-Device L3 Tunnel (utun, requires admin)", isOn: Binding(
+                            get: { model.fullL3Tun },
+                            set: { val in
+                                model.fullL3Tun = val
+                                model.onToggleFullL3?(val)
+                            }
+                        ))
                             .foregroundColor(.white)
+                        Toggle("Fail-Closed OS Kill-Switch (pf firewall)", isOn: Binding(
+                            get: { model.killSwitchArmed },
+                            set: { val in
+                                model.onToggleKillSwitch?(val)
+                            }
+                        ))
+                            .foregroundColor(.white)
+                        if model.killSwitchArmed {
+                            Text("Kill-Switch ARMED — non-VPN egress blocked")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(amber)
+                        }
                         if model.fullL3Tun && geteuid() != 0 {
                             Button("Enable Admin L3 Helper (Touch ID / Password)") {
                                 model.onElevateL3?()
@@ -249,7 +273,7 @@ struct QVeilMacDashboardView: View {
                     if !model.statusMessage.isEmpty {
                         Text(model.statusMessage)
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(emerald)
+                            .foregroundColor(model.statusIsError ? crimson : emerald)
                     }
                 }
                 .padding(18)
@@ -265,12 +289,14 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var daemonProcess: Process?
     private var statusTimer: Timer?
     private var proxyCurrentlyApplied = false
+    private var proxyApplyFailedForSession = false
     private var statusMenuItem: NSMenuItem!
     private var connectMenuItem: NSMenuItem!
     private var rekeyMenuItem: NSMenuItem!
     private var autoRouteMenuItem: NSMenuItem!
     private var isCheckingOut = false
     private let model = MacVpnModel()
+    private let fullL3DefaultsKey = "qveil.fullL3Tun"
 
     private let listenAddr = "127.0.0.1:9099"
     private let socksHost = "127.0.0.1"
@@ -285,8 +311,22 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         NSApp.setActivationPolicy(.regular)
         NSApp.appearance = NSAppearance(named: .darkAqua)
 
+        // Restore persisted Full-Device L3 TUN preference (including across admin relaunch via --l3-tun)
+        let cliL3 = CommandLine.arguments.contains("--l3-tun")
+        let savedL3 = UserDefaults.standard.bool(forKey: fullL3DefaultsKey)
+        if cliL3 {
+            UserDefaults.standard.set(true, forKey: fullL3DefaultsKey)
+            model.fullL3Tun = true
+            model.statusIsError = false
+            model.statusMessage = (geteuid() == 0)
+                ? "Admin L3 Helper active — Full-Device L3 Tunnel enabled"
+                : "Full-Device L3 Tunnel enabled"
+        } else {
+            model.fullL3Tun = savedL3
+        }
+
         // Crash-safe recovery: clear any stale SOCKS proxy left by a prior crash or power loss
-        disableSystemProxy()
+        disableSystemProxy(reportErrors: false)
 
         // Automatically trigger QUIC + Raw-UDP network migration when Mac wakes from sleep
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -312,7 +352,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             self?.connectWithPreset(preset, daita: daita)
         }
         model.onDisconnect = { [weak self] in
-            self?.postEngineAPI(path: "/api/disconnect", body: nil)
+            self?.disconnectTunnel()
         }
         model.onBuyPass = { [weak self] in
             self?.startStripeCheckout()
@@ -327,8 +367,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             self?.relaunchElevatedForL3()
         }
         model.onRekey = { [weak self] in
-            self?.postEngineAPI(path: "/api/rekey", body: nil)
-            DispatchQueue.main.async { self?.model.statusMessage = "SPQR post-quantum ratchet triggered" }
+            self?.triggerRekey()
         }
         model.onAudit = { [weak self] in
             self?.runInTunnelAudit()
@@ -336,11 +375,19 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         model.onToggleAutoRoute = { [weak self] enabled in
             guard let self = self else { return }
             self.autoRouteMenuItem.state = enabled ? .on : .off
+            self.proxyApplyFailedForSession = false
             if !enabled && self.proxyCurrentlyApplied {
-                self.disableSystemProxy()
+                self.disableSystemProxy(reportErrors: true)
             } else if enabled && self.model.connected && !self.proxyCurrentlyApplied {
                 self.enableSystemProxy()
             }
+        }
+        model.onToggleFullL3 = { [weak self] enabled in
+            guard let self = self else { return }
+            UserDefaults.standard.set(enabled, forKey: self.fullL3DefaultsKey)
+        }
+        model.onToggleKillSwitch = { [weak self] enabled in
+            self?.setKillSwitch(enabled: enabled)
         }
     }
 
@@ -359,6 +406,16 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationWillTerminate(_ notification: Notification) {
         statusTimer?.invalidate()
+        // Synchronously release Kill-Switch if armed so quitting never blocks Mac internet egress.
+        if model.killSwitchArmed, let ksUrl = URL(string: "http://\(listenAddr)/api/killswitch/release") {
+            var ksReq = URLRequest(url: ksUrl)
+            ksReq.httpMethod = "POST"
+            ksReq.timeoutInterval = 1.5
+            ksReq.setValue(authToken, forHTTPHeaderField: "X-QVeil-Token")
+            let ksSem = DispatchSemaphore(value: 0)
+            URLSession.shared.dataTask(with: ksReq) { _, _, _ in ksSem.signal() }.resume()
+            _ = ksSem.wait(timeout: .now() + 1.5)
+        }
         // Synchronously ask daemon to disconnect & tear down L3 utun routes/DNS before terminating.
         if let url = URL(string: "http://\(listenAddr)/api/disconnect") {
             var req = URLRequest(url: url)
@@ -369,7 +426,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             URLSession.shared.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
             _ = sem.wait(timeout: .now() + 1.5)
         }
-        disableSystemProxy()
+        disableSystemProxy(reportErrors: false)
         stopEmbeddedDaemon()
     }
 
@@ -499,6 +556,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             let exitObj = json["exit"] as? [String: Any]
             let g = (guardObj?["jurisdiction"] as? String) ?? ""
             let x = (exitObj?["jurisdiction"] as? String) ?? ""
+            let gAddr = (guardObj?["address"] as? String) ?? (guardObj?["addr"] as? String) ?? ""
             let route = (!g.isEmpty && !x.isEmpty) ? "\(g) -> \(x)" : "PQ 2-Hop"
             let rekeys = (json["spqrRekeys"] as? Int) ?? 0
             let uptime = (json["uptimeSeconds"] as? Int) ?? 0
@@ -511,6 +569,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 self.model.connected = connected
                 if connected { self.model.connecting = false }
                 self.model.routeLabel = route
+                self.model.guardAddress = connected ? gAddr : ""
                 self.model.spqrRekeys = rekeys
                 self.model.uptimeSeconds = uptime
                 self.model.l3TunDevice = connected ? l3Dev : ""
@@ -520,7 +579,8 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     self.model.transportLabel = udpFast ? "Raw-UDP L3 :8444" : "QUIC-PQ :8443"
                 }
                 if connected && !l3Err.isEmpty && self.model.statusMessage.isEmpty {
-                    self.model.statusMessage = "L3 utun requires root; using system proxy"
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "L3 utun requires root (\(l3Err)); using system proxy"
                 }
                 self.rekeyMenuItem.isEnabled = connected
 
@@ -529,7 +589,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     self.connectMenuItem.title = "Disconnect Q-Veil VPN"
                     self.statusItem.button?.image = self.makeMenuBarTemplateIcon(connected: true)
                     self.statusItem.button?.toolTip = "Q-Veil VPN — Protected (\(route))"
-                    if l3Dev.isEmpty && self.model.autoRoute && !self.proxyCurrentlyApplied {
+                    if l3Dev.isEmpty && self.model.autoRoute && !self.proxyCurrentlyApplied && !self.proxyApplyFailedForSession {
                         self.enableSystemProxy()
                     }
                     if becameConnected {
@@ -537,12 +597,13 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     }
                 } else {
                     self.model.exitIp = ""
+                    self.proxyApplyFailedForSession = false
                     self.statusMenuItem.title = "Status: Disconnected"
                     self.connectMenuItem.title = "Connect (Fastest Auto · PQ)"
                     self.statusItem.button?.image = self.makeMenuBarTemplateIcon(connected: false)
                     self.statusItem.button?.toolTip = "Q-Veil VPN — Disconnected"
                     if self.proxyCurrentlyApplied {
-                        self.disableSystemProxy()
+                        self.disableSystemProxy(reportErrors: true)
                     }
                 }
             }
@@ -592,16 +653,34 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             DispatchQueue.main.async {
                 if !ip.isEmpty {
                     self.model.exitIp = ip
-                    self.model.statusMessage = "Verified in-tunnel Exit IP \(ip) • Signal \(sig ? "OK" : "check")"
+                    if !self.proxyApplyFailedForSession {
+                        self.model.statusIsError = false
+                        self.model.statusMessage = "Verified in-tunnel Exit IP \(ip) • Signal \(sig ? "OK" : "check")"
+                    }
                 }
             }
         }.resume()
     }
 
+    private func extractBackendError(data: Data?, statusCode: Int) -> String {
+        if let data = data, !data.isEmpty {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let msg = obj["error"] as? String, !msg.isEmpty {
+                return msg
+            }
+            if let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+        }
+        return "HTTP \(statusCode)"
+    }
+
     private func connectWithPreset(_ preset: MacCircuitPreset, daita: Bool) {
         DispatchQueue.main.async {
             self.model.connecting = true
+            self.model.statusIsError = false
             self.model.statusMessage = ""
+            self.proxyApplyFailedForSession = false
         }
         let payload: [String: Any] = [
             "mode": "auto",
@@ -613,33 +692,247 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             "daitaMs": daita ? 120 : 0,
             "fullL3Tun": model.fullL3Tun
         ]
-        postEngineAPI(path: "/api/connect", body: payload)
+        postEngineAPI(path: "/api/connect", body: payload, timeout: 45) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if let error = error {
+                DispatchQueue.main.async {
+                    self.model.connecting = false
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Connect failed: \(error.localizedDescription)"
+                }
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                DispatchQueue.main.async {
+                    self.model.connecting = false
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Connect failed: invalid response from local engine"
+                }
+                return
+            }
+            guard (200...299).contains(http.statusCode) else {
+                let errMsg = self.extractBackendError(data: data, statusCode: http.statusCode)
+                DispatchQueue.main.async {
+                    self.model.connecting = false
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Connect failed (\(http.statusCode)): \(errMsg)"
+                }
+                return
+            }
+            guard let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                DispatchQueue.main.async {
+                    self.model.connecting = false
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Connect failed: malformed JSON status from engine"
+                }
+                return
+            }
+            let isConn = (json["connected"] as? Bool) ?? false
+            if !isConn {
+                DispatchQueue.main.async {
+                    self.model.connecting = false
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Connect failed: tunnel did not enter connected state"
+                }
+            }
+            self.pollDaemonStatus()
+        }
+    }
+
+    private func disconnectTunnel() {
+        DispatchQueue.main.async {
+            self.model.connecting = false
+        }
+        postEngineAPI(path: "/api/disconnect", body: nil) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if let error = error {
+                DispatchQueue.main.async {
+                    self.model.connecting = false
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Disconnect failed: \(error.localizedDescription)"
+                }
+            } else if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let errMsg = self.extractBackendError(data: data, statusCode: http.statusCode)
+                DispatchQueue.main.async {
+                    self.model.connecting = false
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Disconnect failed (\(http.statusCode)): \(errMsg)"
+                }
+            }
+            self.pollDaemonStatus()
+        }
+    }
+
+    private func parseHostPort(_ raw: String) -> (String, Int) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", 8443) }
+        if let colon = trimmed.lastIndex(of: ":") {
+            let host = String(trimmed[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+            let portStr = String(trimmed[trimmed.index(after: colon)...])
+            let port = Int(portStr) ?? 8443
+            return (host, port > 0 ? port : 8443)
+        }
+        return (trimmed, 8443)
+    }
+
+    private func setKillSwitch(enabled: Bool) {
+        if enabled {
+            let (guardIp, guardPort) = parseHostPort(model.guardAddress)
+            let lower = guardIp.lowercased()
+            if lower.isEmpty || lower == "127.0.0.1" || lower == "localhost" || lower == "::1" {
+                DispatchQueue.main.async {
+                    self.model.killSwitchArmed = false
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Connect to a live Q-Veil relay before arming the OS Kill-Switch."
+                }
+                return
+            }
+            let body: [String: Any] = ["guardIp": guardIp, "guardPort": guardPort]
+            postEngineAPI(path: "/api/killswitch/apply", body: body) { [weak self] data, response, error in
+                guard let self = self else { return }
+                if let error = error {
+                    DispatchQueue.main.async {
+                        self.model.killSwitchArmed = false
+                        self.model.statusIsError = true
+                        self.model.statusMessage = "Kill-Switch apply failed: \(error.localizedDescription)"
+                    }
+                    return
+                }
+                guard let http = response as? HTTPURLResponse else {
+                    DispatchQueue.main.async {
+                        self.model.killSwitchArmed = false
+                        self.model.statusIsError = true
+                        self.model.statusMessage = "Kill-Switch apply failed: invalid engine response"
+                    }
+                    return
+                }
+                guard (200...299).contains(http.statusCode),
+                      let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    let errMsg = self.extractBackendError(data: data, statusCode: http.statusCode)
+                    DispatchQueue.main.async {
+                        self.model.killSwitchArmed = false
+                        self.model.statusIsError = true
+                        self.model.statusMessage = "Kill-Switch apply failed (\(http.statusCode)): \(errMsg)"
+                    }
+                    return
+                }
+                let applied = (obj["applied"] as? Bool) ?? false
+                let errText = (obj["error"] as? String) ?? ""
+                DispatchQueue.main.async {
+                    self.model.killSwitchArmed = applied
+                    self.model.statusIsError = !applied
+                    if applied {
+                        self.model.statusMessage = "OS Kill-Switch ARMED (only \(guardIp):\(guardPort) allowed)"
+                    } else {
+                        let detail = errText.isEmpty ? "requires qveil-killswitch helper or Admin elevation" : errText
+                        self.model.statusMessage = "Kill-Switch not armed: \(detail)"
+                    }
+                }
+            }
+        } else {
+            postEngineAPI(path: "/api/killswitch/release", body: nil) { [weak self] data, response, error in
+                guard let self = self else { return }
+                if let error = error {
+                    DispatchQueue.main.async {
+                        self.model.killSwitchArmed = true
+                        self.model.statusIsError = true
+                        self.model.statusMessage = "Kill-Switch release failed: \(error.localizedDescription)"
+                    }
+                    return
+                }
+                guard let http = response as? HTTPURLResponse else {
+                    DispatchQueue.main.async {
+                        self.model.killSwitchArmed = true
+                        self.model.statusIsError = true
+                        self.model.statusMessage = "Kill-Switch release failed: invalid engine response"
+                    }
+                    return
+                }
+                guard (200...299).contains(http.statusCode),
+                      let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    let errMsg = self.extractBackendError(data: data, statusCode: http.statusCode)
+                    DispatchQueue.main.async {
+                        self.model.killSwitchArmed = true
+                        self.model.statusIsError = true
+                        self.model.statusMessage = "Kill-Switch release failed (\(http.statusCode)): \(errMsg)"
+                    }
+                    return
+                }
+                let released = (obj["released"] as? Bool) ?? (obj["removed"] as? Bool) ?? false
+                let errText = (obj["error"] as? String) ?? ""
+                DispatchQueue.main.async {
+                    self.model.killSwitchArmed = !released
+                    self.model.statusIsError = !released
+                    if released {
+                        self.model.statusMessage = "OS Kill-Switch released."
+                    } else {
+                        let detail = errText.isEmpty ? "requires qveil-killswitch helper or Admin elevation" : errText
+                        self.model.statusMessage = "Kill-Switch release failed: \(detail)"
+                    }
+                }
+            }
+        }
     }
 
     @objc private func toggleConnection() {
         if model.connected || model.connecting {
-            postEngineAPI(path: "/api/disconnect", body: nil)
+            disconnectTunnel()
         } else {
             connectWithPreset(model.selectedPreset, daita: model.daitaStealth)
         }
     }
 
     @objc private func triggerRekey() {
-        postEngineAPI(path: "/api/rekey", body: nil)
+        postEngineAPI(path: "/api/rekey", body: nil) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if let error = error {
+                DispatchQueue.main.async {
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Rekey failed: \(error.localizedDescription)"
+                }
+            } else if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let errMsg = self.extractBackendError(data: data, statusCode: http.statusCode)
+                DispatchQueue.main.async {
+                    self.model.statusIsError = true
+                    self.model.statusMessage = "Rekey failed (\(http.statusCode)): \(errMsg)"
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.model.statusIsError = false
+                    self.model.statusMessage = "SPQR post-quantum ratchet triggered"
+                }
+            }
+            self.pollDaemonStatus()
+        }
     }
 
-    private func postEngineAPI(path: String, body: [String: Any]?) {
-        guard let url = URL(string: "http://\(listenAddr)\(path)") else { return }
+    private func postEngineAPI(
+        path: String,
+        body: [String: Any]?,
+        timeout: TimeInterval = 15,
+        completion: ((Data?, URLResponse?, Error?) -> Void)? = nil
+    ) {
+        guard let url = URL(string: "http://\(listenAddr)\(path)") else {
+            completion?(nil, nil, URLError(.badURL))
+            return
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 15
+        req.timeoutInterval = timeout
         req.setValue(authToken, forHTTPHeaderField: "X-QVeil-Token")
         if let body = body, let data = try? JSONSerialization.data(withJSONObject: body) {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = data
         }
-        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
-            self?.pollDaemonStatus()
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            if let completion = completion {
+                completion(data, resp, err)
+            } else {
+                self?.pollDaemonStatus()
+            }
         }.resume()
     }
 
@@ -663,29 +956,75 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
     }
 
-    private func runNetworkSetup(_ args: [String]) {
+    private func runNetworkSetup(_ args: [String]) -> (Bool, String) {
         let proc = Process()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
         proc.arguments = args
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let outStr = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = !errStr.isEmpty ? errStr : outStr
+            return (proc.terminationStatus == 0, detail)
+        } catch {
+            return (false, error.localizedDescription)
+        }
     }
 
     private func enableSystemProxy() {
-        for svc in activeMacNetworkServices() {
-            runNetworkSetup(["-setsocksfirewallproxy", svc, socksHost, socksPort])
-            runNetworkSetup(["-setsocksfirewallproxystate", svc, "on"])
+        let services = activeMacNetworkServices()
+        var appliedAny = false
+        var failures: [String] = []
+        for svc in services {
+            let (okSet, errSet) = runNetworkSetup(["-setsocksfirewallproxy", svc, socksHost, socksPort])
+            if !okSet {
+                failures.append("\(svc): \(errSet.isEmpty ? "setsocksfirewallproxy failed" : errSet)")
+                continue
+            }
+            let (okOn, errOn) = runNetworkSetup(["-setsocksfirewallproxystate", svc, "on"])
+            if !okOn {
+                failures.append("\(svc): \(errOn.isEmpty ? "setsocksfirewallproxystate on failed" : errOn)")
+                continue
+            }
+            appliedAny = true
         }
-        proxyCurrentlyApplied = true
+        proxyCurrentlyApplied = appliedAny
+        if !failures.isEmpty {
+            proxyApplyFailedForSession = !appliedAny
+            let summary = failures.joined(separator: "; ")
+            DispatchQueue.main.async {
+                self.model.statusIsError = true
+                self.model.statusMessage = appliedAny
+                    ? "System proxy partially applied (\(summary))"
+                    : "System proxy failed — traffic NOT routed via macOS proxy (\(summary)). Grant permissions or enable Admin L3 Helper."
+            }
+        }
     }
 
-    private func disableSystemProxy() {
-        for svc in activeMacNetworkServices() {
-            runNetworkSetup(["-setsocksfirewallproxystate", svc, "off"])
+    private func disableSystemProxy(reportErrors: Bool = false) {
+        let services = activeMacNetworkServices()
+        var failures: [String] = []
+        for svc in services {
+            let (okOff, errOff) = runNetworkSetup(["-setsocksfirewallproxystate", svc, "off"])
+            if !okOff {
+                failures.append("\(svc): \(errOff.isEmpty ? "setsocksfirewallproxystate off failed" : errOff)")
+            }
         }
-        proxyCurrentlyApplied = false
+        proxyCurrentlyApplied = !failures.isEmpty && proxyCurrentlyApplied
+        if reportErrors && !failures.isEmpty {
+            let summary = failures.joined(separator: "; ")
+            DispatchQueue.main.async {
+                self.model.statusIsError = true
+                self.model.statusMessage = "Failed to disable macOS system proxy: \(summary)"
+            }
+        }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -701,8 +1040,11 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func toggleAutoRoute() {
         model.autoRoute.toggle()
         autoRouteMenuItem.state = model.autoRoute ? .on : .off
+        proxyApplyFailedForSession = false
         if !model.autoRoute && proxyCurrentlyApplied {
-            disableSystemProxy()
+            disableSystemProxy(reportErrors: true)
+        } else if model.autoRoute && model.connected && !proxyCurrentlyApplied {
+            enableSystemProxy()
         }
     }
 
@@ -884,6 +1226,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func relaunchElevatedForL3() {
+        UserDefaults.standard.set(true, forKey: fullL3DefaultsKey)
         let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
         let existingWalletDir = ProcessInfo.processInfo.environment["QVEIL_WALLET_DIR"] ?? ""
         let walletDir = existingWalletDir.isEmpty
@@ -895,24 +1238,36 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         let uid = getuid()
         let gid = getgid()
-        let shellCmd = "QVEIL_WALLET_DIR=\(singleQuote(walletDir)) QVEIL_WALLET_UID=\(uid) QVEIL_WALLET_GID=\(gid) \(singleQuote(exe)) >/dev/null 2>&1 &"
+        let shellCmd = "QVEIL_WALLET_DIR=\(singleQuote(walletDir)) QVEIL_WALLET_UID=\(uid) QVEIL_WALLET_GID=\(gid) \(singleQuote(exe)) --l3-tun >/dev/null 2>&1 &"
         let appleEscaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let script = "do shell script \"\(appleEscaped)\" with administrator privileges"
         let proc = Process()
+        let errPipe = Pipe()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         proc.arguments = ["-e", script]
+        proc.standardError = errPipe
         do {
             try proc.run()
             proc.waitUntilExit()
             if proc.terminationStatus == 0 {
                 NSApp.terminate(nil)
+            } else {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                DispatchQueue.main.async {
+                    self.model.statusIsError = true
+                    self.model.statusMessage = errStr.isEmpty ? "Admin elevation canceled" : "Admin elevation failed: \(errStr)"
+                }
             }
         } catch {
-            DispatchQueue.main.async { self.model.statusMessage = "Admin elevation canceled" }
+            DispatchQueue.main.async {
+                self.model.statusIsError = true
+                self.model.statusMessage = "Admin elevation failed: \(error.localizedDescription)"
+            }
         }
     }
 
-    @objc private func manualDisableProxy() { disableSystemProxy() }
+    @objc private func manualDisableProxy() { disableSystemProxy(reportErrors: true) }
     @objc private func quitApp() { NSApp.terminate(nil) }
 }
 

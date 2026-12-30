@@ -29,7 +29,7 @@ jobs:
       - name: Build Debian/Ubuntu .deb packages (Q-Veil VPN + Q-Veil Whisper)
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.5"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.7"
           bash apps/desktop/linux/build-deb.sh "$VER" amd64 "" interop/go/dist
           bash apps/desktop/linux/build-deb.sh "$VER" arm64 "" interop/go/dist
           bash apps/desktop/linux/build-whisper-deb.sh "$VER" amd64 "" interop/go/dist
@@ -57,14 +57,14 @@ jobs:
         shell: pwsh
         run: |
           $ver = $env:GITHUB_REF_NAME -replace '^v', ''
-          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "1.6.5" }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "1.6.7" }
           $stage = "dist\qveil-release\qveil-v$ver-windows-amd64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Push-Location interop/go
           $env:CGO_ENABLED = "0"
-          go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveil-ui.exe" ./cmd/qveil-ui
+          go build -buildvcs=false -trimpath -ldflags="-s -w -buildid= -H=windowsgui" -o "..\..\$stage\qveil-ui.exe" ./cmd/qveil-ui
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveild.exe" ./cmd/qveild
-          go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveil-whisper.exe" ./cmd/qveil-whisper
+          go build -buildvcs=false -trimpath -ldflags="-s -w -buildid= -H=windowsgui" -o "..\..\$stage\qveil-whisper.exe" ./cmd/qveil-whisper
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveil-voucher-mint.exe" ./cmd/qveil-voucher-mint
           Pop-Location
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
@@ -149,7 +149,7 @@ jobs:
           QVEIL_ANDROID_KEY_PASS: ${{ secrets.QVEIL_ANDROID_KEY_PASS }}
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.5"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.7"
           IFS='.' read -r MAJ MIN PAT <<< "$VER"
           VER_CODE=$((MAJ * 100 + MIN * 10 + PAT))
           export QVEIL_VERSION_NAME="$VER"
@@ -188,7 +188,7 @@ jobs:
       - name: Build Q-Veil & Q-Veil Whisper macOS .app.zip
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.5"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.7"
           bash apps/desktop/macos/build-macos-app.sh "$VER" interop/go/dist
           bash apps/desktop/macos/build-whisper-macos-app.sh "$VER" interop/go/dist arm64
       - name: Upload macOS app bundle artifact

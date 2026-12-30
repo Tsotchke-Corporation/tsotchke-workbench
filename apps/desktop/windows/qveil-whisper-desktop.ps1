@@ -1,20 +1,40 @@
 ﻿# Q-Veil Whisper — Native Windows Desktop Shell Launcher
-# Starts `qveil-whisper.exe -no-open -listen 127.0.0.1:9098` hidden, waits for
-# http://127.0.0.1:9098, opens a dedicated frameless app window via Microsoft
-# Edge WebView2 (`msedge.exe --app=...`) with Chrome and default-browser
-# fallbacks, and cleanly stops the child daemon when the app window exits.
+# Picks an ephemeral free loopback TCP port, generates a cryptographically
+# random 256-bit QVEIL_WHISPER_TOKEN, launches `qveil-whisper.exe` cleanly
+# hidden, loads `http://127.0.0.1:<port>/?token=<token>` in a dedicated
+# frameless Edge/Chrome app window (with default-browser fallback), and
+# gracefully stops `qveil-whisper.exe` in a finally block on window close.
 
 $ErrorActionPreference = 'Stop'
 
-$ListenHost = '127.0.0.1'
-$ListenPort = 9098
-$ListenAddr = "${ListenHost}:${ListenPort}"
-$AppUrl     = "http://${ListenAddr}"
+function Get-FreeLoopbackPort {
+    $listener = $null
+    try {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    } finally {
+        if ($null -ne $listener) {
+            $listener.Stop()
+        }
+    }
+}
+
+function New-WhisperAuthToken {
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($bytes)
+    } finally {
+        $rng.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
 
 function Test-WhisperReady {
     param(
-        [string]$HostName = $ListenHost,
-        [int]$Port = $ListenPort
+        [string]$HostName,
+        [int]$Port
     )
     $client = $null
     try {
@@ -90,33 +110,45 @@ function Resolve-AppBrowser {
     return $null
 }
 
+$ListenHost   = '127.0.0.1'
+$ListenPort   = Get-FreeLoopbackPort
+$ListenAddr   = "${ListenHost}:${ListenPort}"
+$WhisperToken = New-WhisperAuthToken
+$AppUrl       = "http://${ListenAddr}/?token=${WhisperToken}"
+
 $daemonProc = $null
 $keepDaemonRunning = $false
 
 try {
-    if (-not (Test-WhisperReady)) {
-        $whisperExe = Resolve-WhisperExecutable
-        $daemonProc = Start-Process `
-            -FilePath $whisperExe `
-            -ArgumentList @('-no-open', '-listen', $ListenAddr) `
-            -WindowStyle Hidden `
-            -PassThru
+    $whisperExe = Resolve-WhisperExecutable
 
-        $ready = $false
-        for ($i = 0; $i -lt 150; $i++) {
-            if (Test-WhisperReady) {
-                $ready = $true
-                break
-            }
-            if ($daemonProc.HasExited) {
-                throw "qveil-whisper.exe exited prematurely (exit code $($daemonProc.ExitCode))."
-            }
-            Start-Sleep -Milliseconds 80
-        }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $whisperExe
+    $psi.Arguments = "-no-open -listen $ListenAddr"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    $psi.EnvironmentVariables['QVEIL_WHISPER_TOKEN'] = $WhisperToken
 
-        if (-not $ready) {
-            throw "Timed out waiting for Q-Veil Whisper on $AppUrl."
+    $daemonProc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $daemonProc) {
+        throw "Failed to launch $whisperExe."
+    }
+
+    $ready = $false
+    for ($i = 0; $i -lt 150; $i++) {
+        if (Test-WhisperReady -HostName $ListenHost -Port $ListenPort) {
+            $ready = $true
+            break
         }
+        if ($daemonProc.HasExited) {
+            throw "qveil-whisper.exe exited prematurely (exit code $($daemonProc.ExitCode))."
+        }
+        Start-Sleep -Milliseconds 80
+    }
+
+    if (-not $ready) {
+        throw "Timed out waiting for Q-Veil Whisper on http://${ListenAddr}/."
     }
 
     $browserExe = Resolve-AppBrowser
@@ -146,10 +178,15 @@ try {
     if (-not $keepDaemonRunning -and $null -ne $daemonProc) {
         try {
             if (-not $daemonProc.HasExited) {
-                Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
+                $null = $daemonProc.CloseMainWindow()
+                if (-not $daemonProc.WaitForExit(1500)) {
+                    Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
+                }
             }
         } catch {
             # Best-effort cleanup on exit
+        } finally {
+            $daemonProc.Dispose()
         }
     }
 }

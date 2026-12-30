@@ -123,8 +123,8 @@ HighBacklogServer(('127.0.0.1', ${pyPort}), Handler).serve_forever()
     await waitForHttp(`${issuerUrl}/healthz`);
     await waitForHttp(`${pyUrl}/healthz`);
 
-    // 3. Mint 3 real RFC 9474 blind vouchers against the live Go qveil-issuer via Stripe HMAC rail
-    const receipt = signStripeReceipt(stripeSecret, 'cs_hetero_001', 4);
+    // 3. Mint 3 real RFC 9474 blind vouchers against the live Go qveil-issuer via Stripe HMAC rail (exhausting full quota=3)
+    const receipt = signStripeReceipt(stripeSecret, 'cs_hetero_001', 3);
     const vouchersJson = execFileSync(mintBin, [
       '-issuer', issuerUrl,
       '-receipt', receipt,

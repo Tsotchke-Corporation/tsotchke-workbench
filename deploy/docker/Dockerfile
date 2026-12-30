@@ -6,15 +6,15 @@
 #   - /usr/local/bin/qveil-mesh    (uncensorable <idHex>.qveil mesh expose/connect sidecar)
 #
 # Build from the repository root:
-#   docker build -f deploy/docker/Dockerfile -t qveil:1.6.2 .
+#   docker build -f deploy/docker/Dockerfile -t qveil:1.6.7 .
 #   docker buildx build --platform linux/amd64,linux/arm64 \
-#     -f deploy/docker/Dockerfile -t ghcr.io/tsotchke-corporation/qveil:1.6.2 --push .
+#     -f deploy/docker/Dockerfile -t ghcr.io/tsotchke-corporation/qveil:1.6.7 --push .
 
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=1.6.2
+ARG VERSION=1.6.7
 
 WORKDIR /src
 
@@ -36,7 +36,7 @@ RUN set -eu; \
 
 FROM alpine:3.21
 
-ARG VERSION=1.6.2
+ARG VERSION=1.6.7
 
 LABEL org.opencontainers.image.title="Q-Veil Post-Quantum Suite" \
       org.opencontainers.image.description="Static multi-arch qveild, qveil-ui, qveil-whisper, and qveil-mesh binaries" \

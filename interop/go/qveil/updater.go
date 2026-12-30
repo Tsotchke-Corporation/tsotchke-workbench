@@ -13,7 +13,7 @@ import (
 )
 
 // QVeilCurrentVersion is the running client release version compared against GitHub Releases.
-const QVeilCurrentVersion = "v1.6.6"
+const QVeilCurrentVersion = "v1.6.7"
 
 // UpdateCheckResult reports whether a newer signed Q-Veil release is available on GitHub.
 type UpdateCheckResult struct {

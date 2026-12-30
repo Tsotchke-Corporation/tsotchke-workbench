@@ -898,21 +898,24 @@ test('Drop Turbo #6 (Wave 113A): 1:N mode=broadcast locks writes to single broad
   }
 });
 
-test('Drop Turbo #7 (Wave 116B): POST /api/qveil/puc/verify validates PUC receipts, computes overflow-safe reward, rejects replay (HTTP 409), invalid jobClass, insufficient quorum, and expired deadline', async () => {
+test('Drop Turbo #7 (Wave 122C Hardened): POST /api/qveil/puc/verify fails closed on unsigned receipts (HTTP 403), expired timestamps, malformed fields, and rate limits (HTTP 429)', async () => {
   const srv = createWorkbenchServer();
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
+  const nowSec = Math.floor(Date.now() / 1000);
 
   const makeReceipt = (overrides = {}) => ({
+    jobId: 'job-turbo-01',
+    workerId: crypto.randomBytes(32).toString('hex'),
     jobClass: 0,
     computeUnits: 100,
     unitRate: 25,
     maxReward: 10000,
     verifierCount: 3,
     minQuorum: 2,
-    completedAt: 1700001000,
-    deadlineAt: 1700002000,
-    nonce: `puc-${crypto.randomBytes(16).toString('hex')}`,
+    completedAt: nowSec - 10,
+    deadlineAt: nowSec + 3600,
+    nonce: crypto.randomBytes(16).toString('hex'),
     inputMerkleRoot: crypto.randomBytes(32).toString('hex'),
     outputMerkleRoot: crypto.randomBytes(32).toString('hex'),
     ...overrides,
@@ -925,54 +928,51 @@ test('Drop Turbo #7 (Wave 116B): POST /api/qveil/puc/verify validates PUC receip
   });
 
   try {
-    // 1. Valid receipt returns 200 with reward, jobClassName, wasmPolicyModule, and Referrer-Policy: no-referrer
-    const validReceipt = makeReceipt();
-    const resValid = await postPuc(validReceipt);
-    assert.equal(resValid.status, 200);
-    assert.equal(resValid.headers.get('referrer-policy'), 'no-referrer');
-    const jsonValid = await resValid.json();
-    assert.deepEqual(jsonValid, {
-      ok: true,
-      reward: 2500,
-      jobClassName: 'quantum_sim',
-      wasmPolicyModule: '/wasm/eshkol_qveil_puc_verify.wasm',
+    // 1a. Unsigned receipt missing PQ/Ed25519 signature fields MUST fail closed with HTTP 403
+    const unsignedReceipt = makeReceipt();
+    const resUnsigned = await postPuc(unsignedReceipt);
+    assert.equal(resUnsigned.status, 403);
+    assert.equal(resUnsigned.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal((await resUnsigned.json()).ok, false);
+
+    // 1b. Receipt with forged Ed25519 + ML-DSA-87 signature fields MUST fail closed with HTTP 403
+    const forgedId = crypto.randomBytes(32).toString('hex');
+    const forgedReceipt = makeReceipt({
+      jobId: 'job-forged-01',
+      workerId: forgedId,
+      workerPub: {
+        role: 'puc_worker',
+        idHex: forgedId,
+        edPub: crypto.randomBytes(32).toString('base64'),
+        dsaPub: crypto.randomBytes(2592).toString('base64'),
+      },
+      workerSig: {
+        edSig: crypto.randomBytes(64).toString('base64'),
+        dsaSig: crypto.randomBytes(4627).toString('base64'),
+      },
     });
+    const resForged = await postPuc(forgedReceipt);
+    assert.equal(resForged.status, 403);
+    assert.equal((await resForged.json()).ok, false);
 
-    // 2. Replay of the same nonce returns HTTP 409 fail-closed
-    const resReplay = await postPuc(validReceipt);
-    assert.equal(resReplay.status, 409);
-    const jsonReplay = await resReplay.json();
-    assert.deepEqual(jsonReplay, { ok: false, error: 'PUC receipt nonce replay' });
+    // 2. Stale timestamp (>24h old) rejected BEFORE signature verification -> HTTP 400
+    const resStale = await postPuc(makeReceipt({ completedAt: 1700001000, deadlineAt: 1700002000 }));
+    assert.equal(resStale.status, 400);
+    assert.equal((await resStale.json()).ok, false);
 
-    // 3. All remaining jobClasses (1..3) and exact overflow-safe boundary (400 * 25 === 10000)
-    const expectedClasses = ['quantum_sim', 'georefine_quant', 'inference_verify', 'merkle_relay'];
-    for (let cls = 1; cls <= 3; cls++) {
-      const r = await postPuc(makeReceipt({ jobClass: cls, computeUnits: 400, unitRate: 25, maxReward: 10000 }));
-      assert.equal(r.status, 200);
-      const j = await r.json();
-      assert.equal(j.ok, true);
-      assert.equal(j.reward, 10000);
-      assert.equal(j.jobClassName, expectedClasses[cls]);
-      assert.equal(j.wasmPolicyModule, '/wasm/eshkol_qveil_puc_verify.wasm');
-    }
-
-    // 4. Overflow-safe bound rejection (401 > floor(10000 / 25) === 400)
+    // 3. Overflow-safe bound rejection (401 > floor(10000 / 25) === 400) -> HTTP 400
     const resOverflow = await postPuc(makeReceipt({ computeUnits: 401, unitRate: 25, maxReward: 10000 }));
     assert.equal(resOverflow.status, 400);
     assert.equal((await resOverflow.json()).ok, false);
 
-    // 5. Invalid jobClass (-1, 4, string) rejected with HTTP 400 and does NOT consume nonce
-    const preservedNonce = `puc-preserve-${crypto.randomBytes(12).toString('hex')}`;
+    // 4. Invalid jobClass (-1, 4, string) -> HTTP 400
     for (const badClass of [-1, 4, '0']) {
-      const r = await postPuc(makeReceipt({ jobClass: badClass, nonce: preservedNonce }));
+      const r = await postPuc(makeReceipt({ jobClass: badClass }));
       assert.equal(r.status, 400);
       assert.equal((await r.json()).ok, false);
     }
-    const resAfterBad = await postPuc(makeReceipt({ nonce: preservedNonce }));
-    assert.equal(resAfterBad.status, 200);
-    assert.equal((await resAfterBad.json()).ok, true);
 
-    // 6. Insufficient quorum (verifierCount < minQuorum or minQuorum < 1) -> HTTP 400
+    // 5. Insufficient quorum (verifierCount < minQuorum or minQuorum < 1) -> HTTP 400
     const resLowQuorum = await postPuc(makeReceipt({ verifierCount: 1, minQuorum: 2 }));
     assert.equal(resLowQuorum.status, 400);
     assert.equal((await resLowQuorum.json()).ok, false);
@@ -981,12 +981,12 @@ test('Drop Turbo #7 (Wave 116B): POST /api/qveil/puc/verify validates PUC receip
     assert.equal(resZeroQuorum.status, 400);
     assert.equal((await resZeroQuorum.json()).ok, false);
 
-    // 7. Expired deadline (completedAt > deadlineAt) -> HTTP 400
-    const resExpired = await postPuc(makeReceipt({ completedAt: 1700002001, deadlineAt: 1700002000 }));
+    // 6. Expired deadline (completedAt > deadlineAt) -> HTTP 400
+    const resExpired = await postPuc(makeReceipt({ completedAt: nowSec + 10, deadlineAt: nowSec }));
     assert.equal(resExpired.status, 400);
     assert.equal((await resExpired.json()).ok, false);
 
-    // 8. Malformed Merkle roots & empty nonce -> HTTP 400
+    // 7. Malformed Merkle roots & empty nonce -> HTTP 400
     const resBadInRoot = await postPuc(makeReceipt({ inputMerkleRoot: 'not-hex' }));
     assert.equal(resBadInRoot.status, 400);
     assert.equal((await resBadInRoot.json()).ok, false);
@@ -999,7 +999,7 @@ test('Drop Turbo #7 (Wave 116B): POST /api/qveil/puc/verify validates PUC receip
     assert.equal(resEmptyNonce.status, 400);
     assert.equal((await resEmptyNonce.json()).ok, false);
 
-    // 9. Rate-limit enforcement on exhausted non-loopback IP -> HTTP 429
+    // 8. Rate-limit enforcement on exhausted non-loopback IP -> HTTP 429
     const floodIp = `198.51.100.${Math.floor(Math.random() * 40) + 150}`;
     const tFixed = Date.now();
     for (let i = 0; i < 120; i++) {

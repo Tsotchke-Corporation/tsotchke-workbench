@@ -174,13 +174,16 @@ func TestWave101WhisperStoreAndSafetyNumber(t *testing.T) {
 	}
 }
 
-func startSSECollector(t *testing.T, url string) (<-chan WhisperEvent, func()) {
+func startSSECollector(t *testing.T, url, token string) (<-chan WhisperEvent, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("X-QVeil-Token", token)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -321,11 +324,13 @@ func TestWave101WhisperServiceE2EAndSSE(t *testing.T) {
 
 	noCSRF := postWhisperJSON(t, aliceSrv.URL+"/api/whisper/poll", "", map[string]any{})
 	_ = noCSRF.Body.Close()
-	if noCSRF.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 without X-QVeil-Token, got %d", noCSRF.StatusCode)
+	if noCSRF.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without X-QVeil-Token, got %d", noCSRF.StatusCode)
 	}
 
-	profResp, err := http.Get(aliceSrv.URL + "/api/whisper/profile")
+	profReq, _ := http.NewRequest(http.MethodGet, aliceSrv.URL+"/api/whisper/profile", nil)
+	profReq.Header.Set("X-QVeil-Token", aliceSvc.AuthToken())
+	profResp, err := http.DefaultClient.Do(profReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,8 +343,10 @@ func TestWave101WhisperServiceE2EAndSSE(t *testing.T) {
 		t.Fatalf("SECURITY FAILURE: profile leaked CSRF token: %s", string(profRaw))
 	}
 
-	// Mounted DesktopController VPN Shield endpoint responds 200 OK
-	statusResp, err := http.Get(aliceSrv.URL + "/api/status")
+	// Mounted DesktopController VPN Shield endpoint responds 200 OK when authenticated
+	statusReq, _ := http.NewRequest(http.MethodGet, aliceSrv.URL+"/api/status", nil)
+	statusReq.Header.Set("X-QVeil-Token", aliceSvc.AuthToken())
+	statusResp, err := http.DefaultClient.Do(statusReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,9 +356,9 @@ func TestWave101WhisperServiceE2EAndSSE(t *testing.T) {
 	}
 
 	// Connect SSE subscribers for both Alice & Bob before exchanging messages
-	aliceSSE, stopAliceSSE := startSSECollector(t, aliceSrv.URL+"/api/whisper/events")
+	aliceSSE, stopAliceSSE := startSSECollector(t, aliceSrv.URL+"/api/whisper/events", aliceSvc.AuthToken())
 	defer stopAliceSSE()
-	bobSSE, stopBobSSE := startSSECollector(t, bobSrv.URL+"/api/whisper/events")
+	bobSSE, stopBobSSE := startSSECollector(t, bobSrv.URL+"/api/whisper/events", bobSvc.AuthToken())
 	defer stopBobSSE()
 
 	// Ensure initial vpn_status event arrives immediately on Bob's SSE stream
@@ -525,7 +532,9 @@ func TestWave101WhisperServiceE2EAndSSE(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	aliceMsgsResp, err := http.Get(aliceSrv.URL + "/api/whisper/messages?peer=" + bobSvc.Profile().Identity.IDHex)
+	aliceMsgsReq, _ := http.NewRequest(http.MethodGet, aliceSrv.URL+"/api/whisper/messages?peer="+bobSvc.Profile().Identity.IDHex, nil)
+	aliceMsgsReq.Header.Set("X-QVeil-Token", aliceSvc.AuthToken())
+	aliceMsgsResp, err := http.DefaultClient.Do(aliceMsgsReq)
 	if err != nil {
 		t.Fatal(err)
 	}

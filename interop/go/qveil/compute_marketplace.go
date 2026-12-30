@@ -546,57 +546,6 @@ func signBlindedByDenom(blindedByDenom map[uint64][][]byte, keys *DenominatedKey
 	return sigsByDenom, nil
 }
 
-// WithdrawBlindCredits converts a verified worker's earned microcredits into real
-// denominated RFC 9474 blind-credit notes (immediately spendable on Q-Veil VPN or Private Selene!).
-func (m *ComputeMarketplace) WithdrawBlindCredits(
-	workerID string,
-	blindedByDenom map[uint64][][]byte,
-	keys *DenominatedKeyDirectory,
-) (withdrawn uint64, remaining uint64, sigsByDenom map[string][]string, err error) {
-	totalReq, err := sumBlindedDenomTotal(blindedByDenom, keys)
-	if err != nil {
-		return 0, 0, nil, err
-	}
-
-	m.mu.Lock()
-	w, ok := m.workers[workerID]
-	if !ok {
-		m.mu.Unlock()
-		return 0, 0, nil, errors.New("unknown workerId")
-	}
-	if w.Banned {
-		m.mu.Unlock()
-		return 0, 0, nil, errors.New("banned worker cannot withdraw")
-	}
-	if w.EarnedMicrocredits < totalReq {
-		bal := w.EarnedMicrocredits
-		m.mu.Unlock()
-		return 0, bal, nil, fmt.Errorf("insufficient earned balance (%d < %d)", bal, totalReq)
-	}
-	m.mu.Unlock()
-
-	sigsByDenom, err = signBlindedByDenom(blindedByDenom, keys)
-	if err != nil {
-		return 0, 0, nil, err
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	w, ok = m.workers[workerID]
-	if !ok {
-		return 0, 0, nil, errors.New("unknown workerId")
-	}
-	if w.Banned {
-		return 0, 0, nil, errors.New("banned worker cannot withdraw")
-	}
-	if w.EarnedMicrocredits < totalReq {
-		return 0, w.EarnedMicrocredits, nil, fmt.Errorf("insufficient earned balance (%d < %d)", w.EarnedMicrocredits, totalReq)
-	}
-	w.EarnedMicrocredits -= totalReq
-	m.persistWorkerLocked(w)
-	return totalReq, w.EarnedMicrocredits, sigsByDenom, nil
-}
-
 func (s *ComputeHTTPServer) handleWorkerRegister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

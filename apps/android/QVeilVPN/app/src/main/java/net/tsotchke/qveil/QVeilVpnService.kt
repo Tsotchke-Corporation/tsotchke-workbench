@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.IpPrefix
 import android.net.Network
@@ -34,19 +35,33 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class QVeilVpnService : VpnService() {
-    private var engineProcess: Process? = null
-    private var whisperProcess: Process? = null
-    private var vpnInterface: ParcelFileDescriptor? = null
-    private var tunSocket: Socket? = null
+    private val engineLock = Any()
+    private val whisperLock = Any()
+    private val tunLock = Any()
+
+    @Volatile private var engineProcess: Process? = null
+    @Volatile private var whisperProcess: Process? = null
+    @Volatile private var vpnInterface: ParcelFileDescriptor? = null
+    @Volatile private var tunSocket: Socket? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNetworkId: String? = null
     private val monitoring = AtomicBoolean(false)
+    private val whisperWatchdogRunning = AtomicBoolean(false)
+    private val whisperDesired = AtomicBoolean(false)
+    private val whisperRestartScheduled = AtomicBoolean(false)
     private val pumping = AtomicBoolean(false)
     private val engineRunning = AtomicBoolean(false)
     private val connectGen = AtomicLong(0L)
+    private val whisperGen = AtomicLong(0L)
+    private var whisperWatchdogThread: Thread? = null
     private var engineCrashCount = 0
     private val maxEngineCrashRetries = 3
-    private var lastConnected = false
+    private var whisperCrashCount = 0
+    private val maxWhisperCrashRetries = 5
+    @Volatile private var whisperStartedAtMs = 0L
+    @Volatile private var desiredWhisperUpstreamSocks5: String? = null
+    @Volatile private var activeWhisperUpstreamSocks5: String? = null
+    @Volatile private var lastConnected = false
     private var lastRouteKey = ""
     private var lastRxBytes = 0L
     private var lastTxBytes = 0L
@@ -55,20 +70,10 @@ class QVeilVpnService : VpnService() {
     private var captiveResumeTask: ScheduledFuture<*>? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: ACTION_START
-        if (action == ACTION_STOP) {
-            cancelCaptivePause()
-            monitoring.set(false)
-            unregisterNetworkMigrationCallback()
-            stopVpnInterface()
-            stopWhisper()
-            stopEngine()
-            QVeilStateBus.update {
-                it.copy(connected = false, connecting = false, tunActive = false, whisperReady = false, captivePausedUntilMs = 0L)
-            }
-            requestTileRefresh()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+        val startAction = VpnStartPolicy.resolveStartAction(intent?.action)
+        if (startAction == VpnStartPolicy.StartAction.STOP) {
+            startForegroundNotification(false)
+            teardownService(clearDesiredConnected = true, callStopSelf = true)
             return START_NOT_STICKY
         }
 
@@ -91,34 +96,62 @@ class QVeilVpnService : VpnService() {
 
         startForegroundNotification(lastConnected)
         engineCrashCount = 0
+        whisperDesired.set(true)
         startEngineIfNeeded()
         startWhisperIfNeeded()
         startCircuitMonitor()
+        startWhisperWatchdog()
         registerNetworkMigrationCallback()
 
-        when (action) {
-            ACTION_CONNECT -> {
+        return when (startAction) {
+            VpnStartPolicy.StartAction.CONNECT_EXPLICIT -> {
                 cancelCaptivePause()
                 val presetId = intent?.getStringExtra(EXTRA_PRESET_ID)
                 val preset = if (presetId != null) CircuitPreset.fromId(presetId) else savedPreset
                 SplitTunnelStore.setSelectedPreset(this, preset)
-                triggerConnectAsync(preset, SplitTunnelStore.isDaitaStealth(this))
+                SplitTunnelStore.setDesiredConnected(this, true)
+                triggerConnectAsync(preset, daitaStealth, isAutoRecovery = false)
+                START_STICKY
             }
-            ACTION_DISCONNECT -> {
-                cancelCaptivePause()
-                triggerDisconnectAsync()
-            }
-            ACTION_PAUSE_CAPTIVE -> {
-                pauseForCaptivePortal(5 * 60 * 1000L)
-            }
-            ACTION_RESUME_CAPTIVE -> {
-                cancelCaptivePause()
-                triggerConnectAsync(
-                    SplitTunnelStore.getSelectedPreset(this),
-                    SplitTunnelStore.isDaitaStealth(this)
+            VpnStartPolicy.StartAction.CONNECT_AUTO_RECOVERY -> {
+                // Always-On VPN boot/reconnect (`android.net.VpnService`) or sticky OOM restart (`intent == null`).
+                // Restore persisted user config and execute full engine launch + connect + TUN establishment!
+                Log.i(
+                    "QVeilVPN",
+                    "Auto-recovery start (action=${intent?.action ?: "null-sticky"}, preset=${savedPreset.id}, daita=$daitaStealth)"
                 )
+                cancelCaptivePause()
+                if (VpnService.prepare(this) == null) {
+                    SplitTunnelStore.setDesiredConnected(this, true)
+                    triggerConnectAsync(savedPreset, daitaStealth, isAutoRecovery = true)
+                } else {
+                    Log.w("QVeilVPN", "Auto-recovery skipped connect: OS VPN consent not granted")
+                    QVeilStateBus.update {
+                        it.copy(
+                            connecting = false,
+                            lastError = "OS VPN permission is required"
+                        )
+                    }
+                }
+                START_STICKY
             }
-            ACTION_REBUILD_TUN -> {
+            VpnStartPolicy.StartAction.DISCONNECT -> {
+                cancelCaptivePause()
+                SplitTunnelStore.setDesiredConnected(this, false)
+                triggerDisconnectAsync()
+                START_NOT_STICKY
+            }
+            VpnStartPolicy.StartAction.PAUSE_CAPTIVE -> {
+                pauseForCaptivePortal(5 * 60 * 1000L)
+                START_STICKY
+            }
+            VpnStartPolicy.StartAction.RESUME_CAPTIVE -> {
+                cancelCaptivePause()
+                SplitTunnelStore.setDesiredConnected(this, true)
+                triggerConnectAsync(savedPreset, daitaStealth, isAutoRecovery = false)
+                START_STICKY
+            }
+            VpnStartPolicy.StartAction.REBUILD_TUN -> {
                 if (lastConnected) {
                     Thread {
                         // Atomic zero-leak TUN handover: establish() the new interface BEFORE
@@ -126,12 +159,41 @@ class QVeilVpnService : VpnService() {
                         rebuildVpnInterfaceAtomically()
                     }.start()
                 }
+                if (lastConnected || SplitTunnelStore.isDesiredConnected(this) || isAlwaysOnCompat()) {
+                    START_STICKY
+                } else {
+                    START_NOT_STICKY
+                }
             }
+            VpnStartPolicy.StartAction.RESTART_WHISPER -> {
+                whisperCrashCount = 0
+                scheduleWhisperRestart("user-requested")
+                if (lastConnected || SplitTunnelStore.isDesiredConnected(this) || isAlwaysOnCompat()) {
+                    START_STICKY
+                } else {
+                    START_NOT_STICKY
+                }
+            }
+            VpnStartPolicy.StartAction.STANDBY -> {
+                if (lastConnected || isAlwaysOnCompat()) START_STICKY else START_NOT_STICKY
+            }
+            VpnStartPolicy.StartAction.STOP -> START_NOT_STICKY
         }
-        return START_STICKY
     }
 
-    private fun triggerConnectAsync(preset: CircuitPreset, daitaStealth: Boolean) {
+    private fun isAlwaysOnCompat(): Boolean {
+        return try {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun triggerConnectAsync(
+        preset: CircuitPreset,
+        daitaStealth: Boolean,
+        isAutoRecovery: Boolean = false
+    ) {
         val myGen = connectGen.incrementAndGet()
         QVeilStateBus.update {
             it.copy(
@@ -143,16 +205,51 @@ class QVeilVpnService : VpnService() {
             )
         }
         requestTileRefresh()
-        Thread {
-            waitForEngineReady(5000L)
+        Thread({
+            val readyTimeoutMs = if (isAutoRecovery) 10_000L else 5_000L
+            waitForEngineReady(readyTimeoutMs)
             if (connectGen.get() != myGen) return@Thread
-            val (ok, err) = QVeilEngineClient.connect(preset, daitaStealth)
+
+            val maxAttempts = if (isAutoRecovery) 4 else 1
+            var connectedOk = false
+            var lastErr: String? = null
+            for (attempt in 1..maxAttempts) {
+                if (connectGen.get() != myGen || !monitoring.get()) return@Thread
+                startEngineIfNeeded()
+                val (ok, err) = QVeilEngineClient.connect(preset, daitaStealth)
+                if (connectGen.get() != myGen) return@Thread
+                if (ok) {
+                    connectedOk = true
+                    lastErr = null
+                    break
+                }
+                lastErr = err
+                if (attempt < maxAttempts) {
+                    val backoffMs = VpnStartPolicy.computeBackoffMs(attempt, baseMs = 2000L, maxMs = 10_000L)
+                    Log.w(
+                        "QVeilVPN",
+                        "Auto-recovery connect attempt $attempt/$maxAttempts failed (${friendlyError(err)}); retrying in ${backoffMs}ms"
+                    )
+                    try {
+                        Thread.sleep(backoffMs)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                }
+            }
+
             if (connectGen.get() != myGen) return@Thread
-            if (!ok) {
-                QVeilStateBus.update { it.copy(connecting = false, lastError = friendlyError(err)) }
+            if (!connectedOk) {
+                QVeilStateBus.update { it.copy(connecting = false, lastError = friendlyError(lastErr)) }
                 requestTileRefresh()
             } else {
                 refreshStatusOnce()
+                // Guarantee TUN interface & L3 pump are established immediately after connect succeeds.
+                startVpnInterfaceIfConsented()
+                val pfd = vpnInterface
+                if (pfd != null && !pumping.get()) {
+                    startL3TunPump(pfd)
+                }
                 // Fetch public exit IP immediately via in-tunnel /api/audit (no artificial delay)
                 Thread {
                     val ip = QVeilEngineClient.fetchPublicExitIp()
@@ -161,7 +258,7 @@ class QVeilVpnService : VpnService() {
                     }
                 }.start()
             }
-        }.start()
+        }, "qveil-connect").start()
     }
 
     private fun friendlyError(raw: String?): String {
@@ -175,6 +272,7 @@ class QVeilVpnService : VpnService() {
         Thread {
             QVeilEngineClient.disconnect()
             stopVpnInterface()
+            reconcileWhisperUpstreamSocks5(null)
             QVeilStateBus.update {
                 it.copy(
                     connected = false,
@@ -198,6 +296,7 @@ class QVeilVpnService : VpnService() {
         Thread {
             QVeilEngineClient.disconnect()
             stopVpnInterface()
+            reconcileWhisperUpstreamSocks5(null)
             lastConnected = false
             startForegroundNotification(false)
             requestTileRefresh()
@@ -248,13 +347,58 @@ class QVeilVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        Log.i("QVeilVPN", "VPN permission revoked by OS; tearing down tunnel and child processes")
+        teardownService(clearDesiredConnected = true, callStopSelf = true)
+        super.onRevoke()
+    }
+
+    private fun teardownService(clearDesiredConnected: Boolean, callStopSelf: Boolean) {
+        connectGen.incrementAndGet()
         cancelCaptivePause()
         monitoring.set(false)
+        whisperDesired.set(false)
+        whisperWatchdogRunning.set(false)
+        whisperWatchdogThread?.interrupt()
+        whisperWatchdogThread = null
         unregisterNetworkMigrationCallback()
         stopVpnInterface()
-        QVeilStateBus.update { it.copy(connected = false, connecting = false, tunActive = false) }
+        stopWhisper()
+        stopEngine()
+        desiredWhisperUpstreamSocks5 = null
+        activeWhisperUpstreamSocks5 = null
+        lastConnected = false
+        lastRouteKey = ""
+        if (clearDesiredConnected) {
+            try {
+                SplitTunnelStore.setDesiredConnected(this, false)
+            } catch (_: Exception) {
+            }
+        }
+        QVeilStateBus.update {
+            it.copy(
+                engineReady = false,
+                whisperReady = false,
+                whisperViaVpn = false,
+                connected = false,
+                connecting = false,
+                reconnecting = false,
+                tunActive = false,
+                captivePausedUntilMs = 0L,
+                downMbps = 0f,
+                upMbps = 0f
+            )
+        }
         requestTileRefresh()
-        super.onRevoke()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        if (callStopSelf) {
+            try {
+                stopSelf()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun registerNetworkMigrationCallback() {
@@ -339,8 +483,14 @@ class QVeilVpnService : VpnService() {
             if (pfd != null && !pumping.get()) {
                 startL3TunPump(pfd)
             }
+            val engineSocks5 = VpnStartPolicy.sanitizeLoopbackSocks5Addr(json.optString("socks5", ""))
+                ?: QVeilEngineClient.DEFAULT_ENGINE_SOCKS5
+            reconcileWhisperUpstreamSocks5(engineSocks5)
         } else if (userDisconnected) {
             stopVpnInterface()
+            reconcileWhisperUpstreamSocks5(null)
+        } else if (!reconnecting && !QVeilStateBus.current().connecting) {
+            reconcileWhisperUpstreamSocks5(null)
         }
 
         if (connected && uptime >= 30L && engineCrashCount > 0) {
@@ -468,6 +618,7 @@ class QVeilVpnService : VpnService() {
         engineRunning.set(false)
         stopVpnInterface()
         stopEngine()
+        reconcileWhisperUpstreamSocks5(null)
         lastConnected = false
         QVeilStateBus.update {
             it.copy(
@@ -526,7 +677,7 @@ class QVeilVpnService : VpnService() {
     }
 
     @Synchronized
-    private fun rebuildVpnInterfaceAtomically() {
+    private fun rebuildVpnInterfaceAtomically(): Unit = synchronized(tunLock) {
         if (VpnService.prepare(this) != null) return
         val oldPfd = vpnInterface
         val oldSock = tunSocket
@@ -539,8 +690,7 @@ class QVeilVpnService : VpnService() {
         startL3TunPump(newPfd)
     }
 
-    @Synchronized
-    private fun startVpnInterfaceIfConsented() {
+    private fun startVpnInterfaceIfConsented(): Unit = synchronized(tunLock) {
         if (vpnInterface != null) return
         if (VpnService.prepare(this) != null) return
         val pfd = establishVpnBuilder() ?: return
@@ -686,8 +836,7 @@ class QVeilVpnService : VpnService() {
         }.start()
     }
 
-    @Synchronized
-    private fun stopVpnInterface() {
+    private fun stopVpnInterface(): Unit = synchronized(tunLock) {
         pumping.set(false)
         try { tunSocket?.close() } catch (_: Exception) {}
         tunSocket = null
@@ -725,11 +874,53 @@ class QVeilVpnService : VpnService() {
             .setContentIntent(openIntent)
             .setOngoing(true)
             .build()
-        startForeground(1401, notif)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val hasVpnConsent = try {
+                VpnService.prepare(this) == null
+            } catch (_: Exception) {
+                false
+            }
+            if (hasVpnConsent) {
+                try {
+                    startForeground(
+                        1401,
+                        notif,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
+                    )
+                } catch (_: SecurityException) {
+                    startForeground(
+                        1401,
+                        notif,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                }
+            } else {
+                startForeground(
+                    1401,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            }
+        } else {
+            startForeground(1401, notif)
+        }
     }
 
-    @Synchronized
-    private fun startEngineIfNeeded() {
+    private fun terminateProcess(proc: Process?) {
+        if (proc == null) return
+        try {
+            proc.destroy()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (!proc.waitFor(250, TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly()
+                }
+            }
+        } catch (_: Exception) {
+            try { proc.destroyForcibly() } catch (_: Exception) {}
+        }
+    }
+
+    private fun startEngineIfNeeded(): Unit = synchronized(engineLock) {
         if (isProcessAlive(engineProcess)) {
             engineRunning.set(true)
             return
@@ -742,19 +933,79 @@ class QVeilVpnService : VpnService() {
             pb.environment()["QVEIL_AUTH_TOKEN"] = QVeilStateBus.authToken
             pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
             pb.redirectErrorStream(true)
-            engineProcess = pb.start()
+            val proc = pb.start()
+            engineProcess = proc
             engineRunning.set(true)
-        } catch (_: Exception) {}
+            // Drain merged stdout+stderr immediately so the 64 KB pipe buffer can never deadlock libqveil_engine.so.
+            ProcessOutputDrainer.drainMergedStream(
+                process = proc,
+                tag = "QVeilEngine",
+                ringBuffer = QVeilStateBus.engineLogBuffer,
+                secretsProvider = { QVeilStateBus.allSecrets() }
+            ) { tag, line ->
+                Log.d(tag, line)
+            }
+        } catch (e: Exception) {
+            Log.w("QVeilEngine", "Failed to start libqveil_engine.so: ${e.message}")
+        }
     }
 
-    @Synchronized
-    private fun startWhisperIfNeeded() {
+    private fun startWhisperIfNeeded(): Unit = synchronized(whisperLock) {
         if (isProcessAlive(whisperProcess)) {
             return
         }
+        launchWhisperProcessLocked(desiredWhisperUpstreamSocks5, reason = "initial-start")
+    }
+
+    private fun reconcileWhisperUpstreamSocks5(targetSocks5: String?) {
+        val sanitized = VpnStartPolicy.sanitizeLoopbackSocks5Addr(targetSocks5)
+        val prevDesired = desiredWhisperUpstreamSocks5
+        desiredWhisperUpstreamSocks5 = sanitized
+        if (prevDesired == sanitized && activeWhisperUpstreamSocks5 == sanitized && isProcessAlive(whisperProcess)) {
+            return
+        }
+        if (!whisperDesired.get()) return
+        scheduleWhisperRestart(if (sanitized != null) "route-via-vpn" else "route-direct")
+    }
+
+    private fun scheduleWhisperRestart(reason: String) {
+        if (!whisperDesired.get()) return
+        if (!whisperRestartScheduled.compareAndSet(false, true)) return
+        Thread({
+            try {
+                while (whisperDesired.get()) {
+                    val target = desiredWhisperUpstreamSocks5
+                    synchronized(whisperLock) {
+                        if (!whisperDesired.get()) return@Thread
+                        launchWhisperProcessLocked(target, reason)
+                    }
+                    // If VPN state flipped again while we were restarting, coalesce into one more pass.
+                    if (desiredWhisperUpstreamSocks5 == activeWhisperUpstreamSocks5) {
+                        break
+                    }
+                }
+            } finally {
+                whisperRestartScheduled.set(false)
+            }
+        }, "qveil-whisper-restart").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun launchWhisperProcessLocked(upstreamSocks5: String?, reason: String) {
         val bin = File(applicationInfo.nativeLibraryDir, "libqveil_whisper.so")
         if (!bin.exists()) return
+
+        val oldProc = whisperProcess
+        if (oldProc != null) {
+            whisperProcess = null
+            terminateProcess(oldProc)
+        }
+        QVeilStateBus.update { it.copy(whisperReady = false, whisperViaVpn = upstreamSocks5 != null) }
+
         try {
+            val freshToken = QVeilStateBus.rotateWhisperToken()
             val storeFile = File(filesDir, "whisper-store.enc")
             val pb = ProcessBuilder(
                 bin.absolutePath,
@@ -762,35 +1013,58 @@ class QVeilVpnService : VpnService() {
                 "-listen", "127.0.0.1:${QVeilEngineClient.WHISPER_PORT}",
                 "-store", storeFile.absolutePath
             )
-            pb.environment()["QVEIL_AUTH_TOKEN"] = QVeilStateBus.authToken
-            pb.environment()["HOME"] = filesDir.absolutePath
-            pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
+            val env = pb.environment()
+            env["QVEIL_WHISPER_TOKEN"] = freshToken
+            env["QVEIL_AUTH_TOKEN"] = freshToken
+            env["HOME"] = filesDir.absolutePath
+            env["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
+            if (upstreamSocks5 != null) {
+                env["QVEIL_UPSTREAM_SOCKS5"] = upstreamSocks5
+            } else {
+                env.remove("QVEIL_UPSTREAM_SOCKS5")
+            }
             pb.redirectErrorStream(true)
             val proc = pb.start()
             whisperProcess = proc
-            // Drain stdout/stderr so the 64KB pipe buffer can never stall the Whisper engine.
-            Thread {
-                try {
-                    proc.inputStream.bufferedReader().use { reader ->
-                        while (reader.readLine() != null) {
-                            // discard
-                        }
-                    }
-                } catch (_: Exception) {}
-            }.apply {
-                isDaemon = true
-                start()
+            activeWhisperUpstreamSocks5 = upstreamSocks5
+            whisperStartedAtMs = System.currentTimeMillis()
+            Log.i(
+                "QVeilWhisper",
+                "Started libqveil_whisper.so ($reason, upstreamSocks5=${upstreamSocks5 ?: "direct"})"
+            )
+
+            // Drain merged stdout+stderr immediately so the 64 KB pipe buffer can never deadlock libqveil_whisper.so.
+            ProcessOutputDrainer.drainMergedStream(
+                process = proc,
+                tag = "QVeilWhisper",
+                ringBuffer = QVeilStateBus.whisperLogBuffer,
+                secretsProvider = { QVeilStateBus.allSecrets() }
+            ) { tag, line ->
+                Log.d(tag, line)
             }
-            Thread {
-                val deadline = System.currentTimeMillis() + 6000L
-                while (System.currentTimeMillis() < deadline && isProcessAlive(proc)) {
+
+            // Probe readiness and bump whisperGeneration so WhisperWebViewScreen reloads cleanly.
+            Thread({
+                val deadline = System.currentTimeMillis() + 8_000L
+                while (System.currentTimeMillis() < deadline && whisperDesired.get() && whisperProcess === proc && isProcessAlive(proc)) {
                     if (QVeilEngineClient.isWhisperReady()) {
-                        QVeilStateBus.update { it.copy(whisperReady = true) }
+                        val gen = whisperGen.incrementAndGet()
+                        QVeilStateBus.update {
+                            it.copy(
+                                whisperReady = true,
+                                whisperGeneration = gen,
+                                whisperViaVpn = (upstreamSocks5 != null)
+                            )
+                        }
                         return@Thread
                     }
-                    try { Thread.sleep(200) } catch (_: InterruptedException) { return@Thread }
+                    try {
+                        Thread.sleep(200)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
                 }
-            }.apply {
+            }, "qveil-whisper-ready").apply {
                 isDaemon = true
                 start()
             }
@@ -799,27 +1073,96 @@ class QVeilVpnService : VpnService() {
         }
     }
 
-    @Synchronized
-    private fun stopWhisper() {
-        try { whisperProcess?.destroy() } catch (_: Exception) {}
-        whisperProcess = null
-        QVeilStateBus.update { it.copy(whisperReady = false) }
+    private fun startWhisperWatchdog() {
+        if (!whisperWatchdogRunning.compareAndSet(false, true)) return
+        whisperWatchdogThread = Thread({
+            try {
+                while (whisperWatchdogRunning.get() && whisperDesired.get()) {
+                    val pollMs = if (isScreenInteractive()) 1500L else 5000L
+                    try {
+                        Thread.sleep(pollMs)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (!whisperWatchdogRunning.get() || !whisperDesired.get()) break
+                    if (whisperRestartScheduled.get()) continue
+
+                    val proc = whisperProcess
+                    if (isProcessAlive(proc)) {
+                        if (whisperCrashCount > 0 && whisperStartedAtMs > 0L &&
+                            (System.currentTimeMillis() - whisperStartedAtMs) >= 30_000L
+                        ) {
+                            whisperCrashCount = 0
+                        }
+                        continue
+                    }
+
+                    val bin = File(applicationInfo.nativeLibraryDir, "libqveil_whisper.so")
+                    if (!bin.exists()) continue
+
+                    whisperCrashCount++
+                    QVeilStateBus.update { it.copy(whisperReady = false) }
+                    if (whisperCrashCount <= maxWhisperCrashRetries) {
+                        val backoffMs = VpnStartPolicy.computeBackoffMs(
+                            attempt = whisperCrashCount,
+                            baseMs = 1000L,
+                            maxMs = 30_000L
+                        )
+                        Log.w(
+                            "QVeilWhisperWatchdog",
+                            "libqveil_whisper.so exited unexpectedly; restarting in ${backoffMs}ms (attempt $whisperCrashCount/$maxWhisperCrashRetries)"
+                        )
+                        try {
+                            Thread.sleep(backoffMs)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        if (!whisperWatchdogRunning.get() || !whisperDesired.get()) break
+                        if (whisperRestartScheduled.get()) continue
+                        synchronized(whisperLock) {
+                            if (whisperDesired.get() && !isProcessAlive(whisperProcess)) {
+                                launchWhisperProcessLocked(desiredWhisperUpstreamSocks5, reason = "watchdog-attempt-$whisperCrashCount")
+                            }
+                        }
+                    } else {
+                        Log.e(
+                            "QVeilWhisperWatchdog",
+                            "libqveil_whisper.so crashed $maxWhisperCrashRetries consecutive times; pausing watchdog for 60s cooldown"
+                        )
+                        try {
+                            Thread.sleep(60_000L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        whisperCrashCount = 0
+                    }
+                }
+            } finally {
+                whisperWatchdogRunning.set(false)
+            }
+        }, "qveil-whisper-watchdog").apply {
+            isDaemon = true
+            start()
+        }
     }
 
-    @Synchronized
-    private fun stopEngine() {
+    private fun stopWhisper(): Unit = synchronized(whisperLock) {
+        val proc = whisperProcess
+        whisperProcess = null
+        activeWhisperUpstreamSocks5 = null
+        terminateProcess(proc)
+        QVeilStateBus.update { it.copy(whisperReady = false, whisperViaVpn = false) }
+    }
+
+    private fun stopEngine(): Unit = synchronized(engineLock) {
         engineRunning.set(false)
-        try { engineProcess?.destroy() } catch (_: Exception) {}
+        val proc = engineProcess
         engineProcess = null
+        terminateProcess(proc)
     }
 
     override fun onDestroy() {
-        cancelCaptivePause()
-        monitoring.set(false)
-        unregisterNetworkMigrationCallback()
-        stopVpnInterface()
-        stopWhisper()
-        stopEngine()
+        teardownService(clearDesiredConnected = false, callStopSelf = false)
         scheduler.shutdownNow()
         super.onDestroy()
     }
@@ -832,6 +1175,7 @@ class QVeilVpnService : VpnService() {
         const val ACTION_PAUSE_CAPTIVE = "net.tsotchke.qveil.PAUSE_CAPTIVE"
         const val ACTION_RESUME_CAPTIVE = "net.tsotchke.qveil.RESUME_CAPTIVE"
         const val ACTION_REBUILD_TUN = "net.tsotchke.qveil.REBUILD_TUN"
+        const val ACTION_RESTART_WHISPER = "net.tsotchke.qveil.RESTART_WHISPER"
         const val EXTRA_PRESET_ID = "preset_id"
     }
 }

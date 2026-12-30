@@ -1,14 +1,19 @@
 package qveil
 
 import (
+	"bufio"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/blake2b"
 )
@@ -25,6 +30,10 @@ const (
 
 	pucMinNonceBytes = 16
 	pucMaxNonceBytes = 64
+
+	// DefaultPUCTimestampWindow is the default ±24h freshness window enforced before
+	// expensive PQ signature verification (prevents ancient-receipt replay & CPU DoS).
+	DefaultPUCTimestampWindow = 24 * time.Hour
 )
 
 // Valid reports whether c is a recognized Proof-of-Useful-Compute job class.
@@ -75,6 +84,13 @@ var (
 
 	// ErrPUCUntrustedVerifier is returned when a verifier is not in the ledger's configured trusted set.
 	ErrPUCUntrustedVerifier = errors.New("puc: verifier not in trusted verifier set")
+
+	// ErrNoTrustedVerifiers is returned fail-closed when a ledger has no configured trusted verifiers,
+	// preventing arbitrary Sybil keys from self-attesting receipts and minting unlimited credits.
+	ErrNoTrustedVerifiers = errors.New("puc: no trusted verifiers configured (fail-closed)")
+
+	// ErrPUCTimestampOutOfWindow is returned when CompletedAtUnix falls outside the ledger's freshness window.
+	ErrPUCTimestampOutOfWindow = errors.New("puc: receipt timestamp outside freshness window")
 )
 
 // PUCVerifierAttestation is an independent verifier's Triple-Family PQ attestation
@@ -310,27 +326,67 @@ func PUCRewardSafe(computeUnits, unitRate, maxReward uint64) (uint64, error) {
 	return computeUnits * unitRate, nil
 }
 
-// PUCLedgerConfig configures quorum, pricing, and optional trusted verifiers for PUCReceiptLedger.
+// PUCLedgerConfig configures quorum, pricing, trusted verifiers, freshness window,
+// and optional durable WAL persistence for PUCReceiptLedger.
 type PUCLedgerConfig struct {
 	MinQuorum        int
 	UnitRate         uint64
 	MaxReward        uint64
 	TrustedVerifiers map[string]PublicIdentity
+
+	// AllowSelfAttestForTests relaxes the empty-TrustedVerifiers fail-closed check
+	// STRICTLY for unit tests. Production deployments MUST configure TrustedVerifiers.
+	AllowSelfAttestForTests bool
+
+	// TimestampWindow bounds |now - receipt.CompletedAtUnix| before PQ signature verification.
+	// Zero defaults to DefaultPUCTimestampWindow (24h). Negative disables window checks (tests only).
+	TimestampWindow time.Duration
+
+	// NowFunc optionally overrides wall-clock time for deterministic testing.
+	NowFunc func() time.Time
+
+	// LedgerWALPath optionally enables crash-safe append-only JSONL WAL persistence so
+	// settled nonces and worker credit balances survive restarts cleanly.
+	LedgerWALPath string
+}
+
+type pucLedgerWALEntry struct {
+	NonceHex        string `json:"nonceHex"`
+	WorkerID        string `json:"workerId"`
+	JobID           string `json:"jobId"`
+	Reward          uint64 `json:"reward"`
+	CompletedAtUnix int64  `json:"completedAtUnix"`
+	SettledAtUnix   int64  `json:"settledAtUnix"`
 }
 
 // PUCReceiptLedger is a concurrency-safe, replay-proof Proof-of-Useful-Compute credit ledger.
 type PUCReceiptLedger struct {
-	mu               sync.RWMutex
-	minQuorum        int
-	unitRate         uint64
-	maxReward        uint64
-	trustedVerifiers map[string]PublicIdentity
-	seenNonces       map[string]struct{}
-	balances         map[string]uint64
-	acceptedCount    int
+	mu                      sync.RWMutex
+	minQuorum               int
+	unitRate                uint64
+	maxReward               uint64
+	trustedVerifiers        map[string]PublicIdentity
+	allowSelfAttestForTests bool
+	timestampWindow         time.Duration
+	nowFunc                 func() time.Time
+	walPath                 string
+	seenNonces              map[string]struct{}
+	balances                map[string]uint64
+	acceptedCount           int
 }
 
-// NewPUCReceiptLedger constructs a validated PUCReceiptLedger.
+// OpenPUCReceiptLedgerWAL opens (or creates) a WAL-backed PUCReceiptLedger at path,
+// replaying any previously settled nonces and worker credit balances on startup.
+func OpenPUCReceiptLedgerWAL(path string, cfg PUCLedgerConfig) (*PUCReceiptLedger, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty WAL path", ErrPUCInvalidReceipt)
+	}
+	cfg.LedgerWALPath = trimmed
+	return NewPUCReceiptLedger(cfg)
+}
+
+// NewPUCReceiptLedger constructs a validated PUCReceiptLedger and replays any configured WAL.
 func NewPUCReceiptLedger(cfg PUCLedgerConfig) (*PUCReceiptLedger, error) {
 	if cfg.MinQuorum < 1 {
 		return nil, fmt.Errorf("%w: minQuorum must be >= 1", ErrPUCInsufficientQuorum)
@@ -348,32 +404,196 @@ func NewPUCReceiptLedger(cfg PUCLedgerConfig) (*PUCReceiptLedger, error) {
 		}
 		trusted[pub.IDHex] = pub
 	}
-	return &PUCReceiptLedger{
-		minQuorum:        cfg.MinQuorum,
-		unitRate:         cfg.UnitRate,
-		maxReward:        cfg.MaxReward,
-		trustedVerifiers: trusted,
-		seenNonces:       make(map[string]struct{}),
-		balances:         make(map[string]uint64),
-	}, nil
+	window := cfg.TimestampWindow
+	if window == 0 {
+		window = DefaultPUCTimestampWindow
+	}
+	nowFn := cfg.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	walPath := strings.TrimSpace(cfg.LedgerWALPath)
+	l := &PUCReceiptLedger{
+		minQuorum:               cfg.MinQuorum,
+		unitRate:                cfg.UnitRate,
+		maxReward:               cfg.MaxReward,
+		trustedVerifiers:        trusted,
+		allowSelfAttestForTests: cfg.AllowSelfAttestForTests,
+		timestampWindow:         window,
+		nowFunc:                 nowFn,
+		walPath:                 walPath,
+		seenNonces:              make(map[string]struct{}),
+		balances:                make(map[string]uint64),
+	}
+	if walPath != "" {
+		if err := os.MkdirAll(filepath.Dir(walPath), 0o700); err != nil {
+			return nil, fmt.Errorf("puc ledger WAL mkdir: %w", err)
+		}
+		if err := l.replayWAL(); err != nil {
+			return nil, err
+		}
+	}
+	return l, nil
 }
 
-// SubmitReceipt verifies the receipt signature, independent verifier quorum, overflow-safe reward,
-// and nonce uniqueness, then atomically credits the worker's PUC balance.
+func (l *PUCReceiptLedger) replayWAL() error {
+	f, err := os.Open(l.walPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("puc ledger WAL open: %w", err)
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var entry pucLedgerWALEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			return fmt.Errorf("puc ledger WAL corrupt JSON at line %d: %w", lineNo, err)
+		}
+		normNonce, err := normalizePUCNonceHex(entry.NonceHex)
+		if err != nil {
+			return fmt.Errorf("puc ledger WAL invalid nonce at line %d: %w", lineNo, err)
+		}
+		if strings.TrimSpace(entry.WorkerID) == "" || entry.Reward == 0 {
+			return fmt.Errorf("puc ledger WAL malformed entry at line %d", lineNo)
+		}
+		if _, dup := l.seenNonces[normNonce]; dup {
+			return fmt.Errorf("puc ledger WAL duplicate nonce %s at line %d", normNonce, lineNo)
+		}
+		cur := l.balances[entry.WorkerID]
+		if entry.Reward > math.MaxUint64-cur {
+			return fmt.Errorf("puc ledger WAL balance overflow at line %d", lineNo)
+		}
+		l.seenNonces[normNonce] = struct{}{}
+		l.balances[entry.WorkerID] = cur + entry.Reward
+		l.acceptedCount++
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("puc ledger WAL scan: %w", err)
+	}
+	return nil
+}
+
+func (l *PUCReceiptLedger) appendWALLocked(entry pucLedgerWALEntry) error {
+	if l.walPath == "" {
+		return nil
+	}
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return fmt.Errorf("puc ledger WAL marshal: %w", err)
+	}
+	raw = append(raw, '\n')
+	f, err := os.OpenFile(l.walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("puc ledger WAL open append: %w", err)
+	}
+	_, wErr := f.Write(raw)
+	sErr := f.Sync()
+	cErr := f.Close()
+	if wErr != nil {
+		return fmt.Errorf("puc ledger WAL write: %w", wErr)
+	}
+	if sErr != nil {
+		return fmt.Errorf("puc ledger WAL sync: %w", sErr)
+	}
+	if cErr != nil {
+		return fmt.Errorf("puc ledger WAL close: %w", cErr)
+	}
+	return nil
+}
+
+// RegisterTrustedVerifier validates and registers an independent verifier's pinned public identity.
+func (l *PUCReceiptLedger) RegisterTrustedVerifier(pub PublicIdentity) error {
+	if err := pub.Validate(); err != nil {
+		return fmt.Errorf("invalid trusted verifier: %w", err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.trustedVerifiers[pub.IDHex] = pub
+	return nil
+}
+
+// Close flushes/releases ledger resources (each WAL append is already fsynced atomically).
+func (l *PUCReceiptLedger) Close() error {
+	return nil
+}
+
+// SubmitReceipt is an alias for VerifyAndSettle for backwards compatibility.
 func (l *PUCReceiptLedger) SubmitReceipt(
 	receipt *PUCJobReceipt,
 	workerPub PublicIdentity,
 	attestations []PUCVerifierAttestation,
 ) (uint64, error) {
-	if err := VerifyPUCReceipt(receipt, workerPub); err != nil {
+	return l.VerifyAndSettle(receipt, workerPub, attestations)
+}
+
+// VerifyAndSettle enforces fail-closed trusted verifiers, cheap pre-crypto timestamp freshness
+// & nonce replay rejection (CPU DoS protection), Triple-Family PQ receipt & quorum verification,
+// overflow-safe reward calculation, and atomic WAL-persisted credit settlement.
+func (l *PUCReceiptLedger) VerifyAndSettle(
+	receipt *PUCJobReceipt,
+	workerPub PublicIdentity,
+	attestations []PUCVerifierAttestation,
+) (uint64, error) {
+	// 1. Prevent Sybil self-attestation: FAIL CLOSED if TrustedVerifiers is empty
+	//    (unless explicitly opted in for unit tests via AllowSelfAttestForTests).
+	l.mu.RLock()
+	trustedCount := len(l.trustedVerifiers)
+	l.mu.RUnlock()
+	if trustedCount == 0 && !l.allowSelfAttestForTests {
+		return 0, ErrNoTrustedVerifiers
+	}
+
+	// 2. Cheap structural & field validation BEFORE any expensive PQ cryptography.
+	normNonce, err := validatePUCReceiptFields(receipt)
+	if err != nil {
 		return 0, err
 	}
 	reward, err := PUCRewardSafe(receipt.ComputeUnits, l.unitRate, l.maxReward)
 	if err != nil {
 		return 0, err
 	}
-	normNonce, err := normalizePUCNonceHex(receipt.NonceHex)
-	if err != nil {
+
+	// 3. Timestamp freshness window check BEFORE expensive ML-DSA-87 / SLH-DSA verification.
+	nowUnix := l.nowFunc().UTC().Unix()
+	if l.timestampWindow > 0 {
+		windowSec := int64(l.timestampWindow / time.Second)
+		if receipt.CompletedAtUnix < nowUnix-windowSec || receipt.CompletedAtUnix > nowUnix+windowSec {
+			return 0, fmt.Errorf("%w: completedAt=%d outside ±%ds of now=%d",
+				ErrPUCTimestampOutOfWindow, receipt.CompletedAtUnix, windowSec, nowUnix)
+		}
+	}
+
+	// 4. Nonce replay fast-path check BEFORE expensive ML-DSA-87 / SLH-DSA verification (CPU DoS shield).
+	l.mu.RLock()
+	if _, replayed := l.seenNonces[normNonce]; replayed {
+		l.mu.RUnlock()
+		return 0, fmt.Errorf("%w: nonce %s", ErrPUCReceiptReplay, normNonce)
+	}
+	trustedSnapshot := make(map[string]PublicIdentity, len(l.trustedVerifiers))
+	for k, v := range l.trustedVerifiers {
+		trustedSnapshot[k] = v
+	}
+	l.mu.RUnlock()
+
+	if len(trustedSnapshot) == 0 && !l.allowSelfAttestForTests {
+		return 0, ErrNoTrustedVerifiers
+	}
+	if len(attestations) < l.minQuorum {
+		return 0, fmt.Errorf("%w: got %d attestations, need >= %d", ErrPUCInsufficientQuorum, len(attestations), l.minQuorum)
+	}
+
+	// 5. Expensive Triple-Family PQ worker signature verification (only reached for fresh, non-replayed receipts).
+	if err := VerifyPUCReceipt(receipt, workerPub); err != nil {
 		return 0, err
 	}
 	receiptDigest, err := PUCReceiptDigest(receipt)
@@ -381,7 +601,7 @@ func (l *PUCReceiptLedger) SubmitReceipt(
 		return 0, err
 	}
 
-	// Verify independent verifier quorum before mutating ledger state.
+	// 6. Verify independent verifier quorum before mutating ledger state.
 	seenVerifiers := make(map[string]struct{}, len(attestations))
 	validVerifiers := 0
 	for _, att := range attestations {
@@ -398,8 +618,8 @@ func (l *PUCReceiptLedger) SubmitReceipt(
 		if _, dup := seenVerifiers[att.VerifierID]; dup {
 			continue
 		}
-		if len(l.trustedVerifiers) > 0 {
-			pinned, ok := l.trustedVerifiers[att.VerifierID]
+		if len(trustedSnapshot) > 0 || !l.allowSelfAttestForTests {
+			pinned, ok := trustedSnapshot[att.VerifierID]
 			if !ok {
 				continue
 			}
@@ -419,6 +639,7 @@ func (l *PUCReceiptLedger) SubmitReceipt(
 		return 0, fmt.Errorf("%w: got %d valid independent verifiers, need >= %d", ErrPUCInsufficientQuorum, validVerifiers, l.minQuorum)
 	}
 
+	// 7. Atomic commit under write lock with durable fsync WAL append.
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -428,6 +649,16 @@ func (l *PUCReceiptLedger) SubmitReceipt(
 	cur := l.balances[receipt.WorkerID]
 	if reward > math.MaxUint64-cur {
 		return 0, fmt.Errorf("%w: worker credit balance overflow", ErrPUCRewardOverflow)
+	}
+	if err := l.appendWALLocked(pucLedgerWALEntry{
+		NonceHex:        normNonce,
+		WorkerID:        receipt.WorkerID,
+		JobID:           receipt.JobID,
+		Reward:          reward,
+		CompletedAtUnix: receipt.CompletedAtUnix,
+		SettledAtUnix:   nowUnix,
+	}); err != nil {
+		return 0, err
 	}
 	l.seenNonces[normNonce] = struct{}{}
 	l.balances[receipt.WorkerID] = cur + reward

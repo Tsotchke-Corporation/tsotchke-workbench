@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func mustRandomNonceHex(t *testing.T) string {
@@ -156,6 +157,7 @@ func TestWave115_PUCReceiptLedger_QuorumReplayAndRewardSafety(t *testing.T) {
 			v1.IDHex: v1.Public(),
 			v2.IDHex: v2.Public(),
 		},
+		NowFunc: func() time.Time { return time.Unix(1700001600, 0).UTC() },
 	})
 	if err != nil {
 		t.Fatalf("NewPUCReceiptLedger: %v", err)
@@ -274,6 +276,11 @@ func TestWave115_PUCReceiptLedger_ConcurrentRaceSafety(t *testing.T) {
 		MinQuorum: 2,
 		UnitRate:  10,
 		MaxReward: 100000,
+		TrustedVerifiers: map[string]PublicIdentity{
+			v1.IDHex: v1.Public(),
+			v2.IDHex: v2.Public(),
+		},
+		NowFunc: func() time.Time { return time.Unix(1700001100, 0).UTC() },
 	})
 	if err != nil {
 		t.Fatalf("NewPUCReceiptLedger: %v", err)

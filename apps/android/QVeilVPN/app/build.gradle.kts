@@ -14,8 +14,8 @@ android {
         targetSdk = 35
         val envVerName = System.getenv("QVEIL_VERSION_NAME")?.removePrefix("v")?.takeIf { it.isNotBlank() }
         val envVerCode = System.getenv("QVEIL_VERSION_CODE")?.toIntOrNull()
-        versionCode = envVerCode ?: 166
-        versionName = envVerName ?: "1.6.6"
+        versionCode = envVerCode ?: 167
+        versionName = envVerName ?: "1.6.7"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -49,7 +49,9 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = true // Ensures libqveil_engine.so is extracted to nativeLibraryDir with +x
+            useLegacyPackaging = true // Ensures libqveil_engine.so & libqveil_whisper.so are extracted to nativeLibraryDir with +x
+            // libqveil_tun.so (Phase 2 Rust JNI dataplane) has zero active call sites; exclude from APK until wired.
+            excludes += "**/libqveil_tun.so"
         }
     }
 
@@ -71,4 +73,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+
+    testImplementation("junit:junit:4.13.2")
 }

@@ -1,6 +1,10 @@
 package qveil
 
 import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha3"
 	"encoding/binary"
@@ -11,10 +15,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
+	"github.com/cloudflare/circl/sign/slhdsa"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -89,26 +96,84 @@ type WhisperStoredMessage = WhisperMessageRecord
 
 // WhisperGroupRecord stores local metadata for a Whisper post-quantum group channel.
 type WhisperGroupRecord struct {
-	GroupID     string   `json:"groupId"`
-	Name        string   `json:"name"`
-	Members     []string `json:"members"`
-	CreatedAt   int64    `json:"createdAt,omitempty"`
-	Epoch       uint64   `json:"epoch,omitempty"`
-	GroupKeyHex string   `json:"groupKeyHex,omitempty"`
+	GroupID     string            `json:"groupId"`
+	Name        string            `json:"name"`
+	Members     []string          `json:"members"`
+	CreatedAt   int64             `json:"createdAt,omitempty"`
+	Epoch       uint64            `json:"epoch,omitempty"`
+	GroupKeyHex string            `json:"groupKeyHex,omitempty"`
+	MsgNum      uint64            `json:"msgNum,omitempty"`
+	LastMsgNum  map[string]uint64 `json:"lastMsgNum,omitempty"`
 }
 
 // WhisperGroup is an alias for WhisperGroupRecord for v3 callers.
 type WhisperGroup = WhisperGroupRecord
 
+// WhisperOutboxItem stores one or more already-encrypted WhisperEnvelope payloads queued for
+// reliable background retry whenever both direct P2P and the dead-drop relay were unreachable.
+type WhisperOutboxItem struct {
+	ID            string            `json:"id"`
+	PeerIDHex     string            `json:"peerIdHex"`
+	ThreadID      string            `json:"threadId,omitempty"`
+	MsgID         string            `json:"msgId,omitempty"`
+	Kind          string            `json:"kind"`
+	RelayURL      string            `json:"relayUrl,omitempty"`
+	Envelopes     []json.RawMessage `json:"envelopes"`
+	SentCount     int               `json:"sentCount,omitempty"`
+	CreatedAtUnix int64             `json:"createdAtUnix"`
+	NextRetryUnix int64             `json:"nextRetryUnix"`
+	Attempts      int               `json:"attempts"`
+	LastError     string            `json:"lastError,omitempty"`
+}
+
+type persistedHybridKEMKeypair struct {
+	X25519Priv []byte `json:"x25519Priv"`
+	MLKEMSeed  []byte `json:"mlkemSeed"`
+	HQCPub     []byte `json:"hqcPub"`
+	HQCPriv    []byte `json:"hqcPriv"`
+}
+
+type persistedWhisperProfile struct {
+	Role    string                    `json:"role"`
+	IDHex   string                    `json:"idHex"`
+	EdPub   []byte                    `json:"edPub"`
+	EdPriv  []byte                    `json:"edPriv"`
+	SlhPub  []byte                    `json:"slhPub"`
+	SlhPriv []byte                    `json:"slhPriv"`
+	DsaPub  []byte                    `json:"dsaPub"`
+	DsaPriv []byte                    `json:"dsaPriv"`
+	KEM     persistedHybridKEMKeypair `json:"kem"`
+	Bundle  WhisperPreKeyBundle       `json:"bundle"`
+}
+
+type persistedWhisperRatchetSession struct {
+	PeerIDHex    string                     `json:"peerIdHex"`
+	PeerKEMPub   HybridKEMPublic            `json:"peerKemPub"`
+	ActiveKEM    *persistedHybridKEMKeypair `json:"activeKem,omitempty"`
+	RootKey      []byte                     `json:"rootKey"`
+	SendChainKey []byte                     `json:"sendChainKey"`
+	RecvChainKey []byte                     `json:"recvChainKey"`
+	Epoch        uint64                     `json:"epoch"`
+	SendMsgNum   uint64                     `json:"sendMsgNum"`
+	RecvMsgNum   uint64                     `json:"recvMsgNum"`
+	SeenRecv     []uint64                   `json:"seenRecv,omitempty"`
+	SkippedKeys  map[string][]byte          `json:"skippedKeys,omitempty"`
+	Initialized  bool                       `json:"initialized"`
+}
+
 type whisperStoreDiskState struct {
-	Version         string                            `json:"version"`
-	DisplayName     string                            `json:"displayName,omitempty"`
-	Contacts        map[string]WhisperContact         `json:"contacts"`
-	Messages        map[string][]WhisperMessageRecord `json:"messages"`
-	Groups          map[string]WhisperGroupRecord     `json:"groups"`
-	Media           map[string]WhisperAttachment      `json:"media,omitempty"`
-	SyncState       []byte                            `json:"syncState,omitempty"`
-	SeenDeadDropIDs map[string]int64                  `json:"seenDeadDropIds,omitempty"`
+	Version         string                                    `json:"version"`
+	DisplayName     string                                    `json:"displayName,omitempty"`
+	Profile         *persistedWhisperProfile                  `json:"profile,omitempty"`
+	RatchetSessions map[string]persistedWhisperRatchetSession `json:"ratchetSessions,omitempty"`
+	Contacts        map[string]WhisperContact                 `json:"contacts"`
+	Messages        map[string][]WhisperMessageRecord         `json:"messages"`
+	Groups          map[string]WhisperGroupRecord             `json:"groups"`
+	Media           map[string]WhisperAttachment              `json:"media,omitempty"`
+	Outbox          []WhisperOutboxItem                       `json:"outbox,omitempty"`
+	SyncCursors     map[string]int64                          `json:"syncCursors,omitempty"`
+	SyncState       []byte                                    `json:"syncState,omitempty"`
+	SeenDeadDropIDs map[string]int64                          `json:"seenDeadDropIds,omitempty"`
 }
 
 // WhisperStore persists Whisper contacts, decrypted threads, disappearing-message expiry timestamps,
@@ -131,10 +196,12 @@ type WhisperStore struct {
 func newEmptyWhisperStoreState() whisperStoreDiskState {
 	return whisperStoreDiskState{
 		Version:         whisperStoreVersion,
+		RatchetSessions: make(map[string]persistedWhisperRatchetSession),
 		Contacts:        make(map[string]WhisperContact),
 		Messages:        make(map[string][]WhisperMessageRecord),
 		Groups:          make(map[string]WhisperGroupRecord),
 		Media:           make(map[string]WhisperAttachment),
+		SyncCursors:     make(map[string]int64),
 		SeenDeadDropIDs: make(map[string]int64),
 	}
 }
@@ -142,6 +209,9 @@ func newEmptyWhisperStoreState() whisperStoreDiskState {
 func normalizeWhisperStoreState(st *whisperStoreDiskState) {
 	if st.Version == "" {
 		st.Version = whisperStoreVersion
+	}
+	if st.RatchetSessions == nil {
+		st.RatchetSessions = make(map[string]persistedWhisperRatchetSession)
 	}
 	if st.Contacts == nil {
 		st.Contacts = make(map[string]WhisperContact)
@@ -154,6 +224,9 @@ func normalizeWhisperStoreState(st *whisperStoreDiskState) {
 	}
 	if st.Media == nil {
 		st.Media = make(map[string]WhisperAttachment)
+	}
+	if st.SyncCursors == nil {
+		st.SyncCursors = make(map[string]int64)
 	}
 	if st.SeenDeadDropIDs == nil {
 		st.SeenDeadDropIDs = make(map[string]int64)
@@ -429,7 +502,450 @@ func cloneWhisperContact(c WhisperContact) WhisperContact {
 
 func cloneWhisperGroup(g WhisperGroupRecord) WhisperGroupRecord {
 	g.Members = append([]string(nil), g.Members...)
+	if len(g.LastMsgNum) > 0 {
+		m := make(map[string]uint64, len(g.LastMsgNum))
+		for k, v := range g.LastMsgNum {
+			m[k] = v
+		}
+		g.LastMsgNum = m
+	}
 	return g
+}
+
+func cloneOutboxItem(it WhisperOutboxItem) WhisperOutboxItem {
+	if len(it.Envelopes) > 0 {
+		envs := make([]json.RawMessage, len(it.Envelopes))
+		for i := range it.Envelopes {
+			envs[i] = bytes.Clone(it.Envelopes[i])
+		}
+		it.Envelopes = envs
+	}
+	return it
+}
+
+func marshalHybridKEMKeypair(kp *HybridKEMKeypair) (*persistedHybridKEMKeypair, error) {
+	if kp == nil || kp.xPriv == nil || kp.mlPriv == nil {
+		return nil, errors.New("incomplete HybridKEMKeypair")
+	}
+	return &persistedHybridKEMKeypair{
+		X25519Priv: bytes.Clone(kp.xPriv.Bytes()),
+		MLKEMSeed:  bytes.Clone(kp.mlPriv.Bytes()),
+		HQCPub:     bytes.Clone(kp.hqcPub),
+		HQCPriv:    bytes.Clone(kp.hqcPriv),
+	}, nil
+}
+
+func unmarshalHybridKEMKeypair(p *persistedHybridKEMKeypair) (*HybridKEMKeypair, error) {
+	if p == nil {
+		return nil, errors.New("nil persistedHybridKEMKeypair")
+	}
+	xPriv, err := ecdh.X25519().NewPrivateKey(p.X25519Priv)
+	if err != nil {
+		return nil, fmt.Errorf("restore X25519 private key: %w", err)
+	}
+	mlPriv, err := mlkem.NewDecapsulationKey1024(p.MLKEMSeed)
+	if err != nil {
+		return nil, fmt.Errorf("restore ML-KEM-1024 decapsulation key: %w", err)
+	}
+	if len(p.HQCPub) == 0 || len(p.HQCPriv) == 0 {
+		return nil, errors.New("restore HQC-256 keypair: missing key bytes")
+	}
+	return &HybridKEMKeypair{
+		xPriv:   xPriv,
+		mlPriv:  mlPriv,
+		hqcPub:  bytes.Clone(p.HQCPub),
+		hqcPriv: bytes.Clone(p.HQCPriv),
+	}, nil
+}
+
+func marshalWhisperProfile(prof *WhisperProfile) (*persistedWhisperProfile, error) {
+	if prof == nil || prof.Identity == nil || prof.KEM == nil {
+		return nil, errors.New("incomplete WhisperProfile")
+	}
+	slhPubBytes, err := prof.Identity.SlhPub.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("marshal SLH-DSA public key: %w", err)
+	}
+	slhPrivBytes, err := prof.Identity.SlhPriv.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("marshal SLH-DSA private key: %w", err)
+	}
+	dsaPubBytes, err := prof.Identity.DsaPub.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("marshal ML-DSA-87 public key: %w", err)
+	}
+	dsaPrivBytes, err := prof.Identity.DsaPriv.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("marshal ML-DSA-87 private key: %w", err)
+	}
+	kemP, err := marshalHybridKEMKeypair(prof.KEM)
+	if err != nil {
+		return nil, err
+	}
+	bundleCopy := prof.Bundle
+	bundleCopy.Identity.EdPub = bytes.Clone(prof.Bundle.Identity.EdPub)
+	bundleCopy.Identity.SlhPub = bytes.Clone(prof.Bundle.Identity.SlhPub)
+	bundleCopy.Identity.DsaPub = bytes.Clone(prof.Bundle.Identity.DsaPub)
+	bundleCopy.KEMPub.X25519Pub = bytes.Clone(prof.Bundle.KEMPub.X25519Pub)
+	bundleCopy.KEMPub.MLKEMPub = bytes.Clone(prof.Bundle.KEMPub.MLKEMPub)
+	bundleCopy.KEMPub.HQCPub = bytes.Clone(prof.Bundle.KEMPub.HQCPub)
+	bundleCopy.Sigs.EdSig = bytes.Clone(prof.Bundle.Sigs.EdSig)
+	bundleCopy.Sigs.SlhSig = bytes.Clone(prof.Bundle.Sigs.SlhSig)
+	bundleCopy.Sigs.DsaSig = bytes.Clone(prof.Bundle.Sigs.DsaSig)
+
+	return &persistedWhisperProfile{
+		Role:    prof.Identity.Role,
+		IDHex:   prof.Identity.IDHex,
+		EdPub:   bytes.Clone(prof.Identity.EdPub),
+		EdPriv:  bytes.Clone(prof.Identity.EdPriv),
+		SlhPub:  slhPubBytes,
+		SlhPriv: slhPrivBytes,
+		DsaPub:  dsaPubBytes,
+		DsaPriv: dsaPrivBytes,
+		KEM:     *kemP,
+		Bundle:  bundleCopy,
+	}, nil
+}
+
+func unmarshalWhisperProfile(p *persistedWhisperProfile) (*WhisperProfile, error) {
+	if p == nil {
+		return nil, errors.New("nil persistedWhisperProfile")
+	}
+	if len(p.EdPub) != ed25519.PublicKeySize || len(p.EdPriv) != ed25519.PrivateKeySize {
+		return nil, errors.New("restore Ed25519 keypair: invalid key length")
+	}
+	slhPub := slhdsa.PublicKey{ID: slhdsa.SHA2_128f}
+	if err := slhPub.UnmarshalBinary(p.SlhPub); err != nil {
+		return nil, fmt.Errorf("restore SLH-DSA public key: %w", err)
+	}
+	slhPriv := slhdsa.PrivateKey{ID: slhdsa.SHA2_128f}
+	if err := slhPriv.UnmarshalBinary(p.SlhPriv); err != nil {
+		return nil, fmt.Errorf("restore SLH-DSA private key: %w", err)
+	}
+	dsaPub := new(mldsa87.PublicKey)
+	if err := dsaPub.UnmarshalBinary(p.DsaPub); err != nil {
+		return nil, fmt.Errorf("restore ML-DSA-87 public key: %w", err)
+	}
+	dsaPriv := new(mldsa87.PrivateKey)
+	if err := dsaPriv.UnmarshalBinary(p.DsaPriv); err != nil {
+		return nil, fmt.Errorf("restore ML-DSA-87 private key: %w", err)
+	}
+	id := &ScopedIdentity{
+		Role:    p.Role,
+		IDHex:   p.IDHex,
+		EdPub:   ed25519.PublicKey(bytes.Clone(p.EdPub)),
+		EdPriv:  ed25519.PrivateKey(bytes.Clone(p.EdPriv)),
+		SlhPub:  slhPub,
+		SlhPriv: slhPriv,
+		DsaPub:  dsaPub,
+		DsaPriv: dsaPriv,
+	}
+	if err := id.Public().Validate(); err != nil {
+		return nil, fmt.Errorf("restored ScopedIdentity failed validation: %w", err)
+	}
+	kem, err := unmarshalHybridKEMKeypair(&p.KEM)
+	if err != nil {
+		return nil, err
+	}
+	bundle := p.Bundle
+	// Re-sign bundle using the exact same identity & KEM keys if missing or approaching 30-day expiry.
+	if VerifyPreKeyBundle(bundle) != nil || time.Since(time.Unix(bundle.IssuedUnix, 0).UTC()) > 20*24*time.Hour {
+		now := time.Now().UTC().Unix()
+		pub := id.Public()
+		kemPub := kem.Public()
+		signMsg := whisperBundleSignBytes("QVEIL-WHISPER-V1", pub.IDHex, kemPub, now)
+		sigs := id.DualSign(signMsg)
+		bundle = WhisperPreKeyBundle{
+			Version:    "QVEIL-WHISPER-V1",
+			Identity:   pub,
+			KEMPub:     kemPub,
+			IssuedUnix: now,
+			Sigs:       sigs,
+		}
+	}
+	return &WhisperProfile{
+		Identity: id,
+		KEM:      kem,
+		Bundle:   bundle,
+	}, nil
+}
+
+func snapshotRatchetSession(sess *WhisperRatchetSession) (persistedWhisperRatchetSession, error) {
+	if sess == nil {
+		return persistedWhisperRatchetSession{}, errors.New("nil WhisperRatchetSession")
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+
+	var activeP *persistedHybridKEMKeypair
+	if sess.activeKEM != nil {
+		var err error
+		activeP, err = marshalHybridKEMKeypair(sess.activeKEM)
+		if err != nil {
+			return persistedWhisperRatchetSession{}, err
+		}
+	}
+	seen := make([]uint64, 0, len(sess.seenRecv))
+	for k := range sess.seenRecv {
+		seen = append(seen, k)
+	}
+	sort.Slice(seen, func(i, j int) bool { return seen[i] < seen[j] })
+
+	var skipped map[string][]byte
+	if len(sess.skippedKeys) > 0 {
+		skipped = make(map[string][]byte, len(sess.skippedKeys))
+		for k, v := range sess.skippedKeys {
+			skipped[strconv.FormatUint(k, 10)] = bytes.Clone(v)
+		}
+	}
+
+	return persistedWhisperRatchetSession{
+		PeerIDHex: strings.ToLower(strings.TrimSpace(sess.peerIDHex)),
+		PeerKEMPub: HybridKEMPublic{
+			X25519Pub: bytes.Clone(sess.peerKEMPub.X25519Pub),
+			MLKEMPub:  bytes.Clone(sess.peerKEMPub.MLKEMPub),
+			HQCPub:    bytes.Clone(sess.peerKEMPub.HQCPub),
+		},
+		ActiveKEM:    activeP,
+		RootKey:      bytes.Clone(sess.rootKey[:]),
+		SendChainKey: bytes.Clone(sess.sendChainKey[:]),
+		RecvChainKey: bytes.Clone(sess.recvChainKey[:]),
+		Epoch:        sess.epoch,
+		SendMsgNum:   sess.sendMsgNum,
+		RecvMsgNum:   sess.recvMsgNum,
+		SeenRecv:     seen,
+		SkippedKeys:  skipped,
+		Initialized:  sess.initialized,
+	}, nil
+}
+
+func restoreRatchetSession(local *WhisperProfile, p persistedWhisperRatchetSession) (*WhisperRatchetSession, error) {
+	if local == nil {
+		return nil, errors.New("local profile required to restore ratchet session")
+	}
+	peerID := strings.ToLower(strings.TrimSpace(p.PeerIDHex))
+	if peerID == "" {
+		return nil, errors.New("persisted ratchet session missing peerIdHex")
+	}
+	activeKEM := local.KEM
+	if p.ActiveKEM != nil {
+		restored, err := unmarshalHybridKEMKeypair(p.ActiveKEM)
+		if err != nil {
+			return nil, fmt.Errorf("restore session activeKEM for %s: %w", peerID, err)
+		}
+		activeKEM = restored
+	}
+	sess := &WhisperRatchetSession{
+		local:     local,
+		peerIDHex: peerID,
+		peerKEMPub: HybridKEMPublic{
+			X25519Pub: bytes.Clone(p.PeerKEMPub.X25519Pub),
+			MLKEMPub:  bytes.Clone(p.PeerKEMPub.MLKEMPub),
+			HQCPub:    bytes.Clone(p.PeerKEMPub.HQCPub),
+		},
+		activeKEM:   activeKEM,
+		epoch:       p.Epoch,
+		sendMsgNum:  p.SendMsgNum,
+		recvMsgNum:  p.RecvMsgNum,
+		seenRecv:    make(map[uint64]struct{}, len(p.SeenRecv)),
+		skippedKeys: make(map[uint64][]byte, len(p.SkippedKeys)),
+		initialized: p.Initialized,
+	}
+	if len(p.RootKey) == 32 {
+		copy(sess.rootKey[:], p.RootKey)
+	}
+	if len(p.SendChainKey) == 32 {
+		copy(sess.sendChainKey[:], p.SendChainKey)
+	}
+	if len(p.RecvChainKey) == 32 {
+		copy(sess.recvChainKey[:], p.RecvChainKey)
+	}
+	for _, n := range p.SeenRecv {
+		sess.seenRecv[n] = struct{}{}
+	}
+	for kStr, v := range p.SkippedKeys {
+		n, err := strconv.ParseUint(kStr, 10, 64)
+		if err == nil && len(v) == 32 {
+			sess.skippedKeys[n] = bytes.Clone(v)
+		}
+	}
+	return sess, nil
+}
+
+// SaveProfile serializes the complete WhisperProfile (including Ed25519, SLH-DSA, ML-DSA-87,
+// X25519, ML-KEM-1024, and HQC-256 private keys) into the encrypted WhisperStore state.
+func (s *WhisperStore) SaveProfile(prof *WhisperProfile) error {
+	persisted, err := marshalWhisperProfile(prof)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.state.Profile = persisted
+	s.mu.Unlock()
+	return nil
+}
+
+// LoadProfile restores the persisted WhisperProfile from encrypted store state if present.
+func (s *WhisperStore) LoadProfile() (*WhisperProfile, bool, error) {
+	s.mu.Lock()
+	p := s.state.Profile
+	s.mu.Unlock()
+	if p == nil {
+		return nil, false, nil
+	}
+	prof, err := unmarshalWhisperProfile(p)
+	if err != nil {
+		return nil, true, err
+	}
+	return prof, true, nil
+}
+
+// PutRatchetSession snapshots and stores a peer's WhisperRatchetSession inside the encrypted store state.
+func (s *WhisperStore) PutRatchetSession(peerIDHex string, sess *WhisperRatchetSession) error {
+	peerID := strings.ToLower(strings.TrimSpace(peerIDHex))
+	if peerID == "" {
+		return errors.New("peerIDHex is required")
+	}
+	snap, err := snapshotRatchetSession(sess)
+	if err != nil {
+		return err
+	}
+	snap.PeerIDHex = peerID
+	s.mu.Lock()
+	if s.state.RatchetSessions == nil {
+		s.state.RatchetSessions = make(map[string]persistedWhisperRatchetSession)
+	}
+	s.state.RatchetSessions[peerID] = snap
+	s.mu.Unlock()
+	return nil
+}
+
+// LoadRatchetSessions reconstructs all persisted WhisperRatchetSession instances bound to local.
+func (s *WhisperStore) LoadRatchetSessions(local *WhisperProfile) (map[string]*WhisperRatchetSession, error) {
+	s.mu.Lock()
+	raw := make(map[string]persistedWhisperRatchetSession, len(s.state.RatchetSessions))
+	for k, v := range s.state.RatchetSessions {
+		raw[k] = v
+	}
+	s.mu.Unlock()
+
+	out := make(map[string]*WhisperRatchetSession, len(raw))
+	for k, v := range raw {
+		sess, err := restoreRatchetSession(local, v)
+		if err != nil {
+			return out, err
+		}
+		out[strings.ToLower(strings.TrimSpace(k))] = sess
+	}
+	return out, nil
+}
+
+// EnqueueOutbox appends an encrypted offline-retry item to the persistent outbox.
+func (s *WhisperStore) EnqueueOutbox(item WhisperOutboxItem) error {
+	if strings.TrimSpace(item.PeerIDHex) == "" || len(item.Envelopes) == 0 {
+		return errors.New("outbox item requires peerIdHex and at least one envelope")
+	}
+	item.PeerIDHex = strings.ToLower(strings.TrimSpace(item.PeerIDHex))
+	if item.ID == "" {
+		var b [16]byte
+		if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
+			return err
+		}
+		item.ID = fmt.Sprintf("%x", b[:])
+	}
+	now := time.Now().UTC().Unix()
+	if item.CreatedAtUnix == 0 {
+		item.CreatedAtUnix = now
+	}
+	if item.NextRetryUnix == 0 {
+		item.NextRetryUnix = now + 5
+	}
+	s.mu.Lock()
+	s.state.Outbox = append(s.state.Outbox, cloneOutboxItem(item))
+	s.mu.Unlock()
+	return nil
+}
+
+// ListOutbox returns a snapshot copy of all pending encrypted outbox items.
+func (s *WhisperStore) ListOutbox() []WhisperOutboxItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]WhisperOutboxItem, len(s.state.Outbox))
+	for i := range s.state.Outbox {
+		out[i] = cloneOutboxItem(s.state.Outbox[i])
+	}
+	return out
+}
+
+// UpdateOutboxItem updates an existing outbox item by ID.
+func (s *WhisperStore) UpdateOutboxItem(item WhisperOutboxItem) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Outbox {
+		if s.state.Outbox[i].ID == item.ID {
+			s.state.Outbox[i] = cloneOutboxItem(item)
+			return true
+		}
+	}
+	return false
+}
+
+// RemoveOutboxItem removes a delivered outbox item by ID.
+func (s *WhisperStore) RemoveOutboxItem(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Outbox {
+		if s.state.Outbox[i].ID == id {
+			s.state.Outbox = append(s.state.Outbox[:i], s.state.Outbox[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// SetSyncCursor persists the latest sync cursor/timestamp for a given opaque sync mailbox ID.
+func (s *WhisperStore) SetSyncCursor(mailboxID string, cursor int64) {
+	if strings.TrimSpace(mailboxID) == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.state.SyncCursors == nil {
+		s.state.SyncCursors = make(map[string]int64)
+	}
+	if cursor > s.state.SyncCursors[mailboxID] {
+		s.state.SyncCursors[mailboxID] = cursor
+	}
+	s.mu.Unlock()
+}
+
+// GetSyncCursor returns the latest persisted sync cursor for mailboxID.
+func (s *WhisperStore) GetSyncCursor(mailboxID string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.SyncCursors[mailboxID]
+}
+
+// UpdateGroupCounters persists monotonic group message counters so restarts never trigger replay rejections.
+func (s *WhisperStore) UpdateGroupCounters(groupID string, msgNum uint64, lastMsgNum map[string]uint64) {
+	id := strings.TrimSpace(groupID)
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.state.Groups[id]
+	if !ok {
+		return
+	}
+	g.MsgNum = msgNum
+	if len(lastMsgNum) > 0 {
+		m := make(map[string]uint64, len(lastMsgNum))
+		for k, v := range lastMsgNum {
+			m[k] = v
+		}
+		g.LastMsgNum = m
+	}
+	s.state.Groups[id] = g
 }
 
 func cloneWhisperMessage(m WhisperMessageRecord) WhisperMessageRecord {

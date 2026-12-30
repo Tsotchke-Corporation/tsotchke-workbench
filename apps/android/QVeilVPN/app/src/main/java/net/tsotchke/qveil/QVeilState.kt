@@ -27,13 +27,13 @@ enum class CircuitPreset(
     val exitCoord: Pair<Float, Float>
 ) {
     FASTEST_AUTO("auto", "Fastest Auto", "Parallel RTT-probed 2-hop", "", "", 0.15f to 0.38f, 0.28f to 0.36f),
-    US_NY("us_ny", "New York (Rotating)", "Stockholm Guard -> NY Dual-IP Exit", "SE", "US-NY", 0.53f to 0.23f, 0.28f to 0.36f),
+    US_NY("us_ny", "New York (US East)", "Stockholm Guard -> New York Exit", "SE", "US-NY", 0.53f to 0.23f, 0.28f to 0.36f),
     US_WEST("us_west", "San Jose (US West)", "Stockholm Guard -> San Jose Exit", "SE", "US-WEST", 0.53f to 0.23f, 0.15f to 0.38f),
     SWEDEN_STOCKHOLM("se_sto", "Stockholm (Sweden)", "San Jose Guard -> Stockholm Exit", "US-WEST", "SE", 0.15f to 0.38f, 0.53f to 0.23f),
-    SWISS_PRIVACY("se_ch", "Zurich (Switzerland)", "Stockholm Guard -> Zurich EDIS Exit", "SE", "CH", 0.53f to 0.23f, 0.50f to 0.34f),
+    SWISS_PRIVACY("se_ch", "Zurich (Switzerland)", "Stockholm Guard -> Zurich Exit", "SE", "CH", 0.53f to 0.23f, 0.50f to 0.34f),
     NETHERLANDS("nl_ams", "Amsterdam (NL)", "San Jose Guard -> Amsterdam Exit", "US-WEST", "NL", 0.15f to 0.38f, 0.49f to 0.30f),
-    CANADA_MONTREAL("ca_ymq", "Montreal (Canada)", "San Jose Guard -> Montreal EDIS Exit", "US-WEST", "CA", 0.15f to 0.38f, 0.28f to 0.33f),
-    JAPAN_TOKYO("jp_tyo", "Tokyo (Japan)", "San Jose Guard -> Tokyo EDIS Exit", "US-WEST", "JP", 0.15f to 0.38f, 0.85f to 0.38f);
+    CANADA_MONTREAL("ca_ymq", "Montreal (Canada)", "San Jose Guard -> Montreal Exit", "US-WEST", "CA", 0.15f to 0.38f, 0.28f to 0.33f),
+    JAPAN_TOKYO("jp_tyo", "Tokyo (Japan)", "San Jose Guard -> Tokyo Exit", "US-WEST", "JP", 0.15f to 0.38f, 0.85f to 0.38f);
 
     companion object {
         fun fromId(id: String?): CircuitPreset =
@@ -77,6 +77,8 @@ data class WalletSummary(
 data class QVeilUiState(
     val engineReady: Boolean = false,
     val whisperReady: Boolean = false,
+    val whisperGeneration: Long = 0L,
+    val whisperViaVpn: Boolean = false,
     val connected: Boolean = false,
     val connecting: Boolean = false,
     val reconnecting: Boolean = false,
@@ -118,17 +120,32 @@ data class InstalledAppItem(
 )
 
 object QVeilStateBus {
-    val authToken: String by lazy {
-        val bytes = ByteArray(32)
-        SecureRandom().nextBytes(bytes)
-        bytes.joinToString("") { "%02x".format(it) }
+    private val secureRandom = SecureRandom()
+
+    fun generateRandomHexToken(byteCount: Int = 32): String {
+        val bytes = ByteArray(byteCount)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    val tunSecret: String by lazy {
-        val bytes = ByteArray(32)
-        SecureRandom().nextBytes(bytes)
-        bytes.joinToString("") { "%02x".format(it) }
+    val authToken: String by lazy { generateRandomHexToken(32) }
+
+    val tunSecret: String by lazy { generateRandomHexToken(32) }
+
+    @Volatile
+    var whisperToken: String = generateRandomHexToken(32)
+        private set
+
+    fun rotateWhisperToken(): String {
+        val fresh = generateRandomHexToken(32)
+        whisperToken = fresh
+        return fresh
     }
+
+    fun allSecrets(): List<String> = listOf(authToken, tunSecret, whisperToken)
+
+    val engineLogBuffer = BoundedLogRingBuffer(maxLines = 200)
+    val whisperLogBuffer = BoundedLogRingBuffer(maxLines = 200)
 
     private val _state = MutableStateFlow(QVeilUiState())
     val state: StateFlow<QVeilUiState> = _state.asStateFlow()
@@ -148,6 +165,7 @@ object SplitTunnelStore {
     private const val KEY_CUSTOM_DNS = "custom_dns"
     private const val KEY_DAITA_STEALTH = "daita_stealth"
     private const val KEY_AUTO_BOOT = "auto_connect_boot"
+    private const val KEY_DESIRED_CONNECTED = "desired_connected"
 
     fun getExcludedPackages(context: Context): Set<String> =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -217,6 +235,15 @@ object SplitTunnelStore {
         QVeilStateBus.update { it.copy(autoConnectOnBoot = enabled) }
     }
 
+    fun isDesiredConnected(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DESIRED_CONNECTED, false)
+
+    fun setDesiredConnected(context: Context, connected: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_DESIRED_CONNECTED, connected).apply()
+    }
+
     fun resolveActiveDnsServers(context: Context): List<String> {
         val profile = getDnsProfile(context)
         if (profile == DnsProfile.CUSTOM) {
@@ -273,13 +300,36 @@ object SplitTunnelStore {
 
 object QVeilEngineClient {
     private const val BASE = "http://127.0.0.1:9099"
+    const val DEFAULT_ENGINE_SOCKS5 = "127.0.0.1:1080"
     const val WHISPER_PORT = 9098
     const val WHISPER_URL = "http://127.0.0.1:9098/"
     const val MAINNET_AUTHORITY_ID = "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
 
+    fun whisperBootstrapUrl(token: String = QVeilStateBus.whisperToken): String =
+        "http://127.0.0.1:$WHISPER_PORT/?token=$token"
+
     fun fetchStatus(): JSONObject? = getJson("$BASE/api/status", 900)
 
-    fun isWhisperReady(): Boolean = getJson("http://127.0.0.1:$WHISPER_PORT/api/whisper/profile", 900) != null
+    fun isWhisperReady(): Boolean {
+        val tok = QVeilStateBus.whisperToken
+        val profileStatus = probeHttpStatus(
+            url = "http://127.0.0.1:$WHISPER_PORT/api/whisper/profile",
+            timeoutMs = 900,
+            token = tok,
+            followRedirects = false
+        )
+        if (profileStatus == 200) return true
+        if (profileStatus == 401 || profileStatus == 403) {
+            val bootstrapStatus = probeHttpStatus(
+                url = whisperBootstrapUrl(tok),
+                timeoutMs = 900,
+                token = tok,
+                followRedirects = false
+            )
+            return bootstrapStatus == 200 || bootstrapStatus == 302 || bootstrapStatus == 303 || bootstrapStatus == 307
+        }
+        return false
+    }
 
     fun fetchRelayRttMs(): Map<String, Long> {
         val json = getJson("$BASE/api/directory/relays", 6000) ?: return emptyMap()
@@ -434,6 +484,7 @@ object QVeilEngineClient {
                 put("authorityId", MAINNET_AUTHORITY_ID)
                 put("preferGuard", preset.preferGuard)
                 put("preferExit", preset.preferExit)
+                put("socksListen", DEFAULT_ENGINE_SOCKS5)
                 put("padCells", true)
                 put("daitaMs", if (daitaStealth) 120 else 0)
             }
@@ -545,6 +596,31 @@ object QVeilEngineClient {
             signalOk = signalOk,
             summary = summary
         )
+    }
+
+    private fun probeHttpStatus(
+        url: String,
+        timeoutMs: Int,
+        token: String? = null,
+        followRedirects: Boolean = true
+    ): Int {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = followRedirects
+                if (!token.isNullOrBlank()) {
+                    setRequestProperty("X-QVeil-Token", token)
+                }
+            }
+            conn.responseCode
+        } catch (_: Exception) {
+            -1
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
     }
 
     private fun getJson(url: String, timeoutMs: Int): JSONObject? {

@@ -24,9 +24,16 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func(
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
-func getWhisperJSON(t *testing.T, url string, out any) {
+func getWhisperJSON(t *testing.T, url, token string, out any) {
 	t.Helper()
-	resp, err := http.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("new GET %s failed: %v", url, err)
+	}
+	if token != "" {
+		req.Header.Set("X-QVeil-Token", token)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET %s failed: %v", url, err)
 	}
@@ -73,8 +80,8 @@ func TestWave102WhisperV3FullStackIntegration(t *testing.T) {
 		P2PAddr string              `json:"p2pAddr"`
 		Bundle  WhisperPreKeyBundle `json:"bundle"`
 	}
-	getWhisperJSON(t, aliceSrv.URL+"/api/whisper/profile", &aliceProf)
-	getWhisperJSON(t, bobSrv.URL+"/api/whisper/profile", &bobProf)
+	getWhisperJSON(t, aliceSrv.URL+"/api/whisper/profile", aliceSvc.AuthToken(), &aliceProf)
+	getWhisperJSON(t, bobSrv.URL+"/api/whisper/profile", bobSvc.AuthToken(), &bobProf)
 	if aliceProf.P2PAddr == "" || bobProf.P2PAddr == "" {
 		t.Fatalf("expected non-empty p2pAddr: alice=%q bob=%q", aliceProf.P2PAddr, bobProf.P2PAddr)
 	}
@@ -103,7 +110,7 @@ func TestWave102WhisperV3FullStackIntegration(t *testing.T) {
 	_ = addAlice.Body.Close()
 
 	// Subscribe to Bob's SSE stream for typing + message verification
-	bobSSE, stopBobSSE := startSSECollector(t, bobSrv.URL+"/api/whisper/events")
+	bobSSE, stopBobSSE := startSSECollector(t, bobSrv.URL+"/api/whisper/events", bobSvc.AuthToken())
 	defer stopBobSSE()
 
 	// 3. Typing indicator over direct P2P
@@ -153,7 +160,7 @@ func TestWave102WhisperV3FullStackIntegration(t *testing.T) {
 		P2PAddr  string                       `json:"p2pAddr"`
 		Contacts map[string]map[string]string `json:"contacts"`
 	}
-	getWhisperJSON(t, aliceSrv.URL+"/api/whisper/p2p/status", &p2pStat)
+	getWhisperJSON(t, aliceSrv.URL+"/api/whisper/p2p/status", aliceSvc.AuthToken(), &p2pStat)
 	if p2pStat.Contacts[strings.ToLower(bobProf.IDHex)]["status"] != WhisperP2PStatusDirect {
 		t.Fatalf("expected p2p_direct contact status, got %+v", p2pStat.Contacts)
 	}
@@ -163,7 +170,7 @@ func TestWave102WhisperV3FullStackIntegration(t *testing.T) {
 		var out struct {
 			Messages []WhisperMessageRecord `json:"messages"`
 		}
-		getWhisperJSON(t, bobSrv.URL+"/api/whisper/messages?peer="+aliceProf.IDHex, &out)
+		getWhisperJSON(t, bobSrv.URL+"/api/whisper/messages?peer="+aliceProf.IDHex, bobSvc.AuthToken(), &out)
 		return len(out.Messages) == 1 && out.Messages[0].ID == msgID && out.Messages[0].Body == "hello bob over direct PQ P2P!"
 	})
 
@@ -221,7 +228,7 @@ func TestWave102WhisperV3FullStackIntegration(t *testing.T) {
 		Count    int                    `json:"count"`
 		Messages []WhisperMessageRecord `json:"messages"`
 	}
-	getWhisperJSON(t, bobSrv.URL+"/api/whisper/search?q=quantum-safe", &searchOut)
+	getWhisperJSON(t, bobSrv.URL+"/api/whisper/search?q=quantum-safe", bobSvc.AuthToken(), &searchOut)
 	if searchOut.Count != 1 || searchOut.Messages[0].ID != msgID {
 		t.Fatalf("unexpected search results: %+v", searchOut)
 	}
@@ -306,7 +313,9 @@ func TestWave102WhisperV3FullStackIntegration(t *testing.T) {
 		_, ok := bobSvc.Store().GetMedia(upOut.Attachment.FileID)
 		return ok
 	})
-	mediaResp, err := http.Get(bobSrv.URL + "/api/whisper/media/" + upOut.Attachment.FileID)
+	mediaReq, _ := http.NewRequest(http.MethodGet, bobSrv.URL+"/api/whisper/media/"+upOut.Attachment.FileID, nil)
+	mediaReq.Header.Set("X-QVeil-Token", bobSvc.AuthToken())
+	mediaResp, err := http.DefaultClient.Do(mediaReq)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -26,12 +26,13 @@ run_pair_check() {
   local label="$1"
   local port="$2"
   shift 2
-  local log_file="/tmp/qveild-canary-${label}.log"
+  local log_file
+  log_file="$(mktemp "/tmp/qveild-canary-${label}.XXXXXX.log")"
   local pid=""
   trap 'if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || true; fi' RETURN
 
   echo "==> [CANARY $label] Starting 2-hop padded QUIC on 127.0.0.1:${port}..."
-  "$QVEILD_BIN" "$@" -listen "127.0.0.1:${port}" -pad-cells=true >"$log_file" 2>&1 &
+  "$QVEILD_BIN" "$@" -listen "127.0.0.1:${port}" -pad-cells=true >"${log_file:?}" 2>&1 &
   pid=$!
   sleep 3
   if ! kill -0 "$pid" 2>/dev/null; then

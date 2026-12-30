@@ -11,3 +11,7 @@ apps/android/QVeilVPN/build/
 apps/android/QVeilVPN/app/build/
 apps/android/QVeilVPN/app/src/main/jniLibs/
 apps/android/QVeilVPN/local.properties
+**/target/
+.icc/runtime-traces-oracle-view/
+*.tmp
+interop/go/dist/

@@ -2,6 +2,7 @@
 Name=Q-Veil Whisper
 Comment=Post-Quantum End-to-End Encrypted Messenger (ML-KEM-1024 + HQC-256 + X25519)
 Exec=/usr/bin/qveil-whisper-desktop
+Icon=qveil-whisper
 Terminal=false
 Type=Application
 Categories=Network;InstantMessaging;Security;

@@ -215,16 +215,18 @@ func (r *UFTWeightReassembler) Assemble() ([]byte, error) {
 // so a node can publish/receive simultaneous 1:N encrypted video (0x01) and AI weight
 // Merkle-DAG shards (0x04) over the same BlindMeshRelay.
 type UFTMeshNode struct {
-	mu          sync.RWMutex
-	NodeID      string
-	SenderKID   uint32
-	Group       *PQMLSGroup
-	Relay       *BlindMeshRelay
-	PublisherID *ScopedIdentity
-	seq         atomic.Uint64
-	senderMap   map[uint32]string
-	subCh       <-chan []byte
-	subscribed  bool
+	mu                    sync.RWMutex
+	NodeID                string
+	SenderKID             uint32
+	Group                 *PQMLSGroup
+	Relay                 *BlindMeshRelay
+	PublisherID           *ScopedIdentity
+	seq                   atomic.Uint64
+	senderMap             map[uint32]string
+	subCh                 <-chan []byte
+	subscribed            bool
+	replay                *SFrameDecryptor
+	beforeWeightChunkHook func(chunkIndex int) // optional internal test hook for mid-upload epoch rotation/revocation tests
 }
 
 // NewUFTMeshNode constructs a UFTMeshNode bound to an existing PQMLSGroup and BlindMeshRelay.
@@ -248,7 +250,24 @@ func NewUFTMeshNode(nodeID string, senderKID uint32, group *PQMLSGroup, relay *B
 		senderMap: map[uint32]string{
 			senderKID: nodeID,
 		},
+		replay: NewSFrameDecryptor(),
 	}, nil
+}
+
+func (n *UFTMeshNode) replayDecryptor() *SFrameDecryptor {
+	n.mu.RLock()
+	dec := n.replay
+	n.mu.RUnlock()
+	if dec != nil {
+		return dec
+	}
+	n.mu.Lock()
+	if n.replay == nil {
+		n.replay = NewSFrameDecryptor()
+	}
+	dec = n.replay
+	n.mu.Unlock()
+	return dec
 }
 
 // RegisterSender maps a remote publisher's SenderKID to its PQ-MLS senderID.
@@ -338,15 +357,41 @@ func (n *UFTMeshNode) PublishWeightShard(modelID, shardID, quantCodec, tokenizer
 		}
 	}
 
-	epoch := n.Group.CurrentEpoch()
-	key, salt, err := n.Group.ExportSFrameKey(n.NodeID, epoch)
+	// Check live membership & fetch initial epoch SFrame key atomically before chunk loop.
+	curEpoch, key, salt, err := n.Group.ActiveEpochSFrameKey(n.NodeID)
 	if err != nil {
-		return nil, fmt.Errorf("uft-mesh: export sframe key (epoch %d): %w", epoch, err)
+		return nil, fmt.Errorf("uft-mesh: export sframe key: %w", err)
 	}
+	defer func() {
+		zeroBytes(key[:])
+		zeroBytes(salt[:])
+	}()
 
 	totalDelivered := 0
 	totalPruned := 0
 	for i := 0; i < dag.ChunkCount; i++ {
+		n.mu.RLock()
+		hook := n.beforeWeightChunkHook
+		n.mu.RUnlock()
+		if hook != nil {
+			hook(i)
+		}
+
+		// Re-verify live group membership & epoch before EVERY chunk so mid-upload member
+		// revocation NEVER leaks remaining chunks under the revoked epoch!
+		liveEpoch, active := n.Group.LiveEpochIfActive()
+		if !active {
+			return nil, fmt.Errorf("uft-mesh: publish aborted at chunk %d: %w", i, ErrMemberRevoked)
+		}
+		if liveEpoch != curEpoch {
+			zeroBytes(key[:])
+			zeroBytes(salt[:])
+			curEpoch, key, salt, err = n.Group.ActiveEpochSFrameKey(n.NodeID)
+			if err != nil {
+				return nil, fmt.Errorf("uft-mesh: rotate sframe key at chunk %d (epoch %d): %w", i, liveEpoch, err)
+			}
+		}
+
 		start := i * SwarmChunkSize
 		end := start + SwarmChunkSize
 		if end > len(blob) {
@@ -374,7 +419,7 @@ func (n *UFTMeshNode) PublishWeightShard(modelID, shardID, quantCodec, tokenizer
 		hdr := UFTv2Header{
 			Version:       UFTv2Version,
 			StreamClass:   UFTv2ClassAIWeightDAG,
-			Epoch:         uint32(epoch),
+			Epoch:         uint32(curEpoch),
 			SenderKID:     n.SenderKID,
 			Seq:           seq,
 			SpatialLayer:  0,
@@ -401,7 +446,7 @@ func (n *UFTMeshNode) PublishWeightShard(modelID, shardID, quantCodec, tokenizer
 	return &UFTWeightPublishResult{
 		ModelID:         modelID,
 		ShardID:         shardID,
-		Epoch:           epoch,
+		Epoch:           curEpoch,
 		RootHex:         dag.RootHex,
 		SHA256Hex:       hex.EncodeToString(digest[:]),
 		ByteLength:      dag.ByteLength,
@@ -416,11 +461,14 @@ func (n *UFTMeshNode) PublishWeightShard(modelID, shardID, quantCodec, tokenizer
 // PublishVideoFrame encrypts a live SVC video frame with PQ-MLS SFrame, wraps it in
 // UFTv2Header{StreamClass: UFTv2ClassLiveVideo}, and fans it out over BlindMeshRelay.
 func (n *UFTMeshNode) PublishVideoFrame(temporalLayer, spatialLayer uint8, keyframe bool, payload []byte) (UFTv2Header, int, int, error) {
-	epoch := n.Group.CurrentEpoch()
-	key, salt, err := n.Group.ExportSFrameKey(n.NodeID, epoch)
+	epoch, key, salt, err := n.Group.ActiveEpochSFrameKey(n.NodeID)
 	if err != nil {
-		return UFTv2Header{}, 0, 0, fmt.Errorf("uft-mesh: export sframe key (epoch %d): %w", epoch, err)
+		return UFTv2Header{}, 0, 0, fmt.Errorf("uft-mesh: export sframe key: %w", err)
 	}
+	defer func() {
+		zeroBytes(key[:])
+		zeroBytes(salt[:])
+	}()
 	seq := n.seq.Add(1)
 	flags := uint8(0)
 	if keyframe {
@@ -451,8 +499,9 @@ func (n *UFTMeshNode) PublishVideoFrame(temporalLayer, spatialLayer uint8, keyfr
 	return hdr, delivered, pruned, nil
 }
 
-// DecryptFrame decodes a raw UFTv2 wire frame, exports the PQ-MLS SFrame key for
-// (senderID, hdr.Epoch), and authenticates + decrypts the SFrame payload.
+// DecryptFrame decodes a raw UFTv2 wire frame, enforces the 1024-bit per-(epoch, senderKID)
+// sliding anti-replay window (Check BEFORE AEAD -> AEAD decrypt -> Mark ONLY AFTER auth succeeds),
+// exports the PQ-MLS SFrame key for (senderID, hdr.Epoch), and authenticates + decrypts the payload.
 // If senderID is empty, it is resolved from the node's RegisterSender map via hdr.SenderKID.
 func (n *UFTMeshNode) DecryptFrame(rawFrame []byte, senderID string) (UFTv2Header, []byte, error) {
 	hdr, ct, err := UnmarshalUFTv2Frame(rawFrame)
@@ -471,9 +520,20 @@ func (n *UFTMeshNode) DecryptFrame(rawFrame []byte, senderID string) (UFTv2Heade
 	if err != nil {
 		return hdr, nil, fmt.Errorf("uft-mesh: no SFrame key for sender %q epoch %d: %w", senderID, hdr.Epoch, err)
 	}
-	plain, err := SFrameDecrypt(key, salt, uint64(hdr.SenderKID), hdr.Seq, hdr.MarshalAAD(), ct)
+	defer func() {
+		zeroBytes(key[:])
+		zeroBytes(salt[:])
+	}()
+	dec := n.replayDecryptor()
+	plain, err := dec.Decrypt(uint64(hdr.Epoch), key, salt, uint64(hdr.SenderKID), hdr.Seq, hdr.MarshalAAD(), ct)
 	if err != nil {
 		return hdr, nil, fmt.Errorf("uft-mesh: SFrame decrypt failed (epoch %d seq %d): %w", hdr.Epoch, hdr.Seq, err)
+	}
+	if curEp := n.Group.CurrentEpoch(); curEp > 0 {
+		maxRet := uint64(n.Group.MaxRetainedEpochs())
+		if maxRet > 0 && curEp >= maxRet {
+			dec.PruneEpochsBelow(curEp - (maxRet - 1))
+		}
 	}
 	return hdr, plain, nil
 }

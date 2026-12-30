@@ -26,7 +26,25 @@ import (
 	"github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go/qveil"
 )
 
-const whisperUIContentSecurityPolicy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+const whisperUIContentSecurityPolicy = qveil.WhisperUIContentSecurityPolicy
+
+func init() {
+	// Android has no /etc/resolv.conf, so CGO_ENABLED=0 Go falls back to [::1]:53 (connection refused).
+	// Wire a pure-Go DNS resolver (1.1.1.1:53 with 8.8.8.8:53 fallback) on Android or any Linux without /etc/resolv.conf.
+	_, resolvErr := os.Stat("/etc/resolv.conf")
+	if runtime.GOOS == "android" || (runtime.GOOS == "linux" && os.IsNotExist(resolvErr)) {
+		net.DefaultResolver = &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				d := &net.Dialer{Timeout: 4 * time.Second}
+				if c, err := d.DialContext(ctx, network, "1.1.1.1:53"); err == nil {
+					return c, nil
+				}
+				return d.DialContext(ctx, network, "8.8.8.8:53")
+			},
+		}
+	}
+}
 
 func openBrowser(rawURL string) {
 	switch runtime.GOOS {
@@ -164,32 +182,8 @@ func maybeAttachExistingWallet(dc *qveil.DesktopController, dir string) {
 }
 
 func buildHandler(svc *qveil.WhisperAppService, allowLAN bool) http.Handler {
-	apiHandler := svc.Handler()
-	renderedHTML := strings.ReplaceAll(qveil.WhisperDashboardHTML, "__QVEIL_CSRF_TOKEN__", svc.AuthToken())
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" && r.Method == http.MethodGet {
-			if !allowLAN {
-				host := r.Host
-				if h, _, err := net.SplitHostPort(host); err == nil {
-					host = h
-				}
-				if !isLoopbackHost(host) {
-					http.Error(w, "forbidden host (DNS rebinding blocked)", http.StatusForbidden)
-					return
-				}
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("X-Frame-Options", "DENY")
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			w.Header().Set("Content-Security-Policy", whisperUIContentSecurityPolicy)
-			_, _ = io.WriteString(w, renderedHTML)
-			return
-		}
-		apiHandler.ServeHTTP(w, r)
-	})
+	_ = whisperUIContentSecurityPolicy
+	return svc.HandlerWithOptions(allowLAN)
 }
 
 func triggerAutoVPN(ctx context.Context, listenAddr, csrfToken string) {
@@ -204,8 +198,9 @@ func triggerAutoVPN(ctx context.Context, listenAddr, csrfToken string) {
 	}
 	endpoint := "http://" + net.JoinHostPort(targetHost, port) + "/api/connect"
 	payload, _ := json.Marshal(map[string]any{
-		"mode":     "auto",
-		"padCells": true,
+		"mode":        "auto",
+		"padCells":    true,
+		"socksListen": qveil.DefaultWhisperSOCKSListen,
 	})
 	reqCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
@@ -236,6 +231,10 @@ func main() {
 	relay := flag.String("relay", "https://vpn.tsotchke.net", "Q-Veil Whisper dead-drop mailbox relay URL")
 	storeFlag := flag.String("store", "~/.config/qveil/whisper-store.enc", "Path to encrypted Argon2id + XChaCha20-Poly1305 Whisper store")
 	passphraseEnv := flag.String("passphrase-env", "QVEIL_WHISPER_PASSPHRASE", "Environment variable holding the store passphrase (auto-generates 0600 local key file if unset)")
+	authToken := flag.String("auth-token", "", "Local authentication token (defaults to QVEIL_WHISPER_TOKEN env var, else random 32-byte hex)")
+	p2pListen := flag.String("p2p-listen", "", "Direct PQ P2P TCP listen address (defaults to QVEIL_WHISPER_P2P_LISTEN or 0.0.0.0:0 with loopback fallback)")
+	p2pAdvertise := flag.String("p2p-advertise", "", "Optional advertised external P2P host:port (defaults to QVEIL_WHISPER_P2P_ADVERTISE)")
+	upstreamSOCKS5 := flag.String("upstream-socks5", "", "Optional upstream SOCKS5 proxy for relay/sync traffic (defaults to QVEIL_UPSTREAM_SOCKS5)")
 	noOpen := flag.Bool("no-open", false, "Do not automatically open the browser window")
 	autoVPN := flag.Bool("auto-vpn", false, "Automatically connect Q-Veil VPN Shield on startup")
 	flag.Parse()
@@ -265,6 +264,11 @@ func main() {
 		Store:             store,
 		RelayURL:          *relay,
 		AllowLoopbackHTTP: isLoopbackHTTPURL(*relay),
+		AllowLAN:          *allowLAN,
+		AuthToken:         *authToken,
+		UpstreamSOCKS5:    *upstreamSOCKS5,
+		P2PListenAddr:     *p2pListen,
+		P2PAdvertiseAddr:  *p2pAdvertise,
 		PollInterval:      15 * time.Second,
 	})
 	if err != nil {
@@ -318,7 +322,7 @@ func main() {
 	}
 
 	if !*noOpen {
-		openBrowser(appURL)
+		openBrowser(appURL + "/?token=" + url.QueryEscape(svc.AuthToken()))
 	}
 
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

@@ -28,6 +28,157 @@
   const SFRAME_SALT_SIZE = 12;
   const SFRAME_HEADER_SIZE = 16; // bigEndian64(kid) || bigEndian64(ctr)
   const SFRAME_GCM_TAG_SIZE = 16;
+  const SFRAME_REPLAY_WINDOW_SIZE = 1024;
+  const SFRAME_REPLAY_WINDOW_SIZE_BIG = 1024n;
+  const SFRAME_REPLAY_WORDS = 16; // 16 x 64 bits = 1024-bit sliding window
+  const UINT64_MASK = 0xffffffffffffffffn;
+
+  /**
+   * Error thrown when an SFrame packet counter is a duplicate or older than
+   * maxCounter - 1023 (outside the 1024-bit sliding anti-replay window).
+   */
+  class SFrameReplayError extends Error {
+    constructor(message, details) {
+      super(message || 'sframe: replay or out-of-window counter rejected');
+      this.name = 'SFrameReplayError';
+      this.code = 'ERR_SFRAME_REPLAY';
+      if (details && typeof details === 'object') {
+        this.epoch = details.epoch;
+        this.kid = details.kid;
+        this.counter = details.counter;
+        this.maxCounter = details.maxCounter;
+      }
+    }
+  }
+
+  /**
+   * 1024-bit sliding anti-replay window matching Go qveil.SFrameReplayWindow bit-for-bit:
+   *   - Backed by BigUint64Array(16) (16 x 64 = 1024 bits) + maxCounter (uint64 BigInt) + initialized
+   *   - Bit position delta (0 <= delta < 1024) tracks counter (maxCounter - delta)
+   *   - Security invariant: callers MUST invoke check(ctr) BEFORE AEAD and mark(ctr) ONLY AFTER
+   *     AES-GCM authentication succeeds, so forged high-counter packets cannot poison maxCounter.
+   */
+  class SFrameReplayWindow {
+    constructor() {
+      this.bitmap = new BigUint64Array(SFRAME_REPLAY_WORDS);
+      this.maxCounter = 0n;
+      this.initialized = false;
+    }
+
+    /**
+     * Check whether `counter` is fresh WITHOUT mutating window state.
+     * Throws SFrameReplayError if `counter + 1024 <= maxCounter` or bit is already set.
+     */
+    check(counter) {
+      const c = toUint64BigInt(counter, 'ctr');
+      if (!this.initialized) {
+        return true;
+      }
+      if (c > this.maxCounter) {
+        return true;
+      }
+      const delta = this.maxCounter - c;
+      if (delta >= SFRAME_REPLAY_WINDOW_SIZE_BIG) {
+        throw new SFrameReplayError(
+          `sframe: replay rejected (counter ${c} outside 1024-bit window for maxCounter ${this.maxCounter})`,
+          { counter: c, maxCounter: this.maxCounter }
+        );
+      }
+      const word = Number(delta >> 6n);
+      const bit = delta & 63n;
+      if ((this.bitmap[word] & (1n << bit)) !== 0n) {
+        throw new SFrameReplayError(
+          `sframe: duplicate counter ${c} rejected (replay)`,
+          { counter: c, maxCounter: this.maxCounter }
+        );
+      }
+      return true;
+    }
+
+    /**
+     * Record an authenticated `counter` in the 1024-bit sliding window.
+     * MUST only be called AFTER AEAD verification succeeds.
+     * Re-checks freshness to remain fail-closed under concurrent async decrypts.
+     */
+    mark(counter) {
+      const c = toUint64BigInt(counter, 'ctr');
+      if (!this.initialized) {
+        this.initialized = true;
+        this.maxCounter = c;
+        this.bitmap.fill(0n);
+        this.bitmap[0] = 1n;
+        return;
+      }
+      if (c > this.maxCounter) {
+        const shift = c - this.maxCounter;
+        if (shift >= SFRAME_REPLAY_WINDOW_SIZE_BIG) {
+          this.bitmap.fill(0n);
+        } else {
+          const wordShift = Number(shift >> 6n);
+          const bitShift = shift & 63n;
+          for (let i = SFRAME_REPLAY_WORDS - 1; i >= 0; i--) {
+            if (i < wordShift) {
+              this.bitmap[i] = 0n;
+            } else if (bitShift === 0n) {
+              this.bitmap[i] = this.bitmap[i - wordShift];
+            } else {
+              const hi = (this.bitmap[i - wordShift] << bitShift) & UINT64_MASK;
+              const lo =
+                i - wordShift - 1 >= 0 ? this.bitmap[i - wordShift - 1] >> (64n - bitShift) : 0n;
+              this.bitmap[i] = hi | lo;
+            }
+          }
+        }
+        this.maxCounter = c;
+        this.bitmap[0] |= 1n;
+        return;
+      }
+      const delta = this.maxCounter - c;
+      if (delta >= SFRAME_REPLAY_WINDOW_SIZE_BIG) {
+        throw new SFrameReplayError(
+          `sframe: replay rejected (counter ${c} outside 1024-bit window for maxCounter ${this.maxCounter})`,
+          { counter: c, maxCounter: this.maxCounter }
+        );
+      }
+      const word = Number(delta >> 6n);
+      const bit = delta & 63n;
+      const mask = 1n << bit;
+      if ((this.bitmap[word] & mask) !== 0n) {
+        throw new SFrameReplayError(
+          `sframe: duplicate counter ${c} rejected (replay)`,
+          { counter: c, maxCounter: this.maxCounter }
+        );
+      }
+      this.bitmap[word] |= mask;
+    }
+
+    has(counter) {
+      const c = toUint64BigInt(counter, 'ctr');
+      if (!this.initialized || c > this.maxCounter) {
+        return false;
+      }
+      const delta = this.maxCounter - c;
+      if (delta >= SFRAME_REPLAY_WINDOW_SIZE_BIG) {
+        return false;
+      }
+      const word = Number(delta >> 6n);
+      const bit = delta & 63n;
+      return (this.bitmap[word] & (1n << bit)) !== 0n;
+    }
+
+    getState() {
+      return {
+        initialized: this.initialized,
+        maxCounter: this.initialized ? this.maxCounter : null,
+      };
+    }
+
+    reset() {
+      this.bitmap.fill(0n);
+      this.maxCounter = 0n;
+      this.initialized = false;
+    }
+  }
 
   const VALID_STREAM_CLASSES = new Set([
     STREAM_CLASS_LIVE_VIDEO,
@@ -340,28 +491,274 @@
   }
 
   /**
+   * Low-level stateless RFC 9605 SFrame AES-256-GCM decrypt primitive.
+   */
+  async function sframeDecryptCore(key32, salt12, kid, ctr, metadata, ciphertext) {
+    const ct = toUint8Array(ciphertext, 'ciphertext', false);
+    if (ct.byteLength < SFRAME_GCM_TAG_SIZE) {
+      throw new Error('sframe: ciphertext shorter than GCM tag');
+    }
+    const nonce = deriveSFrameNonce(salt12, ctr);
+    const aad = buildSFrameAAD(kid, ctr, metadata);
+    const cryptoKey = await importSFrameKey(key32, 'decrypt');
+    const subtle = getSubtleCrypto();
+    try {
+      const plainBuf = await subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: nonce,
+          additionalData: aad,
+          tagLength: SFRAME_GCM_TAG_SIZE * 8,
+        },
+        cryptoKey,
+        ct
+      );
+      return new Uint8Array(plainBuf);
+    } catch (err) {
+      throw new Error(`sframe: authentication failed: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * Stateful RFC 9605 SFrame context with per-(epoch, kid) 1024-bit sliding anti-replay
+   * windows ENABLED BY DEFAULT.
+   *
+   * Strict security order on every decrypt:
+   *   1. Check replay window BEFORE AEAD (without allocating/mutating state).
+   *   2. Authenticate & decrypt via WebCrypto AES-256-GCM.
+   *   3. Mark counter in sliding window ONLY AFTER AEAD authentication succeeds.
+   *
+   * Pass `{ stateless: true }` per-call or `new SFrameContext({ replayProtection: false })`
+   * ONLY when a stateless unit test explicitly opts out of replay tracking.
+   */
+  class SFrameContext {
+    constructor(options) {
+      const opts = options && typeof options === 'object' ? options : {};
+      this.replayProtection = opts.replayProtection !== false;
+      this._windows = new Map();
+    }
+
+    _windowKey(epoch, kid) {
+      const ep = toUint64BigInt(epoch === undefined || epoch === null ? 0n : epoch, 'epoch');
+      const k = toUint64BigInt(kid, 'kid');
+      return `${ep.toString()}:${k.toString()}`;
+    }
+
+    /**
+     * Check replay window for (epoch, kid, ctr) WITHOUT allocating or mutating state.
+     */
+    checkReplay(epoch, kid, ctr) {
+      const key = this._windowKey(epoch, kid);
+      const win = this._windows.get(key);
+      if (!win) {
+        toUint64BigInt(ctr, 'ctr');
+        return true;
+      }
+      try {
+        return win.check(ctr);
+      } catch (err) {
+        if (err instanceof SFrameReplayError) {
+          err.epoch = toUint64BigInt(epoch === undefined || epoch === null ? 0n : epoch, 'epoch');
+          err.kid = toUint64BigInt(kid, 'kid');
+        }
+        throw err;
+      }
+    }
+
+    _markReplay(epoch, kid, ctr) {
+      const key = this._windowKey(epoch, kid);
+      let win = this._windows.get(key);
+      if (!win) {
+        win = new SFrameReplayWindow();
+        this._windows.set(key, win);
+      }
+      try {
+        win.mark(ctr);
+      } catch (err) {
+        if (err instanceof SFrameReplayError) {
+          err.epoch = toUint64BigInt(epoch === undefined || epoch === null ? 0n : epoch, 'epoch');
+          err.kid = toUint64BigInt(kid, 'kid');
+        }
+        throw err;
+      }
+    }
+
+    getWindowState(epoch, kid) {
+      const win = this._windows.get(this._windowKey(epoch, kid));
+      if (!win) {
+        return { initialized: false, maxCounter: null };
+      }
+      return win.getState();
+    }
+
+    pruneEpochsBelow(minEpoch) {
+      const minEp = toUint64BigInt(minEpoch, 'minEpoch');
+      for (const key of Array.from(this._windows.keys())) {
+        const sep = key.indexOf(':');
+        const ep = BigInt(key.slice(0, sep));
+        if (ep < minEp) {
+          this._windows.delete(key);
+        }
+      }
+    }
+
+    reset() {
+      this._windows.clear();
+    }
+
+    async encrypt(key32, salt12, kid, ctr, metadata, plaintext) {
+      return sframeEncrypt(key32, salt12, kid, ctr, metadata, plaintext);
+    }
+
+    async sealUFTv2Frame(key32, salt12, hdr, plaintext) {
+      return sealUFTv2Frame(key32, salt12, hdr, plaintext);
+    }
+
+    /**
+     * Decrypt an SFrame ciphertext with 1024-bit per-(epoch, kid) replay protection enabled by default.
+     * Supports:
+     *   - decrypt(key32, salt12, kid, ctr, metadata, ciphertext[, opts])
+     *   - decrypt(key32, salt12, metadata, frame[, opts])
+     */
+    async decrypt(key32, salt12, arg3, arg4, arg5, arg6, arg7) {
+      let kid;
+      let ctr;
+      let metadata;
+      let ciphertext;
+      let opts = null;
+      let epoch = 0n;
+
+      if (arguments.length === 6 || arguments.length === 7) {
+        kid = arg3;
+        ctr = arg4;
+        metadata = arg5;
+        ciphertext = toUint8Array(arg6, 'ciphertext', false);
+        opts = arguments.length === 7 ? arg7 : null;
+        epoch = opts && opts.epoch !== undefined ? opts.epoch : 0n;
+      } else if (arguments.length === 4 || arguments.length === 5) {
+        metadata = arg3;
+        const frame = arg4;
+        opts = arguments.length === 5 ? arg5 : null;
+        if (frame instanceof Uint8Array || ArrayBuffer.isView(frame) || frame instanceof ArrayBuffer) {
+          const raw = toUint8Array(frame, 'frame', false);
+          const parsed = unmarshalUFTv2Frame(raw);
+          epoch = opts && opts.epoch !== undefined ? opts.epoch : parsed.header.epoch;
+          kid = parsed.header.senderKID;
+          ctr = parsed.header.seq;
+          if (metadata === null || metadata === undefined) {
+            metadata = raw.subarray(0, UFT_V2_AAD_HEADER_SIZE);
+          }
+          ciphertext = parsed.ciphertext;
+        } else if (frame && typeof frame === 'object') {
+          epoch =
+            opts && opts.epoch !== undefined
+              ? opts.epoch
+              : frame.epoch !== undefined
+                ? frame.epoch
+                : 0n;
+          kid = frame.kid !== undefined ? frame.kid : frame.senderKID;
+          ctr = frame.ctr !== undefined ? frame.ctr : frame.seq;
+          ciphertext = toUint8Array(frame.ciphertext, 'frame.ciphertext', false);
+        } else {
+          throw new TypeError('sframe: frame must be a UFTv2 wire Uint8Array or { kid, ctr, ciphertext }');
+        }
+      } else {
+        throw new TypeError(
+          'sframe: SFrameContext.decrypt expects (key32, salt12, kid, ctr, metadata, ciphertext[, opts]) or (key32, salt12, metadata, frame[, opts])'
+        );
+      }
+
+      const stateless = Boolean(opts && (opts.stateless === true || opts.replayProtection === false));
+      const enforceReplay = this.replayProtection && !stateless;
+
+      // 1. Check replay window BEFORE AEAD (no state mutation!)
+      if (enforceReplay) {
+        this.checkReplay(epoch, kid, ctr);
+      }
+
+      // 2. Authenticate & decrypt via WebCrypto AES-256-GCM
+      const plain = await sframeDecryptCore(key32, salt12, kid, ctr, metadata, ciphertext);
+
+      // 3. Mark counter ONLY AFTER AEAD authentication succeeds!
+      if (enforceReplay) {
+        this._markReplay(epoch, kid, ctr);
+      }
+
+      return plain;
+    }
+
+    /**
+     * Unmarshal a QVEIL-UFT v2 wire frame and decrypt/authenticate its SFrame payload
+     * under the per-(header.epoch, header.senderKID) 1024-bit sliding anti-replay window.
+     */
+    async openUFTv2Frame(key32, salt12, rawFrame, opts) {
+      const raw = toUint8Array(rawFrame, 'rawFrame', false);
+      const { header, ciphertext } = unmarshalUFTv2Frame(raw);
+      const aadBytes = raw.subarray(0, UFT_V2_AAD_HEADER_SIZE);
+      const stateless = Boolean(opts && (opts.stateless === true || opts.replayProtection === false));
+      const enforceReplay = this.replayProtection && !stateless;
+
+      // 1. Check replay window BEFORE AEAD (no state mutation!)
+      if (enforceReplay) {
+        this.checkReplay(header.epoch, header.senderKID, header.seq);
+      }
+
+      // 2. Authenticate & decrypt via WebCrypto AES-256-GCM
+      const plaintext = await sframeDecryptCore(
+        key32,
+        salt12,
+        header.senderKID,
+        header.seq,
+        aadBytes,
+        ciphertext
+      );
+
+      // 3. Mark counter ONLY AFTER AEAD authentication succeeds!
+      if (enforceReplay) {
+        this._markReplay(header.epoch, header.senderKID, header.seq);
+      }
+
+      return { header, plaintext };
+    }
+  }
+
+  function createSFrameContext(options) {
+    return new SFrameContext(options);
+  }
+
+  /**
    * Decrypt and authenticate an RFC 9605 SFrame AES-256-GCM ciphertext matching Go qveil.SFrameDecrypt.
    *
    * Supported call signatures:
-   *   1. sframeDecrypt(key32, salt12, kid, ctr, metadata, ciphertext)  [matches Go 6-arg signature]
-   *   2. sframeDecrypt(key32, salt12, metadata, frame)                 [4-arg convenience signature]
+   *   1. sframeDecrypt(key32, salt12, kid, ctr, metadata, ciphertext[, opts])  [matches Go 6-arg signature]
+   *   2. sframeDecrypt(key32, salt12, metadata, frame[, opts])                 [4-arg convenience signature]
    *      where `frame` is either:
    *        - a raw QVEIL-UFT v2 wire frame Uint8Array (uses header.senderKID, header.seq, and
    *          metadata if provided or the 21-byte UFTv2Header bytes by default), OR
    *        - an object `{ kid, ctr, ciphertext }` (or `{ senderKID, seq, ciphertext }`).
+   *
+   * If `opts.context` (an SFrameContext instance) is provided, delegates with full 1024-bit
+   * sliding anti-replay enforcement. For stateful browser sessions, instantiate `new SFrameContext()`.
    */
-  async function sframeDecrypt(key32, salt12, arg3, arg4, arg5, arg6) {
+  async function sframeDecrypt(key32, salt12, arg3, arg4, arg5, arg6, arg7) {
+    if (arguments.length === 7 && arg7 && arg7.context instanceof SFrameContext) {
+      return arg7.context.decrypt(key32, salt12, arg3, arg4, arg5, arg6, arg7);
+    }
+    if (arguments.length === 5 && arg5 && arg5.context instanceof SFrameContext) {
+      return arg5.context.decrypt(key32, salt12, arg3, arg4, arg5);
+    }
+
     let kid;
     let ctr;
     let metadata;
     let ciphertext;
 
-    if (arguments.length === 6) {
+    if (arguments.length === 6 || arguments.length === 7) {
       kid = arg3;
       ctr = arg4;
       metadata = arg5;
       ciphertext = toUint8Array(arg6, 'ciphertext', false);
-    } else if (arguments.length === 4) {
+    } else if (arguments.length === 4 || arguments.length === 5) {
       metadata = arg3;
       const frame = arg4;
       if (frame instanceof Uint8Array || ArrayBuffer.isView(frame) || frame instanceof ArrayBuffer) {
@@ -386,29 +783,7 @@
       );
     }
 
-    if (ciphertext.byteLength < SFRAME_GCM_TAG_SIZE) {
-      throw new Error('sframe: ciphertext shorter than GCM tag');
-    }
-
-    const nonce = deriveSFrameNonce(salt12, ctr);
-    const aad = buildSFrameAAD(kid, ctr, metadata);
-    const cryptoKey = await importSFrameKey(key32, 'decrypt');
-    const subtle = getSubtleCrypto();
-    try {
-      const plainBuf = await subtle.decrypt(
-        {
-          name: 'AES-GCM',
-          iv: nonce,
-          additionalData: aad,
-          tagLength: SFRAME_GCM_TAG_SIZE * 8,
-        },
-        cryptoKey,
-        ciphertext
-      );
-      return new Uint8Array(plainBuf);
-    } catch (err) {
-      throw new Error(`sframe: authentication failed: ${err && err.message ? err.message : String(err)}`);
-    }
+    return sframeDecryptCore(key32, salt12, kid, ctr, metadata, ciphertext);
   }
 
   /**
@@ -423,12 +798,16 @@
 
   /**
    * High-level helper: unmarshal a QVEIL-UFT v2 wire frame and decrypt/authenticate its SFrame payload.
+   * When `opts.context` (an SFrameContext instance) is supplied, enforces the 1024-bit sliding anti-replay window.
    */
-  async function openUFTv2Frame(key32, salt12, rawFrame) {
+  async function openUFTv2Frame(key32, salt12, rawFrame, opts) {
+    if (opts && opts.context instanceof SFrameContext) {
+      return opts.context.openUFTv2Frame(key32, salt12, rawFrame, opts);
+    }
     const raw = toUint8Array(rawFrame, 'rawFrame', false);
     const { header, ciphertext } = unmarshalUFTv2Frame(raw);
     const aadBytes = raw.subarray(0, UFT_V2_AAD_HEADER_SIZE);
-    const plaintext = await sframeDecrypt(
+    const plaintext = await sframeDecryptCore(
       key32,
       salt12,
       header.senderKID,
@@ -505,6 +884,11 @@
     SFRAME_SALT_SIZE,
     SFRAME_HEADER_SIZE,
     SFRAME_GCM_TAG_SIZE,
+    SFRAME_REPLAY_WINDOW_SIZE,
+    SFrameReplayError,
+    SFrameReplayWindow,
+    SFrameContext,
+    createSFrameContext,
     validateUFTv2Header,
     marshalUFTv2Header,
     unmarshalUFTv2Header,

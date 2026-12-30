@@ -34,7 +34,7 @@ func TestWhisperPortalHostAndPathRouting(t *testing.T) {
 		t.Fatalf("whisper host /: got %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "Q-Veil Whisper") || !strings.Contains(body, "qveil-whisper_1.6.6_amd64.deb") || !strings.Contains(body, "Q-Veil-Whisper-v1.6.6-macos-arm64.app.zip") {
+	if !strings.Contains(body, "Q-Veil Whisper") || !strings.Contains(body, "qveil-whisper_1.6.7_amd64.deb") || !strings.Contains(body, "Q-Veil-Whisper-v1.6.7-macos-arm64.app.zip") {
 		t.Fatalf("whisper host / did not render Whisper portal")
 	}
 	if strings.Contains(strings.ToLower(body), "gcp") || strings.Contains(strings.ToLower(body), "hyperscaler") || strings.Contains(strings.ToLower(body), "computer_mesh") {
@@ -80,22 +80,22 @@ func TestWhisperPortalHostAndPathRouting(t *testing.T) {
 	if err := json.Unmarshal(recInfo.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode info json: %v", err)
 	}
-	if payload["product"] != "Q-Veil Whisper" || payload["deadDropOnline"] != true || payload["version"] != "1.6.6" {
+	if payload["product"] != "Q-Veil Whisper" || payload["deadDropOnline"] != true || payload["version"] != "1.6.7" {
 		t.Fatalf("unexpected /v1/whisper/info payload: %#v", payload)
 	}
 
-	// 4. All /download/* redirect targets point to v1.6.6 assets
+	// 4. All /download/* redirect targets point to v1.6.7 assets
 	wantRedirects := map[string]string{
-		"/download/macos-arm64":           "v1.6.6/Q-Veil-v1.6.6-macos-arm64.app.zip",
-		"/download/darwin-arm64":          "v1.6.6/Q-Veil-v1.6.6-macos-arm64.app.zip",
-		"/download/android-arm64":         "v1.6.6/Q-Veil-v1.6.6-android-arm64.apk",
-		"/download/windows-amd64":         "v1.6.6/Q-Veil-v1.6.6-windows-amd64-setup.exe",
-		"/download/linux-amd64":           "v1.6.6/qveil-vpn_1.6.6_amd64.deb",
-		"/download/linux-arm64":           "v1.6.6/qveil-vpn_1.6.6_arm64.deb",
-		"/download/whisper-macos-arm64":   "v1.6.6/Q-Veil-Whisper-v1.6.6-macos-arm64.app.zip",
-		"/download/whisper-windows-amd64": "v1.6.6/Q-Veil-v1.6.6-windows-amd64-setup.exe",
-		"/download/whisper-linux-amd64":   "v1.6.6/qveil-whisper_1.6.6_amd64.deb",
-		"/download/whisper-linux-arm64":   "v1.6.6/qveil-whisper_1.6.6_arm64.deb",
+		"/download/macos-arm64":           "v1.6.7/Q-Veil-v1.6.7-macos-arm64.app.zip",
+		"/download/darwin-arm64":          "v1.6.7/Q-Veil-v1.6.7-macos-arm64.app.zip",
+		"/download/android-arm64":         "v1.6.7/Q-Veil-v1.6.7-android-arm64.apk",
+		"/download/windows-amd64":         "v1.6.7/Q-Veil-v1.6.7-windows-amd64-setup.exe",
+		"/download/linux-amd64":           "v1.6.7/qveil-vpn_1.6.7_amd64.deb",
+		"/download/linux-arm64":           "v1.6.7/qveil-vpn_1.6.7_arm64.deb",
+		"/download/whisper-macos-arm64":   "v1.6.7/Q-Veil-Whisper-v1.6.7-macos-arm64.app.zip",
+		"/download/whisper-windows-amd64": "v1.6.7/Q-Veil-v1.6.7-windows-amd64-setup.exe",
+		"/download/whisper-linux-amd64":   "v1.6.7/qveil-whisper_1.6.7_amd64.deb",
+		"/download/whisper-linux-arm64":   "v1.6.7/qveil-whisper_1.6.7_arm64.deb",
 	}
 	for path, wantSub := range wantRedirects {
 		reqDL := httptest.NewRequest(http.MethodGet, "https://vpn.tsotchke.net"+path, nil)

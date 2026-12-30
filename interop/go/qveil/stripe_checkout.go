@@ -255,6 +255,9 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 		http.Error(w, "checkout does not match a Q-Veil plan", http.StatusForbidden)
 		return
 	}
+	if s.Analytics != nil {
+		s.Analytics.RecordStripeCompletedOnce(session.ID)
+	}
 	signedReceipt := SignStripeReceipt(s.StripeReceiptSecret, session.ID, quota)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{

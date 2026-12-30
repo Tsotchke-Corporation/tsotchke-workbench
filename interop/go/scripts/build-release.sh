@@ -25,13 +25,18 @@ for target in "${TARGETS[@]}"; do
   echo "Building $BIN (reproducible)..."
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$BIN" ./cmd/qveild
 
+  GUI_LDFLAGS="-s -w -buildid="
+  if [[ "$GOOS" == "windows" ]]; then
+    GUI_LDFLAGS="-s -w -buildid= -H=windowsgui"
+  fi
+
   UI_BIN="$OUT_DIR/qveil-ui-${GOOS}-${GOARCH}${EXT}"
   echo "Building $UI_BIN (reproducible)..."
-  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$UI_BIN" ./cmd/qveil-ui
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="$GUI_LDFLAGS" -o "$UI_BIN" ./cmd/qveil-ui
 
   WHISPER_BIN="$OUT_DIR/qveil-whisper-${GOOS}-${GOARCH}${EXT}"
   echo "Building $WHISPER_BIN (reproducible)..."
-  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$WHISPER_BIN" ./cmd/qveil-whisper
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="$GUI_LDFLAGS" -o "$WHISPER_BIN" ./cmd/qveil-whisper
 
   MESH_BIN="$OUT_DIR/qveil-mesh-${GOOS}-${GOARCH}${EXT}"
   echo "Building $MESH_BIN (reproducible)..."

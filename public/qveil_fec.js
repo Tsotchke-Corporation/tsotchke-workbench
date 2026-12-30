@@ -355,8 +355,39 @@
       this.defaultDataCount = options.dataCount ?? 12;
       this.defaultParityCount = options.parityCount ?? 4;
       this.maxPendingBlocks = options.maxPendingBlocks ?? 64;
+      this.maxBlockAgeMs = options.maxBlockAgeMs ?? 5_000;
+      this.pruneIntervalMs = options.pruneIntervalMs ?? 2_000;
+      this._clock = typeof options.clock === 'function' ? options.clock : () => Date.now();
       this._nextBlockId = (options.initialBlockId ?? 1) >>> 0;
       this._rxBlocks = new Map();
+      this._lastPruneAt = this._clock();
+      this._pruneTimer = null;
+      this.prunedBlocksCount = 0;
+      if (options.autoPrune === true) {
+        this.startAutoPrune(this.pruneIntervalMs, this.maxBlockAgeMs);
+      }
+    }
+
+    get pendingBlockCount() {
+      return this._rxBlocks.size;
+    }
+
+    startAutoPrune(intervalMs = this.pruneIntervalMs, maxAgeMs = this.maxBlockAgeMs) {
+      this.stopAutoPrune();
+      const effectiveInterval = Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : 2_000;
+      this._pruneTimer = setInterval(() => {
+        this.pruneStaleBlocks(maxAgeMs);
+      }, effectiveInterval);
+      if (typeof this._pruneTimer.unref === 'function') {
+        this._pruneTimer.unref();
+      }
+    }
+
+    stopAutoPrune() {
+      if (this._pruneTimer) {
+        clearInterval(this._pruneTimer);
+        this._pruneTimer = null;
+      }
     }
 
     static parseHeader(packet) {
@@ -454,9 +485,24 @@
     receivePacket(packet) {
       const parsed = FecFramePacketizer.parseHeader(packet);
       const { blockId, shardIdx, dataCount, parityCount, origLen, payload } = parsed;
+      const now = this._clock();
+
+      // Periodically / opportunistically prune stale incomplete blocks on packet arrival
+      if (this._rxBlocks.size > 0) {
+        const oldest = this._rxBlocks.values().next().value;
+        if (
+          (oldest && now - oldest.createdAt > this.maxBlockAgeMs) ||
+          now - this._lastPruneAt >= this.pruneIntervalMs
+        ) {
+          this.pruneStaleBlocks(this.maxBlockAgeMs);
+        }
+      }
 
       let state = this._rxBlocks.get(blockId);
       if (!state) {
+        if (this._rxBlocks.size >= this.maxPendingBlocks) {
+          this.pruneStaleBlocks(this.maxBlockAgeMs);
+        }
         if (this._rxBlocks.size >= this.maxPendingBlocks) {
           const oldestKey = this._rxBlocks.keys().next().value;
           this._rxBlocks.delete(oldestKey);
@@ -470,7 +516,8 @@
           shards: new Array(dataCount + parityCount).fill(null),
           receivedCount: 0,
           completed: false,
-          createdAt: Date.now(),
+          createdAt: now,
+          completedAt: 0,
         };
         this._rxBlocks.set(blockId, state);
       }
@@ -517,6 +564,7 @@
       }
 
       state.completed = true;
+      state.completedAt = now;
       state.shards = null;
 
       return {
@@ -544,19 +592,29 @@
       throw new Error('Insufficient FEC packets to reassemble frame');
     }
 
-    pruneStaleBlocks(maxAgeMs = 10_000) {
-      const cutoff = Date.now() - maxAgeMs;
+    pruneStaleBlocks(maxAgeMs = this.maxBlockAgeMs) {
+      const now = this._clock();
+      this._lastPruneAt = now;
+      const effectiveAge = Number.isFinite(maxAgeMs) && maxAgeMs >= 0 ? maxAgeMs : this.maxBlockAgeMs;
+      const cutoff = now - effectiveAge;
       let removed = 0;
       for (const [id, state] of this._rxBlocks.entries()) {
-        if (state.createdAt < cutoff) {
+        const ts = state.completed ? (state.completedAt || state.createdAt) : state.createdAt;
+        if (ts < cutoff) {
           this._rxBlocks.delete(id);
           removed++;
         }
       }
+      this.prunedBlocksCount += removed;
       return removed;
     }
 
     clear() {
+      this._rxBlocks.clear();
+    }
+
+    destroy() {
+      this.stopAutoPrune();
       this._rxBlocks.clear();
     }
   }

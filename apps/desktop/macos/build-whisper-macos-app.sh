@@ -4,7 +4,7 @@
 # to sign and notarize for zero-warning macOS Gatekeeper distribution.
 set -euo pipefail
 
-VERSION="${1:-${VERSION:-1.6.4}}"
+VERSION="${1:-${VERSION:-1.6.7}}"
 VERSION="${VERSION#v}"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 OUT="${2:-$REPO/interop/go/dist}"
@@ -28,17 +28,26 @@ esac
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
-APP="$OUT/Q-Veil Whisper.app"
-rm -rf "${APP:?}"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-
-ICON_PLIST_ENTRY=""
-if [[ -f "$REPO/apps/desktop/macos/QVeil.icns" ]]; then
-  cp "$REPO/apps/desktop/macos/QVeil.icns" "$APP/Contents/Resources/QVeil.icns"
-  ICON_PLIST_ENTRY="  <key>CFBundleIconFile</key><string>QVeil</string>"
+ICON_SRC="$REPO/apps/assets/AppIcon.icns"
+if [[ ! -f "$ICON_SRC" ]]; then
+  echo "ERROR: Missing macOS icon asset: $ICON_SRC" >&2
+  exit 1
 fi
 
-cat >"$APP/Contents/Info.plist" <<PLIST
+APP="$OUT/Q-Veil Whisper.app"
+if [[ -z "$APP" || "$APP" == "/" || "$APP" != *.app ]]; then
+  echo "ERROR: Refusing to clean unsafe APP path: $APP" >&2
+  exit 1
+fi
+rm -rf -- "${APP:?}"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+install -m 0644 "$ICON_SRC" "$APP/Contents/Resources/AppIcon.icns"
+
+PLIST_TMP="$(mktemp)"
+trap '[[ -n "${PLIST_TMP:-}" && -f "$PLIST_TMP" ]] && rm -f -- "${PLIST_TMP:?}"' EXIT
+
+cat >"$PLIST_TMP" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -46,7 +55,7 @@ cat >"$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleDisplayName</key><string>Q-Veil Whisper</string>
   <key>CFBundleExecutable</key><string>QVeilWhisper</string>
-${ICON_PLIST_ENTRY}
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>net.tsotchke.qveil.whisper</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Q-Veil Whisper</string>
@@ -63,6 +72,7 @@ ${ICON_PLIST_ENTRY}
 </dict>
 </plist>
 PLIST
+install -m 0644 "$PLIST_TMP" "$APP/Contents/Info.plist"
 
 (cd "$REPO/interop/go" && CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$APP/Contents/Resources/qveil-whisper" ./cmd/qveil-whisper)
 chmod +x "$APP/Contents/Resources/qveil-whisper"
@@ -70,7 +80,7 @@ chmod +x "$APP/Contents/Resources/qveil-whisper"
 swiftc -O -target "${SWIFT_ARCH}-apple-macos13.0" \
   "$REPO/apps/desktop/macos/QVeilWhisperMacApp.swift" \
   -o "$APP/Contents/MacOS/QVeilWhisper" \
-  -framework AppKit -framework WebKit -framework Foundation
+  -framework AppKit -framework WebKit -framework Foundation -framework Security
 
 SIGN_ID="${APPLE_SIGN_IDENTITY:-${APPLE_DEVELOPER_ID:--}}"
 SIGN_ARGS=(--force --deep --sign "$SIGN_ID")
@@ -80,13 +90,17 @@ fi
 codesign "${SIGN_ARGS[@]}" "$APP"
 
 ZIP="$OUT/Q-Veil-Whisper-v${VERSION}-macos-${ARCH}.app.zip"
-rm -f "$ZIP"
+if [[ -z "$ZIP" || "$ZIP" == "/" || "$ZIP" != *.app.zip ]]; then
+  echo "ERROR: Refusing to clean unsafe ZIP path: $ZIP" >&2
+  exit 1
+fi
+rm -f -- "${ZIP:?}"
 (cd "$OUT" && ditto -c -k --sequesterRsrc --keepParent "Q-Veil Whisper.app" "$(basename "$ZIP")")
 
 if [[ -n "${NOTARY_PROFILE:-}" && "$SIGN_ID" != "-" ]]; then
   xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$APP"
-  rm -f "$ZIP"
+  rm -f -- "${ZIP:?}"
   (cd "$OUT" && ditto -c -k --sequesterRsrc --keepParent "Q-Veil Whisper.app" "$(basename "$ZIP")")
 fi
 

@@ -9,12 +9,12 @@
 # All local control planes and proxies bind strictly to host loopback (127.0.0.1).
 
 x-qveil-image: &qveil-image
-  image: ${QVEIL_IMAGE:-ghcr.io/tsotchke-corporation/qveil:1.6.2}
+  image: ${QVEIL_IMAGE:-ghcr.io/tsotchke-corporation/qveil:1.6.7}
   build:
     context: ../..
     dockerfile: deploy/docker/Dockerfile
     args:
-      VERSION: ${QVEIL_VERSION:-1.6.2}
+      VERSION: ${QVEIL_VERSION:-1.6.7}
 
 services:
   # Standalone personal PQ messenger + built-in Q-Veil VPN shield.
@@ -45,7 +45,7 @@ services:
     cap_drop:
       - ALL
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9098/api/whisper/profile"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9098/api/whisper/health"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -71,7 +71,7 @@ services:
       - "-backend"
       - "${QVEIL_MESH_BACKEND:-127.0.0.1:11434}"
       - "-mesh"
-      - "${QVEIL_MESH_NAME:-computer-mesh}"
+      - "${QVEIL_MESH_NAME:-ollama-mesh}"
       - "-pad-cells=true"
       # Optional private-mesh ACL (comma-separated 64-hex peer IDs):
       # - "-allow"

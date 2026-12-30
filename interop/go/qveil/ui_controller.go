@@ -427,18 +427,51 @@ func (d *DesktopController) disconnectLocked() error {
 	return nil
 }
 
+// NoteCount returns the number of unspent blind-credit notes currently stored in the wallet.
+func (w *DurableBlindCreditWallet) NoteCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.notes)
+}
+
+func isLoopbackHostOrAddr(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	s = strings.Trim(strings.ToLower(s), "[]")
+	if s == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(s)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (d *DesktopController) Status() map[string]any {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	fullL3Requested := d.lastConnectReq != nil && d.lastConnectReq.FullL3Tun
+
 	if d.auto != nil {
 		snap := d.auto.StatusSnapshot()
+		if g, ok := snap["guard"].(map[string]any); ok {
+			if addr, ok := g["address"].(string); ok && addr != "" {
+				g["addr"] = addr
+			} else if addr, ok := g["addr"].(string); ok && addr != "" {
+				g["address"] = addr
+			}
+		}
 		snap["mode"] = "auto"
 		snap["persistent"] = d.wantConnected
 		snap["tunStreamActive"] = d.tunStreamActive.Load()
 		snap["tunTxPkts"] = d.tunTxPkts.Load()
 		snap["tunRxPkts"] = d.tunRxPkts.Load()
 		snap["tunTxBytes"] = d.tunTxBytes.Load()
+		snap["fullL3TunRequested"] = fullL3Requested
 		snap["l3TunActive"] = d.l3Session != nil
 		if d.l3Session != nil {
 			snap["l3TunDevice"] = d.l3Session.DeviceName
@@ -459,7 +492,7 @@ func (d *DesktopController) Status() map[string]any {
 			dnsQueries = d.dns.QueriesServed()
 			dnsAddr = d.dns.Addr
 		}
-		return map[string]any{
+		res := map[string]any{
 			"connected":           d.manual.alive.Load(),
 			"persistent":          d.wantConnected,
 			"tunStreamActive":     d.tunStreamActive.Load(),
@@ -468,24 +501,35 @@ func (d *DesktopController) Status() map[string]any {
 			"tunTxBytes":          d.tunTxBytes.Load(),
 			"tunRxBytes":          d.tunRxBytes.Load(),
 			"udpFastPathActive":   d.manual.HasUDPFastPath(),
+			"fullL3TunRequested":  fullL3Requested,
+			"l3TunActive":         d.l3Session != nil,
 			"mode":                "direct",
 			"protocol":            ProtocolID,
 			"socks5":              d.manual.SOCKSAddr,
 			"dnsStub":             dnsAddr,
 			"dnsQueriesProtected": dnsQueries,
-			"guard":               map[string]any{"addr": d.guard},
-			"exit":                map[string]any{"addr": d.exit},
+			"guard":               map[string]any{"address": d.guard, "addr": d.guard},
+			"exit":                map[string]any{"address": d.exit, "addr": d.exit},
 			"spqrRekeys":          d.manual.InnerSession().RekeyCount(),
 			"daitaCells":          map[string]uint64{"innerTx": inTx, "innerRx": inRx, "outerTx": outTx, "outerRx": outRx},
 			"uptimeSeconds":       int64(time.Since(d.started).Seconds()),
 		}
+		if d.l3Session != nil {
+			res["l3TunDevice"] = d.l3Session.DeviceName
+		}
+		if d.l3Error != "" {
+			res["l3Error"] = d.l3Error
+		}
+		return res
 	}
 	return map[string]any{
-		"connected":        false,
-		"userDisconnected": !d.wantConnected,
-		"reconnecting":     d.wantConnected,
-		"protocol":         ProtocolID,
-		"killSwitch":       "NOT ARMED (apply OS rules manually)",
+		"connected":          false,
+		"userDisconnected":   !d.wantConnected,
+		"reconnecting":       d.wantConnected,
+		"l3TunActive":        false,
+		"fullL3TunRequested": false,
+		"protocol":           ProtocolID,
+		"killSwitch":         "NOT ARMED (apply OS rules manually)",
 	}
 }
 
@@ -573,7 +617,9 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			d.lastResumeTicket = ac.VPN.ResumeTicket
 		}
 		if req.FullL3Tun && ac.VPN != nil {
-			if l3, l3Err := StartDesktopL3TUN(ac.VPN, ac.Guard.Addr, DesktopL3DefaultMTU); l3Err == nil {
+			if isLoopbackHostOrAddr(ac.Guard.Addr) {
+				d.l3Error = "full L3 TUN disabled for loopback guard"
+			} else if l3, l3Err := StartDesktopL3TUN(ac.VPN, ac.Guard.Addr, DesktopL3DefaultMTU); l3Err == nil {
 				d.l3Session = l3
 				d.l3Error = ""
 			} else {
@@ -637,6 +683,16 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			return err
 		}
 		d.dns = p
+	}
+	if req.FullL3Tun && vpn != nil {
+		if isLoopbackHostOrAddr(req.GuardAddr) {
+			d.l3Error = "full L3 TUN disabled for loopback guard"
+		} else if l3, l3Err := StartDesktopL3TUN(vpn, req.GuardAddr, DesktopL3DefaultMTU); l3Err == nil {
+			d.l3Session = l3
+			d.l3Error = ""
+		} else {
+			d.l3Error = l3Err.Error()
+		}
 	}
 	reqCopy := req
 	d.lastConnectReq = &reqCopy
@@ -779,14 +835,17 @@ func (d *DesktopController) Handler() http.Handler {
 		cw := d.creditWallet
 		d.mu.Unlock()
 		var bal uint64
+		var noteCount int
 		if cw != nil {
 			bal = cw.BalanceMicrocredits()
+			noteCount = cw.NoteCount()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"enabled":             cw != nil,
 			"balanceMicrocredits": bal,
 			"balanceDollars":      float64(bal) / float64(MicrocreditsPerDollar),
+			"noteCount":           noteCount,
 		})
 	})
 	mux.HandleFunc("/api/credits/import", func(w http.ResponseWriter, r *http.Request) {
@@ -1966,8 +2025,13 @@ func (d *DesktopController) Handler() http.Handler {
 			GuardPort int    `json:"guardPort"`
 		}
 		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+		req.GuardIP = strings.TrimSpace(req.GuardIP)
 		if req.GuardIP == "" {
 			http.Error(w, "guardIp is required", http.StatusBadRequest)
+			return
+		}
+		if isLoopbackHostOrAddr(req.GuardIP) {
+			http.Error(w, "refusing loopback guardIp (would block all external egress)", http.StatusBadRequest)
 			return
 		}
 		if req.GuardPort <= 0 {
@@ -1987,7 +2051,7 @@ func (d *DesktopController) Handler() http.Handler {
 			"plan":         plan,
 		})
 	})
-	mux.HandleFunc("/api/killswitch/remove", func(w http.ResponseWriter, r *http.Request) {
+	handleKillSwitchRelease := func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -2001,10 +2065,13 @@ func (d *DesktopController) Handler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"removed": err == nil,
-			"error":   func() string { if err != nil { return err.Error() }; return "" }(),
+			"removed":  err == nil,
+			"released": err == nil,
+			"error":    func() string { if err != nil { return err.Error() }; return "" }(),
 		})
-	})
+	}
+	mux.HandleFunc("/api/killswitch/remove", handleKillSwitchRelease)
+	mux.HandleFunc("/api/killswitch/release", handleKillSwitchRelease)
 	mux.HandleFunc("/api/killswitch-rules", func(w http.ResponseWriter, r *http.Request) {
 		guardIP := r.URL.Query().Get("guardIp")
 		if guardIP == "" {

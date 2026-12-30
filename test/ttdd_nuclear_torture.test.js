@@ -26,8 +26,8 @@ test('TTDD Nuclear Torture: Workbench HTTP server survives oversized bombs, malf
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Oversized 2 MB JSON bomb MUST return clean HTTP 413 (NEVER reset socket / 502!)
-    const bomb = JSON.stringify({ roomId: 'bomb-room', opaqueEnvelope: { data: 'A'.repeat(2 * 1024 * 1024) } });
+    // 1. Oversized 5 MB JSON bomb (> 4 MiB PQ relay body cap) MUST return clean HTTP 413 (NEVER reset socket / 502!)
+    const bomb = JSON.stringify({ roomId: 'bomb-room', opaqueEnvelope: { data: 'A'.repeat(5 * 1024 * 1024) } });
     const bombRes = await rawRequest(port, 'POST', '/api/qveil/relay', {
       'Content-Type': 'application/json',
       'Content-Length': Buffer.byteLength(bomb),
@@ -87,15 +87,21 @@ test('TTDD Nuclear Torture: Workbench HTTP server survives oversized bombs, malf
       assert.equal(r.status, 400, `evil QASM ${JSON.stringify(q)} should return 400, got ${r.status}`);
     }
 
-    // 6. Q-Veil Relay RAM flood (200 distinct rooms > 128 cap) + NaN since poll
+    // 6. Q-Veil Relay RAM flood (160 distinct rooms > 128 cap fails closed with 503 without evicting active rooms) + NaN since poll
+    let okRooms = 0;
+    let capRejects = 0;
     for (let i = 0; i < 160; i++) {
       const r = await fetch(`${base}/api/qveil/relay`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roomId: `ttdd-room-${i}`, opaqueEnvelope: { i, ct: 'xxxx' } }),
+        body: JSON.stringify({ roomId: `ttdd-room-${i}`, senderId: 'ttdd-sender', opaqueEnvelope: { i, ct: 'xxxx' } }),
       });
-      assert.equal(r.status, 200);
+      if (r.status === 200) okRooms++;
+      else if (r.status === 503) capRejects++;
+      else assert.fail(`Unexpected status ${r.status} on room ${i}`);
     }
-    const nanPoll = await fetch(`${base}/api/qveil/poll?roomId=ttdd-room-159&since=NaN`);
+    assert.ok(okRooms > 0 && okRooms <= 128, `Expected bounded active rooms <= 128, got ${okRooms}`);
+    assert.ok(capRejects > 0, `Expected fail-closed 503 rejects past room capacity, got ${capRejects}`);
+    const nanPoll = await fetch(`${base}/api/qveil/poll?roomId=ttdd-room-0&since=NaN`);
     assert.equal(nanPoll.status, 200);
     const nanData = await nanPoll.json();
     assert.equal(nanData.messages.length, 1, 'since=NaN should safely default to 0, not drop messages');

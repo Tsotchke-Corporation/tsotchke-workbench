@@ -6,18 +6,28 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-UI_BIN="/tmp/qveil-ui-soak"
+UI_BIN="$(mktemp /tmp/qveil-ui-soak.XXXXXX)"
+LOG_TMP="$(mktemp /tmp/qveil-soak.XXXXXX.log)"
 PORT="19099"
 SOCKS_PORT="11085"
 AUTH_TOK="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 TOTAL_SEC="${1:-340}"
 
+cleanup() {
+  if [[ -n "${UI_PID:-}" ]]; then
+    kill "$UI_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${UI_BIN:-}" && "$UI_BIN" == /tmp/qveil-ui-soak.* && -f "$UI_BIN" ]]; then
+    rm -f -- "${UI_BIN:?}"
+  fi
+}
+trap cleanup EXIT
+
 echo "==> [1/3] Building Wave 85 qveil-ui..."
 (cd "$REPO_ROOT/interop/go" && go build -o "$UI_BIN" ./cmd/qveil-ui)
 
-QVEIL_AUTH_TOKEN="$AUTH_TOK" "$UI_BIN" -no-open -listen "127.0.0.1:$PORT" >/tmp/qveil-soak.log 2>&1 &
+QVEIL_AUTH_TOKEN="$AUTH_TOK" "$UI_BIN" -no-open -listen "127.0.0.1:$PORT" >"$LOG_TMP" 2>&1 &
 UI_PID=$!
-trap 'kill $UI_PID 2>/dev/null || true; rm -f "$UI_BIN"' EXIT
 
 for _ in $(seq 1 20); do
   if curl -sf "http://127.0.0.1:$PORT/api/status" >/dev/null; then break; fi

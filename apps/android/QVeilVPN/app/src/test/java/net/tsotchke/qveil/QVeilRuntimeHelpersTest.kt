@@ -1,0 +1,263 @@
+package net.tsotchke.qveil
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.util.concurrent.TimeUnit
+
+class QVeilRuntimeHelpersTest {
+
+    @Test
+    fun alwaysOnAndStickyNullIntentsTriggerAutoRecoveryConnect() {
+        assertEquals(
+            VpnStartPolicy.StartAction.CONNECT_AUTO_RECOVERY,
+            VpnStartPolicy.resolveStartAction(null)
+        )
+        assertEquals(
+            VpnStartPolicy.StartAction.CONNECT_AUTO_RECOVERY,
+            VpnStartPolicy.resolveStartAction(VpnStartPolicy.VPN_SERVICE_INTERFACE)
+        )
+        assertEquals(
+            VpnStartPolicy.StartAction.CONNECT_EXPLICIT,
+            VpnStartPolicy.resolveStartAction(QVeilVpnService.ACTION_CONNECT)
+        )
+        assertEquals(
+            VpnStartPolicy.StartAction.DISCONNECT,
+            VpnStartPolicy.resolveStartAction(QVeilVpnService.ACTION_DISCONNECT)
+        )
+        assertEquals(
+            VpnStartPolicy.StartAction.STOP,
+            VpnStartPolicy.resolveStartAction(QVeilVpnService.ACTION_STOP)
+        )
+        assertEquals(
+            VpnStartPolicy.StartAction.PAUSE_CAPTIVE,
+            VpnStartPolicy.resolveStartAction(QVeilVpnService.ACTION_PAUSE_CAPTIVE)
+        )
+        assertEquals(
+            VpnStartPolicy.StartAction.RESUME_CAPTIVE,
+            VpnStartPolicy.resolveStartAction(QVeilVpnService.ACTION_RESUME_CAPTIVE)
+        )
+        assertEquals(
+            VpnStartPolicy.StartAction.REBUILD_TUN,
+            VpnStartPolicy.resolveStartAction(QVeilVpnService.ACTION_REBUILD_TUN)
+        )
+        assertEquals(
+            VpnStartPolicy.StartAction.RESTART_WHISPER,
+            VpnStartPolicy.resolveStartAction(QVeilVpnService.ACTION_RESTART_WHISPER)
+        )
+        assertEquals(
+            VpnStartPolicy.StartAction.STANDBY,
+            VpnStartPolicy.resolveStartAction(QVeilVpnService.ACTION_START)
+        )
+    }
+
+    @Test
+    fun exponentialBackoffIsBoundedAndOverflowSafe() {
+        assertEquals(1000L, VpnStartPolicy.computeBackoffMs(0, 1000L, 30_000L))
+        assertEquals(1000L, VpnStartPolicy.computeBackoffMs(1, 1000L, 30_000L))
+        assertEquals(2000L, VpnStartPolicy.computeBackoffMs(2, 1000L, 30_000L))
+        assertEquals(4000L, VpnStartPolicy.computeBackoffMs(3, 1000L, 30_000L))
+        assertEquals(8000L, VpnStartPolicy.computeBackoffMs(4, 1000L, 30_000L))
+        assertEquals(16_000L, VpnStartPolicy.computeBackoffMs(5, 1000L, 30_000L))
+        assertEquals(30_000L, VpnStartPolicy.computeBackoffMs(6, 1000L, 30_000L))
+        assertEquals(30_000L, VpnStartPolicy.computeBackoffMs(50, 1000L, 30_000L))
+    }
+
+    @Test
+    fun loopbackSocks5SanitizerAcceptsOnlyLoopbackEndpoints() {
+        assertEquals("127.0.0.1:1080", VpnStartPolicy.sanitizeLoopbackSocks5Addr("127.0.0.1:1080"))
+        assertEquals("127.0.0.1:1080", VpnStartPolicy.sanitizeLoopbackSocks5Addr("localhost:1080"))
+        assertEquals("127.0.0.1:9150", VpnStartPolicy.sanitizeLoopbackSocks5Addr("socks5h://127.0.0.1:9150"))
+
+        assertNull(VpnStartPolicy.sanitizeLoopbackSocks5Addr(null))
+        assertNull(VpnStartPolicy.sanitizeLoopbackSocks5Addr(""))
+        assertNull(VpnStartPolicy.sanitizeLoopbackSocks5Addr("0.0.0.0:1080"))
+        assertNull(VpnStartPolicy.sanitizeLoopbackSocks5Addr("192.168.1.10:1080"))
+        assertNull(VpnStartPolicy.sanitizeLoopbackSocks5Addr("evil.example:1080"))
+        assertNull(VpnStartPolicy.sanitizeLoopbackSocks5Addr("127.0.0.1:0"))
+        assertNull(VpnStartPolicy.sanitizeLoopbackSocks5Addr("127.0.0.1:70000"))
+    }
+
+    @Test
+    fun boundedLogRingBufferEvictsOldestTruncatesAndRedactsSecrets() {
+        val secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val ring = BoundedLogRingBuffer(maxLines = 3, maxLineLength = 80)
+
+        ring.append("GET /?token=supersecrettoken123 HTTP/1.1", listOf(secret))
+        ring.append("Header X-QVeil-Token: $secret", listOf(secret))
+        ring.append("Cookie qveil_whisper_session=abc987654321; Path=/", listOf(secret))
+        ring.append("Long line: " + "A".repeat(120), listOf(secret))
+
+        val snap = ring.snapshot()
+        assertEquals(3, snap.size)
+        assertFalse(snap.any { it.contains(secret) })
+        assertFalse(snap.any { it.contains("abc987654321") })
+        assertTrue(snap[0].contains("[REDACTED]"))
+        assertTrue(snap[1].contains("qveil_whisper_session=[REDACTED]"))
+        assertTrue(snap[2].endsWith("..."))
+        assertTrue(snap[2].length <= 83)
+    }
+
+    @Test
+    fun processOutputDrainerNeverDeadlocksOver64KbPipe() {
+        val ring = BoundedLogRingBuffer(maxLines = 25, maxLineLength = 256)
+        val pipeIn = PipedInputStream(4096)
+        val pipeOut = PipedOutputStream(pipeIn)
+        val secret = "deadbeefdeadbeefdeadbeefdeadbeef"
+
+        val drainThread = ProcessOutputDrainer.drainInputStream(
+            stream = pipeIn,
+            threadName = "test-drain",
+            tag = "TestTag",
+            ringBuffer = ring,
+            secretsProvider = { listOf(secret) }
+        )
+
+        // Write > 160 KB (2.5x the 64 KB Linux pipe buffer) through the pipe.
+        val payloadLine = "traffic-log QVEIL_WHISPER_TOKEN=$secret " + "x".repeat(120) + "\n"
+        val bytes = payloadLine.toByteArray(Charsets.UTF_8)
+        repeat(1000) {
+            pipeOut.write(bytes)
+        }
+        pipeOut.flush()
+        pipeOut.close()
+
+        drainThread.join(TimeUnit.SECONDS.toMillis(5))
+        assertFalse("Drain thread must terminate cleanly on EOF", drainThread.isAlive)
+        assertEquals(25, ring.size())
+        assertTrue(ring.snapshot().all { !it.contains(secret) && it.contains("[REDACTED]") })
+    }
+
+    @Test
+    fun whisperAudioPermissionOriginIsStrictlyLocalhost() {
+        assertTrue(WhisperWebSecurity.isAllowedPermissionOrigin("http", "127.0.0.1", 9098))
+        assertTrue(WhisperWebSecurity.isAllowedPermissionOrigin("http", "localhost", 9098))
+        assertTrue(WhisperWebSecurity.isAllowedPermissionOrigin("http", "LOCALHOST", -1))
+
+        assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("https", "evil.example", 443))
+        assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("http", "127.0.0.1", 8080))
+        assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("http", "127.0.0.1.evil.com", 9098))
+        assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("https", "127.0.0.1", 9098))
+        assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("file", "", -1))
+    }
+
+    @Test
+    fun whisperNavigationClassifiesLoopbackExternalHttpsAndBlocksUnsafeSchemes() {
+        assertEquals(
+            WhisperWebSecurity.NavigationAction.ALLOW_IN_WEBVIEW,
+            WhisperWebSecurity.classifyNavigation("http", "127.0.0.1", 9098, isForMainFrame = true)
+        )
+        assertEquals(
+            WhisperWebSecurity.NavigationAction.ALLOW_IN_WEBVIEW,
+            WhisperWebSecurity.classifyNavigation("http", "localhost", 9098, isForMainFrame = true)
+        )
+        assertEquals(
+            WhisperWebSecurity.NavigationAction.OPEN_EXTERNAL_BROWSER,
+            WhisperWebSecurity.classifyNavigation("https", "tsotchke.net", -1, isForMainFrame = true)
+        )
+        assertEquals(
+            WhisperWebSecurity.NavigationAction.BLOCK,
+            WhisperWebSecurity.classifyNavigation("https", "tsotchke.net", -1, isForMainFrame = false)
+        )
+        assertEquals(
+            WhisperWebSecurity.NavigationAction.BLOCK,
+            WhisperWebSecurity.classifyNavigation("http", "example.com", 80, isForMainFrame = true)
+        )
+        assertEquals(
+            WhisperWebSecurity.NavigationAction.BLOCK,
+            WhisperWebSecurity.classifyNavigation("file", "", -1, isForMainFrame = true)
+        )
+        assertEquals(
+            WhisperWebSecurity.NavigationAction.BLOCK,
+            WhisperWebSecurity.classifyNavigation("javascript", "", -1, isForMainFrame = true)
+        )
+        assertEquals(
+            WhisperWebSecurity.NavigationAction.BLOCK,
+            WhisperWebSecurity.classifyNavigation("intent", "scan", -1, isForMainFrame = true)
+        )
+    }
+
+    @Test
+    fun whisperSubresourceAndBlobChecksRestrictToLocalOrigin() {
+        assertTrue(WhisperWebSecurity.isAllowedBlobUrl("blob:http://127.0.0.1:9098/550e8400-e29b"))
+        assertTrue(WhisperWebSecurity.isAllowedBlobUrl("blob:http://localhost:9098/abc"))
+        assertFalse(WhisperWebSecurity.isAllowedBlobUrl("blob:https://evil.com/abc"))
+        assertFalse(WhisperWebSecurity.isAllowedBlobUrl("blob:http://127.0.0.1:8080/abc"))
+
+        assertTrue(
+            WhisperWebSecurity.isAllowedWhisperSubresource(
+                "blob", null, -1, "http://127.0.0.1:9098/uuid"
+            )
+        )
+        assertTrue(
+            WhisperWebSecurity.isAllowedWhisperSubresource(
+                "data", null, -1, "image/png;base64,AAAA"
+            )
+        )
+        assertFalse(
+            WhisperWebSecurity.isAllowedWhisperSubresource(
+                "https", "tracker.example", 443, "//tracker.example/px.gif"
+            )
+        )
+    }
+
+    @Test
+    fun fileChooserMimeNormalizationAndDownloadFilenameSanitization() {
+        assertArrayEquals(
+            arrayOf("*/*"),
+            WhisperWebSecurity.normalizeAcceptMimeTypes(null) { null }
+        )
+        assertArrayEquals(
+            arrayOf("*/*"),
+            WhisperWebSecurity.normalizeAcceptMimeTypes(arrayOf("")) { null }
+        )
+        assertArrayEquals(
+            arrayOf("image/png", "audio/*"),
+            WhisperWebSecurity.normalizeAcceptMimeTypes(arrayOf(".png", "audio/*")) { ext ->
+                if (ext == "png") "image/png" else null
+            }
+        )
+        assertArrayEquals(
+            arrayOf("*/*"),
+            WhisperWebSecurity.normalizeAcceptMimeTypes(arrayOf(".unknownext")) { null }
+        )
+
+        assertEquals(
+            "passwd",
+            WhisperWebSecurity.sanitizeDownloadFileName("../../../etc/passwd")
+        )
+        assertEquals(
+            "report.pdf",
+            WhisperWebSecurity.sanitizeDownloadFileName("C:\\Users\\alice\\report.pdf")
+        )
+        assertEquals(
+            "whisper-download",
+            WhisperWebSecurity.sanitizeDownloadFileName("..")
+        )
+        assertEquals(
+            "voice-note.webm",
+            WhisperWebSecurity.sanitizeDownloadFileName("voice-note.webm\r\n")
+        )
+    }
+
+    @Test
+    fun whisperTokenGenerationAndBootstrapUrlFormat() {
+        val tok1 = QVeilStateBus.rotateWhisperToken()
+        val tok2 = QVeilStateBus.rotateWhisperToken()
+        assertEquals(64, tok1.length)
+        assertEquals(64, tok2.length)
+        assertTrue(tok1.matches(Regex("^[0-9a-f]{64}$")))
+        assertNotEquals(tok1, tok2)
+        assertNotEquals(tok2, QVeilStateBus.authToken)
+        assertEquals(
+            "http://127.0.0.1:9098/?token=$tok2",
+            QVeilEngineClient.whisperBootstrapUrl(tok2)
+        )
+    }
+}

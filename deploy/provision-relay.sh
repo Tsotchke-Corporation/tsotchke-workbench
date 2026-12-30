@@ -74,7 +74,12 @@ systemctl restart systemd-journald || true
 
 echo "==> [2/5] Downloading & verifying Q-Veil ${VERSION} (linux/${GOARCH})..."
 TMPDIR="$(mktemp -d)"
-trap 'rm -rf "${TMPDIR:?}"' EXIT
+cleanup_tmpdir() {
+  if [[ -n "${TMPDIR:-}" && "$TMPDIR" != "/" && -d "$TMPDIR" ]]; then
+    rm -rf -- "${TMPDIR:?}"
+  fi
+}
+trap cleanup_tmpdir EXIT
 ARCHIVE="qveil-${VERSION}-linux-${GOARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
@@ -130,6 +135,7 @@ else
 fi
 
 echo "==> [4/5] Installing locked-down RAM-only systemd unit (qveild-${ROLE}.service)..."
+UNIT_TMP="${TMPDIR:?}/qveild-${ROLE}.service.tmp"
 {
   cat <<EOF
 [Unit]
@@ -162,7 +168,8 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 [Install]
 WantedBy=multi-user.target
 EOF
-} >/etc/systemd/system/qveild-${ROLE}.service
+} >"${UNIT_TMP:?}"
+install -m 0644 "${UNIT_TMP:?}" "/etc/systemd/system/qveild-${ROLE}.service"
 
 echo "==> [5/5] Enabling and starting qveild-${ROLE}..."
 systemctl daemon-reload

@@ -7,6 +7,7 @@
 #   - /usr/bin/qveil-whisper-desktop
 #   - /usr/bin/qveil-whisper-gtk (when GTK3 + WebKit2GTK dev headers are available on build host)
 #   - /usr/share/applications/qveil-whisper.desktop
+#   - /usr/share/icons/hicolor/256x256/apps/qveil-whisper.png (+ /usr/share/pixmaps/qveil-whisper.png)
 #   - /usr/lib/systemd/user/qveil-whisper.service
 #
 # Uses dpkg-deb when available, with a portable `ar` + `tar` fallback for macOS/CI.
@@ -15,7 +16,7 @@
 #   ./apps/desktop/linux/build-whisper-deb.sh [version] [arch] [bin_dir] [out_dir]
 set -euo pipefail
 
-VERSION="${1:-1.6.2}"
+VERSION="${1:-1.6.7}"
 ARCH="${2:-amd64}"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 BIN_DIR="${3:-$REPO/dist/qveil-release/qveil-v${VERSION}-linux-${ARCH}}"
@@ -23,6 +24,7 @@ OUT_DIR="${4:-$REPO/dist/qveil-release}"
 DESKTOP_SRC="$REPO/apps/desktop/linux/qveil-whisper.desktop"
 LAUNCHER_SRC="$REPO/apps/desktop/linux/qveil-whisper-desktop.sh"
 GTK_SRC="$REPO/apps/desktop/linux/qveil-whisper-gtk.c"
+ICON_SRC="$REPO/apps/assets/qveil-icon-256.png"
 
 if [[ ! -f "$DESKTOP_SRC" ]]; then
   echo "ERROR: Missing desktop entry: $DESKTOP_SRC" >&2
@@ -32,11 +34,20 @@ if [[ ! -f "$LAUNCHER_SRC" ]]; then
   echo "ERROR: Missing desktop launcher: $LAUNCHER_SRC" >&2
   exit 1
 fi
+if [[ ! -f "$ICON_SRC" ]]; then
+  echo "ERROR: Missing Linux icon asset: $ICON_SRC" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
 
 STAGE="$(mktemp -d)"
-trap 'rm -rf "${STAGE:?}"' EXIT
+cleanup_stage() {
+  if [[ -n "${STAGE:-}" && "$STAGE" != "/" && -d "$STAGE" ]]; then
+    rm -rf -- "${STAGE:?}"
+  fi
+}
+trap cleanup_stage EXIT
 
 PKG_ROOT="$STAGE/pkg"
 mkdir -p \
@@ -44,6 +55,8 @@ mkdir -p \
   "$PKG_ROOT/usr/bin" \
   "$PKG_ROOT/usr/local/bin" \
   "$PKG_ROOT/usr/share/applications" \
+  "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps" \
+  "$PKG_ROOT/usr/share/pixmaps" \
   "$PKG_ROOT/usr/lib/systemd/user"
 
 resolve_binary() {
@@ -79,6 +92,8 @@ resolve_binary() {
 resolve_binary "qveil-whisper" "./cmd/qveil-whisper"
 install -m 0755 "$LAUNCHER_SRC" "$PKG_ROOT/usr/bin/qveil-whisper-desktop"
 install -m 0644 "$DESKTOP_SRC" "$PKG_ROOT/usr/share/applications/qveil-whisper.desktop"
+install -m 0644 "$ICON_SRC" "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/qveil-whisper.png"
+install -m 0644 "$ICON_SRC" "$PKG_ROOT/usr/share/pixmaps/qveil-whisper.png"
 
 build_gtk_shell_if_available() {
   if [[ ! -f "$GTK_SRC" ]]; then
@@ -121,13 +136,14 @@ build_gtk_shell_if_available() {
     chmod 0755 "$PKG_ROOT/usr/bin/qveil-whisper-gtk"
   else
     echo "==> WARNING: Optional qveil-whisper-gtk build failed; continuing with browser app-window launcher." >&2
-    rm -f "$PKG_ROOT/usr/bin/qveil-whisper-gtk"
+    rm -f -- "${PKG_ROOT:?}/usr/bin/qveil-whisper-gtk"
   fi
 }
 
 build_gtk_shell_if_available
 
-cat >"$PKG_ROOT/usr/lib/systemd/user/qveil-whisper.service" <<'EOF'
+SERVICE_TMP="$STAGE/qveil-whisper.service.tmp"
+cat >"$SERVICE_TMP" <<'EOF'
 [Unit]
 Description=Q-Veil Whisper Post-Quantum Messenger
 Documentation=https://vpn.tsotchke.net
@@ -149,11 +165,12 @@ LockPersonality=true
 [Install]
 WantedBy=default.target
 EOF
-chmod 0644 "$PKG_ROOT/usr/lib/systemd/user/qveil-whisper.service"
+install -m 0644 "$SERVICE_TMP" "$PKG_ROOT/usr/lib/systemd/user/qveil-whisper.service"
 
 INSTALLED_SIZE="$(du -sk "$PKG_ROOT/usr" | awk '{print $1}')"
 
-cat >"$PKG_ROOT/DEBIAN/control" <<EOF
+CONTROL_TMP="$STAGE/control.tmp"
+cat >"$CONTROL_TMP" <<EOF
 Package: qveil-whisper
 Version: ${VERSION}
 Section: net
@@ -166,20 +183,29 @@ Description: Q-Veil Whisper Post-Quantum Messenger (ML-KEM-1024 + HQC-256 + X255
  Self-sovereign post-quantum end-to-end encrypted messenger with a built-in
  Q-Veil VPN shield and loopback web UI, including a systemd --user service unit.
 EOF
+install -m 0644 "$CONTROL_TMP" "$PKG_ROOT/DEBIAN/control"
 
-cat >"$PKG_ROOT/DEBIAN/postinst" <<'EOF'
+POSTINST_TMP="$STAGE/postinst.tmp"
+cat >"$POSTINST_TMP" <<'EOF'
 #!/bin/sh
 set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true
 fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
 echo "Q-Veil Whisper installed. Enable background service for your user with:"
 echo "  systemctl --user daemon-reload && systemctl --user enable --now qveil-whisper.service"
 EOF
-chmod 0755 "$PKG_ROOT/DEBIAN/postinst"
+install -m 0755 "$POSTINST_TMP" "$PKG_ROOT/DEBIAN/postinst"
 
 DEB_PATH="$OUT_DIR/qveil-whisper_${VERSION}_${ARCH}.deb"
-rm -f "$DEB_PATH"
+if [[ -z "$DEB_PATH" || "$DEB_PATH" == "/" || "$DEB_PATH" != *.deb ]]; then
+  echo "ERROR: Refusing to clean unsafe DEB_PATH: $DEB_PATH" >&2
+  exit 1
+fi
+rm -f -- "${DEB_PATH:?}"
 
 if command -v dpkg-deb >/dev/null 2>&1; then
   if dpkg-deb --help 2>&1 | grep -q -- '--root-owner-group'; then
@@ -191,7 +217,9 @@ elif command -v ar >/dev/null 2>&1; then
   echo "==> dpkg-deb not found; assembling .deb via portable ar + tar fallback..."
   AR_STAGE="$STAGE/ar"
   mkdir -p "$AR_STAGE"
-  printf '2.0\n' >"$AR_STAGE/debian-binary"
+  DEBIAN_BIN_TMP="$AR_STAGE/debian-binary.tmp"
+  printf '2.0\n' >"$DEBIAN_BIN_TMP"
+  install -m 0644 "$DEBIAN_BIN_TMP" "$AR_STAGE/debian-binary"
   TAR_OWNER_FLAGS=()
   if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
     TAR_OWNER_FLAGS=(--owner=0 --group=0)

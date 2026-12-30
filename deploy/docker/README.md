@@ -15,13 +15,13 @@ From the repository root:
 
 ```bash
 # Single-arch local build
-docker build -f deploy/docker/Dockerfile -t qveil:1.6.2 .
+docker build -f deploy/docker/Dockerfile -t qveil:1.6.7 .
 
 # Multi-arch build for linux/amd64 + linux/arm64 hosts
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f deploy/docker/Dockerfile \
-  -t ghcr.io/tsotchke-corporation/qveil:1.6.2 \
+  -t ghcr.io/tsotchke-corporation/qveil:1.6.7 \
   --push .
 ```
 
@@ -29,11 +29,11 @@ docker buildx build \
 
 ## Compose Profiles
 
-Set `QVEIL_IMAGE=qveil:1.6.2` if running a locally built image instead of the registry tag.
+Set `QVEIL_IMAGE=qveil:1.6.7` if running a locally built image instead of the registry tag.
 
 ### 1. Whisper Messenger (`--profile whisper`)
 
-Runs `qveil-whisper` bound to host loopback `http://127.0.0.1:9098` with an encrypted persistent volume at `/data` and a healthcheck against `/api/whisper/profile`:
+Runs `qveil-whisper` bound to host loopback `http://127.0.0.1:9098` with an encrypted persistent volume at `/data` and a healthcheck against `/api/whisper/health`:
 
 ```bash
 docker compose -f deploy/docker/docker-compose.yml --profile whisper up -d
@@ -46,7 +46,7 @@ Exposes any local service or sibling container as an uncensorable `<64-hex>.qvei
 ```bash
 QVEIL_RENDEZVOUS=relay.example.net:9103 \
 QVEIL_MESH_BACKEND=127.0.0.1:11434 \
-QVEIL_MESH_NAME=computer-mesh \
+QVEIL_MESH_NAME=ollama-mesh \
   docker compose -f deploy/docker/docker-compose.yml --profile mesh-sidecar up -d
 ```
 
@@ -71,7 +71,7 @@ To restrict access to specific peers, pass `-allow <idHex1,idHex2>`. To reach th
 On a client node, dial the exposed service onto a strictly loopback-only port:
 
 ```bash
-docker run --rm --network host qveil:1.6.2 \
+docker run --rm --network host qveil:1.6.7 \
   /usr/local/bin/qveil-mesh connect \
   -rendezvous relay.example.net:9103 \
   -target <idHex>.qveil \
@@ -104,13 +104,13 @@ Supported `QVEIL_RELAY_MODE` values: `guard`, `middle`, `exit`, `rendezvous`, `m
 Build `dist/qveil-release/qveil-whisper_<version>_<arch>.deb` (works on Ubuntu CI via `dpkg-deb` and on macOS via the portable `ar` + `tar` fallback):
 
 ```bash
-./apps/desktop/linux/build-whisper-deb.sh 1.6.2 amd64
+./apps/desktop/linux/build-whisper-deb.sh 1.6.7 amd64
 ```
 
 Install and enable the bundled `systemd --user` service:
 
 ```bash
-sudo dpkg -i dist/qveil-release/qveil-whisper_1.6.2_amd64.deb
+sudo dpkg -i dist/qveil-release/qveil-whisper_1.6.7_amd64.deb
 systemctl --user daemon-reload
 systemctl --user enable --now qveil-whisper.service
 ```
@@ -118,5 +118,7 @@ systemctl --user enable --now qveil-whisper.service
 The package installs:
 
 - `/usr/local/bin/qveil-whisper`
+- `/usr/bin/qveil-whisper-desktop` (and optional native `/usr/bin/qveil-whisper-gtk`)
 - `/usr/share/applications/qveil-whisper.desktop`
+- `/usr/share/icons/hicolor/256x256/apps/qveil-whisper.png` (plus `/usr/share/pixmaps/qveil-whisper.png`)
 - `/usr/lib/systemd/user/qveil-whisper.service`
