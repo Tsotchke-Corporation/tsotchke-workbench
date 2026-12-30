@@ -141,6 +141,19 @@ const statusPageHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Q-Veil VPN — Live Network Status &amp; Formal Proofs</title>
+<meta name="description" content="Live status, bare-metal relay health, and machine-checked ProVerif &amp; Z3 formal security proofs for Q-Veil VPN.">
+<meta property="og:title" content="Q-Veil VPN — Live Network Status &amp; Formal Proofs">
+<meta property="og:description" content="Live status, 7-city bare-metal relay health, and machine-checked ProVerif &amp; Z3 formal security proofs for Q-Veil VPN.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Tsotchke Corporation">
+<meta property="og:url" content="https://vpn.tsotchke.net/status">
+<meta property="og:image" content="https://vpn.tsotchke.net/og-vpn.jpg?v=20261230s">
+<meta property="og:image:secure_url" content="https://vpn.tsotchke.net/og-vpn.jpg?v=20261230s">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://vpn.tsotchke.net/og-vpn.jpg?v=20261230s">
 <style>
   :root { --bg:#080c14; --card:#111827; --border:#1f2a44; --fg:#f1f5f9; --muted:#94a3b8; --accent:#22d3ee; --ok:#34d399; --err:#f87171; }
   * { box-sizing:border-box; }

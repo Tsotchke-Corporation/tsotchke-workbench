@@ -214,6 +214,7 @@
       onMessage,
       onBinaryMessage,
       onPeerJoined,
+      onServerRestart,
     }) {
       this.baseUrl = baseUrl;
       this.roomId = roomId;
@@ -235,12 +236,19 @@
       this.onMessage = onMessage || (() => {});
       this.onBinaryMessage = onBinaryMessage || (() => {});
       this.onPeerJoined = onPeerJoined || (() => {});
+      this.onServerRestart = typeof onServerRestart === 'function' ? onServerRestart : null;
       this.identity = null;
       this.broadcasterPinHex = '';
       this.senderId = null;
       this.peerIdHex = null;
       this.sinceSeq = 0;
       this._ackSeq = 0;
+      this._serverInstanceId = null;
+      this._instanceResetCount = 0;
+      this._seenServerInstanceIds = new Map();
+      this._lastRoomSeqResetMaxSeq = null;
+      this._relayResetEpoch = 0;
+      this._pendingRepollAfterReset = false;
       this.pollTimer = null;
       this._es = null;
       this._stopped = false;
@@ -316,6 +324,171 @@
       return Math.round(sec * 1000);
     }
 
+    _resetRelayTransportState({
+      reason = 'server_restart',
+      previousInstanceId = null,
+      serverInstanceId = this._serverInstanceId,
+      roomMaxSeq = 0,
+      deferPoll = false,
+      sendKeepalive = true,
+    } = {}) {
+      // Reset ONLY relay transport cursors & dedup caches.
+      // NEVER reset PQ session keys (txKey, rxKey, txPrefix, rxPrefix, mediaSessionKey),
+      // AEAD counters/replay windows (txSeq, rxHighest, rxBitmap, _rxInFlight),
+      // handshake state (state, locked, sas, transcriptHashHex), or peer identity!
+      this._relayResetEpoch += 1;
+      this.sinceSeq = 0;
+      this._ackSeq = 0;
+      this._lastDispatchedRelaySeq = 0;
+      this._seenRelaySeqs.clear();
+      this._dispatchedRelaySeqs.clear();
+      this._pendingRelayItems.clear();
+      this._inFlightBinSeqs.clear();
+      this._clearReorderTimer();
+
+      if (this.onServerRestart) {
+        try {
+          this.onServerRestart({
+            reason,
+            previousInstanceId,
+            serverInstanceId,
+            roomMaxSeq,
+            instanceResetCount: this._instanceResetCount,
+            roomId: this.roomId,
+            role: this.role,
+            mode: this.mode,
+          });
+        } catch (_e) {}
+      }
+
+      if (this._stopped) {
+        return { reset: true, pingPromise: null };
+      }
+
+      let pingPromise = null;
+      if (sendKeepalive && this.state === 'connected' && this.mode === 'p2p') {
+        // Re-claim participant slot on the restarted server immediately so the 2-party room re-locks.
+        pingPromise = this._sendEncryptedViaRelay({ type: 'qveil_ping' }).catch(() => {});
+      } else if (sendKeepalive && this.state === 'awaiting_hs2' && this.role === 'initiator' && this._msg1) {
+        // Re-post pending handshake initiation if server restarted while waiting for peer to join.
+        pingPromise = this._post(this._msg1).catch(() => {});
+      }
+
+      const hadSse = Boolean(this._es || this._sseReconnectTimer);
+      if (this._sseReconnectTimer) {
+        clearTimeout(this._sseReconnectTimer);
+        this._sseReconnectTimer = null;
+      }
+      if (this._es) {
+        try { this._es.close(); } catch (_e) {}
+        this._es = null;
+      }
+      if (hadSse && typeof EventSource === 'function') {
+        this._sseBackoffMs = 2000;
+        const reopenSse = () => {
+          if (!this._stopped && !this._es) {
+            this._startEventSource();
+          }
+        };
+        if (pingPromise) {
+          pingPromise.finally(reopenSse);
+        } else {
+          reopenSse();
+        }
+      }
+
+      if (!deferPoll) {
+        if (this._polling) {
+          this._pendingRepollAfterReset = true;
+        } else {
+          queueMicrotask(() => {
+            if (!this._stopped) {
+              this._pollOnce().catch(() => {});
+            }
+          });
+        }
+      }
+
+      return { reset: true, pingPromise };
+    }
+
+    _handleServerInstanceChange(incomingId, roomMaxSeq = null, opts = {}) {
+      if (typeof incomingId !== 'string') {
+        return { reset: false, pingPromise: null };
+      }
+      const trimmed = incomingId.trim();
+      if (!/^[0-9a-f]{8,64}$/i.test(trimmed)) {
+        return { reset: false, pingPromise: null };
+      }
+      const normalizedId = trimmed.toLowerCase();
+
+      if (this._serverInstanceId === null) {
+        this._serverInstanceId = normalizedId;
+        return { reset: false, pingPromise: null };
+      }
+
+      if (normalizedId !== this._serverInstanceId) {
+        const now = Date.now();
+        const prevSeenAt = this._seenServerInstanceIds.get(normalizedId);
+        if (typeof prevSeenAt === 'number' && (now - prevSeenAt) < 5000) {
+          // Guard against flapping or stale late responses from a previous server instance.
+          return { reset: false, pingPromise: null };
+        }
+        const previousInstanceId = this._serverInstanceId;
+        this._seenServerInstanceIds.set(previousInstanceId, now);
+        if (this._seenServerInstanceIds.size > 32) {
+          const oldestKey = this._seenServerInstanceIds.keys().next().value;
+          this._seenServerInstanceIds.delete(oldestKey);
+        }
+        this._serverInstanceId = normalizedId;
+        this._instanceResetCount += 1;
+        this._lastRoomSeqResetMaxSeq = null;
+        return this._resetRelayTransportState({
+          reason: 'server_restart',
+          previousInstanceId,
+          serverInstanceId: normalizedId,
+          roomMaxSeq: Number.isInteger(roomMaxSeq) ? roomMaxSeq : 0,
+          deferPoll: Boolean(opts && opts.deferPoll),
+          sendKeepalive: opts && opts.sendKeepalive !== undefined ? Boolean(opts.sendKeepalive) : true,
+        });
+      }
+
+      // Same serverInstanceId: detect room expiry + recreation (roomMaxSeq regressed below requested since).
+      const checkSeqRegression = !(opts && opts.checkSeqRegression === false);
+      const compareSince = opts && Number.isInteger(opts.requestedSince)
+        ? opts.requestedSince
+        : this.sinceSeq;
+      if (
+        checkSeqRegression &&
+        this.state === 'connected' &&
+        Number.isInteger(roomMaxSeq) &&
+        roomMaxSeq > 0 &&
+        roomMaxSeq < compareSince &&
+        this._lastRoomSeqResetMaxSeq !== roomMaxSeq
+      ) {
+        this._lastRoomSeqResetMaxSeq = roomMaxSeq;
+        return this._resetRelayTransportState({
+          reason: 'room_seq_regression',
+          previousInstanceId: this._serverInstanceId,
+          serverInstanceId: this._serverInstanceId,
+          roomMaxSeq,
+          deferPoll: Boolean(opts && opts.deferPoll),
+          sendKeepalive: opts && opts.sendKeepalive !== undefined ? Boolean(opts.sendKeepalive) : true,
+        });
+      }
+      if (
+        Number.isInteger(roomMaxSeq) &&
+        roomMaxSeq > 0 &&
+        this._lastRoomSeqResetMaxSeq !== null &&
+        this.sinceSeq > this._lastRoomSeqResetMaxSeq &&
+        roomMaxSeq >= this.sinceSeq
+      ) {
+        this._lastRoomSeqResetMaxSeq = null;
+      }
+
+      return { reset: false, pingPromise: null };
+    }
+
     async _post(opaqueEnvelope, opts = null) {
       const maxRetries = 4;
       const bodyObj = {
@@ -331,6 +504,7 @@
         bodyObj.pin = opts.pin.trim().toLowerCase();
       }
       const bodyStr = JSON.stringify(bodyObj);
+      const prePostSince = this.sinceSeq;
       let lastErr = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         let retryDelayMs = 250 * (2 ** attempt);
@@ -340,7 +514,26 @@
             headers: { 'Content-Type': 'application/json' },
             body: bodyStr,
           });
-          if (res.ok) return res.json();
+          if (res.ok) {
+            const data = await res.json();
+            if (data && typeof data === 'object' && typeof data.serverInstanceId === 'string') {
+              const roomRecreatedOnSameServer = (
+                this.state === 'connected' &&
+                data.seq === 1 &&
+                prePostSince > 1
+              );
+              this._handleServerInstanceChange(
+                data.serverInstanceId,
+                roomRecreatedOnSameServer ? 1 : null,
+                {
+                  sendKeepalive: false,
+                  checkSeqRegression: roomRecreatedOnSameServer,
+                  requestedSince: prePostSince,
+                }
+              );
+            }
+            return data;
+          }
           let detail = '';
           try {
             const errBody = await res.json();
@@ -379,6 +572,7 @@
       if (opts && typeof opts.pin === 'string' && opts.pin.trim()) {
         url += `&pin=${encodeURIComponent(opts.pin.trim().toLowerCase())}`;
       }
+      const prePostSince = this.sinceSeq;
       let lastErr = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         let retryDelayMs = 250 * (2 ** attempt);
@@ -388,7 +582,26 @@
             headers: { 'Content-Type': 'application/octet-stream' },
             body: frameBytes,
           });
-          if (res.ok) return res.json();
+          if (res.ok) {
+            const data = await res.json();
+            if (data && typeof data === 'object' && typeof data.serverInstanceId === 'string') {
+              const roomRecreatedOnSameServer = (
+                this.state === 'connected' &&
+                data.seq === 1 &&
+                prePostSince > 1
+              );
+              this._handleServerInstanceChange(
+                data.serverInstanceId,
+                roomRecreatedOnSameServer ? 1 : null,
+                {
+                  sendKeepalive: false,
+                  checkSeqRegression: roomRecreatedOnSameServer,
+                  requestedSince: prePostSince,
+                }
+              );
+            }
+            return data;
+          }
           let detail = '';
           try {
             const errBody = await res.json();
@@ -425,10 +638,21 @@
         try {
           const ack = this._safeAckSeq();
           let url = `${this.baseUrl}/api/qveil/chunk?roomId=${encodeURIComponent(this.roomId)}&seq=${encodeURIComponent(seq)}`;
-          if (ack > 0) url += `&ackSeq=${ack}`;
+          if (ack > 0) {
+            url += `&ackSeq=${ack}`;
+            if (this._serverInstanceId) url += `&instanceId=${encodeURIComponent(this._serverInstanceId)}`;
+          }
           if (this.senderId) url += `&senderId=${encodeURIComponent(this.senderId)}`;
           const res = await fetch(url);
           if (res.ok) return new Uint8Array(await res.arrayBuffer());
+          if (res.status === 404) {
+            try {
+              const errBody = await res.json();
+              if (errBody && typeof errBody.serverInstanceId === 'string') {
+                this._handleServerInstanceChange(errBody.serverInstanceId, null, { checkSeqRegression: false });
+              }
+            } catch (_e) {}
+          }
           const err = new Error(`Binary chunk GET failed: HTTP ${res.status}`);
           err.status = res.status;
           if (res.status === 429) {
@@ -622,10 +846,17 @@
     async _pollOnce() {
       if (this._polling) return;
       this._polling = true;
+      let needsImmediateRepoll = false;
+      let pendingPingPromise = null;
       try {
+        const pollSince = this.sinceSeq;
+        const startEpoch = this._relayResetEpoch;
         const ack = this._safeAckSeq();
-        let url = `${this.baseUrl}/api/qveil/poll?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}`;
-        if (ack > 0 && !(this.mode === 'broadcast' && this.role === 'responder')) url += `&ackSeq=${ack}`;
+        let url = `${this.baseUrl}/api/qveil/poll?roomId=${encodeURIComponent(this.roomId)}&since=${pollSince}`;
+        if (ack > 0 && !(this.mode === 'broadcast' && this.role === 'responder')) {
+          url += `&ackSeq=${ack}`;
+          if (this._serverInstanceId) url += `&instanceId=${encodeURIComponent(this._serverInstanceId)}`;
+        }
         if (this.senderId) url += `&senderId=${encodeURIComponent(this.senderId)}`;
         if (this.mode === 'broadcast' && this.role === 'responder') {
           url += '&role=viewer';
@@ -634,11 +865,15 @@
         let res = null;
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
           let retryDelayMs = 200 * (2 ** attempt);
-          res = await fetch(url);
-          if (res.ok) break;
-          if (res.status === 429) {
+          try {
+            res = await fetch(url);
+          } catch (_netErr) {
+            res = null;
+          }
+          if (res && res.ok) break;
+          if (res && res.status === 429) {
             retryDelayMs = this._parseRetryAfterMs(res);
-          } else if (res.status >= 400 && res.status < 500) {
+          } else if (res && res.status >= 400 && res.status < 500) {
             return;
           }
           if (attempt < maxRetries) {
@@ -647,12 +882,32 @@
         }
         if (!res || !res.ok) return;
         const data = await res.json();
-        const items = Array.isArray(data.messages) ? data.messages.slice() : [];
-        items.sort((a, b) => ((a && typeof a.seq === 'number' ? a.seq : 0) - (b && typeof b.seq === 'number' ? b.seq : 0)));
-        if (items.length === 0) return;
-        await this._ingestRelayItems(items, { authoritative: true });
+        const instanceCheck = this._handleServerInstanceChange(
+          data.serverInstanceId,
+          data.roomMaxSeq,
+          { deferPoll: true, requestedSince: pollSince }
+        );
+        if (instanceCheck.reset || startEpoch !== this._relayResetEpoch || this._pendingRepollAfterReset) {
+          this._pendingRepollAfterReset = false;
+          needsImmediateRepoll = true;
+          pendingPingPromise = instanceCheck.pingPromise;
+        } else {
+          const items = Array.isArray(data.messages) ? data.messages.slice() : [];
+          items.sort((a, b) => ((a && typeof a.seq === 'number' ? a.seq : 0) - (b && typeof b.seq === 'number' ? b.seq : 0)));
+          if (items.length > 0) {
+            await this._ingestRelayItems(items, { authoritative: true });
+          }
+        }
       } finally {
         this._polling = false;
+      }
+      if (needsImmediateRepoll && !this._stopped) {
+        if (pendingPingPromise) {
+          await pendingPingPromise;
+        }
+        if (!this._stopped) {
+          await this._pollOnce();
+        }
       }
     }
 
@@ -883,12 +1138,14 @@
         } else {
           this.pollTimer = setInterval(() => {
             this._pollOnce().catch((err) => {
-              this.onStatus({
-                state: 'error',
-                error: err && err.message ? err.message : String(err),
-                role: this.role,
-                roomId: this.roomId,
-              });
+              if (this.state !== 'connected') {
+                this.onStatus({
+                  state: 'error',
+                  error: err && err.message ? err.message : String(err),
+                  role: this.role,
+                  roomId: this.roomId,
+                });
+              }
             });
           }, pollIntervalMs);
         }
@@ -898,12 +1155,30 @@
 
     _startEventSource() {
       if (this._stopped || this._es || typeof EventSource !== 'function') return;
-      let url = `${this.baseUrl}/api/qveil/stream?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}&senderId=${encodeURIComponent(this.senderId || '')}`;
+      const sseSince = this.sinceSeq;
+      let url = `${this.baseUrl}/api/qveil/stream?roomId=${encodeURIComponent(this.roomId)}&since=${sseSince}&senderId=${encodeURIComponent(this.senderId || '')}`;
       if (this.mode === 'broadcast' && this.role === 'responder') {
         url += '&role=viewer';
       }
       const es = new EventSource(url);
       this._es = es;
+      if (typeof es.addEventListener === 'function') {
+        es.addEventListener('connected', (ev) => {
+          if (this._stopped || this._es !== es) return;
+          let meta = null;
+          try {
+            meta = JSON.parse(ev.data);
+          } catch (_e) {
+            return;
+          }
+          if (meta && typeof meta === 'object') {
+            this._handleServerInstanceChange(meta.serverInstanceId, meta.roomMaxSeq, {
+              fromSse: true,
+              requestedSince: sseSince,
+            });
+          }
+        });
+      }
       es.onopen = () => {
         this._sseBackoffMs = 2000;
         if (this._sseReconnectTimer) {
@@ -945,15 +1220,18 @@
           if (!this.pollTimer) {
             this.pollTimer = setInterval(() => {
               this._pollOnce().catch((err) => {
-                this.onStatus({
-                  state: 'error',
-                  error: err && err.message ? err.message : String(err),
-                  role: this.role,
-                  roomId: this.roomId,
-                });
+                if (this.state !== 'connected') {
+                  this.onStatus({
+                    state: 'error',
+                    error: err && err.message ? err.message : String(err),
+                    role: this.role,
+                    roomId: this.roomId,
+                  });
+                }
               });
             }, 2500);
           }
+          this._pollOnce().catch(() => {});
           if (!this._sseReconnectTimer) {
             const delay = this._sseBackoffMs;
             this._sseBackoffMs = Math.min(this._sseBackoffMs * 2, 30000);
@@ -969,14 +1247,17 @@
         if (!this.pollTimer && this._es === es) {
           this.pollTimer = setInterval(() => {
             this._pollOnce().catch((err) => {
-              this.onStatus({
-                state: 'error',
-                error: err && err.message ? err.message : String(err),
-                role: this.role,
-                roomId: this.roomId,
-              });
+              if (this.state !== 'connected') {
+                this.onStatus({
+                  state: 'error',
+                  error: err && err.message ? err.message : String(err),
+                  role: this.role,
+                  roomId: this.roomId,
+                });
+              }
             });
           }, 2500);
+          this._pollOnce().catch(() => {});
         }
       };
     }
@@ -999,6 +1280,9 @@
       this._pendingRelayItems.clear();
       this._dispatchedRelaySeqs.clear();
       this._seenRelaySeqs.clear();
+      this._seenServerInstanceIds.clear();
+      this._lastRoomSeqResetMaxSeq = null;
+      this._pendingRepollAfterReset = false;
       this._lastDispatchedRelaySeq = 0;
       this._inFlightBinSeqs.clear();
       this._rxInFlight.clear();
@@ -1622,6 +1906,7 @@
 
       if (this.state === 'connected' && env.kind === 'qveil_data' && env.fromRole !== this.role) {
         if (env.transcriptHashHex !== this.transcriptHashHex) return;
+        if (typeof env.ciphertextB64 !== 'string' || !env.ciphertextB64) return;
         if (!this._checkReplayWindow(env.seq)) return;
         const iv = new Uint8Array(12);
         iv.set(this.rxPrefix, 0);
@@ -1638,6 +1923,9 @@
         const msg = JSON.parse(decUtf8(pt));
         if (msg && (msg.kind === 'qveil_rtc_offer' || msg.kind === 'qveil_rtc_answer' || msg.kind === 'qveil_rtc_ice')) {
           await this._handleRtcSignal(msg);
+          return;
+        }
+        if (msg && msg.type === 'qveil_ping') {
           return;
         }
         await this.onMessage(msg);

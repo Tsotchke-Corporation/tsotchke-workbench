@@ -555,6 +555,8 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handlePortal)
+	mux.HandleFunc("/og-vpn.jpg", s.handleOGVPNImage)
+	mux.HandleFunc("/og-whisper.jpg", s.handleOGWhisperImage)
 	mux.HandleFunc("/whisper", s.handleWhisperPortal)
 	mux.HandleFunc("/whisper/", s.handleWhisperPortal)
 	mux.HandleFunc("/v1/whisper/info", s.handleWhisperInfo)

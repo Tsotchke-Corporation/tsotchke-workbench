@@ -31,6 +31,9 @@ const MIME = {
   '.js': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.wasm': 'application/wasm',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
 };
 
 function buildAllGalleryFixtures() {
@@ -1741,6 +1744,12 @@ function createAsyncDropStore(options = {}) {
 }
 
 function createWorkbenchServer(options = {}) {
+  const serverInstanceId = (
+    typeof options.serverInstanceId === 'string' &&
+    /^[0-9a-f]{8,64}$/i.test(options.serverInstanceId.trim())
+  )
+    ? options.serverInstanceId.trim().toLowerCase()
+    : crypto.randomBytes(8).toString('hex');
   const maxQveilRooms = Number.isInteger(options.maxQveilRooms) && options.maxQveilRooms > 0
     ? options.maxQveilRooms
     : QVEIL_MAX_ROOMS;
@@ -2171,9 +2180,11 @@ function createWorkbenchServer(options = {}) {
         enforceQveilGlobalCap(roomId);
         broadcastQveilSse(room, formatQveilWireMessage(msg));
         return sendJson(res, 200, {
+          ok: true,
           accepted: true,
           roomId,
           seq,
+          serverInstanceId,
           ...(msg.pin ? { pin: msg.pin } : {}),
           ttlSeconds: QVEIL_TTL_MS / 1000,
           honestScope: 'Zero-knowledge opaque relay: server stores ciphertext in bounded RAM and never holds E2E keys.',
@@ -2273,9 +2284,11 @@ function createWorkbenchServer(options = {}) {
         enforceQveilGlobalCap(roomId);
         broadcastQveilSse(room, formatQveilWireMessage(msg));
         return sendJson(res, 200, {
+          ok: true,
           accepted: true,
           roomId,
           seq,
+          serverInstanceId,
           byteSize: buf.length,
           ...(msg.pin ? { pin: msg.pin } : {}),
         });
@@ -2297,15 +2310,17 @@ function createWorkbenchServer(options = {}) {
         const rawAckSeq = Number(urlObj.searchParams.get('ackSeq') || '0');
         const ackSeq = Number.isFinite(rawAckSeq) && rawAckSeq > 2 ? Math.floor(rawAckSeq) : 0;
         const chunkSenderId = String(urlObj.searchParams.get('senderId') || '').trim().slice(0, 128);
+        const chunkInstanceId = String(urlObj.searchParams.get('instanceId') || '').trim().toLowerCase();
+        const ackInstanceOk = !chunkInstanceId || chunkInstanceId === serverInstanceId;
         pruneQveilRooms();
         const room = QVEIL_ROOMS.get(roomId);
         const found = findQveilBinaryMessage(room, rawSeq);
         const binBuf = found ? found.binBuf : null;
-        if (room && ackSeq > 2 && chunkSenderId && room.participants.has(chunkSenderId)) {
+        if (room && ackInstanceOk && ackSeq > 2 && chunkSenderId && room.participants.has(chunkSenderId)) {
           pruneQveilAckedMessages(room, ackSeq, chunkSenderId);
         }
         if (!binBuf) {
-          return sendJson(res, 404, { error: 'Binary chunk not found' });
+          return sendJson(res, 404, { error: 'Binary chunk not found', serverInstanceId });
         }
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
@@ -2366,7 +2381,11 @@ function createWorkbenchServer(options = {}) {
             room = roomRes.room;
           } else {
             // Never auto-create a 'p2p' room on GET /stream before broadcaster/initiator POSTs
-            return sendJson(res, 404, { error: 'Room not found — waiting for broadcaster or creator' });
+            return sendJson(res, 404, {
+              error: 'Room not found — waiting for broadcaster or creator',
+              serverInstanceId,
+              roomMaxSeq: 0,
+            });
           }
         }
         const maxSseForRoom = room.mode === 'broadcast' ? QVEIL_MAX_BROADCAST_SSE : QVEIL_MAX_SSE_PER_ROOM;
@@ -2379,9 +2398,11 @@ function createWorkbenchServer(options = {}) {
           'Connection': 'keep-alive',
           'X-Accel-Buffering': 'no',
           'X-Content-Type-Options': 'nosniff',
+          'X-QVeil-Server-Instance': serverInstanceId,
         });
         if (typeof res.flushHeaders === 'function') res.flushHeaders();
-        res.write(': connected\n\n');
+        const roomMaxSeq = room ? Math.max(0, room.nextSeq - 1) : 0;
+        res.write(`: connected\n\nevent: connected\ndata:${JSON.stringify({ serverInstanceId, roomId, roomMaxSeq })}\n\n`);
         for (const m of getQveilMessagesSince(room, since)) {
           const wire = formatQveilWireMessage(m);
           res.write(`id: ${wire.seq}\ndata: ${JSON.stringify(wire)}\n\n`);
@@ -2448,15 +2469,18 @@ function createWorkbenchServer(options = {}) {
             return sendJson(res, 403, { error: 'Approved QVEIL-AGENT-CERT-V1 required for agent_listener role' });
           }
         }
+        const pollInstanceId = String(urlObj.searchParams.get('instanceId') || '').trim().toLowerCase();
+        const ackInstanceOk = !pollInstanceId || pollInstanceId === serverInstanceId;
         pruneQveilRooms();
         const room = QVEIL_ROOMS.get(roomId);
-        if (room && ackSeq > 2 && role !== 'agent_listener' && pollSenderId && room.participants.has(pollSenderId)) {
+        if (room && ackInstanceOk && ackSeq > 2 && role !== 'agent_listener' && pollSenderId && room.participants.has(pollSenderId)) {
           pruneQveilAckedMessages(room, ackSeq, pollSenderId);
         }
+        const roomMaxSeq = room ? Math.max(0, room.nextSeq - 1) : 0;
         const msgs = room
           ? getQveilMessagesSince(room, since).map(formatQveilWireMessage)
           : [];
-        return sendJson(res, 200, { roomId, messages: msgs });
+        return sendJson(res, 200, { roomId, serverInstanceId, roomMaxSeq, messages: msgs });
       }
 
       // ---- Bounded Zero-Knowledge Async Encrypted File Drop Routes (0 MB Server RAM) ----
@@ -2751,11 +2775,40 @@ function createWorkbenchServer(options = {}) {
             ? '/whisper.html'
             : pathname;
       const filePath = path.normalize(path.join(PUBLIC_DIR, safePath));
-      if (!filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      if (!filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(filePath)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Not found');
+      }
+      const stat = fs.statSync(filePath);
+      if (stat.isDirectory()) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         return res.end('Not found');
       }
       const ext = path.extname(filePath);
+      const isStaticImage = ext === '.jpg' || ext === '.jpeg' || ext === '.png';
+      const isWhisperPage = safePath === '/whisper.html';
+      const isDropPage = safePath === '/drop.html';
+      const cspHeader = isWhisperPage
+        ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' https://vpn.tsotchke.net https://whisper.tsotchke.net https://workbench.tsotchke.net; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        : isDropPage
+          ? "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self' https://vpn.tsotchke.net https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+          : "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'";
+      const headers = {
+        'Content-Type': MIME[ext] || 'application/octet-stream',
+        'Content-Length': String(stat.size),
+        'Cache-Control': isStaticImage ? 'public, max-age=86400' : 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': cspHeader,
+      };
+      if (safePath === '/qveil_drop_sw.js') {
+        headers['Service-Worker-Allowed'] = '/';
+      }
+      if (req.method === 'HEAD') {
+        res.writeHead(200, headers);
+        return res.end();
+      }
       const fileStream = fs.createReadStream(filePath);
       fileStream.on('error', () => {
         if (!res.headersSent) res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -2765,24 +2818,6 @@ function createWorkbenchServer(options = {}) {
         if (res.writableEnded || res.destroyed) {
           fileStream.destroy();
           return;
-        }
-        const isWhisperPage = safePath === '/whisper.html';
-        const isDropPage = safePath === '/drop.html';
-        const cspHeader = isWhisperPage
-          ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' https://vpn.tsotchke.net https://whisper.tsotchke.net https://workbench.tsotchke.net; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
-          : isDropPage
-            ? "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self' https://vpn.tsotchke.net https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-            : "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'";
-        const headers = {
-          'Content-Type': MIME[ext] || 'application/octet-stream',
-          'Cache-Control': 'no-cache',
-          'X-Content-Type-Options': 'nosniff',
-          'X-Frame-Options': 'DENY',
-          'Referrer-Policy': 'no-referrer',
-          'Content-Security-Policy': cspHeader,
-        };
-        if (safePath === '/qveil_drop_sw.js') {
-          headers['Service-Worker-Allowed'] = '/';
         }
         res.writeHead(200, headers);
         fileStream.pipe(res);
@@ -2799,6 +2834,7 @@ function createWorkbenchServer(options = {}) {
     asyncDropStore.close();
   });
   server.asyncDropStore = asyncDropStore;
+  server.serverInstanceId = serverInstanceId;
   return server;
 }
 

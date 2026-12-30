@@ -426,7 +426,7 @@ test('Test 1c (B-4a): drop.js storage hierarchy (Picker -> OPFS createWritable -
   }
   const workerHandle = await drop.tryOpenOpfsWorker('qv-safari-600mb', 4096, MockWorkerCtor);
   assert.ok(workerHandle);
-  assert.equal(capturedWorkerUrl, '/qveil_opfs_worker.js?v=20261230r');
+  assert.equal(capturedWorkerUrl, '/qveil_opfs_worker.js?v=20261230s');
   assert.equal(workerHandle.mode, 'opfs_worker');
   assert.equal(workerHandle.fileName, 'qveil-drop-qv-safari-600mb.part');
 
@@ -711,7 +711,7 @@ test('Test 3 (B-5): Broadcast #ik= URL generation/parsing, viewer 403 guards, & 
   assert.equal(drop.isBroadcastViewerClient({ mode: 'p2p', role: 'responder', state: 'connected' }), false);
   assert.equal(drop.canSendControlToRoom({ mode: 'p2p', role: 'responder', state: 'connected' }), true);
 
-  // 3. drop.html checks: ?v=20261230r cache-buster, unmute overlay, viewer controls, security banner, zero CSP violations
+  // 3. drop.html checks: ?v=20261230s cache-buster, unmute overlay, viewer controls, security banner, zero CSP violations
   const dropHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'drop.html'), 'utf8');
   const dropJs = fs.readFileSync(path.join(PUBLIC_DIR, 'drop.js'), 'utf8');
   const workerJs = fs.readFileSync(path.join(PUBLIC_DIR, 'qveil_opfs_worker.js'), 'utf8');
@@ -719,7 +719,7 @@ test('Test 3 (B-5): Broadcast #ik= URL generation/parsing, viewer 403 guards, & 
   const scriptTags = [...dropHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
   assert.ok(scriptTags.length >= 7, 'Expected all external script tags in drop.html');
   for (const [, attrs, body] of scriptTags) {
-    assert.match(attrs, /\bsrc="\/[^"]+\?v=20261230r"/, `Script tag must have ?v=20261230r cache-buster: ${attrs}`);
+    assert.match(attrs, /\bsrc="\/[^"]+\?v=20261230s"/, `Script tag must have ?v=20261230s cache-buster: ${attrs}`);
     assert.equal(body.trim(), '', 'ZERO inline <script> bodies allowed (CSP strict script-src)');
   }
   assert.equal(dropHtml.includes('?v=20261230q'), false, 'Old cache-buster ?v=20261230q must be completely replaced');
@@ -741,7 +741,7 @@ test('Test 3 (B-5): Broadcast #ik= URL generation/parsing, viewer 403 guards, & 
   assert.ok(dropJs.includes('expectedBroadcasterPin'), 'drop.js must pass expectedBroadcasterPin to QVeilLivestream');
   assert.ok(dropJs.includes('onAutoplayMuted'), 'drop.js must wire onAutoplayMuted callback');
   assert.ok(dropJs.includes('onSecurityError'), 'drop.js must wire onSecurityError callback');
-  assert.ok(dropJs.includes('/qveil_opfs_worker.js?v=20261230r'), 'drop.js must load /qveil_opfs_worker.js?v=20261230r');
+  assert.ok(dropJs.includes('/qveil_opfs_worker.js?v=20261230s'), 'drop.js must load /qveil_opfs_worker.js?v=20261230s');
 
   // ZERO internal names across all 3 public assets
   const forbiddenInternalRe = /\b(wave\s*121\w*|b-4[ab]?|b-5|tsotchke-chan|mothra|selenite|old-donkey|antigravity|claude|codex)\b/i;

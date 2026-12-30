@@ -816,7 +816,7 @@ test('6. OPFS Completed Vault survives sweep/reload, explicit Burn deletes file,
   assert.deepEqual(resent.sort((a, b) => a - b), [3, 6, 7, 8, 9]);
 });
 
-test('7. Background-Tab Anti-Throttle (Web Lock + Worker Heartbeat), cache-bust ?v=20261230r, CSP & zero internal names', async () => {
+test('7. Background-Tab Anti-Throttle (Web Lock + Worker Heartbeat), cache-bust ?v=20261230s, CSP & zero internal names', async () => {
   // 7a. Web Lock acquires qveil-drop-active-<id> and holds until release()
   let heldLockName = null;
   let lockResolved = false;
@@ -852,7 +852,7 @@ test('7. Background-Tab Anti-Throttle (Web Lock + Worker Heartbeat), cache-bust 
   await new Promise((r) => setTimeout(r, 220));
   assert.equal(ticks.length, countAtStop, 'Heartbeat must stop immediately after stop_heartbeat');
 
-  // 7c. Cache-bust ?v=20261230r, strict CSP (zero inline scripts or on*= handlers), zero internal names
+  // 7c. Cache-bust ?v=20261230s, strict CSP (zero inline scripts or on*= handlers), zero internal names
   const dropHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'drop.html'), 'utf8');
   const dropJs = fs.readFileSync(path.join(PUBLIC_DIR, 'drop.js'), 'utf8');
   const workerJs = fs.readFileSync(path.join(PUBLIC_DIR, 'qveil_opfs_worker.js'), 'utf8');
@@ -861,11 +861,11 @@ test('7. Background-Tab Anti-Throttle (Web Lock + Worker Heartbeat), cache-bust 
   const scriptTags = [...dropHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
   assert.ok(scriptTags.length >= 7);
   for (const [, attrs, body] of scriptTags) {
-    assert.match(attrs, /\bsrc="\/[^"]+\?v=20261230r"/, `Expected ?v=20261230r in ${attrs}`);
+    assert.match(attrs, /\bsrc="\/[^"]+\?v=20261230s"/, `Expected ?v=20261230s in ${attrs}`);
     assert.equal(body.trim(), '', 'ZERO inline <script> bodies allowed');
   }
-  assert.equal(drop.OPFS_WORKER_URL, '/qveil_opfs_worker.js?v=20261230r');
-  assert.equal(drop.SW_URL, '/qveil_drop_sw.js?v=20261230r');
+  assert.equal(drop.OPFS_WORKER_URL, '/qveil_opfs_worker.js?v=20261230s');
+  assert.equal(drop.SW_URL, '/qveil_drop_sw.js?v=20261230s');
   assert.equal(/\bon[a-z]+\s*=/i.test(dropHtml), false, 'ZERO inline on*= handlers allowed in drop.html');
   assert.equal(/\bonclick\s*=/i.test(dropJs), false, 'ZERO inline onclick= handlers allowed in drop.js');
 

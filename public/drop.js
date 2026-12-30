@@ -17,8 +17,8 @@
   const NACK_BATCH_LIMIT = 32; // Max missing chunk indices tracked per file_nack (burst capped to ACK_WINDOW_CHUNKS)
   const STALL_NACK_MS = 6000; // Auto-NACK if no new chunk arrives for 6 seconds
   const OUTGOING_TTL_MS = 10 * 60 * 1000; // Expire genuinely IDLE outbound transfers after 10 min of inactivity
-  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261230r';
-  const SW_URL = '/qveil_drop_sw.js?v=20261230r';
+  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261230s';
+  const SW_URL = '/qveil_drop_sw.js?v=20261230s';
   const OPFS_WORKER_INIT_TIMEOUT_MS = 15_000;
   const OPFS_WORKER_OP_TIMEOUT_MS = 60_000;
   const AUTO_DOWNLOAD_STORAGE_KEY = 'qveil_drop_auto_download';

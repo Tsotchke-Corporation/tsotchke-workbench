@@ -350,6 +350,18 @@ const issuerPortalHTML = `<!doctype html>
 <meta property="og:title" content="Q-Veil VPN — Post-Quantum Privacy Without Accounts">
 <meta property="og:description" content="Zero-account post-quantum multi-hop VPN with RFC 9474 blind access passes. 7 independent bare-metal cities across 6 countries. v1.6.9 for macOS, Android, Windows, and Linux.">
 <meta property="og:type" content="website">
+<meta property="og:site_name" content="Tsotchke Corporation">
+<meta property="og:url" content="https://vpn.tsotchke.net/">
+<meta property="og:image" content="https://vpn.tsotchke.net/og-vpn.jpg?v=20261230s">
+<meta property="og:image:secure_url" content="https://vpn.tsotchke.net/og-vpn.jpg?v=20261230s">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Q-Veil VPN — Post-Quantum Privacy Without Accounts">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Q-Veil VPN — Post-Quantum Privacy Without Accounts">
+<meta name="twitter:description" content="Zero-account post-quantum multi-hop VPN with RFC 9474 blind access passes across 7 bare-metal cities. macOS, Android, Windows, and Linux.">
+<meta name="twitter:image" content="https://vpn.tsotchke.net/og-vpn.jpg?v=20261230s">
 <style>
   :root {
     --bg: #080c14;

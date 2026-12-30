@@ -450,8 +450,8 @@ test('Drop UI & Static Assets: /drop serves v=20261230q, Bot Shield, Pairing PIN
     assert.ok(csp.includes("worker-src 'self' blob:"));
     assert.ok(csp.includes("connect-src 'self'"));
     const html = await htmlRes.text();
-    assert.ok(html.includes('?v=20261230r'));
-    assert.ok(html.includes('/qveil_livestream.js?v=20261230r'));
+    assert.ok(html.includes('?v=20261230s'));
+    assert.ok(html.includes('/qveil_livestream.js?v=20261230s'));
     assert.ok(html.includes('Encrypted Room Ready — Click to Join'));
     assert.ok(html.includes('Generate 6-Digit PIN'));
     assert.ok(html.includes('id="create-broadcast-btn"'));

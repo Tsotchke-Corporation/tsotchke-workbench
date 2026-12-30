@@ -101,7 +101,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 mkdir -p -- "${OUT_DIR}"
-chmod 700 -- "${OUT_DIR}"
+chmod -- 700 "${OUT_DIR}"
 
 # Write ephemeral Go provisioning & verification helper (runs against real interop/go/qveil crypto).
 cat > "${TMP_WORK_DIR}/helper.go" <<'GOEOF'

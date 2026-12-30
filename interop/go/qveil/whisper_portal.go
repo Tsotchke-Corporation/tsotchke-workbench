@@ -75,7 +75,22 @@ const whisperPortalHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Q-Veil Whisper — Post-Quantum Messenger with Built-In VPN Shield</title>
-<meta name="description" content="Zero-account post-quantum end-to-end encrypted messenger with a built-in multi-hop Q-Veil VPN Shield, 60-digit Safety Numbers, disappearing messages, and native Linux &amp; Docker apps.">
+<meta name="description" content="Zero-account post-quantum end-to-end encrypted messenger with a built-in multi-hop Q-Veil VPN Shield, 60-digit Safety Numbers, disappearing messages, and native macOS, Linux, Windows &amp; Android apps.">
+<meta property="og:title" content="Q-Veil Whisper — Post-Quantum Messenger with Built-In VPN Shield">
+<meta property="og:description" content="Zero-account post-quantum end-to-end encrypted messenger with built-in multi-hop Q-Veil VPN Shield, 60-digit Safety Numbers, voice/video calls, and native apps.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Tsotchke Corporation">
+<meta property="og:url" content="https://whisper.tsotchke.net/">
+<meta property="og:image" content="https://whisper.tsotchke.net/og-whisper.jpg?v=20261230s">
+<meta property="og:image:secure_url" content="https://whisper.tsotchke.net/og-whisper.jpg?v=20261230s">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Q-Veil Whisper — Post-Quantum E2E Messenger + Built-In VPN Shield">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Q-Veil Whisper — Post-Quantum Messenger with Built-In VPN Shield">
+<meta name="twitter:description" content="Zero-account post-quantum end-to-end encrypted messenger with built-in multi-hop Q-Veil VPN Shield, 60-digit Safety Numbers, voice/video calls, and native apps.">
+<meta name="twitter:image" content="https://whisper.tsotchke.net/og-whisper.jpg?v=20261230s">
 <style>
   :root {
     --bg:#060911; --bg2:#0b1120; --card:#101726; --card2:#131c2e; --border:#1e293b; --border2:#2a3a54;
