@@ -327,6 +327,7 @@ function createWorkbenchServer() {
       const ext = path.extname(filePath);
       res.writeHead(200, {
         'Content-Type': MIME[ext] || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
         'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'",
