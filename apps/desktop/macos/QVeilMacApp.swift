@@ -36,6 +36,8 @@ final class MacVpnModel: ObservableObject {
     @Published var autoRoute = true
     @Published var statusMessage = ""
     @Published var relayRttMs: [String: Int] = [:]
+    @Published var updateAvailableVersion: String = ""
+    @Published var updateReleaseURL: String = ""
 
     var onConnect: ((MacCircuitPreset, Bool) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -84,6 +86,32 @@ struct QVeilMacDashboardView: View {
                             .padding(.vertical, 4)
                             .background(accent.opacity(0.16))
                             .clipShape(Capsule())
+                    }
+
+                    if !model.updateAvailableVersion.isEmpty {
+                        Button(action: {
+                            let urlStr = model.updateReleaseURL.isEmpty
+                                ? "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/latest"
+                                : model.updateReleaseURL
+                            if urlStr.hasPrefix("https://"), let url = URL(string: urlStr) {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }) {
+                            HStack {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .foregroundColor(cyan)
+                                Text("Update \(model.updateAvailableVersion) available ->")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(cyan)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(cyan.opacity(0.12))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(cyan.opacity(0.45), lineWidth: 1))
+                            .cornerRadius(10)
+                        }
+                        .buttonStyle(.plain)
                     }
 
                     // Hero Power Card
@@ -204,7 +232,7 @@ struct QVeilMacDashboardView: View {
                     .cornerRadius(14)
 
                     HStack(spacing: 10) {
-                        Button("Get 30-Day Pass ($9)") { model.onBuyPass?() }
+                        Button("Buy 60 Passes ($5)") { model.onBuyPass?() }
                         Button("Force SPQR Rekey") { model.onRekey?() }
                             .disabled(!model.connected)
                         Button("Verify Exit IP") { model.onAudit?() }
@@ -268,6 +296,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         startStatusPolling()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.fetchRelayRtts()
+            self?.checkForClientUpdate()
         }
     }
 
@@ -523,6 +552,23 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }.resume()
     }
 
+    private func checkForClientUpdate() {
+        guard let url = URL(string: "http://\(listenAddr)/api/update/check") else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let self = self, let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let available = (json["updateAvailable"] as? Bool) ?? false
+            let latest = (json["latestVersion"] as? String) ?? ""
+            let releaseUrl = (json["releaseUrl"] as? String) ?? ""
+            if available && !latest.isEmpty {
+                DispatchQueue.main.async {
+                    self.model.updateAvailableVersion = latest
+                    self.model.updateReleaseURL = releaseUrl
+                }
+            }
+        }.resume()
+    }
+
     private func runInTunnelAudit() {
         guard let url = URL(string: "http://\(listenAddr)/api/audit") else { return }
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
@@ -679,7 +725,7 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             }
             DispatchQueue.main.async {
                 NSWorkspace.shared.open(openUrl)
-                self.model.statusMessage = "Complete checkout in browser — auto-minting 30 blind passes..."
+                self.model.statusMessage = "Complete checkout in browser — auto-minting 60 blind passes..."
             }
             guard let mintUrl = URL(string: "http://\(self.listenAddr)/api/wallet/mint-stripe") else { return }
             for _ in 0..<100 {

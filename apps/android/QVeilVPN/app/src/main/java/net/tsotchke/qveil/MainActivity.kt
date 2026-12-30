@@ -192,6 +192,36 @@ private fun QVeilRootApp(
 ) {
     val state by QVeilStateBus.state.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
+    var updateVersion by remember { mutableStateOf("") }
+    var updateReleaseUrl by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        delay(1200)
+        val result = withContext(Dispatchers.IO) {
+            try {
+                val conn = java.net.URL("http://127.0.0.1:9099/api/update/check").openConnection() as java.net.HttpURLConnection
+                conn.requestMethod = "GET"
+                conn.connectTimeout = 2500
+                conn.readTimeout = 4000
+                if (conn.responseCode == 200) {
+                    val text = conn.inputStream.bufferedReader().use { it.readText() }
+                    val obj = org.json.JSONObject(text)
+                    val avail = obj.optBoolean("updateAvailable", false)
+                    val latest = obj.optString("latestVersion", "")
+                    val url = obj.optString("releaseUrl", "")
+                    if (avail && latest.isNotBlank()) latest to url else null
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (result != null) {
+            updateVersion = result.first
+            updateReleaseUrl = result.second
+        }
+    }
 
     Scaffold(
         containerColor = ObsidianBg,
@@ -233,6 +263,8 @@ private fun QVeilRootApp(
             when (selectedTab) {
                 0 -> ShieldHomeScreen(
                     state = state,
+                    updateVersion = updateVersion,
+                    updateReleaseUrl = updateReleaseUrl,
                     onConnect = onConnect,
                     onDisconnect = onDisconnect,
                     onPauseCaptive = onPauseCaptive,
@@ -254,6 +286,8 @@ private fun QVeilRootApp(
 @Composable
 private fun ShieldHomeScreen(
     state: QVeilUiState,
+    updateVersion: String,
+    updateReleaseUrl: String,
     onConnect: (CircuitPreset) -> Unit,
     onDisconnect: () -> Unit,
     onPauseCaptive: () -> Unit,
@@ -312,6 +346,52 @@ private fun ShieldHomeScreen(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
+            }
+        }
+
+        // Subtle clickable update pill when a newer release is available
+        if (updateVersion.isNotBlank()) {
+            val targetUrl = updateReleaseUrl.ifBlank {
+                "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/latest"
+            }
+            Surface(
+                color = QuantumCyan.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, QuantumCyan.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        if (targetUrl.startsWith("https://")) {
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(targetUrl)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                ctx.startActivity(intent)
+                            } catch (_: Exception) {}
+                        }
+                    }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Update $updateVersion available ->",
+                        color = QuantumCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "Download",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
@@ -820,7 +900,7 @@ private fun AnonymousPassWalletScreen(state: QVeilUiState) {
                                 }
                                 ctx.startActivity(intent)
                             } catch (_: Exception) {}
-                            statusMsg = "Complete checkout in browser — auto-minting 30 blind passes..."
+                            statusMsg = "Complete checkout in browser — auto-minting 60 blind passes..."
                         }
                         for (attempt in 1..100) {
                             kotlinx.coroutines.delay(3000)
@@ -848,7 +928,7 @@ private fun AnonymousPassWalletScreen(state: QVeilUiState) {
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp)
         ) {
-            Text("Get 30-Day Anonymous Pass ($9) • Auto-Mint", color = Color(0xFF070B12), fontWeight = FontWeight.Bold)
+            Text("Buy 60 Passes ($5) • Auto-Mint", color = Color(0xFF070B12), fontWeight = FontWeight.Bold)
         }
 
         OutlinedTextField(

@@ -202,7 +202,7 @@ func TestWave90_Astra_StripeAndBlindSign_ConcurrentReplayStorm(t *testing.T) {
 	handler := srv.Handler()
 
 	// Part A: 16 concurrent identical Stripe webhook replays -> exactly 1 succeeds (200), 15 get 409.
-	evtBody := []byte(`{"id":"evt_race_001","type":"checkout.session.completed","data":{"object":{"id":"cs_test_race1234567890","mode":"payment","status":"complete","payment_status":"paid","currency":"usd","amount_total":900,"metadata":{"application":"qveil","plan_id":"vpn_monthly","voucher_quota":"30"}}}}`)
+	evtBody := []byte(`{"id":"evt_race_001","type":"checkout.session.completed","data":{"object":{"id":"cs_test_race1234567890","mode":"payment","status":"complete","payment_status":"paid","currency":"usd","amount_total":500,"metadata":{"application":"qveil","plan_id":"vpn_monthly","voucher_quota":"60"}}}}`)
 	sigHdr := SignStripeWebhookForTest(evtBody, webhookSecret, time.Now().UTC())
 
 	var whOK, whConflict atomic.Int32

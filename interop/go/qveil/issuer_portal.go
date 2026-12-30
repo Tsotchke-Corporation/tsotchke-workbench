@@ -775,12 +775,12 @@ const issuerPortalHTML = `<!doctype html>
 
         <!-- STRIPE STANDARD -->
         <div class="card featured">
-          <span class="pill beta">Most Popular · No Account</span>
-          <h3 style="margin-top:.7rem;">30-Day Pack</h3>
-          <div class="price">$9 <span>/ 30 passes ($0.30/day)</span></div>
-          <p class="muted small">1 pass = 1 unlinkable VPN session or 1 private AI request. One-time Stripe payment (no auto-renewal, no account). Passes blind-signed in your browser immediately.</p>
-          <button class="primary" style="width:100%;margin-top:.6rem;" onclick="startStripeCheckout('vpn_monthly')">Buy 30-Day Pack — $9</button>
-          <button class="ghost btn-sm" style="width:100%;margin-top:.5rem;" onclick="startStripeCheckout('vpn_yearly')">1-Year Pack: 365 Passes — $79 (Save 27%)</button>
+          <span class="pill beta">Most Popular · VPN + ZK-AI</span>
+          <h3 style="margin-top:.7rem;">Monthly Pack</h3>
+          <div class="price">$5 <span>/ 60 passes</span></div>
+          <p class="muted small">Unified RFC 9474 blind passes valid across both <strong>Q-Veil VPN</strong> and <strong><code>api.tsotchke.ai/v1</code> ZK-AI</strong>. One-time Stripe payment (no auto-renewal, no account). Passes blind-signed in your browser immediately.</p>
+          <button class="primary" style="width:100%;margin-top:.6rem;" onclick="startStripeCheckout('vpn_monthly')">Buy Monthly Pack (60 Passes) — $5</button>
+          <button class="ghost btn-sm" style="width:100%;margin-top:.5rem;" onclick="startStripeCheckout('vpn_yearly')">Yearly Pack: 365 Passes — $49 (Save 18%)</button>
         </div>
 
         <!-- SOLANA -->
@@ -788,7 +788,7 @@ const issuerPortalHTML = `<!doctype html>
           <span class="pill">25% Coin Discount · On-Chain</span>
           <h3 style="margin-top:.7rem;">Solana <code>$TSOTCHKE</code></h3>
           <div class="price">25% OFF <span>with $TSOTCHKE</span></div>
-          <p class="muted small" id="tsotchke-live-quote">Fetching live 25%-off DexScreener quote for 30-Day ($6.75) &amp; 1-Year ($59.25) packs…</p>
+          <p class="muted small" id="tsotchke-live-quote">Fetching live 25%-off DexScreener quote for Monthly ($3.75) &amp; Yearly ($36.75) unified VPN + ZK-AI packs…</p>
           <a id="solana-pay-link" class="btn btn-ghost" style="width:100%;margin-top:.6rem;" href="solana:3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc?amount=10&spl-token=4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump&label=Q-Veil%20VPN&message=Q-Veil%20Blind%20Vouchers">Open Solana Pay Wallet ↗</a>
           <div class="row" style="margin-top:.55rem;gap:.4rem;">
             <button class="primary btn-sm" style="flex:1;" onclick="createStealthInvoice('30day')" title="Generates a brand-new one-time Solana address so Solscan cannot link your wallet to Q-Veil">Stealth 30-Day Address</button>
@@ -835,8 +835,8 @@ const issuerPortalHTML = `<!doctype html>
         <select id="count" aria-label="Number of passes to mint" style="max-width:190px;">
           <option value="3">3 Passes (Free Trial)</option>
           <option value="10" selected>10 Passes (Starter)</option>
-          <option value="30">30 Passes (30-Day)</option>
-          <option value="365">365 Passes (1-Year)</option>
+          <option value="60">60 Passes (Monthly)</option>
+          <option value="365">365 Passes (Yearly)</option>
         </select>
         <button class="ghost" onclick="signSolanaClaim()" title="Prove wallet ownership to prevent on-chain front-running">Sign Solana Claim</button>
         <button class="primary" onclick="mintInBrowser()">Get My Access Passes</button>
@@ -1229,7 +1229,7 @@ async function createStealthInvoice(packId) {
       link.textContent = 'Pay Stealth Address (' + inv.requiredTokens + ' $TSOTCHKE) ↗';
     }
     const sel = document.getElementById('count');
-    if (sel && (inv.voucherQuota === 30 || inv.voucherQuota === 365)) sel.value = String(inv.voucherQuota);
+    if (sel && (inv.voucherQuota === 60 || inv.voucherQuota === 365)) sel.value = String(inv.voucherQuota);
     status.style.color = '#34d399';
     status.textContent = 'Private one-time stealth address ready! Send ' + inv.requiredTokens + ' $TSOTCHKE to ' + inv.stealthAddress + ', then paste the tx signature below.';
   } catch (err) {
@@ -1342,8 +1342,8 @@ async function loadTsotchkePricing() {
     const p1y = (d.packs || []).find(p => p.id === '1year');
     if (p30 && p1y) {
       el.innerHTML = 'Live 25% coin discount (spot $' + Number(d.spotUsd || 0).toFixed(6) + '): <strong>' +
-        Number(p30.tokens).toLocaleString() + ' $TSOTCHKE</strong> (30-Day · $6.75) · <strong>' +
-        Number(p1y.tokens).toLocaleString() + ' $TSOTCHKE</strong> (1-Year · $59.25). Paste your finalized Solana tx below.';
+        Number(p30.tokens).toLocaleString() + ' $TSOTCHKE</strong> (Monthly · $3.75) · <strong>' +
+        Number(p1y.tokens).toLocaleString() + ' $TSOTCHKE</strong> (Yearly · $36.75). Paste your finalized Solana tx below.';
       if (link) {
         link.href = 'solana:3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc?amount=' + p30.tokens +
           '&spl-token=4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump&label=Q-Veil%20VPN&message=30-Day%20Blind%20Vouchers';

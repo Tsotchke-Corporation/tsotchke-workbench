@@ -536,12 +536,16 @@ class QVeilVpnService : VpnService() {
                 .setSession("Q-Veil Post-Quantum VPN")
                 .addAddress("10.77.0.2", 32)
                 .addRoute("0.0.0.0", 0)
-                // Capture all IPv6 traffic so dual-stack 5G/LTE/Wi-Fi cannot leak IPv6 in plaintext
-                // (startL3TunPump drops ver != 4, cleanly sinkholing IPv6 and forcing Happy Eyeballs onto IPv4).
-                .addAddress("fd77::2", 128)
-                .addRoute("::", 0)
                 .setBlocking(true)
                 .setMtu(1280)
+            // Capture all IPv6 traffic when supported so dual-stack 5G/LTE/Wi-Fi cannot leak IPv6 in plaintext
+            // (startL3TunPump drops ver != 4, cleanly sinkholing IPv6 and forcing Happy Eyeballs onto IPv4).
+            try {
+                builder.addAddress("fd77::2", 128)
+                builder.addRoute("::", 0)
+            } catch (e: Exception) {
+                Log.w("QVeilVPN", "IPv6 capture skipped on this network: ${e.message}")
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)
             }

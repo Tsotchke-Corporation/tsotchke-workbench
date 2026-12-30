@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub mod chacha20poly1305;
+pub mod jni_bridge;
 pub mod tunnel;
 
 /// Standard L3 packet slab size (fits MTU 1280 + outer headers + AmneziaWG padding).
