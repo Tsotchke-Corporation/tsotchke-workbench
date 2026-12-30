@@ -1,0 +1,161 @@
+# Multi-App Q-Veil Suite Docker Compose (computer_mesh / self-hosted / relay)
+#
+# Profiles:
+#   docker compose -f deploy/docker/docker-compose.yml --profile whisper up -d
+#   docker compose -f deploy/docker/docker-compose.yml --profile mesh-sidecar up -d
+#   docker compose -f deploy/docker/docker-compose.yml --profile vpn up -d
+#   docker compose -f deploy/docker/docker-compose.yml --profile relay up -d
+#
+# All local control planes and proxies bind strictly to host loopback (127.0.0.1).
+
+x-qveil-image: &qveil-image
+  image: ${QVEIL_IMAGE:-ghcr.io/tsotchke-corporation/qveil:1.6.2}
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+    args:
+      VERSION: ${QVEIL_VERSION:-1.6.2}
+
+services:
+  # Standalone personal PQ messenger + built-in Q-Veil VPN shield.
+  qveil-whisper:
+    <<: *qveil-image
+    profiles: ["whisper"]
+    container_name: qveil-whisper
+    entrypoint: ["/usr/local/bin/qveil-whisper"]
+    command:
+      - "-listen"
+      - "0.0.0.0:9098"
+      - "-allow-lan"
+      - "-no-open"
+      - "-store"
+      - "/data/whisper-store.enc"
+    environment:
+      QVEIL_DATA_DIR: /data
+      QVEIL_WALLET_DIR: /data/wallet
+    ports:
+      - "127.0.0.1:9098:9098"
+    volumes:
+      - whisper-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9098/api/whisper/profile"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  # Drop-in zero-exposed-port sidecar template: exposes ANY container
+  # (Ollama, Selene, IRC, Gitea, Postgres, etc.) as an uncensorable <idHex>.qveil service.
+  #
+  # Shared network namespace pattern:
+  #   network_mode: "service:ollama"   # then QVEIL_MESH_BACKEND=127.0.0.1:11434
+  # Or Docker bridge backend pattern:
+  #   QVEIL_MESH_BACKEND=ollama:11434
+  qveil-mesh-sidecar:
+    <<: *qveil-image
+    profiles: ["mesh-sidecar"]
+    container_name: qveil-mesh-sidecar
+    entrypoint: ["/usr/local/bin/qveil-mesh"]
+    command:
+      - "expose"
+      - "-rendezvous"
+      - "${QVEIL_RENDEZVOUS:-127.0.0.1:9103}"
+      - "-backend"
+      - "${QVEIL_MESH_BACKEND:-127.0.0.1:11434}"
+      - "-mesh"
+      - "${QVEIL_MESH_NAME:-computer-mesh}"
+      - "-pad-cells=true"
+      # Optional private-mesh ACL (comma-separated 64-hex peer IDs):
+      # - "-allow"
+      # - "${QVEIL_MESH_ALLOW}"
+      # Optional onion-rendezvous routing through a local Q-Veil SOCKS5 proxy:
+      # - "-socks"
+      # - "127.0.0.1:1080"
+    # No host ports published: reachable exclusively via <idHex>.qveil over Q-Veil.
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+  # Headless Q-Veil VPN SOCKS5 + DNS + Web UI controller.
+  # For full container-level L3 TUN/iptables mode, add:
+  #   user: "0:0"
+  #   cap_add: ["NET_ADMIN"]
+  #   devices: ["/dev/net/tun:/dev/net/tun"]
+  qveil-vpn:
+    <<: *qveil-image
+    profiles: ["vpn"]
+    container_name: qveil-vpn
+    entrypoint: ["/usr/local/bin/qveil-ui"]
+    command:
+      - "-listen"
+      - "0.0.0.0:9099"
+      - "-no-open"
+    environment:
+      QVEIL_WALLET_DIR: /data/wallet
+    ports:
+      - "127.0.0.1:9099:9099"
+      - "127.0.0.1:1080:1080"
+      - "127.0.0.1:5353:5353/udp"
+    volumes:
+      - vpn-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9099/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  # RAM-only Q-Veil relay (guard | middle | exit | rendezvous | mix).
+  # Zero persistent disk state and zero container logs.
+  qveil-relay:
+    <<: *qveil-image
+    profiles: ["relay"]
+    container_name: qveil-relay
+    entrypoint: ["/usr/local/bin/qveild"]
+    command:
+      - "-mode"
+      - "${QVEIL_RELAY_MODE:-guard}"
+      - "-listen"
+      - "0.0.0.0:${QVEIL_RELAY_PORT:-9101}"
+      - "-pad-cells=true"
+      - "-descriptor-out"
+      - "/run/qveil/descriptor.json"
+    ports:
+      - "${QVEIL_RELAY_PORT:-9101}:${QVEIL_RELAY_PORT:-9101}"
+      - "${QVEIL_RELAY_PORT:-9101}:${QVEIL_RELAY_PORT:-9101}/udp"
+    read_only: true
+    tmpfs:
+      - /run/qveil:noexec,nosuid,size=32m,uid=65532,gid=65532
+      - /tmp:noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: "none"
+    restart: unless-stopped
+
+volumes:
+  whisper-data:
+  vpn-data:

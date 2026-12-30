@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Builds a Debian/Ubuntu .deb package for Q-Veil Whisper Post-Quantum Messenger:
+#   qveil-whisper_<version>_<arch>.deb
+#
+# Packages:
+#   - /usr/local/bin/qveil-whisper
+#   - /usr/share/applications/qveil-whisper.desktop
+#   - /usr/lib/systemd/user/qveil-whisper.service
+#
+# Uses dpkg-deb when available, with a portable `ar` + `tar` fallback for macOS/CI.
+#
+# Usage:
+#   ./apps/desktop/linux/build-whisper-deb.sh [version] [arch] [bin_dir] [out_dir]
+set -euo pipefail
+
+VERSION="${1:-1.6.2}"
+ARCH="${2:-amd64}"
+REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
+BIN_DIR="${3:-$REPO/dist/qveil-release/qveil-v${VERSION}-linux-${ARCH}}"
+OUT_DIR="${4:-$REPO/dist/qveil-release}"
+DESKTOP_SRC="$REPO/apps/desktop/linux/qveil-whisper.desktop"
+
+if [[ ! -f "$DESKTOP_SRC" ]]; then
+  echo "ERROR: Missing desktop entry: $DESKTOP_SRC" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT_DIR"
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "${STAGE:?}"' EXIT
+
+PKG_ROOT="$STAGE/pkg"
+mkdir -p \
+  "$PKG_ROOT/DEBIAN" \
+  "$PKG_ROOT/usr/local/bin" \
+  "$PKG_ROOT/usr/share/applications" \
+  "$PKG_ROOT/usr/lib/systemd/user"
+
+resolve_binary() {
+  local name="$1"
+  local pkg_path="$2"
+  local candidate_arch="$BIN_DIR/${name}-linux-${ARCH}"
+  local candidate_plain="$BIN_DIR/${name}"
+
+  if [[ -f "$candidate_arch" ]]; then
+    install -m 0755 "$candidate_arch" "$PKG_ROOT/usr/local/bin/${name}"
+    return 0
+  fi
+  if [[ -f "$candidate_plain" ]]; then
+    install -m 0755 "$candidate_plain" "$PKG_ROOT/usr/local/bin/${name}"
+    return 0
+  fi
+  if command -v go >/dev/null 2>&1 && [[ -d "$REPO/interop/go/${pkg_path#./}" ]]; then
+    echo "==> Building ${name} (linux/${ARCH}) from source..."
+    (
+      cd "$REPO/interop/go"
+      CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
+        go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" \
+        -o "$PKG_ROOT/usr/local/bin/${name}" "$pkg_path"
+    )
+    chmod 0755 "$PKG_ROOT/usr/local/bin/${name}"
+    return 0
+  fi
+
+  echo "ERROR: Could not find ${candidate_arch} or ${candidate_plain}, and source package ${pkg_path} / Go toolchain is unavailable." >&2
+  exit 1
+}
+
+resolve_binary "qveil-whisper" "./cmd/qveil-whisper"
+install -m 0644 "$DESKTOP_SRC" "$PKG_ROOT/usr/share/applications/qveil-whisper.desktop"
+
+cat >"$PKG_ROOT/usr/lib/systemd/user/qveil-whisper.service" <<'EOF'
+[Unit]
+Description=Q-Veil Whisper Post-Quantum Messenger
+Documentation=https://vpn.tsotchke.net
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/qveil-whisper -listen 127.0.0.1:9098 -no-open
+Restart=on-failure
+RestartSec=3s
+Environment=QVEIL_DATA_DIR=%h/.local/share/qveil-whisper
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=default.target
+EOF
+chmod 0644 "$PKG_ROOT/usr/lib/systemd/user/qveil-whisper.service"
+
+INSTALLED_SIZE="$(du -sk "$PKG_ROOT/usr" | awk '{print $1}')"
+
+cat >"$PKG_ROOT/DEBIAN/control" <<EOF
+Package: qveil-whisper
+Version: ${VERSION}
+Section: net
+Priority: optional
+Architecture: ${ARCH}
+Maintainer: Tsotchke Corporation <ops@tsotchke.net>
+Homepage: https://vpn.tsotchke.net
+Installed-Size: ${INSTALLED_SIZE}
+Description: Q-Veil Whisper Post-Quantum Messenger (ML-KEM-1024 + HQC-256 + X25519)
+ Self-sovereign post-quantum end-to-end encrypted messenger with a built-in
+ Q-Veil VPN shield and loopback web UI, including a systemd --user service unit.
+EOF
+
+cat >"$PKG_ROOT/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+echo "Q-Veil Whisper installed. Enable background service for your user with:"
+echo "  systemctl --user daemon-reload && systemctl --user enable --now qveil-whisper.service"
+EOF
+chmod 0755 "$PKG_ROOT/DEBIAN/postinst"
+
+DEB_PATH="$OUT_DIR/qveil-whisper_${VERSION}_${ARCH}.deb"
+rm -f "$DEB_PATH"
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+  if dpkg-deb --help 2>&1 | grep -q -- '--root-owner-group'; then
+    dpkg-deb --build --root-owner-group "$PKG_ROOT" "$DEB_PATH"
+  else
+    dpkg-deb --build "$PKG_ROOT" "$DEB_PATH"
+  fi
+elif command -v ar >/dev/null 2>&1; then
+  echo "==> dpkg-deb not found; assembling .deb via portable ar + tar fallback..."
+  AR_STAGE="$STAGE/ar"
+  mkdir -p "$AR_STAGE"
+  printf '2.0\n' >"$AR_STAGE/debian-binary"
+  TAR_OWNER_FLAGS=()
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    TAR_OWNER_FLAGS=(--owner=0 --group=0)
+  elif tar --help 2>&1 | grep -q -- '--uid'; then
+    TAR_OWNER_FLAGS=(--uid 0 --gid 0)
+  fi
+  (cd "$PKG_ROOT/DEBIAN" && COPYFILE_DISABLE=1 tar ${TAR_OWNER_FLAGS[@]+"${TAR_OWNER_FLAGS[@]}"} -czf "$AR_STAGE/control.tar.gz" .)
+  (cd "$PKG_ROOT" && COPYFILE_DISABLE=1 tar ${TAR_OWNER_FLAGS[@]+"${TAR_OWNER_FLAGS[@]}"} -czf "$AR_STAGE/data.tar.gz" ./usr)
+  (cd "$AR_STAGE" && ar rc "$DEB_PATH" debian-binary control.tar.gz data.tar.gz)
+else
+  echo "ERROR: Neither dpkg-deb nor ar is available to build .deb package." >&2
+  exit 1
+fi
+
+ls -lh "$DEB_PATH"
