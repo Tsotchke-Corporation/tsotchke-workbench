@@ -976,3 +976,91 @@ test('Livestream #13 (Wave 108B): Stealth 4096B bucket padding & Paranoid DAITA 
     else delete globalThis.MediaRecorder;
   }
 });
+
+test('Livestream #14 (Wave 113A): QVeilLivestreamController with enableFec=true + QVeilFec drops 2 shards mid-flight and recovers exact decrypted video frame', async () => {
+  const QVeilFec = require('../public/qveil_fec');
+  const pqRawKey = new Uint8Array(crypto.randomBytes(32));
+  const capturedWireShards = [];
+  const decryptedFrames = [];
+  const rxStats = [];
+
+  const txCtrl = new QVeilLivestreamController({
+    roomClient: {
+      state: 'connected',
+      role: 'initiator',
+      mediaSessionKey: pqRawKey,
+      sendEncrypted: async () => {},
+      sendBinaryEncrypted: async (meta, frame) => {
+        capturedWireShards.push({ meta, frame: new Uint8Array(frame) });
+      },
+    },
+    epochRotationMs: 0,
+    enableFec: true,
+    fecModule: QVeilFec,
+  });
+
+  const rxCtrl = new QVeilLivestreamController({
+    roomClient: {
+      state: 'connected',
+      role: 'responder',
+      mediaSessionKey: pqRawKey,
+    },
+    epochRotationMs: 0,
+    enableFec: true,
+    fecModule: QVeilFec,
+    onDecryptedFrame: (f) => decryptedFrames.push(f),
+    onStats: (s) => rxStats.push(s),
+  });
+
+  // 1) Send a 16 KiB video keyframe (> 4 KiB threshold) -> packetized into k=4 data + m=2 parity = 6 encrypted shards
+  const bigVideoFrame = new Uint8Array(crypto.randomBytes(16384));
+  const sendRes = await txCtrl.sendLiveChunk(bigVideoFrame, {
+    mimeType: 'video/webm;codecs=vp9,opus',
+    mode: 'camera',
+    privacyTier: 'standard',
+  });
+
+  assert.ok(Array.isArray(sendRes.fecShards));
+  assert.equal(sendRes.fecShards.length, 6); // k=4 + m=2
+  assert.equal(capturedWireShards.length, 6);
+  assert.ok(capturedWireShards.every((s) => s.meta.fec === true && s.meta.fecDataCount === 4 && s.meta.fecParityCount === 2));
+
+  // Verify every shard has a distinct monotonically increasing seq (unique AES-GCM IV)
+  assert.deepEqual(capturedWireShards.map((s) => s.meta.seq), [0, 1, 2, 3, 4, 5]);
+
+  // 2) Drop 2 data shards mid-flight (shard 0 and shard 2) and deliver only the remaining 4 shards (1, 3, 4, 5)
+  const droppedIndices = new Set([0, 2]);
+  const survivingShards = capturedWireShards.filter((_, idx) => !droppedIndices.has(idx));
+  assert.equal(survivingShards.length, 4);
+
+  // Tampered surviving shard must still fail closed on PQ AEAD decryption before touching FEC
+  const tamperedShard = new Uint8Array(survivingShards[0].frame);
+  tamperedShard[HEADER_BYTES + 3] ^= 0x01;
+  await assert.rejects(() => rxCtrl.handleBinaryMessage(survivingShards[0].meta, tamperedShard));
+  assert.equal(decryptedFrames.length, 0);
+
+  // Deliver the 4 intact surviving shards -> 0ms retransmit RS-FEC recovery!
+  for (const s of survivingShards) {
+    await rxCtrl.handleBinaryMessage(s.meta, s.frame);
+  }
+
+  assert.equal(decryptedFrames.length, 1);
+  assert.equal(decryptedFrames[0].fecRecovered, true);
+  assert.equal(decryptedFrames[0].isInit, true);
+  assert.deepEqual(Buffer.from(decryptedFrames[0].plainBytes), Buffer.from(bigVideoFrame));
+  assert.equal(rxCtrl.fecRecoveredFrames, 1);
+  assert.ok(rxStats.some((s) => s.fecRecoveredFrames === 1 && s.enableFec === true));
+
+  // 3) Small frame (<= 4 KiB) bypasses FEC and sends as 1 encrypted frame
+  const beforeCount = capturedWireShards.length;
+  const smallFrame = new Uint8Array(crypto.randomBytes(2048));
+  const smallRes = await txCtrl.sendLiveChunk(smallFrame, { privacyTier: 'standard' });
+  assert.equal(capturedWireShards.length, beforeCount + 1);
+  assert.equal(smallRes.meta.fec, undefined);
+  await rxCtrl.handleBinaryMessage(smallRes.meta, smallRes.encryptedFrame);
+  assert.equal(decryptedFrames.length, 2);
+  assert.deepEqual(Buffer.from(decryptedFrames[1].plainBytes), Buffer.from(smallFrame));
+
+  await txCtrl.stop();
+  await rxCtrl.stop();
+});

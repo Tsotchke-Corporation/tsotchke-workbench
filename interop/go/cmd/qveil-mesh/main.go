@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -26,6 +29,8 @@ func main() {
 		runExpose(os.Args[2:])
 	case "connect":
 		runConnect(os.Args[2:])
+	case "uft-demo", "stream-weights":
+		runUFTDemo(os.Args[2:])
 	default:
 		printUsageAndExit()
 	}
@@ -35,6 +40,8 @@ func printUsageAndExit() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  qveil-mesh expose -rendezvous <addr> -backend 127.0.0.1:6667 [-allow <idHex1,idHex2>] [-mesh <name>] [-socks <addr>] [-pad-cells=true]")
 	fmt.Fprintln(os.Stderr, "  qveil-mesh connect -rendezvous <addr> -target <idHex>.qveil -listen 127.0.0.1:16667 [-mesh <name>] [-socks <addr>] [-pad-cells=true]")
+	fmt.Fprintln(os.Stderr, "  qveil-mesh uft-demo [-bytes 524288] [-members 5] [-model georefine-puc-shard]")
+	fmt.Fprintln(os.Stderr, "  qveil-mesh stream-weights [-bytes 524288] [-members 5] [-model georefine-puc-shard]")
 	os.Exit(2)
 }
 
@@ -230,4 +237,109 @@ func spliceBidirectional(a, b net.Conn) {
 	go copyOne(a, b)
 	go copyOne(b, a)
 	wg.Wait()
+}
+
+func runUFTDemo(args []string) {
+	fs := flag.NewFlagSet("uft-demo", flag.ExitOnError)
+	shardBytes := fs.Int("bytes", 512*1024, "Simulated AI weight shard size in bytes")
+	members := fs.Int("members", 5, "Number of PQ-MLS subscriber nodes in the mesh group")
+	modelID := fs.String("model", "georefine-puc-q4", "Model ID for the signed SwarmDAG manifest")
+	_ = fs.Parse(args)
+
+	if *shardBytes <= 0 {
+		log.Fatal("-bytes must be positive")
+	}
+	if *members <= 0 {
+		log.Fatal("-members must be positive")
+	}
+
+	fmt.Printf("QVEIL-UFT v%d + PQ-MLS Mesh Capabilities:\n", qveil.UFTv2Version)
+	fmt.Printf("  Stream Classes : LiveVideo=0x%02x WhisperV3=0x%02x FileDrop=0x%02x AIWeightDAG=0x%02x\n",
+		qveil.UFTv2ClassLiveVideo, qveil.UFTv2ClassWhisperV3, qveil.UFTv2ClassFileDrop, qveil.UFTv2ClassAIWeightDAG)
+	fmt.Printf("  Group Crypto   : PQ-MLS (Hybrid X25519 + NIST FIPS-203 ML-KEM-1024 TreeKEM + PCS)\n")
+	fmt.Printf("  Frame Crypto   : RFC 9605 SFrame AES-256-GCM (21B AAD-bound UFTv2Header)\n")
+	fmt.Printf("  Weight DAG     : 16 KiB BLAKE2b-256 Merkle-DAG (CVE-2012-2459 hardened) + Triple-Family DualSign Manifest\n")
+
+	pubID, err := qveil.GenerateScopedIdentity("uft-weight-publisher")
+	if err != nil {
+		log.Fatalf("generate publisher identity: %v", err)
+	}
+	relay := qveil.NewBlindMeshRelay()
+	pubGroup, err := qveil.NewPQMLSGroup("qveil-uft-demo-room", "publisher")
+	if err != nil {
+		log.Fatalf("init PQ-MLS group: %v", err)
+	}
+	pubNode, err := qveil.NewUFTMeshNode("publisher", 0x113B, pubGroup, relay, pubID)
+	if err != nil {
+		log.Fatalf("init publisher UFTMeshNode: %v", err)
+	}
+
+	subs := make([]*qveil.UFTMeshNode, 0, *members)
+	for i := 0; i < *members; i++ {
+		id := fmt.Sprintf("mesh-peer-%02d", i+1)
+		leaf, err := qveil.GeneratePQMLSLeafKeyPair(id)
+		if err != nil {
+			log.Fatalf("generate leaf %s: %v", id, err)
+		}
+		commit, welcome, err := pubGroup.AddMember(id, leaf.Public)
+		if err != nil {
+			log.Fatalf("add member %s: %v", id, err)
+		}
+		for _, existing := range subs {
+			if err := existing.Group.ProcessCommit(commit); err != nil {
+				log.Fatalf("process commit on %s: %v", existing.NodeID, err)
+			}
+		}
+		subGroup, err := qveil.JoinPQMLSGroup(welcome, leaf)
+		if err != nil {
+			log.Fatalf("join group %s: %v", id, err)
+		}
+		subNode, err := qveil.NewUFTMeshNode(id, uint32(0x2000+i), subGroup, relay, nil)
+		if err != nil {
+			log.Fatalf("init subscriber %s: %v", id, err)
+		}
+		subNode.RegisterSender(pubNode.SenderKID, pubNode.NodeID)
+		chunkBuf := (*shardBytes+qveil.SwarmChunkSize-1)/qveil.SwarmChunkSize + 16
+		if _, err := subNode.Subscribe(2, 2, chunkBuf); err != nil {
+			log.Fatalf("subscribe %s: %v", id, err)
+		}
+		subs = append(subs, subNode)
+	}
+
+	blob := make([]byte, *shardBytes)
+	if _, err := io.ReadFull(rand.Reader, blob); err != nil {
+		log.Fatalf("generate simulated weights: %v", err)
+	}
+	res, err := pubNode.PublishWeightShard(*modelID, "layer-00-expert-0", "puc-q4", "sha256:demo-tok", qveil.ShardKindExpert, blob)
+	if err != nil {
+		log.Fatalf("publish weight shard: %v", err)
+	}
+
+	verified := 0
+	for _, sub := range subs {
+		reassembler, err := qveil.NewUFTWeightReassembler(res.Manifest, pubID.Public().IDHex, res.ShardID)
+		if err != nil {
+			log.Fatalf("init reassembler %s: %v", sub.NodeID, err)
+		}
+		ch := sub.Channel()
+		for len(ch) > 0 {
+			raw := <-ch
+			if _, _, _, err := sub.ReceiveWeightLeaf(raw, "", reassembler); err != nil {
+				log.Fatalf("peer %s verify leaf failed: %v", sub.NodeID, err)
+			}
+		}
+		got, err := reassembler.Assemble()
+		if err != nil {
+			log.Fatalf("peer %s assemble failed: %v", sub.NodeID, err)
+		}
+		sum := sha256.Sum256(got)
+		if hex.EncodeToString(sum[:]) != res.SHA256Hex {
+			log.Fatalf("peer %s SHA-256 mismatch", sub.NodeID)
+		}
+		sub.Unsubscribe()
+		verified++
+	}
+
+	fmt.Printf("  Demo Verified  : model=%s shard=%s bytes=%d leaves=%d epoch=%d members=%d/%d root=%s sha256=%s\n",
+		res.ModelID, res.ShardID, res.ByteLength, res.ChunksSent, res.Epoch, verified, *members, res.RootHex[:16]+"...", res.SHA256Hex[:16]+"...")
 }

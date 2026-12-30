@@ -109,6 +109,7 @@ const QVEIL_MAX_ROOMS = 128;
 const QVEIL_MAX_ROOMS_PER_IP = 8;
 const QVEIL_MAX_MSGS_PER_ROOM = 2048;
 const QVEIL_MAX_SSE_PER_ROOM = 4;
+const QVEIL_MAX_BROADCAST_SSE = 64;
 const QVEIL_MAX_BYTES_PER_ROOM = 16 * 1024 * 1024;
 const QVEIL_MAX_GLOBAL_BYTES = 192 * 1024 * 1024;
 const QVEIL_SSE_MAX_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
@@ -280,7 +281,7 @@ function countActiveRoomsForIp(ip) {
   return count;
 }
 
-function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROOMS, creatorIp = '', isLoopback = true) {
+function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROOMS, creatorIp = '', isLoopback = true, opts = {}) {
   if (!QVEIL_ROOMS.has(roomId)) {
     if (!isLoopback && creatorIp && countActiveRoomsForIp(creatorIp) >= QVEIL_MAX_ROOMS_PER_IP) {
       return { error: 'Too many active rooms for this IP', statusCode: 429 };
@@ -288,11 +289,15 @@ function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROO
     if (QVEIL_ROOMS.size >= maxRooms) {
       return { error: 'Relay at capacity — retry shortly', statusCode: 503 };
     }
+    const mode = opts && opts.mode === 'broadcast' ? 'broadcast' : 'p2p';
+    const broadcasterId = mode === 'broadcast' && typeof opts.broadcasterId === 'string' ? opts.broadcasterId : '';
     QVEIL_ROOMS.set(roomId, {
       nextSeq: 1,
       updatedAt: now,
       bytes: 0,
       creatorIp: isLoopback ? '' : (creatorIp || ''),
+      mode,
+      broadcasterId,
       participants: new Set(),
       sseClients: new Set(),
       messages: [],
@@ -348,6 +353,7 @@ function hasActiveAgentListener(room) {
 
 function pruneQveilAckedMessages(room, ackSeq, senderId) {
   if (!room || ackSeq <= 2) return;
+  if (room.mode === 'broadcast') return;
   if (hasActiveAgentListener(room)) return;
   let prunedBytes = 0;
   const kept = [];
@@ -621,26 +627,43 @@ function createWorkbenchServer(options = {}) {
         if (senderRole === 'agent_listener') {
           return sendJson(res, 403, { error: 'agent_listener is read-only' });
         }
+        if (senderRole === 'viewer') {
+          return sendJson(res, 403, { error: 'viewer is read-only' });
+        }
         const explicitSenderId = typeof body.senderId === 'string' ? body.senderId.trim().slice(0, 128) : '';
         const fallbackTranscriptId = (!explicitSenderId && !senderRole && typeof body.opaqueEnvelope.transcriptHashHex === 'string' && /^[0-9a-fA-F]{16,128}$/.test(body.opaqueEnvelope.transcriptHashHex))
           ? `tx:${body.opaqueEnvelope.transcriptHashHex.slice(0, 32)}`
           : '';
         const rawSenderId = explicitSenderId || (senderRole ? `role:${senderRole}` : fallbackTranscriptId);
+        const requestedMode = String(urlObj.searchParams.get('mode') || (typeof body.mode === 'string' ? body.mode : '') || 'p2p').trim().toLowerCase() === 'broadcast'
+          ? 'broadcast'
+          : 'p2p';
         const now = Date.now();
         pruneQveilRooms(now);
         const existingRoom = QVEIL_ROOMS.get(roomId);
-        // Strict 2-party room lock: reject any 3rd distinct or anonymous participant
-        if (existingRoom && existingRoom.participants.size >= 2 && (!rawSenderId || !existingRoom.participants.has(rawSenderId))) {
+        if (existingRoom && existingRoom.mode === 'broadcast') {
+          if (!rawSenderId || rawSenderId !== existingRoom.broadcasterId) {
+            return sendJson(res, 403, { error: 'Broadcast room is locked to its single authorized broadcaster' });
+          }
+        } else if (existingRoom && existingRoom.participants.size >= 2 && (!rawSenderId || !existingRoom.participants.has(rawSenderId))) {
+          // Strict 2-party room lock: reject any 3rd distinct or anonymous participant
           return sendJson(res, 403, { error: 'Room is locked to 2 authorized participants' });
         }
         if (!rawSenderId) {
           return sendJson(res, 400, { error: 'senderId is required' });
         }
-        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback);
+        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback, {
+          mode: requestedMode,
+          broadcasterId: requestedMode === 'broadcast' ? rawSenderId : '',
+        });
         if (roomRes.error) {
           return sendJson(res, roomRes.statusCode, { error: roomRes.error });
         }
         const room = roomRes.room;
+        if (requestedMode === 'broadcast' && room.mode !== 'broadcast' && room.participants.size === 0 && room.messages.length === 0 && !room.broadcasterId) {
+          room.mode = 'broadcast';
+          room.broadcasterId = rawSenderId;
+        }
         room.participants.add(rawSenderId);
         const approxBytes = Buffer.byteLength(JSON.stringify(body.opaqueEnvelope), 'utf8');
         const seq = room.nextSeq++;
@@ -683,9 +706,15 @@ function createWorkbenchServer(options = {}) {
         if (qSenderRole === 'agent_listener') {
           return sendJson(res, 403, { error: 'agent_listener is read-only' });
         }
+        if (qSenderRole === 'viewer') {
+          return sendJson(res, 403, { error: 'viewer is read-only' });
+        }
         const rawSenderId = qSenderId
           ? qSenderId.slice(0, 128)
           : (qSenderRole ? `role:${qSenderRole}` : '');
+        const requestedMode = String(urlObj.searchParams.get('mode') || 'p2p').trim().toLowerCase() === 'broadcast'
+          ? 'broadcast'
+          : 'p2p';
         const buf = await readRawBody(req, 4 * 1024 * 1024);
         if (!buf || buf.length === 0) {
           return sendJson(res, 400, { error: 'Binary payload required' });
@@ -693,18 +722,29 @@ function createWorkbenchServer(options = {}) {
         const now = Date.now();
         pruneQveilRooms(now);
         const existingRoom = QVEIL_ROOMS.get(roomId);
-        // Strict 2-party room lock: reject any 3rd distinct or anonymous participant
-        if (existingRoom && existingRoom.participants.size >= 2 && (!rawSenderId || !existingRoom.participants.has(rawSenderId))) {
+        if (existingRoom && existingRoom.mode === 'broadcast') {
+          if (!rawSenderId || rawSenderId !== existingRoom.broadcasterId) {
+            return sendJson(res, 403, { error: 'Broadcast room is locked to its single authorized broadcaster' });
+          }
+        } else if (existingRoom && existingRoom.participants.size >= 2 && (!rawSenderId || !existingRoom.participants.has(rawSenderId))) {
+          // Strict 2-party room lock: reject any 3rd distinct or anonymous participant
           return sendJson(res, 403, { error: 'Room is locked to 2 authorized participants' });
         }
         if (!rawSenderId) {
           return sendJson(res, 400, { error: 'senderId is required' });
         }
-        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback);
+        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback, {
+          mode: requestedMode,
+          broadcasterId: requestedMode === 'broadcast' ? rawSenderId : '',
+        });
         if (roomRes.error) {
           return sendJson(res, roomRes.statusCode, { error: roomRes.error });
         }
         const room = roomRes.room;
+        if (requestedMode === 'broadcast' && room.mode !== 'broadcast' && room.participants.size === 0 && room.messages.length === 0 && !room.broadcasterId) {
+          room.mode = 'broadcast';
+          room.broadcasterId = rawSenderId;
+        }
         room.participants.add(rawSenderId);
         const seq = room.nextSeq++;
         room.updatedAt = now;
@@ -803,7 +843,8 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, roomRes.statusCode, { error: roomRes.error });
         }
         const room = roomRes.room;
-        if (room.sseClients.size >= QVEIL_MAX_SSE_PER_ROOM) {
+        const maxSseForRoom = room.mode === 'broadcast' ? QVEIL_MAX_BROADCAST_SSE : QVEIL_MAX_SSE_PER_ROOM;
+        if (room.sseClients.size >= maxSseForRoom) {
           return sendJson(res, 429, { error: 'Too many active SSE streams for this room' });
         }
         res.writeHead(200, {
@@ -966,6 +1007,8 @@ module.exports = {
   QVEIL_ROOMS,
   QVEIL_MAX_ROOMS,
   QVEIL_MAX_ROOMS_PER_IP,
+  QVEIL_MAX_SSE_PER_ROOM,
+  QVEIL_MAX_BROADCAST_SSE,
   QVEIL_MAX_BYTES_PER_ROOM,
   deleteQveilRoom,
   checkQveilRateLimit,

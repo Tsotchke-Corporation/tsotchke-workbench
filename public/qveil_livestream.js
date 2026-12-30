@@ -19,7 +19,23 @@
   const DAITA_IDLE_THRESHOLD_MS = 450;
   const DEFAULT_EPOCH_ROTATION_MS = 5 * 60 * 1000; // 5 minutes
   const DEFAULT_TIMESLICE_MS = 300; // 250ms-500ms low-latency MediaRecorder chunks
+  const FEC_THRESHOLD_BYTES = 4096; // Frames > 4 KiB are RS-FEC packetized when enableFec=true
+  const FEC_PARITY_SHARDS = 2;
   const HKDF_SALT = new TextEncoder().encode('qveil-pq-livestream-salt-v1');
+
+  function getQVeilFec(override) {
+    if (override && typeof override.FecFramePacketizer === 'function') return override;
+    if (globalThis.QVeilFec && typeof globalThis.QVeilFec.FecFramePacketizer === 'function') {
+      return globalThis.QVeilFec;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./qveil_fec');
+        if (mod && typeof mod.FecFramePacketizer === 'function') return mod;
+      } catch (_e) {}
+    }
+    return null;
+  }
 
   const PRIVACY_TIERS = Object.freeze({
     standard: Object.freeze({
@@ -564,6 +580,8 @@
       remoteVideoEl = null,
       epochRotationMs = DEFAULT_EPOCH_ROTATION_MS,
       timesliceMs = DEFAULT_TIMESLICE_MS,
+      enableFec = false,
+      fecModule = null,
       onStats = null,
       onEvent = null,
       onError = null,
@@ -576,6 +594,11 @@
       this.remoteVideoEl = remoteVideoEl;
       this.epochRotationMs = epochRotationMs;
       this.timesliceMs = timesliceMs;
+      this.enableFec = Boolean(enableFec);
+      this._fecModule = fecModule;
+      this._txFecPacketizer = null;
+      this._rxFecPacketizer = null;
+      this.fecRecoveredFrames = 0;
       this.onStats = typeof onStats === 'function' ? onStats : () => {};
       this.onEvent = typeof onEvent === 'function' ? onEvent : () => {};
       this.onError = typeof onError === 'function'
@@ -701,6 +724,8 @@
         txCoverFrames: this.txCoverFrames,
         rxCoverFrames: this.rxCoverFrames,
         privacyTier: this.privacyTier,
+        enableFec: this.enableFec,
+        fecRecoveredFrames: this.fecRecoveredFrames,
         bytesTotal: this._bytesTotal,
         transport: (this.roomClient && this.roomClient.transport) || 'relay',
         muted: this.muted,
@@ -805,7 +830,7 @@
      * Encrypts and sends a single live media chunk (or DAITA cover frame) over the room's PQ binary pipeline.
      * Used by MediaRecorder.ondataavailable and directly callable for testing.
      */
-    async sendLiveChunk(plainBytes, { isInit = null, mimeType = null, mode = null, privacyTier = null, isCover = false } = {}) {
+    async sendLiveChunk(plainBytes, { isInit = null, mimeType = null, mode = null, privacyTier = null, isCover = false, enableFec = null } = {}) {
       if (!this.roomClient || this.roomClient.state !== 'connected') {
         throw new Error('Room client is not connected');
       }
@@ -820,9 +845,60 @@
         ? privacyTier
         : this.privacyTier;
       const chunk = isCover ? new Uint8Array(0) : toUint8Array(plainBytes);
-      const seq = this.txFrameSeq++;
       const epoch = this.txEpoch;
       const keyEntry = await this._ensureTxEpochKey(epoch);
+      const effectiveMime = mimeType || this.mimeType || 'video/webm;codecs=vp8,opus';
+      const effectiveMode = mode || this.mode || 'camera';
+      const useFec = !isCover && Boolean(enableFec !== null ? enableFec : this.enableFec) && chunk.length > FEC_THRESHOLD_BYTES;
+      const fecMod = useFec ? getQVeilFec(this._fecModule) : null;
+
+      if (useFec && fecMod) {
+        if (!this._txFecPacketizer) {
+          this._txFecPacketizer = new fecMod.FecFramePacketizer({ parityCount: FEC_PARITY_SHARDS });
+        }
+        const dataCount = Math.min(16, Math.max(4, Math.ceil(chunk.length / 4096)));
+        const parityCount = FEC_PARITY_SHARDS;
+        const fecPackets = this._txFecPacketizer.packetize(chunk, { dataCount, parityCount });
+        const firstSeq = this.txFrameSeq;
+        const isInitFlag = isInit !== null ? Boolean(isInit) : firstSeq === 0;
+        const sentShards = [];
+        for (let i = 0; i < fecPackets.length; i++) {
+          const pkt = fecPackets[i];
+          const seq = this.txFrameSeq++;
+          const encryptedFrame = await encryptMediaFrame(
+            keyEntry.mediaKey,
+            keyEntry.ivPrefix,
+            epoch,
+            seq,
+            pkt,
+            this.streamId,
+            { privacyTier: effectiveTier, isCover: false }
+          );
+          const meta = {
+            type: 'live_media',
+            streamId: this.streamId,
+            mimeType: effectiveMime,
+            mode: effectiveMode,
+            epoch,
+            seq,
+            isInit: isInitFlag,
+            fec: true,
+            fecShardIdx: i,
+            fecDataCount: dataCount,
+            fecParityCount: parityCount,
+          };
+          this._lastTxAt = Date.now();
+          await this.roomClient.sendBinaryEncrypted(meta, encryptedFrame);
+          this._recordTraffic(encryptedFrame.length);
+          sentShards.push({ meta, encryptedFrame });
+        }
+        this._framesSent += 1;
+        this._emitStats();
+        const last = sentShards[sentShards.length - 1];
+        return { meta: last.meta, encryptedFrame: last.encryptedFrame, fecShards: sentShards };
+      }
+
+      const seq = this.txFrameSeq++;
       const encryptedFrame = await encryptMediaFrame(
         keyEntry.mediaKey,
         keyEntry.ivPrefix,
@@ -835,8 +911,8 @@
       const meta = {
         type: 'live_media',
         streamId: this.streamId,
-        mimeType: mimeType || this.mimeType || 'video/webm;codecs=vp8,opus',
-        mode: mode || this.mode || 'camera',
+        mimeType: effectiveMime,
+        mode: effectiveMode,
         epoch,
         seq,
         isInit: isCover ? false : (isInit !== null ? Boolean(isInit) : seq === 0),
@@ -989,6 +1065,9 @@
         this.quality = qualityKey;
         this.preferredCodec = preferredCodec;
         this.privacyTier = privacyTier;
+        if (opts && typeof opts.enableFec === 'boolean') {
+          this.enableFec = opts.enableFec;
+        }
         this.streamId = this._generateStreamId();
         const hasAudio = typeof stream.getAudioTracks === 'function' && stream.getAudioTracks().length > 0;
         this.mimeType = pickRecorderMimeType(mode, hasAudio, this.peerSupportedMimes, preferredCodec);
@@ -1076,6 +1155,7 @@
             epoch: this.txEpoch,
             quality: this.quality,
             privacyTier: this.privacyTier,
+            enableFec: this.enableFec,
           }).catch(() => {});
         }
 
@@ -1377,6 +1457,8 @@
               this._rxEpochKeys.delete(k);
             }
           }
+          if (this._rxFecPacketizer) this._rxFecPacketizer.clear();
+          this.fecRecoveredFrames = 0;
           this.rxCoverFrames = 0;
         }
         this.rxStreamId = meta.streamId;
@@ -1401,7 +1483,8 @@
       }
 
       const isInit = Boolean(meta.isInit) || decrypted.frameSeq === 0;
-      if (!isInit && decrypted.frameSeq <= this._rxHighestSeq) {
+      const isFecShard = Boolean(meta.fec);
+      if (!isInit && !isFecShard && decrypted.frameSeq <= this._rxHighestSeq) {
         this.droppedRxFrames += 1;
         return null;
       }
@@ -1413,16 +1496,39 @@
       if (decrypted.frameSeq > this._rxHighestSeq) {
         this._rxHighestSeq = decrypted.frameSeq;
       }
-      this._framesReceived += 1;
       this._recordTraffic(encryptedFrameBytes.length);
 
+      let framePlainBytes = decrypted.plainBytes;
+      let fecRecovered = false;
+      if (isFecShard) {
+        const fecMod = getQVeilFec(this._fecModule);
+        if (!fecMod) {
+          throw new Error('QVeilFec module is required to reassemble FEC live_media frame');
+        }
+        if (!this._rxFecPacketizer) {
+          this._rxFecPacketizer = new fecMod.FecFramePacketizer();
+        }
+        const reassembled = this._rxFecPacketizer.receivePacket(decrypted.plainBytes);
+        if (!reassembled) {
+          this._emitStats();
+          return null;
+        }
+        framePlainBytes = reassembled.data;
+        fecRecovered = Boolean(reassembled.recoveredFromParity);
+        if (fecRecovered) {
+          this.fecRecoveredFrames += 1;
+        }
+      }
+
+      this._framesReceived += 1;
+
       if (isInit) {
-        this._initSegment = decrypted.plainBytes;
+        this._initSegment = framePlainBytes;
         this._initAppended = false;
       }
 
       if (this.remoteVideoEl && getMediaSourceCtor()) {
-        this._appendQueue.push(decrypted.plainBytes);
+        this._appendQueue.push(framePlainBytes);
         // Prevent unbounded queue growth if tab was backgrounded, while pinning the MSE init segment
         if (this._appendQueue.length > 60) {
           this._appendQueue.splice(0, this._appendQueue.length - 20);
@@ -1441,12 +1547,13 @@
           epoch: decrypted.epoch,
           seq: decrypted.frameSeq,
           isInit: Boolean(meta.isInit),
-          plainBytes: decrypted.plainBytes,
+          plainBytes: framePlainBytes,
+          fecRecovered,
         });
       }
 
       this._emitStats();
-      return decrypted;
+      return { ...decrypted, plainBytes: framePlainBytes, fecRecovered };
     }
 
     /**
@@ -1474,6 +1581,8 @@
       } else if (msg.type === 'live_start') {
         if (typeof msg.streamId === 'string' && msg.streamId.length > 0 && msg.streamId !== this.rxStreamId) {
           this._rxEpochKeys.clear();
+          if (this._rxFecPacketizer) this._rxFecPacketizer.clear();
+          this.fecRecoveredFrames = 0;
           this._rxHighestSeq = -1;
           this._rxStreamInitialized = false;
           this.rxStreamId = msg.streamId;
@@ -1553,6 +1662,9 @@
       this.txEpoch = 0;
       this.txFrameSeq = 0;
       this._rxEpochKeys.clear();
+      if (this._rxFecPacketizer) this._rxFecPacketizer.clear();
+      this._txFecPacketizer = null;
+      this.fecRecoveredFrames = 0;
       this._rxHighestSeq = -1;
       this._rxStreamInitialized = false;
       this._pendingTxChunks = 0;
@@ -1589,6 +1701,8 @@
     STEALTH_BUCKET_BYTES,
     PRIVACY_TIERS,
     DEFAULT_EPOCH_ROTATION_MS,
+    FEC_THRESHOLD_BYTES,
+    FEC_PARITY_SHARDS,
     CODEC_LADDER,
     QUALITY_PRESETS,
     deriveMediaEpochKey,

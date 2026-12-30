@@ -550,6 +550,7 @@
       roomClient,
       localVideoEl: $('local-video'),
       remoteVideoEl: $('remote-video'),
+      enableFec: Boolean($('live-fec-toggle') && $('live-fec-toggle').checked),
       onStats: updateLiveUi,
       onEvent(ev) {
         if (!ev) return;
@@ -1170,8 +1171,9 @@
     const quality = ($('live-quality-select') && $('live-quality-select').value) || 'balanced';
     const codec = ($('live-codec-select') && $('live-codec-select').value) || 'auto';
     const privacyTier = ($('live-privacy-select') && $('live-privacy-select').value) || 'stealth';
+    const enableFec = Boolean($('live-fec-toggle') && $('live-fec-toggle').checked);
     try {
-      await livestream.startBroadcast(mode, { quality, codec, privacyTier });
+      await livestream.startBroadcast(mode, { quality, codec, privacyTier, enableFec });
     } catch (err) {
       appendMsg('sys', `<span style="color:var(--err);">Could not start ${esc(mode)} stream: ${esc(err && err.message ? err.message : String(err))}</span>`);
     }
@@ -1180,6 +1182,11 @@
   if ($('live-cam-btn')) $('live-cam-btn').addEventListener('click', () => startLiveMode('camera'));
   if ($('live-screen-btn')) $('live-screen-btn').addEventListener('click', () => startLiveMode('screen'));
   if ($('live-audio-btn')) $('live-audio-btn').addEventListener('click', () => startLiveMode('audio'));
+  if ($('live-fec-toggle')) {
+    $('live-fec-toggle').addEventListener('change', () => {
+      if (livestream) livestream.enableFec = Boolean($('live-fec-toggle').checked);
+    });
+  }
   if ($('live-ratchet-btn')) {
     $('live-ratchet-btn').addEventListener('click', async () => {
       if (!client || client.state !== 'connected') return;

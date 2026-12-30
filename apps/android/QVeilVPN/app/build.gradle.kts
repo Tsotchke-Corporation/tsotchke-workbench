@@ -12,8 +12,10 @@ android {
         applicationId = "net.tsotchke.qveil"
         minSdk = 26
         targetSdk = 35
-        versionCode = 160
-        versionName = "1.6.0"
+        val envVerName = System.getenv("QVEIL_VERSION_NAME")?.removePrefix("v")?.takeIf { it.isNotBlank() }
+        val envVerCode = System.getenv("QVEIL_VERSION_CODE")?.toIntOrNull()
+        versionCode = envVerCode ?: 165
+        versionName = envVerName ?: "1.6.5"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

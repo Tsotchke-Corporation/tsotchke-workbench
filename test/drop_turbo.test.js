@@ -768,3 +768,132 @@ test('Drop Turbo #5 (P2-P6 Hardening): notBefore/scopes/Ed25519 cert, X-QVeil-Ag
     await new Promise((r) => srv.close(r));
   }
 });
+
+test('Drop Turbo #6 (Wave 113A): 1:N mode=broadcast locks writes to single broadcaster (HTTP 403 for 2nd writer), serves 6 concurrent read-only SSE viewers without stealing write slot, and skips ackSeq pruning', async () => {
+  const srv = createWorkbenchServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const roomId = `bcast_${crypto.randomBytes(5).toString('hex')}`;
+  const viewerStreams = [];
+
+  try {
+    // 1. Broadcaster creates room with ?mode=broadcast (seq 1 & seq 2)
+    const r1 = await fetch(`${base}/api/qveil/relay?mode=broadcast`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomId,
+        senderId: 'broadcaster-1',
+        senderRole: 'initiator',
+        opaqueEnvelope: { kind: 'live_init', title: 'PQ Broadcast' },
+      }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal((await r1.json()).seq, 1);
+
+    const room = QVEIL_ROOMS.get(roomId);
+    assert.equal(room.mode, 'broadcast');
+    assert.equal(room.broadcasterId, 'broadcaster-1');
+    assert.equal(room.participants.size, 1);
+
+    // 2. 2nd writer gets HTTP 403 on BOTH /relay and /relay-bin (zero hijack!)
+    const hijackJson = await fetch(`${base}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomId,
+        senderId: 'intruder-2',
+        senderRole: 'responder',
+        opaqueEnvelope: { kind: 'hijack' },
+      }),
+    });
+    assert.equal(hijackJson.status, 403);
+    assert.match((await hijackJson.json()).error, /Broadcast room is locked to its single authorized broadcaster/);
+
+    const hijackBin = await fetch(`${base}/api/qveil/relay-bin?roomId=${roomId}&senderId=intruder-2&senderRole=responder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+    });
+    assert.equal(hijackBin.status, 403);
+    assert.match((await hijackBin.json()).error, /Broadcast room is locked to its single authorized broadcaster/);
+
+    // 3. Connect 6 concurrent read-only viewers via SSE (> QVEIL_MAX_SSE_PER_ROOM = 4!)
+    const viewerEvents = Array.from({ length: 6 }, () => []);
+    const viewerDonePromises = [];
+    for (let i = 0; i < 6; i++) {
+      let resolveDone;
+      viewerDonePromises.push(new Promise((r) => { resolveDone = r; }));
+      const sse = await openSseStream(
+        `${base}/api/qveil/stream?roomId=${roomId}&role=viewer&since=0`,
+        (evt) => {
+          viewerEvents[i].push(evt);
+          if (viewerEvents[i].length >= 4) resolveDone();
+        }
+      );
+      viewerStreams.push(sse);
+    }
+
+    // Viewers did NOT steal the broadcaster write slot
+    assert.equal(room.participants.size, 1);
+    assert.equal(room.sseClients.size, 6);
+
+    // 4. Broadcaster posts additional JSON + binary frames (seq 2, 3, 4)
+    const r2 = await fetch(`${base}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomId,
+        senderId: 'broadcaster-1',
+        opaqueEnvelope: { kind: 'live_meta', seqNote: 2 },
+      }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal((await r2.json()).seq, 2);
+
+    const frame3 = crypto.randomBytes(2048);
+    const r3 = await fetch(`${base}/api/qveil/relay-bin?roomId=${roomId}&senderId=broadcaster-1&senderRole=initiator`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: frame3,
+    });
+    assert.equal(r3.status, 200);
+    assert.equal((await r3.json()).seq, 3);
+
+    const frame4 = crypto.randomBytes(2048);
+    const r4 = await fetch(`${base}/api/qveil/relay-bin?roomId=${roomId}&senderId=broadcaster-1&senderRole=initiator`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: frame4,
+    });
+    assert.equal(r4.status, 200);
+    assert.equal((await r4.json()).seq, 4);
+
+    // All 6 concurrent viewers receive all 4 SSE frames!
+    await Promise.all(viewerDonePromises);
+    for (let i = 0; i < 6; i++) {
+      assert.deepEqual(viewerEvents[i].map((e) => e.seq), [1, 2, 3, 4]);
+      assert.equal(viewerEvents[i][2].isBinary, true);
+      assert.equal(viewerEvents[i][3].isBinary, true);
+    }
+
+    // 5. ackSeq on /poll and /chunk must NOT prune broadcast frames prematurely
+    const pollAckViewer = await fetch(`${base}/api/qveil/poll?roomId=${roomId}&role=viewer&since=0&ackSeq=4&senderId=broadcaster-1`).then((r) => r.json());
+    assert.deepEqual(pollAckViewer.messages.map((m) => m.seq), [1, 2, 3, 4]);
+
+    const chunk3Res = await fetch(`${base}/api/qveil/chunk?roomId=${roomId}&seq=3&ackSeq=4&senderId=broadcaster-1`);
+    assert.equal(chunk3Res.status, 200);
+    assert.deepEqual(Buffer.from(await chunk3Res.arrayBuffer()), frame3);
+
+    // Re-fetching seq 3 and polling as a late viewer still returns all 4 frames intact!
+    const lateViewerPoll = await fetch(`${base}/api/qveil/poll?roomId=${roomId}&role=viewer&since=0`).then((r) => r.json());
+    assert.deepEqual(lateViewerPoll.messages.map((m) => m.seq), [1, 2, 3, 4]);
+    const chunk3Late = await fetch(`${base}/api/qveil/chunk?roomId=${roomId}&seq=3`);
+    assert.equal(chunk3Late.status, 200);
+    assert.deepEqual(Buffer.from(await chunk3Late.arrayBuffer()), frame3);
+  } finally {
+    for (const s of viewerStreams) s.close();
+    deleteQveilRoom(roomId);
+    await new Promise((r) => srv.close(r));
+  }
+});
