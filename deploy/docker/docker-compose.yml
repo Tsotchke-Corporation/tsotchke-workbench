@@ -1,4 +1,4 @@
-# Multi-App Q-Veil Suite Docker Compose (computer_mesh / self-hosted / relay)
+# Multi-App Q-Veil Suite Docker Compose (self-hosted / workstation / relay)
 #
 # Profiles:
 #   docker compose -f deploy/docker/docker-compose.yml --profile whisper up -d

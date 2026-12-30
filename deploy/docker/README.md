@@ -1,4 +1,4 @@
-# Q-Veil Multi-App Docker & `computer_mesh` Packaging
+# Q-Veil Multi-App Docker & Self-Hosted Packaging
 
 Single reproducible multi-arch image (`linux/amd64`, `linux/arm64`) shipping all four static Q-Veil binaries:
 
@@ -17,7 +17,7 @@ From the repository root:
 # Single-arch local build
 docker build -f deploy/docker/Dockerfile -t qveil:1.6.2 .
 
-# Multi-arch build for linux/amd64 + linux/arm64 computer_mesh nodes
+# Multi-arch build for linux/amd64 + linux/arm64 hosts
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f deploy/docker/Dockerfile \
