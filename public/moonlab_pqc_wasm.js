@@ -28,7 +28,7 @@
 
   async function loadMoonlabPqcWasm(source) {
     let bytes;
-    if (source instanceof Uint8Array || Buffer.isBuffer(source)) {
+    if (source instanceof Uint8Array || (typeof Buffer !== 'undefined' && Buffer.isBuffer(source))) {
       bytes = source;
     } else {
       const url = typeof source === 'string' ? source : '/wasm/moonlab_pqc.wasm';
