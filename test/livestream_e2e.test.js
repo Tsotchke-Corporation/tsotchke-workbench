@@ -11,10 +11,14 @@ const { QVeilRoomClient } = require('../public/qveil_room');
 const {
   FRAME_MAGIC,
   HEADER_BYTES,
+  QUALITY_PRESETS,
   deriveMediaEpochKey,
   peekMediaFrameHeader,
   encryptMediaFrame,
   decryptMediaFrame,
+  detectLocalDecoderMimes,
+  codecFamilyFromMime,
+  pickRecorderMimeType,
   QVeilLivestreamController,
 } = require('../public/qveil_livestream');
 
@@ -630,5 +634,189 @@ test('Livestream #10 (P3-2): TX backpressure drops non-init chunks when _pending
     else delete globalThis.navigator;
     if (origMR !== undefined) globalThis.MediaRecorder = origMR;
     else delete globalThis.MediaRecorder;
+  }
+});
+
+test('Livestream #11 (Wave 107A): Codec negotiation ladder (Chrome+AV1, Safari+HEVC, Chrome<->Safari H.264 fMP4)', async () => {
+  const origMR = globalThis.MediaRecorder;
+  const origMS = globalThis.MediaSource;
+  const origMMS = globalThis.ManagedMediaSource;
+
+  const chromeMimes = [
+    'video/mp4;codecs="av01.0.04M.08,mp4a.40.2"',
+    'video/webm;codecs="av01.0.04M.08,opus"',
+    'video/webm;codecs="vp09.00.10.08,opus"',
+    'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+    'video/webm;codecs=vp8,opus',
+  ];
+  const safariMimes = [
+    'video/mp4;codecs="hvc1.1.6.L93.B0,mp4a.40.2"',
+    'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+  ];
+
+  try {
+    // 1) Chrome+AV1 <-> Chrome+AV1 negotiates AV1 (av01)
+    globalThis.MediaRecorder = { isTypeSupported: (m) => chromeMimes.includes(m) };
+    globalThis.MediaSource = { isTypeSupported: (m) => chromeMimes.includes(m) };
+    delete globalThis.ManagedMediaSource;
+
+    const chromeLocalCaps = detectLocalDecoderMimes();
+    assert.ok(chromeLocalCaps.includes('video/mp4;codecs="av01.0.04M.08,mp4a.40.2"'));
+
+    const negotiatedAv1 = pickRecorderMimeType('camera', true, chromeLocalCaps, 'auto');
+    assert.match(negotiatedAv1, /av01/i);
+    assert.equal(codecFamilyFromMime(negotiatedAv1), 'AV1');
+
+    // Preferred codec override (e.g. vp9) moves VP9 ahead of AV1
+    const preferredVp9 = pickRecorderMimeType('camera', true, chromeLocalCaps, 'vp9');
+    assert.match(preferredVp9, /vp09|vp9/i);
+    assert.equal(codecFamilyFromMime(preferredVp9), 'VP9');
+
+    // 2) Safari+HEVC <-> Safari+HEVC negotiates HEVC (hvc1)
+    globalThis.MediaRecorder = { isTypeSupported: (m) => safariMimes.includes(m) };
+    delete globalThis.MediaSource;
+    globalThis.ManagedMediaSource = { isTypeSupported: (m) => safariMimes.includes(m) };
+
+    const safariLocalCaps = detectLocalDecoderMimes();
+    assert.ok(safariLocalCaps.includes('video/mp4;codecs="hvc1.1.6.L93.B0,mp4a.40.2"'));
+
+    const negotiatedHevc = pickRecorderMimeType('camera', true, safariLocalCaps, 'auto');
+    assert.match(negotiatedHevc, /hvc1/i);
+    assert.equal(codecFamilyFromMime(negotiatedHevc), 'HEVC');
+
+    // 3) Chrome (AV1/VP9/H264) <-> Safari (HEVC/H264) negotiates H.264 fMP4 (avc1) without container mismatch
+    globalThis.MediaRecorder = { isTypeSupported: (m) => chromeMimes.includes(m) };
+    globalThis.MediaSource = { isTypeSupported: (m) => chromeMimes.includes(m) };
+    delete globalThis.ManagedMediaSource;
+
+    const chromeToSafari = pickRecorderMimeType('camera', true, safariLocalCaps, 'auto');
+    assert.match(chromeToSafari, /^video\/mp4;.*avc1/i);
+    assert.equal(codecFamilyFromMime(chromeToSafari), 'H.264');
+
+    // Reverse direction: Safari -> Chrome also negotiates H.264 fMP4 (avc1)
+    globalThis.MediaRecorder = { isTypeSupported: (m) => safariMimes.includes(m) };
+    const safariToChrome = pickRecorderMimeType('camera', true, chromeLocalCaps, 'auto');
+    assert.match(safariToChrome, /^video\/mp4;.*avc1/i);
+    assert.equal(codecFamilyFromMime(safariToChrome), 'H.264');
+
+    // codecFamilyFromMime checks
+    assert.equal(codecFamilyFromMime('video/webm;codecs=vp8,opus'), 'VP8');
+    assert.equal(codecFamilyFromMime('audio/webm;codecs=opus'), 'OPUS');
+    assert.equal(codecFamilyFromMime(''), 'UNKNOWN');
+  } finally {
+    if (origMR !== undefined) globalThis.MediaRecorder = origMR;
+    else delete globalThis.MediaRecorder;
+    if (origMS !== undefined) globalThis.MediaSource = origMS;
+    else delete globalThis.MediaSource;
+    if (origMMS !== undefined) globalThis.ManagedMediaSource = origMMS;
+    else delete globalThis.ManagedMediaSource;
+  }
+});
+
+test('Livestream #12 (Wave 107A): live_caps populates peerSupportedMimes & QUALITY_PRESETS apply exact bitrates and codecFamily in onStats', async () => {
+  const pqRawKey = new Uint8Array(crypto.randomBytes(32));
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origMR = globalThis.MediaRecorder;
+  const origMS = globalThis.MediaSource;
+
+  try {
+    const supported = [
+      'video/mp4;codecs="av01.0.04M.08,mp4a.40.2"',
+      'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+    ];
+    globalThis.MediaSource = { isTypeSupported: (m) => supported.includes(m) };
+
+    const sentMsgs = [];
+    const statsLog = [];
+    let lastConstraints = null;
+    let lastRecOpts = null;
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          async getUserMedia(constraints) {
+            lastConstraints = constraints;
+            const tracks = [
+              { kind: 'video', enabled: true, onended: null, stop() {} },
+              { kind: 'audio', enabled: true, onended: null, stop() {} },
+            ];
+            return {
+              getTracks: () => tracks,
+              getAudioTracks: () => tracks.filter((t) => t.kind === 'audio'),
+            };
+          },
+        },
+      },
+    });
+
+    globalThis.MediaRecorder = class MockMR {
+      static isTypeSupported(m) { return supported.includes(m); }
+      constructor(_stream, opts) {
+        lastRecOpts = opts;
+        this.state = 'inactive';
+        this.mimeType = opts.mimeType || '';
+      }
+      start() { this.state = 'recording'; }
+      stop() { this.state = 'inactive'; }
+    };
+
+    const ctrl = new QVeilLivestreamController({
+      roomClient: {
+        state: 'connected',
+        role: 'initiator',
+        mediaSessionKey: pqRawKey,
+        sendEncrypted: async (m) => { sentMsgs.push(m); },
+      },
+      epochRotationMs: 0,
+      onStats: (s) => statsLog.push(s),
+    });
+
+    // announceCapabilities sends live_caps with locally detected decoder MIMEs
+    const announced = await ctrl.announceCapabilities();
+    assert.deepEqual(announced, supported);
+    assert.ok(sentMsgs.some((m) => m.type === 'live_caps' && Array.isArray(m.supportedMimes) && m.supportedMimes.length === 2));
+
+    // handleControlMessage('live_caps') sanitizes, deduplicates, and caps at 32 entries
+    const noisyCaps = [
+      'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+      'video/mp4;codecs="avc1.42E01E,mp4a.40.2"', // duplicate
+      '',
+      42,
+      null,
+      ...Array.from({ length: 40 }, (_, i) => `video/x-test-${i}`),
+    ];
+    await ctrl.handleControlMessage({ type: 'live_caps', supportedMimes: noisyCaps });
+    assert.equal(ctrl.peerSupportedMimes.length, 32);
+    assert.equal(ctrl.peerSupportedMimes[0], 'video/mp4;codecs="avc1.42E01E,mp4a.40.2"');
+
+    // Verify QUALITY_PRESETS exact bitrates & constraints for low, balanced, high
+    assert.equal(QUALITY_PRESETS.low.videoBitsPerSecond, 450_000);
+    assert.equal(QUALITY_PRESETS.low.audioBitsPerSecond, 64_000);
+    assert.equal(QUALITY_PRESETS.balanced.videoBitsPerSecond, 1_200_000);
+    assert.equal(QUALITY_PRESETS.balanced.audioBitsPerSecond, 96_000);
+    assert.equal(QUALITY_PRESETS.high.videoBitsPerSecond, 2_500_000);
+    assert.equal(QUALITY_PRESETS.high.audioBitsPerSecond, 128_000);
+
+    for (const q of ['low', 'balanced', 'high']) {
+      const res = await ctrl.startBroadcast('camera', { quality: q, codec: 'auto' });
+      // Peer only advertised H.264 fMP4, so even though local supports AV1, negotiation picks H.264!
+      assert.equal(res.mimeType, 'video/mp4;codecs="avc1.42E01E,mp4a.40.2"');
+      assert.equal(res.codecFamily, 'H.264');
+      assert.equal(lastRecOpts.videoBitsPerSecond, QUALITY_PRESETS[q].videoBitsPerSecond);
+      assert.equal(lastRecOpts.audioBitsPerSecond, QUALITY_PRESETS[q].audioBitsPerSecond);
+      assert.equal(lastConstraints.video.width.ideal, QUALITY_PRESETS[q].width);
+      assert.equal(lastConstraints.video.height.ideal, QUALITY_PRESETS[q].height);
+      assert.equal(lastConstraints.video.frameRate.ideal, QUALITY_PRESETS[q].fps);
+      assert.ok(statsLog.some((s) => s.state === 'broadcasting' && s.codecFamily === 'H.264' && s.quality === q));
+      await ctrl.stop();
+    }
+  } finally {
+    if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+    else delete globalThis.navigator;
+    if (origMR !== undefined) globalThis.MediaRecorder = origMR;
+    else delete globalThis.MediaRecorder;
+    if (origMS !== undefined) globalThis.MediaSource = origMS;
+    else delete globalThis.MediaSource;
   }
 });

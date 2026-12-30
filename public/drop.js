@@ -505,13 +505,16 @@
 
     const epochNum = (stats && Number.isInteger(stats.epoch) ? stats.epoch : 0) + 1;
     const kbpsStr = Number((stats && stats.kbps) || 0).toLocaleString();
+    const codecTag = (stats && stats.codecFamily && stats.codecFamily !== 'UNKNOWN')
+      ? ` · ${stats.codecFamily}`
+      : '';
     const isLive = stats && (stats.state === 'broadcasting' || stats.state === 'watching');
 
     if (isLive) {
       if (stage) stage.classList.remove('hidden');
       badge.classList.add('active');
       const roleTag = stats.state === 'broadcasting' ? 'LIVE' : 'WATCHING';
-      badge.textContent = `🔴 ${roleTag} · PQ-E2EE · Epoch #${epochNum} · ${kbpsStr} kbps`;
+      badge.textContent = `🔴 ${roleTag}${codecTag} · PQ-E2EE · Epoch #${epochNum} · ${kbpsStr} kbps`;
       if (stopBtn) stopBtn.classList.remove('hidden');
       if (muteBtn) {
         if (stats.state === 'broadcasting') {
@@ -551,7 +554,8 @@
       onEvent(ev) {
         if (!ev) return;
         if (ev.type === 'started') {
-          appendMsg('sys', `🔴 Started PQ-E2EE livestream (${esc(ev.mode)} · Epoch #${(ev.epoch || 0) + 1})`);
+          const codecNote = ev.codecFamily && ev.codecFamily !== 'UNKNOWN' ? ` · ${esc(ev.codecFamily)}` : '';
+          appendMsg('sys', `🔴 Started PQ-E2EE livestream (${esc(ev.mode)}${codecNote} · Epoch #${(ev.epoch || 0) + 1})`);
         } else if (ev.type === 'watching') {
           if ($('live-stage')) $('live-stage').classList.remove('hidden');
           appendMsg('sys', `🔴 Peer started PQ-E2EE livestream (${esc(ev.mode)} · Epoch #${(ev.epoch || 0) + 1})`);
@@ -596,6 +600,9 @@
             }
             $('crypto-pill').textContent = 'E2E PQ CONNECTED · SAS ' + st.sas;
             initLivestream(client);
+            if (livestream) {
+              livestream.announceCapabilities().catch(() => {});
+            }
             appendMsg(
               'sys',
               `Quantum-safe mutual handshake complete (X25519 + ML-KEM-1024 + HQC-256 + ML-DSA-87 + Ed25519${st.pinBound ? ' + Pairing PIN' : ''}). Room locked to 2 authorized peers.`
@@ -664,7 +671,8 @@
           }
         },
         async onMessage(msg) {
-          if (msg.type === 'live_stop' || msg.type === 'live_ratchet') {
+          if (msg.type === 'live_caps' || msg.type === 'live_start' || msg.type === 'live_stop' || msg.type === 'live_ratchet') {
+            if (!livestream && client) initLivestream(client);
             if (livestream) await livestream.handleControlMessage(msg);
           } else if (msg.type === 'chat') {
             appendMsg('peer', esc(msg.text));
@@ -1159,8 +1167,10 @@
     if (!livestream) initLivestream(client);
     if (!livestream) return;
     if ($('live-stage')) $('live-stage').classList.remove('hidden');
+    const quality = ($('live-quality-select') && $('live-quality-select').value) || 'balanced';
+    const codec = ($('live-codec-select') && $('live-codec-select').value) || 'auto';
     try {
-      await livestream.startBroadcast(mode);
+      await livestream.startBroadcast(mode, { quality, codec });
     } catch (err) {
       appendMsg('sys', `<span style="color:var(--err);">Could not start ${esc(mode)} stream: ${esc(err && err.message ? err.message : String(err))}</span>`);
     }

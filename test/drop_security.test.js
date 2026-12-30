@@ -439,7 +439,7 @@ test('Drop Security #6: Out-of-order delivery & 10% simulated chunk drop recover
   }
 });
 
-test('Drop UI & Static Assets: /drop serves v=20261230k, Bot Shield, Pairing PIN UI, Live PQ Stream, and 50 GB streaming drop.js', async () => {
+test('Drop UI & Static Assets: /drop serves v=20261230l, Bot Shield, Pairing PIN UI, Live PQ Stream, and 50 GB streaming drop.js', async () => {
   const srv = createWorkbenchServer();
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
@@ -449,8 +449,8 @@ test('Drop UI & Static Assets: /drop serves v=20261230k, Bot Shield, Pairing PIN
     assert.ok(csp.includes("media-src 'self' blob:"));
     assert.ok(csp.includes("connect-src 'self'"));
     const html = await htmlRes.text();
-    assert.ok(html.includes('?v=20261230k'));
-    assert.ok(html.includes('/qveil_livestream.js?v=20261230k'));
+    assert.ok(html.includes('?v=20261230l'));
+    assert.ok(html.includes('/qveil_livestream.js?v=20261230l'));
     assert.ok(html.includes('Encrypted Room Ready — Click to Join'));
     assert.ok(html.includes('Generate 6-Digit PIN'));
     assert.ok(html.includes('50 GB'));

@@ -209,46 +209,173 @@
     return { epoch, frameSeq, plainBytes: pt };
   }
 
+  const CODEC_LADDER = Object.freeze({
+    av1: Object.freeze({
+      av: Object.freeze([
+        'video/mp4;codecs="av01.0.04M.08,mp4a.40.2"',
+        'video/webm;codecs="av01.0.04M.08,opus"',
+        'video/webm;codecs=av01,opus',
+      ]),
+      videoOnly: Object.freeze([
+        'video/mp4;codecs="av01.0.04M.08"',
+        'video/webm;codecs="av01.0.04M.08"',
+        'video/webm;codecs=av01',
+      ]),
+    }),
+    hevc: Object.freeze({
+      av: Object.freeze([
+        'video/mp4;codecs="hvc1.1.6.L93.B0,mp4a.40.2"',
+        'video/mp4;codecs="hev1.1.6.L93.B0,mp4a.40.2"',
+        'video/mp4;codecs=hvc1,mp4a',
+      ]),
+      videoOnly: Object.freeze([
+        'video/mp4;codecs="hvc1.1.6.L93.B0"',
+        'video/mp4;codecs="hev1.1.6.L93.B0"',
+        'video/mp4;codecs=hvc1',
+      ]),
+    }),
+    vp9: Object.freeze({
+      av: Object.freeze([
+        'video/webm;codecs="vp09.00.10.08,opus"',
+        'video/webm;codecs=vp9,opus',
+      ]),
+      videoOnly: Object.freeze([
+        'video/webm;codecs="vp09.00.10.08"',
+        'video/webm;codecs=vp9',
+      ]),
+    }),
+    h264: Object.freeze({
+      av: Object.freeze([
+        'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+        'video/mp4;codecs=avc1,mp4a',
+      ]),
+      videoOnly: Object.freeze([
+        'video/mp4;codecs="avc1.42E01E"',
+        'video/mp4;codecs=avc1',
+      ]),
+    }),
+    vp8: Object.freeze({
+      av: Object.freeze([
+        'video/webm;codecs=vp8,opus',
+      ]),
+      videoOnly: Object.freeze([
+        'video/webm;codecs=vp8',
+      ]),
+    }),
+  });
+
+  const CODEC_FAMILY_ORDER = Object.freeze(['av1', 'hevc', 'vp9', 'h264', 'vp8']);
+
+  const AUDIO_CODEC_CANDIDATES = Object.freeze([
+    'audio/mp4;codecs="mp4a.40.2"',
+    'audio/mp4',
+    'audio/webm;codecs=opus',
+    'audio/webm',
+  ]);
+
+  const QUALITY_PRESETS = Object.freeze({
+    low: Object.freeze({
+      width: 854,
+      height: 480,
+      fps: 24,
+      videoBitsPerSecond: 450_000,
+      audioBitsPerSecond: 64_000,
+      label: '480p · 450 kbps',
+    }),
+    balanced: Object.freeze({
+      width: 1280,
+      height: 720,
+      fps: 30,
+      videoBitsPerSecond: 1_200_000,
+      audioBitsPerSecond: 96_000,
+      label: '720p · 1.2 Mbps',
+    }),
+    high: Object.freeze({
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      videoBitsPerSecond: 2_500_000,
+      audioBitsPerSecond: 128_000,
+      label: '1080p · 2.5 Mbps',
+    }),
+  });
+
   function getMediaSourceCtor() {
     return globalThis.MediaSource || globalThis.ManagedMediaSource || null;
   }
 
-  function pickRecorderMimeType(mode, hasAudio = true) {
+  function codecFamilyFromMime(mime) {
+    if (typeof mime !== 'string' || mime.length === 0) return 'UNKNOWN';
+    const m = mime.toLowerCase();
+    if (m.includes('av01') || m.includes('av1')) return 'AV1';
+    if (m.includes('hvc1') || m.includes('hev1') || m.includes('hevc') || m.includes('h265')) return 'HEVC';
+    if (m.includes('vp09') || m.includes('vp9')) return 'VP9';
+    if (m.includes('avc1') || m.includes('h264') || m.includes('h.264')) return 'H.264';
+    if (m.includes('vp8') || m.includes('vp08')) return 'VP8';
+    if (m.includes('opus')) return 'OPUS';
+    return 'UNKNOWN';
+  }
+
+  function detectLocalDecoderMimes() {
+    const MS = getMediaSourceCtor();
+    if (!MS || typeof MS.isTypeSupported !== 'function') return [];
+    const seen = new Set();
+    const out = [];
+    const check = (mime) => {
+      if (seen.has(mime)) return;
+      seen.add(mime);
+      try {
+        if (MS.isTypeSupported(mime)) out.push(mime);
+      } catch (_e) {}
+    };
+    for (const family of CODEC_FAMILY_ORDER) {
+      for (const mime of CODEC_LADDER[family].av) check(mime);
+      for (const mime of CODEC_LADDER[family].videoOnly) check(mime);
+    }
+    for (const mime of AUDIO_CODEC_CANDIDATES) check(mime);
+    return out;
+  }
+
+  function normalizeMimeKey(mime) {
+    return typeof mime === 'string' ? mime.trim().toLowerCase().replace(/\s+/g, '') : '';
+  }
+
+  function pickRecorderMimeType(mode, hasAudio = true, peerSupportedMimes = null, preferredCodec = 'auto') {
     if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
       if (mode === 'audio') return 'audio/webm;codecs=opus';
       return hasAudio ? 'video/webm;codecs=vp8,opus' : 'video/webm;codecs=vp8';
     }
     const MS = getMediaSourceCtor();
     const msSupports = (mime) => !MS || typeof MS.isTypeSupported !== 'function' || MS.isTypeSupported(mime);
-    let candidates;
+
+    let candidates = [];
     if (mode === 'audio') {
-      candidates = [
-        'audio/mp4;codecs="mp4a.40.2"',
-        'audio/mp4',
-        'audio/webm;codecs=opus',
-        'audio/webm',
-      ];
-    } else if (!hasAudio) {
-      candidates = [
-        'video/mp4;codecs="avc1.42E01E"',
-        'video/mp4;codecs=avc1',
-        'video/webm;codecs=vp8',
-        'video/webm;codecs=vp9',
-        'video/webm;codecs=h264',
-        'video/webm',
-        'video/mp4',
-      ];
+      candidates = AUDIO_CODEC_CANDIDATES.slice();
     } else {
-      candidates = [
-        'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
-        'video/mp4;codecs=avc1,mp4a',
-        'video/webm;codecs=vp8,opus',
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=h264,opus',
-        'video/webm',
-        'video/mp4',
-      ];
+      const pref = typeof preferredCodec === 'string' ? preferredCodec.trim().toLowerCase() : 'auto';
+      const normalizedPref = pref === 'h.264' ? 'h264' : pref;
+      const familyOrder = (normalizedPref !== 'auto' && CODEC_LADDER[normalizedPref])
+        ? [normalizedPref, ...CODEC_FAMILY_ORDER.filter((f) => f !== normalizedPref)]
+        : CODEC_FAMILY_ORDER;
+      const trackKey = hasAudio ? 'av' : 'videoOnly';
+      for (const family of familyOrder) {
+        candidates.push(...CODEC_LADDER[family][trackKey]);
+      }
+      candidates.push('video/webm', 'video/mp4');
     }
+
+    const peerList = Array.isArray(peerSupportedMimes)
+      ? peerSupportedMimes.filter((m) => typeof m === 'string' && m.trim().length > 0)
+      : [];
+    if (peerList.length > 0) {
+      const peerSet = new Set(peerList.map(normalizeMimeKey));
+      for (const mime of candidates) {
+        if (MediaRecorder.isTypeSupported(mime) && peerSet.has(normalizeMimeKey(mime))) {
+          return mime;
+        }
+      }
+    }
+
     for (const mime of candidates) {
       if (MediaRecorder.isTypeSupported(mime) && msSupports(mime)) return mime;
     }
@@ -262,25 +389,55 @@
     if (!MS || typeof MS.isTypeSupported !== 'function') return null;
     if (mimeType && MS.isTypeSupported(mimeType)) return mimeType;
     const lower = typeof mimeType === 'string' ? mimeType.toLowerCase() : '';
+    const family = codecFamilyFromMime(lower);
     let variants = [];
     if (lower.startsWith('video/mp4')) {
-      variants = [
-        'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
-        'video/mp4;codecs=avc1,mp4a',
-        'video/mp4;codecs="avc1.42E01E"',
-        'video/mp4;codecs=avc1',
-        'video/mp4',
-      ];
+      if (family === 'AV1') {
+        variants = ['video/mp4;codecs="av01.0.04M.08,mp4a.40.2"', 'video/mp4;codecs="av01.0.04M.08"'];
+      } else if (family === 'HEVC') {
+        variants = [
+          'video/mp4;codecs="hvc1.1.6.L93.B0,mp4a.40.2"',
+          'video/mp4;codecs="hev1.1.6.L93.B0,mp4a.40.2"',
+          'video/mp4;codecs=hvc1,mp4a',
+          'video/mp4;codecs="hvc1.1.6.L93.B0"',
+          'video/mp4;codecs="hev1.1.6.L93.B0"',
+          'video/mp4;codecs=hvc1',
+        ];
+      } else {
+        variants = [
+          'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+          'video/mp4;codecs=avc1,mp4a',
+          'video/mp4;codecs="avc1.42E01E"',
+          'video/mp4;codecs=avc1',
+          'video/mp4',
+        ];
+      }
     } else if (lower.startsWith('audio/mp4')) {
       variants = ['audio/mp4;codecs="mp4a.40.2"', 'audio/mp4'];
     } else if (lower.startsWith('video/webm')) {
-      variants = [
-        'video/webm;codecs=vp8,opus',
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8',
-        'video/webm;codecs=vp9',
-        'video/webm',
-      ];
+      if (family === 'AV1') {
+        variants = [
+          'video/webm;codecs="av01.0.04M.08,opus"',
+          'video/webm;codecs=av01,opus',
+          'video/webm;codecs="av01.0.04M.08"',
+          'video/webm;codecs=av01',
+        ];
+      } else if (family === 'VP9') {
+        variants = [
+          'video/webm;codecs="vp09.00.10.08,opus"',
+          'video/webm;codecs=vp9,opus',
+          'video/webm;codecs="vp09.00.10.08"',
+          'video/webm;codecs=vp9',
+        ];
+      } else {
+        variants = [
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=vp9,opus',
+          'video/webm;codecs=vp8',
+          'video/webm;codecs=vp9',
+          'video/webm',
+        ];
+      }
     } else if (lower.startsWith('audio/webm')) {
       variants = ['audio/webm;codecs=opus', 'audio/webm'];
     }
@@ -324,6 +481,9 @@
       this.rxMode = null;
       this.streamId = null;
       this.mimeType = null;
+      this.quality = 'balanced';
+      this.preferredCodec = 'auto';
+      this.peerSupportedMimes = [];
       this.muted = false;
 
       // TX state
@@ -412,6 +572,7 @@
     _emitStats(extra = {}) {
       const { kbps, chunksPerSec } = this._computeRates();
       const activeEpoch = this._broadcasting ? this.txEpoch : this.rxEpoch;
+      const activeMime = this._broadcasting ? this.mimeType : this.rxMimeType;
       this.onStats({
         state: this.state,
         mode: this.mode,
@@ -427,6 +588,8 @@
         transport: (this.roomClient && this.roomClient.transport) || 'relay',
         muted: this.muted,
         streamId: this._broadcasting ? this.streamId : this.rxStreamId,
+        codecFamily: codecFamilyFromMime(activeMime),
+        quality: this.quality,
         ...extra,
       });
     }
@@ -564,19 +727,38 @@
       return { meta, encryptedFrame };
     }
 
-    async startCamera() {
-      return this.startBroadcast('camera');
+    /**
+     * Announces local MediaSource/ManagedMediaSource decoder capabilities to peer (`live_caps`).
+     */
+    async announceCapabilities() {
+      const supportedMimes = detectLocalDecoderMimes().slice(0, 32);
+      if (!this.roomClient || this.roomClient.state !== 'connected') {
+        return supportedMimes;
+      }
+      const sendFn = typeof this.roomClient.sendJson === 'function'
+        ? this.roomClient.sendJson.bind(this.roomClient)
+        : (typeof this.roomClient.sendEncrypted === 'function'
+          ? this.roomClient.sendEncrypted.bind(this.roomClient)
+          : null);
+      if (sendFn) {
+        await sendFn({ type: 'live_caps', supportedMimes });
+      }
+      return supportedMimes;
     }
 
-    async startScreen() {
-      return this.startBroadcast('screen');
+    async startCamera(opts) {
+      return this.startBroadcast('camera', opts);
     }
 
-    async startAudio() {
-      return this.startBroadcast('audio');
+    async startScreen(opts) {
+      return this.startBroadcast('screen', opts);
     }
 
-    async startBroadcast(mode = 'camera') {
+    async startAudio(opts) {
+      return this.startBroadcast('audio', opts);
+    }
+
+    async startBroadcast(mode = 'camera', opts = {}) {
       if (!this.roomClient || this.roomClient.state !== 'connected') {
         throw new Error('Connect to a PQ room before starting a livestream');
       }
@@ -587,13 +769,25 @@
         throw new Error('MediaDevices API is not available in this browser');
       }
 
+      const qualityKey = (opts && typeof opts.quality === 'string' && QUALITY_PRESETS[opts.quality])
+        ? opts.quality
+        : 'balanced';
+      const preset = QUALITY_PRESETS[qualityKey];
+      const preferredCodec = (opts && typeof opts.codec === 'string' && opts.codec.trim().length > 0)
+        ? opts.codec.trim().toLowerCase()
+        : 'auto';
+
       let stream;
       if (mode === 'screen') {
         if (typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
           throw new Error('Screen sharing (getDisplayMedia) is not supported in this browser');
         }
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: { ideal: 30, max: 30 } },
+          video: {
+            width: { ideal: preset.width },
+            height: { ideal: preset.height },
+            frameRate: { ideal: preset.fps, max: preset.fps },
+          },
           audio: true,
         });
       } else if (mode === 'audio') {
@@ -603,7 +797,11 @@
         });
       } else {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+          video: {
+            width: { ideal: preset.width },
+            height: { ideal: preset.height },
+            frameRate: { ideal: preset.fps },
+          },
           audio: { echoCancellation: true, noiseSuppression: true },
         });
       }
@@ -611,9 +809,11 @@
       try {
         this._localStream = stream;
         this.mode = mode;
+        this.quality = qualityKey;
+        this.preferredCodec = preferredCodec;
         this.streamId = this._generateStreamId();
         const hasAudio = typeof stream.getAudioTracks === 'function' && stream.getAudioTracks().length > 0;
-        this.mimeType = pickRecorderMimeType(mode, hasAudio);
+        this.mimeType = pickRecorderMimeType(mode, hasAudio, this.peerSupportedMimes, preferredCodec);
         this.txEpoch = 0;
         this.txFrameSeq = 0;
         this._txKeyEntry = null;
@@ -648,8 +848,8 @@
 
         const recOptions = {};
         if (this.mimeType) recOptions.mimeType = this.mimeType;
-        if (mode !== 'audio') recOptions.videoBitsPerSecond = 1200000;
-        if (hasAudio) recOptions.audioBitsPerSecond = 96000;
+        if (mode !== 'audio') recOptions.videoBitsPerSecond = preset.videoBitsPerSecond;
+        if (hasAudio) recOptions.audioBitsPerSecond = preset.audioBitsPerSecond;
 
         const recorder = new MediaRecorder(stream, recOptions);
         this._recorder = recorder;
@@ -694,6 +894,7 @@
             mimeType: this.mimeType,
             mode: this.mode,
             epoch: this.txEpoch,
+            quality: this.quality,
           }).catch(() => {});
         }
 
@@ -705,10 +906,19 @@
           }, this.epochRotationMs);
         }
 
+        const codecFamily = codecFamilyFromMime(this.mimeType);
         this._startStatsTimer();
-        this.onEvent({ type: 'started', mode, streamId: this.streamId, mimeType: this.mimeType, epoch: this.txEpoch });
+        this.onEvent({
+          type: 'started',
+          mode,
+          streamId: this.streamId,
+          mimeType: this.mimeType,
+          codecFamily,
+          quality: this.quality,
+          epoch: this.txEpoch,
+        });
         this._emitStats();
-        return { streamId: this.streamId, mimeType: this.mimeType, mode };
+        return { streamId: this.streamId, mimeType: this.mimeType, codecFamily, mode, quality: this.quality };
       } catch (err) {
         if (this._epochTimer) {
           clearInterval(this._epochTimer);
@@ -1026,11 +1236,28 @@
     }
 
     /**
-     * Handles incoming JSON control messages (`live_start`, `live_stop`, `live_ratchet`).
+     * Handles incoming JSON control messages (`live_caps`, `live_start`, `live_stop`, `live_ratchet`).
      */
     async handleControlMessage(msg) {
       if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'live_start') {
+      if (msg.type === 'live_caps') {
+        if (Array.isArray(msg.supportedMimes)) {
+          const seen = new Set();
+          const sanitized = [];
+          for (const raw of msg.supportedMimes) {
+            if (typeof raw !== 'string') continue;
+            const trimmed = raw.trim();
+            if (!trimmed || trimmed.length > 128) continue;
+            const key = normalizeMimeKey(trimmed);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            sanitized.push(trimmed);
+            if (sanitized.length >= 32) break;
+          }
+          this.peerSupportedMimes = sanitized;
+          this.onEvent({ type: 'peer_caps', supportedMimes: sanitized });
+        }
+      } else if (msg.type === 'live_start') {
         if (typeof msg.streamId === 'string' && msg.streamId.length > 0 && msg.streamId !== this.rxStreamId) {
           this._rxEpochKeys.clear();
           this._rxHighestSeq = -1;
@@ -1144,10 +1371,14 @@
     FRAME_MAGIC,
     HEADER_BYTES,
     DEFAULT_EPOCH_ROTATION_MS,
+    CODEC_LADDER,
+    QUALITY_PRESETS,
     deriveMediaEpochKey,
     peekMediaFrameHeader,
     encryptMediaFrame,
     decryptMediaFrame,
+    detectLocalDecoderMimes,
+    codecFamilyFromMime,
     pickRecorderMimeType,
     QVeilLivestreamController,
   };
