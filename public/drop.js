@@ -10,12 +10,15 @@
   const CONCURRENCY = 4; // 4-way parallel binary upload pipeline
   const ACK_WINDOW_CHUNKS = 24; // Flow-control window (12 MiB in flight)
   const ACK_CADENCE_CHUNKS = 8; // Receiver sends ACK every 8 chunks so 4-way pipeline stays full
+  const ACK_STALL_TIMEOUT_MS = 60_000; // Fail cleanly if receiver stalls > 60s without ACKs
   const NACK_BATCH_LIMIT = 32; // Max missing chunk indices requested per file_nack
   const STALL_NACK_MS = 6000; // Auto-NACK if no new chunk arrives for 6 seconds
   const OUTGOING_TTL_MS = 10 * 60 * 1000; // Keep outbound file handle up to 10 min for NACK retransmits
   const incomingFiles = new Map();
   const outgoingFiles = new Map();
   const pendingAcks = new Map();
+  const burnCleanupUrls = new Set();
+  const burnCleanupOpfs = new Set();
   let pqc = null;
   let client = null;
   let livestream = null;
@@ -23,9 +26,9 @@
   let hs1WarnTimer = null;
   let wakeLockSentinel = null;
   let activeWakeTransfers = 0;
+  let isStartingRoom = false;
 
-  async function acquireWakeLock() {
-    activeWakeTransfers += 1;
+  async function requestWakeLockSentinel() {
     if (!wakeLockSentinel && typeof navigator !== 'undefined' && navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
       try {
         wakeLockSentinel = await navigator.wakeLock.request('screen');
@@ -33,6 +36,17 @@
       } catch (_e) {}
     }
   }
+
+  async function acquireWakeLock() {
+    activeWakeTransfers += 1;
+    await requestWakeLockSentinel();
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && activeWakeTransfers > 0 && !wakeLockSentinel) {
+      requestWakeLockSentinel().catch(() => {});
+    }
+  });
 
   async function releaseWakeLock() {
     activeWakeTransfers = Math.max(0, activeWakeTransfers - 1);
@@ -146,6 +160,7 @@
       client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
     }
     const url = URL.createObjectURL(blob);
+    burnCleanupUrls.add(url);
     appendMsg(
       'peer',
       `<strong>Encrypted File Received:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
@@ -357,6 +372,8 @@
       if (st.mode === 'opfs' && st.opfsHandle) {
         const opfsFile = await st.opfsHandle.getFile();
         const url = URL.createObjectURL(opfsFile);
+        burnCleanupUrls.add(url);
+        if (st.opfsFileName) burnCleanupOpfs.add(st.opfsFileName);
         appendMsg(
           'peer',
           `<strong>Encrypted File Ready (OPFS Zero-RAM Disk Stream):</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
@@ -705,6 +722,14 @@
               requestMissingChunks(st);
             }
           } else if (msg.type === 'file_start') {
+            if (!msg.transferId || typeof msg.transferId !== 'string') {
+              appendMsg('sys', `<span style="color:var(--err);">Rejected invalid file_start metadata for ${esc(msg.name || 'unknown')}.</span>`);
+              return;
+            }
+            if (incomingFiles.has(msg.transferId)) {
+              appendMsg('sys', `<span style="color:var(--err);">Ignored duplicate file_start for transfer ${esc(msg.transferId)}.</span>`);
+              return;
+            }
             const chunkBytes = Number.isInteger(msg.chunkBytes) && msg.chunkBytes > 0 ? msg.chunkBytes : FILE_CHUNK_BYTES;
             if (
               typeof msg.size !== 'number' ||
@@ -852,6 +877,10 @@
 
   async function sendFile(file) {
     if (!file || !client || client.state !== 'connected') return;
+    if (file.size === 0) {
+      appendMsg('sys', '<span style="color:var(--err);">Cannot send empty 0-byte file.</span>');
+      return;
+    }
     if (file.size > MAX_FILE_BYTES) {
       appendMsg('sys', 'File exceeds 50 GB encrypted streaming limit.');
       return;
@@ -911,7 +940,17 @@
         while (!fatalErr) {
           const i = nextIdx++;
           if (i >= totalChunks) return;
+          let stallStartedAt = Date.now();
+          let lastAcked = out.ackedUpTo;
           while (!fatalErr && i - out.ackedUpTo > ACK_WINDOW_CHUNKS) {
+            if (!client || client.state !== 'connected') {
+              fatalErr = new Error('Connection lost while waiting for peer ACK.');
+              return;
+            }
+            if (Date.now() - stallStartedAt >= ACK_STALL_TIMEOUT_MS) {
+              fatalErr = new Error('File transfer stalled: peer did not acknowledge chunks within 60s.');
+              return;
+            }
             await new Promise((resolve) => {
               let done = false;
               const onWake = () => {
@@ -922,10 +961,14 @@
                 if (idx !== -1) out.ackWaiters.splice(idx, 1);
                 resolve();
               };
-              const t = setTimeout(onWake, 4000);
+              const remaining = Math.max(50, ACK_STALL_TIMEOUT_MS - (Date.now() - stallStartedAt));
+              const t = setTimeout(onWake, Math.min(4000, remaining));
               out.ackWaiters.push(onWake);
             });
-            if (i - out.ackedUpTo > ACK_WINDOW_CHUNKS) break;
+            if (out.ackedUpTo > lastAcked) {
+              lastAcked = out.ackedUpTo;
+              stallStartedAt = Date.now();
+            }
           }
           if (fatalErr) return;
           const offset = i * FILE_CHUNK_BYTES;
@@ -970,6 +1013,13 @@
         'me',
         `<strong>Sent Encrypted File:</strong> ${esc(file.name)} (${formatSize(file.size)} · ${totalChunks} PQ binary chunks · ${avgMbps.toFixed(avgMbps >= 10 ? 1 : 2)} MB/s · Per-Chunk SHA-256 Verified · awaiting peer confirmation)`
       );
+    } catch (err) {
+      if (out.cleanupTimer) clearTimeout(out.cleanupTimer);
+      outgoingFiles.delete(transferId);
+      appendMsg(
+        'sys',
+        `<span style="color:var(--err);">File transfer failed (${esc(file.name)}): ${esc(err && err.message ? err.message : String(err))}</span>`
+      );
     } finally {
       await releaseWakeLock();
     }
@@ -980,6 +1030,10 @@
   });
 
   $('create-room-btn').addEventListener('click', async () => {
+    if (isStartingRoom) return;
+    const btn = $('create-room-btn');
+    isStartingRoom = true;
+    btn.disabled = true;
     const id = randomRoomId();
     const pin = $('create-pin-input').value.trim();
     $('invite-box').classList.remove('hidden');
@@ -995,30 +1049,80 @@
       } else {
         $('invite-pin-note').classList.add('hidden');
       }
-    } catch (_e) {}
+    } catch (_e) {
+    } finally {
+      isStartingRoom = false;
+      btn.disabled = false;
+    }
   });
 
   $('copy-link-btn').addEventListener('click', async () => {
+    const linkEl = $('invite-link');
+    const text = linkEl ? linkEl.textContent : '';
+    const btn = $('copy-link-btn');
+    if (!text) return;
     try {
-      await navigator.clipboard.writeText($('invite-link').textContent);
-      $('copy-link-btn').textContent = 'Copied!';
-      setTimeout(() => { $('copy-link-btn').textContent = 'Copy Invite Link'; }, 1500);
-    } catch (_e) {}
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = 'Copy Invite Link'; }, 1500);
+        return;
+      }
+      throw new Error('Clipboard API unavailable');
+    } catch (_e) {
+      let copied = false;
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch (_e2) {}
+      if (copied) {
+        btn.textContent = 'Copied!';
+      } else {
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(linkEl);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } catch (_e3) {}
+        btn.textContent = 'Select & Copy Link Above';
+        if ($('wait-status')) {
+          $('wait-status').textContent = 'Clipboard blocked by browser — please copy the highlighted invite link manually.';
+        }
+      }
+      setTimeout(() => { btn.textContent = 'Copy Invite Link'; }, 2500);
+    }
   });
 
   $('join-room-btn').addEventListener('click', async () => {
+    if (isStartingRoom) return;
     const parsed = parseInviteString($('join-room-input').value);
     if (!parsed || !parsed.roomId) return;
+    const btn = $('join-room-btn');
+    isStartingRoom = true;
+    btn.disabled = true;
     const pin = $('join-pin-input').value.trim();
     try {
       await startRoom(parsed.roomId, 'responder', {
         pairingPin: pin,
         expectedInitiatorKeyHash: parsed.ik || (pendingInvite && pendingInvite.roomId === parsed.roomId ? pendingInvite.ik : ''),
       });
-    } catch (_e) {}
+    } catch (_e) {
+    } finally {
+      isStartingRoom = false;
+      btn.disabled = false;
+    }
   });
 
   $('bot-shield-join-btn').addEventListener('click', async () => {
+    if (isStartingRoom) return;
     if (!pendingInvite || !pendingInvite.roomId) return;
     const pin = ($('bot-shield-pin-input').value || $('join-pin-input').value || '').trim();
     if (pendingInvite.pinRequired && !pin) {
@@ -1026,12 +1130,19 @@
       $('bot-shield-pin-input').focus();
       return;
     }
+    const btn = $('bot-shield-join-btn');
+    isStartingRoom = true;
+    btn.disabled = true;
     try {
       await startRoom(pendingInvite.roomId, 'responder', {
         pairingPin: pin,
         expectedInitiatorKeyHash: pendingInvite.ik || '',
       });
-    } catch (_e) {}
+    } catch (_e) {
+    } finally {
+      isStartingRoom = false;
+      btn.disabled = false;
+    }
   });
 
   $('send-btn').addEventListener('click', sendChat);
@@ -1084,7 +1195,17 @@
 
   const dz = $('file-dropzone');
   dz.addEventListener('click', () => $('file-input').click());
-  $('file-input').addEventListener('change', (e) => { if (e.target.files[0]) sendFile(e.target.files[0]); });
+  dz.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      $('file-input').click();
+    }
+  });
+  $('file-input').addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (file) sendFile(file);
+  });
   dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag'); });
   dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
   dz.addEventListener('drop', (e) => {
@@ -1094,6 +1215,7 @@
   });
 
   $('burn-btn').addEventListener('click', () => {
+    clearRoomTimers();
     if (livestream) {
       livestream.stop().catch(() => {});
       livestream = null;
@@ -1103,16 +1225,32 @@
     client = null;
     pendingInvite = null;
     for (const st of incomingFiles.values()) {
+      st.aborted = true;
       clearStallTimer(st);
       if (st.writable) { try { st.writable.abort(); } catch (_e) {} }
       cleanupOpfsFile(st).catch(() => {});
     }
     for (const out of outgoingFiles.values()) {
       if (out.cleanupTimer) clearTimeout(out.cleanupTimer);
+      const waiters = out.ackWaiters.splice(0);
+      for (const fn of waiters) fn();
     }
     incomingFiles.clear();
     outgoingFiles.clear();
     pendingAcks.clear();
+    for (const u of burnCleanupUrls) {
+      try { URL.revokeObjectURL(u); } catch (_e) {}
+    }
+    burnCleanupUrls.clear();
+    if (burnCleanupOpfs.size > 0) {
+      const toRemove = Array.from(burnCleanupOpfs);
+      burnCleanupOpfs.clear();
+      if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.getDirectory === 'function') {
+        navigator.storage.getDirectory()
+          .then((root) => Promise.all(toRemove.map((name) => root.removeEntry(name).catch(() => {}))))
+          .catch(() => {});
+      }
+    }
     forceReleaseWakeLock().catch(() => {});
     $('chat-log').innerHTML = '';
     $('view-room').classList.add('hidden');

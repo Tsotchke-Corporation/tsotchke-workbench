@@ -1,12 +1,15 @@
 package qveil
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,9 +158,15 @@ func TestWave105_AgentCertApproveVerifyEdgeCases(t *testing.T) {
 		t.Fatalf("expected ErrAgentCertExpired past ExpiresAt, got: %v", err)
 	}
 
-	// 4. Not-yet-valid cert fails closed.
-	if _, err := auth.VerifyAgentCert(token, ScopeDropListen, time.Unix(cert.NotBefore-1, 0).UTC()); !errors.Is(err, ErrAgentCertNotYetValid) {
-		t.Fatalf("expected ErrAgentCertNotYetValid before NotBefore, got: %v", err)
+	// 4. Not-yet-valid cert: 30s clock-skew leeway is allowed, >30s fails closed.
+	if _, err := auth.VerifyAgentCert(token, ScopeDropListen, time.Unix(cert.NotBefore-15, 0).UTC()); err != nil {
+		t.Fatalf("expected 15s clock-skew leeway before NotBefore to pass, got: %v", err)
+	}
+	if _, err := auth.VerifyAgentCert(token, ScopeDropListen, time.Unix(cert.NotBefore-30, 0).UTC()); err != nil {
+		t.Fatalf("expected exact 30s clock-skew leeway before NotBefore to pass, got: %v", err)
+	}
+	if _, err := auth.VerifyAgentCert(token, ScopeDropListen, time.Unix(cert.NotBefore-31, 0).UTC()); !errors.Is(err, ErrAgentCertNotYetValid) {
+		t.Fatalf("expected ErrAgentCertNotYetValid at NotBefore-31s, got: %v", err)
 	}
 
 	// 5. Tampered token payload fails closed (escalated scope without re-signing).
@@ -178,7 +187,7 @@ func TestWave105_AgentCertApproveVerifyEdgeCases(t *testing.T) {
 	}
 }
 
-func TestWave105_OneClickRevokeRatchetsEpochAndRejectsImmediately(t *testing.T) {
+func TestWave105_PerAgentRevokeIsolatesOthersAndRevokeAllInvalidatesAll(t *testing.T) {
 	dir := t.TempDir()
 	rootPath := filepath.Join(dir, "machine-root.enc")
 	passphrase := "revoke-ratchet-pass-105"
@@ -190,44 +199,57 @@ func TestWave105_OneClickRevokeRatchetsEpochAndRejectsImmediately(t *testing.T) 
 	defer auth.Close()
 
 	initialEpoch := auth.RevocationEpoch()
-	agentPub := testAgentPubKeyHex(t)
-	token, cert, err := auth.ApproveAgent(
-		"agent-gamma",
-		"Swarm Seeder",
-		agentPub,
+	agentAPub := testAgentPubKeyHex(t)
+	agentBPub := testAgentPubKeyHex(t)
+
+	tokenA, certA, err := auth.ApproveAgent(
+		"agent-A",
+		"Swarm Seeder A",
+		agentAPub,
 		[]string{ScopeSwarmSeed, ScopeDropListen},
 		2*time.Hour,
 	)
 	if err != nil {
-		t.Fatalf("ApproveAgent: %v", err)
+		t.Fatalf("ApproveAgent(agent-A): %v", err)
 	}
-	if cert.RevocationEpoch != initialEpoch {
-		t.Fatalf("cert.RevocationEpoch=%d, want %d", cert.RevocationEpoch, initialEpoch)
+	tokenB, certB, err := auth.ApproveAgent(
+		"agent-B",
+		"Drop Listener B",
+		agentBPub,
+		[]string{ScopeDropListen, ScopeWhisperRead},
+		2*time.Hour,
+	)
+	if err != nil {
+		t.Fatalf("ApproveAgent(agent-B): %v", err)
+	}
+	if certA.RevocationEpoch != initialEpoch || certB.RevocationEpoch != initialEpoch {
+		t.Fatalf("cert epochs (%d, %d) != initialEpoch (%d)", certA.RevocationEpoch, certB.RevocationEpoch, initialEpoch)
 	}
 
 	now := time.Now().UTC()
-	if _, err := auth.VerifyAgentCert(token, ScopeSwarmSeed, now); err != nil {
-		t.Fatalf("expected cert to verify before revocation: %v", err)
+	if _, err := auth.VerifyAgentCert(tokenA, ScopeSwarmSeed, now); err != nil {
+		t.Fatalf("expected agent-A cert to verify before revocation: %v", err)
+	}
+	if _, err := auth.VerifyAgentCert(tokenB, ScopeDropListen, now); err != nil {
+		t.Fatalf("expected agent-B cert to verify before revocation: %v", err)
 	}
 
-	// 1-click revocation ratchets RevocationEpoch.
-	newEpoch := auth.RevokeAgent("agent-gamma")
-	if newEpoch != initialEpoch+1 {
-		t.Fatalf("RevokeAgent returned epoch %d, want %d", newEpoch, initialEpoch+1)
+	// Revoking agent-A MUST reject agent-A WITHOUT incrementing global epoch or killing agent-B.
+	epochAfterSingle := auth.RevokeAgent("agent-A")
+	if epochAfterSingle != initialEpoch {
+		t.Fatalf("RevokeAgent incremented global epoch to %d, want unchanged %d", epochAfterSingle, initialEpoch)
 	}
-	if auth.RevocationEpoch() != newEpoch {
-		t.Fatalf("auth.RevocationEpoch()=%d, want %d", auth.RevocationEpoch(), newEpoch)
+	if _, err := auth.VerifyAgentCert(tokenA, ScopeSwarmSeed, now); !errors.Is(err, ErrAgentCertRevoked) {
+		t.Fatalf("expected ErrAgentCertRevoked for revoked agent-A, got: %v", err)
 	}
-
-	// Revoked cert is immediately rejected.
-	if _, err := auth.VerifyAgentCert(token, ScopeSwarmSeed, now); !errors.Is(err, ErrAgentCertRevoked) {
-		t.Fatalf("expected ErrAgentCertRevoked immediately after RevokeAgent, got: %v", err)
+	if _, err := auth.VerifyAgentCert(tokenB, ScopeDropListen, now); err != nil {
+		t.Fatalf("expected agent-B to remain valid after revoking agent-A, got: %v", err)
 	}
-	if listed := auth.ListApprovedAgents(); len(listed) != 0 {
-		t.Fatalf("expected 0 active approved agents after revoke, got %d", len(listed))
+	if listed := auth.ListApprovedAgents(); len(listed) != 1 || listed[0].AgentID != "agent-B" {
+		t.Fatalf("expected only agent-B in ListApprovedAgents, got: %+v", listed)
 	}
 
-	// Persistence preserves ratcheted revocation epoch across reload.
+	// Persistence preserves per-agent revocation across reload.
 	if err := auth.SaveMachineRoot(rootPath, passphrase); err != nil {
 		t.Fatalf("SaveMachineRoot: %v", err)
 	}
@@ -237,23 +259,120 @@ func TestWave105_OneClickRevokeRatchetsEpochAndRejectsImmediately(t *testing.T) 
 	}
 	defer reloaded.Close()
 
-	if reloaded.RevocationEpoch() != newEpoch {
-		t.Fatalf("reloaded epoch=%d, want %d", reloaded.RevocationEpoch(), newEpoch)
+	if reloaded.RevocationEpoch() != initialEpoch {
+		t.Fatalf("reloaded epoch=%d, want %d", reloaded.RevocationEpoch(), initialEpoch)
 	}
-	if _, err := reloaded.VerifyAgentCert(token, ScopeSwarmSeed, now); !errors.Is(err, ErrAgentCertRevoked) {
-		t.Fatalf("expected ErrAgentCertRevoked after reload, got: %v", err)
+	if _, err := reloaded.VerifyAgentCert(tokenA, ScopeSwarmSeed, now); !errors.Is(err, ErrAgentCertRevoked) {
+		t.Fatalf("expected ErrAgentCertRevoked for agent-A after reload, got: %v", err)
+	}
+	if _, err := reloaded.VerifyAgentCert(tokenB, ScopeDropListen, now); err != nil {
+		t.Fatalf("expected agent-B to remain valid after reload, got: %v", err)
 	}
 
-	// Re-approving at the new epoch issues a fresh valid cert at newEpoch.
-	freshToken, freshCert, err := reloaded.ApproveAgent("agent-gamma", "Swarm Seeder", agentPub, []string{ScopeSwarmSeed}, 2*time.Hour)
+	// Re-approving agent-A issues a fresh valid cert with a newer serial, while old tokenA stays rejected.
+	freshTokenA, _, err := reloaded.ApproveAgent("agent-A", "Swarm Seeder A", agentAPub, []string{ScopeSwarmSeed}, 2*time.Hour)
 	if err != nil {
-		t.Fatalf("re-ApproveAgent: %v", err)
+		t.Fatalf("re-ApproveAgent(agent-A): %v", err)
 	}
-	if freshCert.RevocationEpoch != newEpoch {
-		t.Fatalf("freshCert.RevocationEpoch=%d, want %d", freshCert.RevocationEpoch, newEpoch)
+	if _, err := reloaded.VerifyAgentCert(freshTokenA, ScopeSwarmSeed, time.Now().UTC()); err != nil {
+		t.Fatalf("expected fresh agent-A cert to verify: %v", err)
 	}
-	if _, err := reloaded.VerifyAgentCert(freshToken, ScopeSwarmSeed, time.Now().UTC()); err != nil {
-		t.Fatalf("expected fresh cert at new epoch to verify: %v", err)
+	if _, err := reloaded.VerifyAgentCert(tokenA, ScopeSwarmSeed, now); !errors.Is(err, ErrAgentCertRevoked) {
+		t.Fatalf("expected old revoked tokenA to stay rejected after re-approval, got: %v", err)
+	}
+
+	// RevokeAllAgents() ratchets global epoch and invalidates ALL prior certs (both agent-A and agent-B).
+	newEpoch := reloaded.RevokeAllAgents()
+	if newEpoch != initialEpoch+1 {
+		t.Fatalf("RevokeAllAgents returned epoch %d, want %d", newEpoch, initialEpoch+1)
+	}
+	if _, err := reloaded.VerifyAgentCert(freshTokenA, ScopeSwarmSeed, time.Now().UTC()); !errors.Is(err, ErrAgentCertRevoked) {
+		t.Fatalf("expected freshTokenA rejected after RevokeAllAgents, got: %v", err)
+	}
+	if _, err := reloaded.VerifyAgentCert(tokenB, ScopeDropListen, time.Now().UTC()); !errors.Is(err, ErrAgentCertRevoked) {
+		t.Fatalf("expected tokenB rejected after RevokeAllAgents, got: %v", err)
+	}
+	if listed := reloaded.ListApprovedAgents(); len(listed) != 0 {
+		t.Fatalf("expected 0 approved agents after RevokeAllAgents, got %d", len(listed))
+	}
+}
+
+func TestWave105_HardeningTokenCapNarrowingQRNGPublicBundleAndFileSize(t *testing.T) {
+	auth, err := NewMachineRootAuthority()
+	if err != nil {
+		t.Fatalf("NewMachineRootAuthority: %v", err)
+	}
+	defer auth.Close()
+
+	// P4-9: Token length cap (> 65536 bytes rejected).
+	hugeToken := AgentApprovalCertPrefix + strings.Repeat("A", 65537)
+	if _, err := ParseAgentApprovalCert(hugeToken); err == nil {
+		t.Fatal("expected ParseAgentApprovalCert to reject token > 65536 bytes")
+	}
+
+	// P4-9: Re-approval narrowing rejects older broader-scope cert.
+	agentPub := testAgentPubKeyHex(t)
+	broadToken, _, err := auth.ApproveAgent("agent-narrow", "Narrow Test", agentPub, []string{ScopeDropListen, ScopeMeshExpose}, 1*time.Hour)
+	if err != nil {
+		t.Fatalf("ApproveAgent(broad): %v", err)
+	}
+	narrowToken, _, err := auth.ApproveAgent("agent-narrow", "Narrow Test", agentPub, []string{ScopeDropListen}, 1*time.Hour)
+	if err != nil {
+		t.Fatalf("ApproveAgent(narrow): %v", err)
+	}
+	now := time.Now().UTC()
+	if _, err := auth.VerifyAgentCert(broadToken, ScopeMeshExpose, now); !errors.Is(err, ErrAgentCertRevoked) {
+		t.Fatalf("expected older broader-scope cert to be rejected with ErrAgentCertRevoked, got: %v", err)
+	}
+	if _, err := auth.VerifyAgentCert(narrowToken, ScopeDropListen, now); err != nil {
+		t.Fatalf("expected newer narrower-scope cert to verify for granted scope: %v", err)
+	}
+	if _, err := auth.VerifyAgentCert(narrowToken, ScopeMeshExpose, now); !errors.Is(err, ErrAgentCertScopeDenied) {
+		t.Fatalf("expected newer narrower-scope cert to deny removed scope, got: %v", err)
+	}
+
+	// P3-12: Public-key-only verification via ExportPublicBundle.
+	bundle, err := auth.ExportPublicBundle()
+	if err != nil {
+		t.Fatalf("ExportPublicBundle: %v", err)
+	}
+	if _, err := VerifyAgentCertWithPublicBundle(bundle, narrowToken, ScopeDropListen, now); err != nil {
+		t.Fatalf("VerifyAgentCertWithPublicBundle failed: %v", err)
+	}
+
+	// P4-8: FetchAndMixQRNG rejects non-HTTPS non-loopback URLs and rejects redirects.
+	ctx := context.Background()
+	if err := auth.FetchAndMixQRNG(ctx, "http://example.com/v1/qrng"); err == nil {
+		t.Fatal("expected FetchAndMixQRNG to reject non-HTTPS non-loopback URL")
+	}
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/final", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+	if err := auth.FetchAndMixQRNG(ctx, redirectSrv.URL); err == nil {
+		t.Fatal("expected FetchAndMixQRNG to reject HTTP redirect")
+	}
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("quantum-entropy-bytes-1234567890"))
+	}))
+	defer okSrv.Close()
+	if err := auth.FetchAndMixQRNG(ctx, okSrv.URL); err != nil {
+		t.Fatalf("expected FetchAndMixQRNG to accept loopback 200 OK, got: %v", err)
+	}
+
+	// P5-6: LoadMachineRoot rejects oversized files (> 16 MiB).
+	bigFile := filepath.Join(t.TempDir(), "oversized.enc")
+	if err := os.WriteFile(bigFile, make([]byte, 16*1024*1024+1), 0600); err != nil {
+		t.Fatalf("write oversized file: %v", err)
+	}
+	if _, err := LoadMachineRoot(bigFile, "any-pass"); err == nil {
+		t.Fatal("expected LoadMachineRoot to reject file > 16 MiB")
+	}
+
+	// P3-12: Close zeroes keys and clears rootID.
+	auth.Close()
+	if auth.MachineID() != "" {
+		t.Fatalf("expected empty MachineID after Close, got %q", auth.MachineID())
 	}
 }
 

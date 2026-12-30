@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createWorkbenchServer } = require('../server');
 const { loadMoonlabPqcWasm } = require('../public/moonlab_pqc_wasm');
-const { QVeilRoomClient } = require('../public/qveil_room');
+const { QVeilRoomClient, x25519Shared } = require('../public/qveil_room');
 
 let cachedPqc = null;
 async function getPqc() {
@@ -425,12 +425,12 @@ test('Drop Security #6: Out-of-order delivery & 10% simulated chunk drop recover
     for (let i = 0; i < totalChunks; i++) ordered.push(rxMap.get(i));
     assert.deepEqual(Buffer.concat(ordered), payload);
 
-    // Verify sliding replay window rejects packets older than rxHighest - 256
+    // Verify sliding replay window rejects packets older than rxHighest - 1024
     assert.equal(bob._checkReplayWindow(bob.rxHighest), false);
-    bob.rxHighest = 300;
+    bob.rxHighest = 1200;
     bob.rxBitmap = 1n;
-    assert.equal(bob._checkReplayWindow(44), false); // 300 - 44 === 256 (too old)
-    assert.equal(bob._checkReplayWindow(45), true);  // 300 - 45 === 255 (in window)
+    assert.equal(bob._checkReplayWindow(176), false); // 1200 - 176 === 1024 (too old)
+    assert.equal(bob._checkReplayWindow(177), true);  // 1200 - 177 === 1023 (in window)
 
     alice.stop();
     bob.stop();
@@ -439,7 +439,7 @@ test('Drop Security #6: Out-of-order delivery & 10% simulated chunk drop recover
   }
 });
 
-test('Drop UI & Static Assets: /drop serves v=20261230j, Bot Shield, Pairing PIN UI, Live PQ Stream, and 50 GB streaming drop.js', async () => {
+test('Drop UI & Static Assets: /drop serves v=20261230k, Bot Shield, Pairing PIN UI, Live PQ Stream, and 50 GB streaming drop.js', async () => {
   const srv = createWorkbenchServer();
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
@@ -449,8 +449,8 @@ test('Drop UI & Static Assets: /drop serves v=20261230j, Bot Shield, Pairing PIN
     assert.ok(csp.includes("media-src 'self' blob:"));
     assert.ok(csp.includes("connect-src 'self'"));
     const html = await htmlRes.text();
-    assert.ok(html.includes('?v=20261230j'));
-    assert.ok(html.includes('/qveil_livestream.js?v=20261230j'));
+    assert.ok(html.includes('?v=20261230k'));
+    assert.ok(html.includes('/qveil_livestream.js?v=20261230k'));
     assert.ok(html.includes('Encrypted Room Ready — Click to Join'));
     assert.ok(html.includes('Generate 6-Digit PIN'));
     assert.ok(html.includes('50 GB'));
@@ -465,6 +465,82 @@ test('Drop UI & Static Assets: /drop serves v=20261230j, Bot Shield, Pairing PIN
     assert.ok(dropJs.includes('file_complete'));
     assert.ok(dropJs.includes('receivedSet'));
     assert.ok(dropJs.includes('p2p_upgraded'));
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+});
+
+test('Drop Security #7: JS X25519 fallback rejects all-zero / low-order points (RFC 7748 §6.1)', async () => {
+  const sk = crypto.randomBytes(32);
+  const allZeroPub = new Uint8Array(32);
+  await assert.rejects(
+    () => x25519Shared({ _rawX25519Secret: sk }, allZeroPub),
+    /X25519 low-order point rejected/
+  );
+
+  // Order-4 point u = 1 also yields all-zero shared secret after clamping
+  const order4Pub = new Uint8Array(32);
+  order4Pub[0] = 1;
+  await assert.rejects(
+    () => x25519Shared({ _rawX25519Secret: sk }, order4Pub),
+    /X25519 low-order point rejected/
+  );
+});
+
+test('Drop Security #8: stop() zeroes all secret Uint8Array buffers and nulls key references', async () => {
+  const srv = createWorkbenchServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const pqc = await getPqc();
+    const roomId = `zeroize_${crypto.randomBytes(5).toString('hex')}`;
+
+    const alice = new QVeilRoomClient({ baseUrl: base, roomId, role: 'initiator', pqc, iceServers: [] });
+    assert.deepEqual(alice.iceServers, []);
+    await alice.start({ pollIntervalMs: 0 });
+    const aliceIk = alice.getInitiatorKeyHash();
+
+    const bob = new QVeilRoomClient({ baseUrl: base, roomId, role: 'responder', pqc, expectedInitiatorKeyHash: aliceIk });
+    await bob.start({ pollIntervalMs: 0 });
+    await alice._pollOnce();
+    await bob._pollOnce();
+
+    assert.equal(alice.state, 'connected');
+    assert.equal(bob.state, 'connected');
+
+    // Keep references to secret Uint8Arrays before calling stop()
+    const aliceMediaKey = alice.mediaSessionKey;
+    const aliceMldsaSk = alice.identity._private.mldsa87SecretKey;
+    const aliceTxPrefix = alice.txPrefix;
+    const aliceRxPrefix = alice.rxPrefix;
+    const fakeRawX = new Uint8Array(32).fill(0xab);
+    alice._iEphX = { privateKey: { _rawX25519Secret: fakeRawX } };
+    const fakePendingX = new Uint8Array(32).fill(0xcd);
+    bob._rPending = { xShared: fakePendingX, kemShared: new Uint8Array(32).fill(0xef) };
+
+    assert.ok(aliceMediaKey.some((b) => b !== 0));
+    assert.ok(aliceMldsaSk.some((b) => b !== 0));
+
+    alice.stop();
+    bob.stop();
+
+    assert.ok(aliceMediaKey.every((b) => b === 0));
+    assert.ok(aliceMldsaSk.every((b) => b === 0));
+    assert.ok(aliceTxPrefix.every((b) => b === 0));
+    assert.ok(aliceRxPrefix.every((b) => b === 0));
+    assert.ok(fakeRawX.every((b) => b === 0));
+    assert.ok(fakePendingX.every((b) => b === 0));
+
+    assert.equal(alice.mediaSessionKey, null);
+    assert.equal(alice.txKey, null);
+    assert.equal(alice.rxKey, null);
+    assert.equal(alice.txPrefix, null);
+    assert.equal(alice.rxPrefix, null);
+    assert.equal(alice.identity, null);
+    assert.equal(alice._iEphX, null);
+    assert.equal(alice._iEphKem, null);
+    assert.equal(alice._iEphHqc, null);
+    assert.equal(bob._rPending, null);
   } finally {
     await new Promise((r) => srv.close(r));
   }

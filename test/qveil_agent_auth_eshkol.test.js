@@ -81,17 +81,21 @@ test('Eshkol Q-Veil Agent Auth policy functions enforce all allow and deny edge 
     ['allow_exact_not_before_boundary', '(verify-agent-cert 1 1700000000 1700000000 1700003600 2 2 2 63)', 1],
     ['allow_higher_cert_epoch', '(verify-agent-cert 1 1700000500 1700000000 1700003600 7 3 32 63)', 1],
     ['allow_multi_scope_mask', '(verify-agent-cert 1 1700000500 1700000000 1700003600 1 1 33 35)', 1],
+    ['allow_exact_30d_ttl', '(verify-agent-cert 1 1700000500 1700000000 1702592000 2 2 1 63)', 1],
 
     // verify-agent-cert: DENY cases
     ['deny_invalid_signature', '(verify-agent-cert 0 1700000500 1700000000 1700003600 2 2 1 63)', 0],
     ['deny_expired_cert_exact', '(verify-agent-cert 1 1700003600 1700000000 1700003600 2 2 1 63)', 0],
     ['deny_expired_cert_past', '(verify-agent-cert 1 1700009999 1700000000 1700003600 2 2 1 63)', 0],
     ['deny_not_yet_valid_cert', '(verify-agent-cert 1 1699999999 1700000000 1700003600 2 2 1 63)', 0],
+    ['deny_excess_ttl_over_30d', '(verify-agent-cert 1 1700000500 1700000000 1702592001 2 2 1 63)', 0],
     ['deny_revoked_epoch', '(verify-agent-cert 1 1700000500 1700000000 1700003600 1 2 1 63)', 0],
     ['deny_missing_scope_bit', '(verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 8 3)', 0],
     ['deny_partial_multi_scope_bit', '(verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 5 1)', 0],
     ['deny_zero_req_scope_bit', '(verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 0 63)', 0],
     ['deny_zero_cert_scope_mask', '(verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 1 0)', 0],
+    ['deny_req_scope_above_63', '(verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 64 64)', 0],
+    ['deny_cert_scope_mask_above_63', '(verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 1 127)', 0],
     ['deny_negative_machine_epoch', '(verify-agent-cert 1 1700000500 1700000000 1700003600 0 -1 1 63)', 0],
 
     // verify-listener-isolation: ALLOW cases
@@ -108,6 +112,8 @@ test('Eshkol Q-Veil Agent Auth policy functions enforce all allow and deny edge 
     ['deny_agent_claiming_role_0_without_valid_cert', '(verify-listener-isolation 0 1 0 1)', 0],
     ['deny_agent_claiming_role_1_without_valid_cert', '(verify-listener-isolation 1 1 0 2)', 0],
     ['deny_role_0_spurious_cert_ok_without_cert', '(verify-listener-isolation 0 0 1 1)', 0],
+    ['deny_role_0_zero_active_humans', '(verify-listener-isolation 0 0 0 0)', 0],
+    ['deny_role_1_zero_active_humans', '(verify-listener-isolation 1 0 0 0)', 0],
     ['deny_exceed_two_active_humans_agent', '(verify-listener-isolation 2 1 1 3)', 0],
     ['deny_exceed_two_active_humans_human', '(verify-listener-isolation 1 0 0 3)', 0],
     ['deny_negative_active_humans', '(verify-listener-isolation 2 1 1 -1)', 0],

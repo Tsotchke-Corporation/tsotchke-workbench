@@ -1,6 +1,7 @@
 package qveil
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -13,12 +14,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
 	"github.com/cloudflare/circl/sign/slhdsa"
@@ -53,6 +56,9 @@ const (
 	machineRootMinArgonThr   = uint8(1)
 	machineRootMaxArgonThr   = uint8(16)
 	maxQRNGResponseBytes     = 4096
+	maxAgentCertTokenLen     = 65536
+	maxMachineRootFileBytes  = 16 * 1024 * 1024 // 16 MiB
+	agentCertNotBeforeLeeway = 30 * time.Second
 )
 
 var (
@@ -120,7 +126,17 @@ type AgentApprovalCert struct {
 	NotBefore       int64    `json:"notBefore"`
 	ExpiresAt       int64    `json:"expiresAt"`
 	RevocationEpoch uint64   `json:"revocationEpoch"`
+	Serial          uint64   `json:"serial,omitempty"`
 	SignatureHex    string   `json:"signatureHex"`
+}
+
+// MachineRootPublicBundle is the non-secret public key bundle exported for
+// public-key-only certificate verification without unlocking the private root key.
+type MachineRootPublicBundle struct {
+	Version         string         `json:"version"`
+	MachineID       string         `json:"machineId"`
+	RevocationEpoch uint64         `json:"revocationEpoch"`
+	PublicIdentity  PublicIdentity `json:"publicIdentity"`
 }
 
 // MachineRootAuthority holds the machine-local Triple-Family PQ root identity
@@ -130,6 +146,7 @@ type MachineRootAuthority struct {
 	mu              sync.RWMutex
 	rootID          *ScopedIdentity
 	revocationEpoch uint64
+	nextCertSerial  uint64
 	entropyPool     [32]byte
 	approvedAgents  map[string]AgentApprovalCert
 	revokedAgents   map[string]uint64
@@ -154,6 +171,7 @@ type machineRootPersistedState struct {
 	SlhPriv         []byte                       `json:"slhPriv"`
 	DsaPriv         []byte                       `json:"dsaPriv"`
 	RevocationEpoch uint64                       `json:"revocationEpoch"`
+	NextCertSerial  uint64                       `json:"nextCertSerial,omitempty"`
 	EntropyPool     []byte                       `json:"entropyPool"`
 	ApprovedAgents  map[string]AgentApprovalCert `json:"approvedAgents,omitempty"`
 	RevokedAgents   map[string]uint64            `json:"revokedAgents,omitempty"`
@@ -206,6 +224,22 @@ func (m *MachineRootAuthority) PublicIdentity() PublicIdentity {
 	return m.rootID.Public()
 }
 
+// ExportPublicBundle returns a non-secret public bundle suitable for offline or
+// public-key-only verification of QVEIL-AGENT-CERT-V1 tokens.
+func (m *MachineRootAuthority) ExportPublicBundle() (MachineRootPublicBundle, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed || m.rootID == nil {
+		return MachineRootPublicBundle{}, errors.New("machine root authority is closed")
+	}
+	return MachineRootPublicBundle{
+		Version:         machineRootFileVersion,
+		MachineID:       m.rootID.IDHex,
+		RevocationEpoch: m.revocationEpoch,
+		PublicIdentity:  m.rootID.Public(),
+	}, nil
+}
+
 // MixEntropy folds additional entropy (e.g., from api.tsotchke.net qRNG or local hardware TRNG)
 // into the machine root's internal SHA3-256 entropy accumulator.
 func (m *MachineRootAuthority) MixEntropy(extra []byte) {
@@ -227,17 +261,52 @@ func (m *MachineRootAuthority) MixEntropy(extra []byte) {
 	copy(m.entropyPool[:], h.Sum(nil))
 }
 
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
 // FetchAndMixQRNG fetches optional quantum entropy from api.tsotchke.net (or a custom endpoint)
 // and folds it into the machine root entropy pool via MixEntropy.
+// Non-HTTPS endpoints are rejected except loopback hosts (127.0.0.1, localhost, ::1),
+// and HTTP redirects are disabled.
 func (m *MachineRootAuthority) FetchAndMixQRNG(ctx context.Context, endpoint string) error {
-	if strings.TrimSpace(endpoint) == "" {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" {
 		endpoint = DefaultQRNGEndpoint
 	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("invalid qrng endpoint URL: %w", err)
+	}
+	if parsed.Host == "" {
+		return errors.New("qrng endpoint URL missing host")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		// allowed
+	case "http":
+		if !isLoopbackHost(parsed.Hostname()) {
+			return fmt.Errorf("qrng endpoint %q must use HTTPS (http allowed only for localhost/127.0.0.1/::1)", endpoint)
+		}
+	default:
+		return fmt.Errorf("unsupported qrng endpoint scheme %q (https required)", parsed.Scheme)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -263,6 +332,9 @@ func (m *MachineRootAuthority) Close() {
 	defer m.mu.Unlock()
 	if m.rootID != nil {
 		zeroBytes(m.rootID.EdPriv)
+		m.rootID.SlhPriv = slhdsa.PrivateKey{}
+		m.rootID.DsaPriv = nil
+		m.rootID = nil
 	}
 	zeroBytes(m.entropyPool[:])
 	m.closed = true
@@ -328,6 +400,7 @@ func (m *MachineRootAuthority) SaveMachineRoot(path, passphrase string) error {
 		SlhPriv:         slhBytes,
 		DsaPriv:         dsaBytes,
 		RevocationEpoch: m.revocationEpoch,
+		NextCertSerial:  m.nextCertSerial,
 		EntropyPool:     append([]byte(nil), m.entropyPool[:]...),
 		ApprovedAgents:  approvedCopy,
 		RevokedAgents:   revokedCopy,
@@ -384,25 +457,62 @@ func (m *MachineRootAuthority) SaveMachineRoot(path, passphrase string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	tmpPath := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
-	if err := os.WriteFile(tmpPath, encoded, 0600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".machine-root-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0600); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if _, err := tmpFile.Write(encoded); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
 		return err
+	}
+	cleanup = false
+	if dirFile, err := os.Open(dir); err == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
 	}
 	return nil
 }
 
 // LoadMachineRoot decrypts and restores a sealed MachineRootAuthority from path.
-// Wrong passphrases, corrupted envelopes, or tampered ciphertexts fail closed.
+// Wrong passphrases, corrupted envelopes, oversized files, or tampered ciphertexts fail closed.
 func LoadMachineRoot(path, passphrase string) (*MachineRootAuthority, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("machine root path is required")
 	}
 	if strings.TrimSpace(passphrase) == "" {
 		return nil, errors.New("passphrase is required to unlock machine root")
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("machine root path %q is a directory", path)
+	}
+	if info.Size() > maxMachineRootFileBytes {
+		return nil, fmt.Errorf("machine root file exceeds maximum size (%d > %d bytes)", info.Size(), maxMachineRootFileBytes)
 	}
 
 	raw, err := os.ReadFile(path)
@@ -519,6 +629,17 @@ func LoadMachineRoot(path, passphrase string) (*MachineRootAuthority, error) {
 	if revEpoch == 0 {
 		revEpoch = 1
 	}
+	nextSerial := state.NextCertSerial
+	for _, c := range approved {
+		if c.Serial > nextSerial {
+			nextSerial = c.Serial
+		}
+	}
+	for _, s := range revoked {
+		if s > nextSerial {
+			nextSerial = s
+		}
+	}
 
 	return &MachineRootAuthority{
 		rootID: &ScopedIdentity{
@@ -532,6 +653,7 @@ func LoadMachineRoot(path, passphrase string) (*MachineRootAuthority, error) {
 			DsaPriv: &dsaPriv,
 		},
 		revocationEpoch: revEpoch,
+		nextCertSerial:  nextSerial,
 		entropyPool:     pool,
 		approvedAgents:  approved,
 		revokedAgents:   revoked,
@@ -578,6 +700,10 @@ func agentCertSignDigest(cert *AgentApprovalCert) []byte {
 	h.Write(u64[:])
 	binary.BigEndian.PutUint64(u64[:], cert.RevocationEpoch)
 	h.Write(u64[:])
+	if cert.Serial != 0 {
+		binary.BigEndian.PutUint64(u64[:], cert.Serial)
+		h.Write(u64[:])
+	}
 	return h.Sum(nil)
 }
 
@@ -633,6 +759,9 @@ func decodeDualSigHex(sigHex string) (DualSig, error) {
 
 // ParseAgentApprovalCert decodes a "QVEIL-AGENT-CERT-V1:<base64url>" token without verifying its signature.
 func ParseAgentApprovalCert(token string) (*AgentApprovalCert, error) {
+	if len(token) > maxAgentCertTokenLen {
+		return nil, fmt.Errorf("agent cert token exceeds maximum length (%d > %d)", len(token), maxAgentCertTokenLen)
+	}
 	token = strings.TrimSpace(token)
 	if !strings.HasPrefix(token, AgentApprovalCertPrefix) {
 		return nil, errors.New("invalid agent cert prefix (expected QVEIL-AGENT-CERT-V1:)")
@@ -642,15 +771,30 @@ func ParseAgentApprovalCert(token string) (*AgentApprovalCert, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid agent cert base64url: %w", err)
 	}
+	if !utf8.Valid(rawJSON) {
+		return nil, errors.New("invalid agent cert UTF-8")
+	}
+	trimmedJSON := bytes.TrimSpace(rawJSON)
+	if len(trimmedJSON) == 0 || trimmedJSON[0] != '{' {
+		return nil, errors.New("invalid agent cert JSON: expected object")
+	}
 	var cert AgentApprovalCert
-	if err := json.Unmarshal(rawJSON, &cert); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmedJSON))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cert); err != nil {
 		return nil, fmt.Errorf("invalid agent cert JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("invalid agent cert JSON: trailing data")
 	}
 	return &cert, nil
 }
 
 // ApproveAgent mints and Triple-Family PQ signs an AgentApprovalCert encoded as
 // "QVEIL-AGENT-CERT-V1:<base64url>" and records the approval in the machine root registry.
+// Re-approving an existing agentID advances its per-agent serial floor so older broader-scope
+// certificates for that agentID are rejected by VerifyAgentCert.
 func (m *MachineRootAuthority) ApproveAgent(agentID, agentName, agentPubKeyHex string, scopes []string, ttl time.Duration) (string, *AgentApprovalCert, error) {
 	agentID = strings.TrimSpace(agentID)
 	agentName = strings.TrimSpace(agentName)
@@ -686,6 +830,7 @@ func (m *MachineRootAuthority) ApproveAgent(agentID, agentName, agentPubKeyHex s
 		m.mu.Unlock()
 		return "", nil, errors.New("machine root authority is closed")
 	}
+	m.nextCertSerial++
 	cert := AgentApprovalCert{
 		MachineID:       m.rootID.IDHex,
 		AgentID:         agentID,
@@ -695,6 +840,7 @@ func (m *MachineRootAuthority) ApproveAgent(agentID, agentName, agentPubKeyHex s
 		NotBefore:       notBefore,
 		ExpiresAt:       expiresAt,
 		RevocationEpoch: m.revocationEpoch,
+		Serial:          m.nextCertSerial,
 	}
 	digest := agentCertSignDigest(&cert)
 	dualSig := m.rootID.DualSign(digest)
@@ -703,6 +849,7 @@ func (m *MachineRootAuthority) ApproveAgent(agentID, agentName, agentPubKeyHex s
 	stored := cert
 	stored.Scopes = append([]string(nil), cert.Scopes...)
 	m.approvedAgents[agentID] = stored
+	delete(m.revokedAgents, agentID)
 	m.mu.Unlock()
 
 	rawJSON, err := json.Marshal(cert)
@@ -716,10 +863,7 @@ func (m *MachineRootAuthority) ApproveAgent(agentID, agentName, agentPubKeyHex s
 	return token, &ret, nil
 }
 
-// VerifyAgentCert verifies a "QVEIL-AGENT-CERT-V1:<base64url>" certificate against this
-// MachineRootAuthority's Triple-Family PQ public key, validity window, monotonic revocation epoch,
-// and optional requiredScope. Any mismatch fails closed.
-func (m *MachineRootAuthority) VerifyAgentCert(token, requiredScope string, now time.Time) (*AgentApprovalCert, error) {
+func verifyAgentCertCore(machineID string, rootPub PublicIdentity, minRevEpoch uint64, token, requiredScope string, now time.Time) (*AgentApprovalCert, error) {
 	cert, err := ParseAgentApprovalCert(token)
 	if err != nil {
 		return nil, err
@@ -739,17 +883,6 @@ func (m *MachineRootAuthority) VerifyAgentCert(token, requiredScope string, now 
 		}
 	}
 
-	m.mu.RLock()
-	if m.closed || m.rootID == nil {
-		m.mu.RUnlock()
-		return nil, errors.New("machine root authority is closed")
-	}
-	machineID := m.rootID.IDHex
-	rootPub := m.rootID.Public()
-	machineRevEpoch := m.revocationEpoch
-	revAgentEpoch, wasRevoked := m.revokedAgents[cert.AgentID]
-	m.mu.RUnlock()
-
 	if cert.MachineID != machineID {
 		return nil, ErrAgentCertWrongMachine
 	}
@@ -766,18 +899,16 @@ func (m *MachineRootAuthority) VerifyAgentCert(token, requiredScope string, now 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	nowUnix := now.UTC().Unix()
-	if nowUnix < cert.NotBefore {
+	nowUTC := now.UTC()
+	notBeforeTime := time.Unix(cert.NotBefore, 0).UTC()
+	if nowUTC.Add(agentCertNotBeforeLeeway).Before(notBeforeTime) {
 		return nil, ErrAgentCertNotYetValid
 	}
-	if nowUnix >= cert.ExpiresAt {
+	if nowUTC.Unix() >= cert.ExpiresAt {
 		return nil, ErrAgentCertExpired
 	}
 
-	if cert.RevocationEpoch < machineRevEpoch {
-		return nil, ErrAgentCertRevoked
-	}
-	if wasRevoked && cert.RevocationEpoch < revAgentEpoch {
+	if cert.RevocationEpoch < minRevEpoch {
 		return nil, ErrAgentCertRevoked
 	}
 
@@ -801,17 +932,83 @@ func (m *MachineRootAuthority) VerifyAgentCert(token, requiredScope string, now 
 	return cert, nil
 }
 
-// RevokeAgent performs a 1-click revocation of agentID by monotonically ratcheting the machine's
-// RevocationEpoch and recording the revocation so the revoked agent's cert is immediately rejected.
+// VerifyAgentCertWithPublicBundle verifies a "QVEIL-AGENT-CERT-V1:<base64url>" certificate using
+// only the exported non-secret MachineRootPublicBundle (without unlocking the private root key).
+func VerifyAgentCertWithPublicBundle(bundle MachineRootPublicBundle, token, requiredScope string, now time.Time) (*AgentApprovalCert, error) {
+	if strings.TrimSpace(bundle.MachineID) == "" {
+		return nil, errors.New("public bundle missing machineId")
+	}
+	if bundle.PublicIdentity.IDHex != "" && bundle.PublicIdentity.IDHex != bundle.MachineID {
+		return nil, errors.New("public bundle machineId does not match publicIdentity.idHex")
+	}
+	return verifyAgentCertCore(bundle.MachineID, bundle.PublicIdentity, bundle.RevocationEpoch, token, requiredScope, now)
+}
+
+// VerifyAgentCert verifies a "QVEIL-AGENT-CERT-V1:<base64url>" certificate against this
+// MachineRootAuthority's Triple-Family PQ public key, validity window (with 30s NotBefore leeway),
+// global revocation epoch, per-agent revocation, per-agent re-approval generation,
+// and optional requiredScope. Any mismatch fails closed.
+func (m *MachineRootAuthority) VerifyAgentCert(token, requiredScope string, now time.Time) (*AgentApprovalCert, error) {
+	cert, err := ParseAgentApprovalCert(token)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.RLock()
+	if m.closed || m.rootID == nil {
+		m.mu.RUnlock()
+		return nil, errors.New("machine root authority is closed")
+	}
+	machineID := m.rootID.IDHex
+	rootPub := m.rootID.Public()
+	machineRevEpoch := m.revocationEpoch
+	revAgentSerial, wasRevoked := m.revokedAgents[cert.AgentID]
+	approvedCert, hasApproved := m.approvedAgents[cert.AgentID]
+	m.mu.RUnlock()
+
+	verified, err := verifyAgentCertCore(machineID, rootPub, machineRevEpoch, token, requiredScope, now)
+	if err != nil {
+		return nil, err
+	}
+
+	if wasRevoked && verified.Serial <= revAgentSerial {
+		return nil, ErrAgentCertRevoked
+	}
+	if hasApproved {
+		if verified.Serial < approvedCert.Serial || verified.NotBefore < approvedCert.NotBefore {
+			return nil, ErrAgentCertRevoked
+		}
+	}
+
+	return verified, nil
+}
+
+// RevokeAgent revokes only agentID without incrementing the global RevocationEpoch,
+// so all other approved agents remain valid. Returns the current global RevocationEpoch.
 func (m *MachineRootAuthority) RevokeAgent(agentID string) uint64 {
 	agentID = strings.TrimSpace(agentID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.revocationEpoch++
 	if agentID != "" {
-		m.revokedAgents[agentID] = m.revocationEpoch
+		m.nextCertSerial++
+		revFloor := m.nextCertSerial
+		if existing, ok := m.approvedAgents[agentID]; ok && existing.Serial > revFloor {
+			revFloor = existing.Serial
+		}
+		m.revokedAgents[agentID] = revFloor
 		delete(m.approvedAgents, agentID)
 	}
+	return m.revocationEpoch
+}
+
+// RevokeAllAgents performs a global emergency revocation by incrementing the machine's
+// monotonic RevocationEpoch and clearing all currently approved agents, invalidating every
+// previously issued certificate.
+func (m *MachineRootAuthority) RevokeAllAgents() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.revocationEpoch++
+	m.approvedAgents = make(map[string]AgentApprovalCert)
 	return m.revocationEpoch
 }
 

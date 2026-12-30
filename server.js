@@ -103,24 +103,38 @@ function buildAllGalleryFixtures() {
 
 const GALLERY = buildAllGalleryFixtures();
 
-// Bounded, ephemeral, zero-knowledge Q-Veil opaque-ciphertext relay (10m TTL, max 128 rooms, 2048 msgs/room, 192 MiB global RAM cap)
+// Bounded, ephemeral, zero-knowledge Q-Veil opaque-ciphertext relay (10m TTL, max 128 rooms, 2048 msgs/room, 16 MiB/room, 192 MiB global RAM cap)
 const QVEIL_ROOMS = new Map();
 const QVEIL_MAX_ROOMS = 128;
+const QVEIL_MAX_ROOMS_PER_IP = 8;
 const QVEIL_MAX_MSGS_PER_ROOM = 2048;
 const QVEIL_MAX_SSE_PER_ROOM = 4;
+const QVEIL_MAX_BYTES_PER_ROOM = 16 * 1024 * 1024;
 const QVEIL_MAX_GLOBAL_BYTES = 192 * 1024 * 1024;
+const QVEIL_SSE_MAX_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
 const QVEIL_TTL_MS = 10 * 60 * 1000;
 const QVEIL_AGENT_CERT_PREFIX = 'QVEIL-AGENT-CERT-V1:';
+const QVEIL_ALLOWED_LISTEN_SCOPES = new Set(['drop:listen', 'read_stream', 'qveil:listen']);
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const QVEIL_RL_BURST = 120;
 const QVEIL_RL_REFILL_PER_SEC = 40;
 const QVEIL_RL_MAX_IPS = 4096;
 const QVEIL_RATE_BUCKETS = new Map();
+const COMPUTE_RL_BURST = 60;
+const COMPUTE_RL_REFILL_PER_SEC = 10;
+const COMPUTE_RATE_BUCKETS = new Map();
 let qveilGlobalBytes = 0;
 
+function trustCfProxy() {
+  return process.env.TRUST_CF_PROXY === '1' || Boolean(process.env.RAILWAY_ENVIRONMENT);
+}
+
 function getClientIp(req) {
-  const cfIp = req.headers && req.headers['cf-connecting-ip'];
-  if (typeof cfIp === 'string' && cfIp.trim()) {
-    return cfIp.trim();
+  if (trustCfProxy()) {
+    const cfIp = req.headers && req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) {
+      return cfIp.trim();
+    }
   }
   return (req.socket && req.socket.remoteAddress) || 'unknown';
 }
@@ -130,14 +144,17 @@ function isLoopbackIp(ip) {
 }
 
 function isRequestLoopback(req) {
-  const cfIp = req.headers && req.headers['cf-connecting-ip'];
-  if (typeof cfIp === 'string' && cfIp.trim()) return false;
+  if (trustCfProxy()) {
+    const cfIp = req.headers && req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) return false;
+  }
   const remote = (req.socket && req.socket.remoteAddress) || '';
   return isLoopbackIp(remote);
 }
 
-function checkQveilRateLimit(ip, now = Date.now(), allowLoopbackExempt = true) {
+function checkQveilRateLimit(ip, now = Date.now(), allowLoopbackExempt = true, cost = 1) {
   if (!ip || (allowLoopbackExempt && isLoopbackIp(ip))) return { allowed: true, retryAfterSec: 0 };
+  const tokenCost = typeof cost === 'number' && Number.isFinite(cost) && cost > 0 ? cost : 1;
   let bucket = QVEIL_RATE_BUCKETS.get(ip);
   if (!bucket) {
     if (QVEIL_RATE_BUCKETS.size >= QVEIL_RL_MAX_IPS) {
@@ -153,8 +170,33 @@ function checkQveilRateLimit(ip, now = Date.now(), allowLoopbackExempt = true) {
       bucket.lastRefill = now;
     }
   }
+  if (bucket.tokens < tokenCost) {
+    const retryAfterSec = Math.max(1, Math.ceil((tokenCost - bucket.tokens) / QVEIL_RL_REFILL_PER_SEC));
+    return { allowed: false, retryAfterSec };
+  }
+  bucket.tokens -= tokenCost;
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function checkComputeRateLimit(ip, now = Date.now(), allowLoopbackExempt = true) {
+  if (!ip || (allowLoopbackExempt && isLoopbackIp(ip))) return { allowed: true, retryAfterSec: 0 };
+  let bucket = COMPUTE_RATE_BUCKETS.get(ip);
+  if (!bucket) {
+    if (COMPUTE_RATE_BUCKETS.size >= QVEIL_RL_MAX_IPS) {
+      const oldestIp = COMPUTE_RATE_BUCKETS.keys().next().value;
+      COMPUTE_RATE_BUCKETS.delete(oldestIp);
+    }
+    bucket = { tokens: COMPUTE_RL_BURST, lastRefill: now };
+    COMPUTE_RATE_BUCKETS.set(ip, bucket);
+  } else {
+    const elapsedSec = Math.max(0, (now - bucket.lastRefill) / 1000);
+    if (elapsedSec > 0) {
+      bucket.tokens = Math.min(COMPUTE_RL_BURST, bucket.tokens + elapsedSec * COMPUTE_RL_REFILL_PER_SEC);
+      bucket.lastRefill = now;
+    }
+  }
   if (bucket.tokens < 1) {
-    const retryAfterSec = Math.max(1, Math.ceil((1 - bucket.tokens) / QVEIL_RL_REFILL_PER_SEC));
+    const retryAfterSec = Math.max(1, Math.ceil((1 - bucket.tokens) / COMPUTE_RL_REFILL_PER_SEC));
     return { allowed: false, retryAfterSec };
   }
   bucket.tokens -= 1;
@@ -162,10 +204,11 @@ function checkQveilRateLimit(ip, now = Date.now(), allowLoopbackExempt = true) {
 }
 
 function getAgentCert(req, urlObj) {
-  const fromQuery = String(urlObj.searchParams.get('agentCert') || '').trim();
-  if (fromQuery) return fromQuery;
   const rawHeader = req.headers && req.headers['x-qveil-agent-cert'];
-  return typeof rawHeader === 'string' ? rawHeader.trim() : '';
+  if (typeof rawHeader === 'string' && rawHeader.trim()) {
+    return rawHeader.trim();
+  }
+  return String(urlObj.searchParams.get('agentCert') || '').trim();
 }
 
 function isValidAgentCert(cert, nowSec = Math.floor(Date.now() / 1000)) {
@@ -183,8 +226,35 @@ function isValidAgentCert(cert, nowSec = Math.floor(Date.now() / 1000)) {
   if (typeof payload.agentId !== 'string' || payload.agentId.trim().length === 0) return false;
   if (typeof payload.machineId !== 'string' || payload.machineId.trim().length === 0) return false;
   if (!Array.isArray(payload.scopes) || payload.scopes.length === 0) return false;
-  if (typeof payload.signatureHex !== 'string' || !/^[0-9a-fA-F]{64,}$/.test(payload.signatureHex)) return false;
+  if (!payload.scopes.every((s) => typeof s === 'string' && s.trim().length > 0)) return false;
+  if (!payload.scopes.some((s) => QVEIL_ALLOWED_LISTEN_SCOPES.has(s))) return false;
+  if (payload.notBefore !== undefined) {
+    if (typeof payload.notBefore !== 'number' || !Number.isFinite(payload.notBefore) || payload.notBefore > nowSec) {
+      return false;
+    }
+  }
   if (typeof payload.expiresAt !== 'number' || !Number.isFinite(payload.expiresAt) || payload.expiresAt <= nowSec) return false;
+  if (typeof payload.signatureHex !== 'string' || !/^[0-9a-fA-F]{64,}$/.test(payload.signatureHex)) return false;
+
+  const rootPubHex = String(process.env.QVEIL_AGENT_ROOT_ED25519_PUB_HEX || '').trim();
+  if (rootPubHex) {
+    if (!/^[0-9a-fA-F]{64}$/.test(rootPubHex)) return false;
+    if (payload.signatureHex.length !== 128) return false;
+    try {
+      const pubKey = crypto.createPublicKey({
+        key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(rootPubHex, 'hex')]),
+        format: 'der',
+        type: 'spki',
+      });
+      const unsignedPayload = { ...payload };
+      delete unsignedPayload.signatureHex;
+      const msgBytes = Buffer.from(canonicalJson(unsignedPayload), 'utf8');
+      const sigBytes = Buffer.from(payload.signatureHex, 'hex');
+      if (!crypto.verify(null, msgBytes, pubKey, sigBytes)) return false;
+    } catch {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -201,21 +271,34 @@ function deleteQveilRoom(roomId) {
   QVEIL_ROOMS.delete(roomId);
 }
 
-function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROOMS) {
+function countActiveRoomsForIp(ip) {
+  if (!ip) return 0;
+  let count = 0;
+  for (const room of QVEIL_ROOMS.values()) {
+    if (room.creatorIp === ip) count += 1;
+  }
+  return count;
+}
+
+function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROOMS, creatorIp = '', isLoopback = true) {
   if (!QVEIL_ROOMS.has(roomId)) {
+    if (!isLoopback && creatorIp && countActiveRoomsForIp(creatorIp) >= QVEIL_MAX_ROOMS_PER_IP) {
+      return { error: 'Too many active rooms for this IP', statusCode: 429 };
+    }
     if (QVEIL_ROOMS.size >= maxRooms) {
-      return null;
+      return { error: 'Relay at capacity — retry shortly', statusCode: 503 };
     }
     QVEIL_ROOMS.set(roomId, {
       nextSeq: 1,
       updatedAt: now,
       bytes: 0,
+      creatorIp: isLoopback ? '' : (creatorIp || ''),
       participants: new Set(),
       sseClients: new Set(),
       messages: [],
     });
   }
-  return QVEIL_ROOMS.get(roomId);
+  return { room: QVEIL_ROOMS.get(roomId) };
 }
 
 function formatQveilWireMessage(m) {
@@ -240,6 +323,11 @@ function broadcastQveilSse(room, payloadObj) {
       room.sseClients.delete(clientRes);
       continue;
     }
+    if ((clientRes.writableLength || 0) > QVEIL_SSE_MAX_BACKPRESSURE_BYTES) {
+      room.sseClients.delete(clientRes);
+      try { clientRes.end(); } catch {}
+      continue;
+    }
     try {
       clientRes.write(frame);
     } catch {
@@ -248,8 +336,19 @@ function broadcastQveilSse(room, payloadObj) {
   }
 }
 
+function hasActiveAgentListener(room) {
+  if (!room || !room.sseClients || room.sseClients.size === 0) return false;
+  for (const clientRes of room.sseClients) {
+    if (!clientRes.writableEnded && !clientRes.destroyed && clientRes._qveilRole === 'agent_listener') {
+      return true;
+    }
+  }
+  return false;
+}
+
 function pruneQveilAckedMessages(room, ackSeq, senderId) {
   if (!room || ackSeq <= 2) return;
+  if (hasActiveAgentListener(room)) return;
   let prunedBytes = 0;
   const kept = [];
   for (const m of room.messages) {
@@ -264,6 +363,18 @@ function pruneQveilAckedMessages(room, ackSeq, senderId) {
   if (prunedBytes > 0) {
     room.bytes = Math.max(0, room.bytes - prunedBytes);
     qveilGlobalBytes = Math.max(0, qveilGlobalBytes - prunedBytes);
+  }
+}
+
+function enforceQveilRoomCap(room, maxBytesPerRoom = QVEIL_MAX_BYTES_PER_ROOM) {
+  if (!room) return;
+  while (room.bytes > maxBytesPerRoom && room.messages.length > 1) {
+    const dropIdx = room.messages.findIndex((m) => m.seq > 2);
+    if (dropIdx === -1 || dropIdx === room.messages.length - 1) break;
+    const [dropped] = room.messages.splice(dropIdx, 1);
+    const b = dropped ? dropped.approxBytes || 0 : 0;
+    room.bytes = Math.max(0, (room.bytes || 0) - b);
+    qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
   }
 }
 
@@ -387,10 +498,16 @@ function sendJson(res, status, data, extraHeaders) {
   res.end(body);
 }
 
+const QVEIL_SWEEPER_INTERVAL = setInterval(() => pruneQveilRooms(), 30_000);
+if (typeof QVEIL_SWEEPER_INTERVAL.unref === 'function') QVEIL_SWEEPER_INTERVAL.unref();
+
 function createWorkbenchServer(options = {}) {
   const maxQveilRooms = Number.isInteger(options.maxQveilRooms) && options.maxQveilRooms > 0
     ? options.maxQveilRooms
     : QVEIL_MAX_ROOMS;
+  const maxQveilBytesPerRoom = Number.isInteger(options.maxQveilBytesPerRoom) && options.maxQveilBytesPerRoom > 0
+    ? options.maxQveilBytesPerRoom
+    : QVEIL_MAX_BYTES_PER_ROOM;
   return http.createServer(async (req, res) => {
     try {
       const urlObj = new URL(req.url || '/', 'http://workbench.local');
@@ -431,6 +548,10 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/run-qasm') {
+        const rl = checkComputeRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req));
+        if (!rl.allowed) {
+          return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+        }
         const body = await readJsonBody(req);
         const refCircuit = parseOpenQasm(body.referenceQasm);
         const candCircuit = parseOpenQasm(body.candidateQasm);
@@ -449,6 +570,10 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/run') {
+        const rl = checkComputeRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req));
+        if (!rl.allowed) {
+          return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+        }
         const body = await readJsonBody(req);
         const hasFixture = typeof body.fixtureId === 'string' && Object.hasOwn(GALLERY, body.fixtureId);
         const jobInput = hasFixture ? GALLERY[body.fixtureId] : body;
@@ -459,6 +584,10 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/fork') {
+        const rl = checkComputeRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req));
+        if (!rl.allowed) {
+          return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+        }
         const body = await readJsonBody(req);
         if (!body.card || !body.card.job) return sendJson(res, 400, { error: 'card object required' });
         const forkedPlan = forkCard(body.card, body.specPatch || {}, body.title);
@@ -474,7 +603,9 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/qveil/relay') {
-        const rl = checkQveilRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req));
+        const clientIp = getClientIp(req);
+        const loopback = isRequestLoopback(req);
+        const rl = checkQveilRateLimit(clientIp, Date.now(), loopback);
         if (!rl.allowed) {
           return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
         }
@@ -483,29 +614,34 @@ function createWorkbenchServer(options = {}) {
         if (!/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
           return sendJson(res, 400, { error: 'roomId must be 4-64 alphanumeric/_/- characters' });
         }
-        if (!body.opaqueEnvelope || typeof body.opaqueEnvelope !== 'object') {
+        if (!body.opaqueEnvelope || typeof body.opaqueEnvelope !== 'object' || Array.isArray(body.opaqueEnvelope)) {
           return sendJson(res, 400, { error: 'opaqueEnvelope object required' });
         }
         const senderRole = typeof body.senderRole === 'string' ? body.senderRole.trim().slice(0, 64) : '';
         if (senderRole === 'agent_listener') {
           return sendJson(res, 403, { error: 'agent_listener is read-only' });
         }
-        const rawSenderId = typeof body.senderId === 'string' && body.senderId.trim()
-          ? body.senderId.trim().slice(0, 128)
-          : (senderRole ? `role:${senderRole}` : '');
+        const explicitSenderId = typeof body.senderId === 'string' ? body.senderId.trim().slice(0, 128) : '';
+        const fallbackTranscriptId = (!explicitSenderId && !senderRole && typeof body.opaqueEnvelope.transcriptHashHex === 'string' && /^[0-9a-fA-F]{16,128}$/.test(body.opaqueEnvelope.transcriptHashHex))
+          ? `tx:${body.opaqueEnvelope.transcriptHashHex.slice(0, 32)}`
+          : '';
+        const rawSenderId = explicitSenderId || (senderRole ? `role:${senderRole}` : fallbackTranscriptId);
         const now = Date.now();
         pruneQveilRooms(now);
-        const room = getOrCreateQveilRoom(roomId, now, maxQveilRooms);
-        if (!room) {
-          return sendJson(res, 503, { error: 'Relay at capacity — retry shortly' });
-        }
+        const existingRoom = QVEIL_ROOMS.get(roomId);
         // Strict 2-party room lock: reject any 3rd distinct or anonymous participant
-        if (room.participants.size >= 2 && (!rawSenderId || !room.participants.has(rawSenderId))) {
+        if (existingRoom && existingRoom.participants.size >= 2 && (!rawSenderId || !existingRoom.participants.has(rawSenderId))) {
           return sendJson(res, 403, { error: 'Room is locked to 2 authorized participants' });
         }
-        if (rawSenderId) {
-          room.participants.add(rawSenderId);
+        if (!rawSenderId) {
+          return sendJson(res, 400, { error: 'senderId is required' });
         }
+        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback);
+        if (roomRes.error) {
+          return sendJson(res, roomRes.statusCode, { error: roomRes.error });
+        }
+        const room = roomRes.room;
+        room.participants.add(rawSenderId);
         const approxBytes = Buffer.byteLength(JSON.stringify(body.opaqueEnvelope), 'utf8');
         const seq = room.nextSeq++;
         room.updatedAt = now;
@@ -519,6 +655,7 @@ function createWorkbenchServer(options = {}) {
           room.bytes = Math.max(0, room.bytes - b);
           qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
         }
+        enforceQveilRoomCap(room, maxQveilBytesPerRoom);
         enforceQveilGlobalCap(roomId);
         broadcastQveilSse(room, formatQveilWireMessage(msg));
         return sendJson(res, 200, {
@@ -531,7 +668,9 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/qveil/relay-bin') {
-        const rl = checkQveilRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req));
+        const clientIp = getClientIp(req);
+        const loopback = isRequestLoopback(req);
+        const rl = checkQveilRateLimit(clientIp, Date.now(), loopback);
         if (!rl.allowed) {
           return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
         }
@@ -553,17 +692,20 @@ function createWorkbenchServer(options = {}) {
         }
         const now = Date.now();
         pruneQveilRooms(now);
-        const room = getOrCreateQveilRoom(roomId, now, maxQveilRooms);
-        if (!room) {
-          return sendJson(res, 503, { error: 'Relay at capacity — retry shortly' });
-        }
+        const existingRoom = QVEIL_ROOMS.get(roomId);
         // Strict 2-party room lock: reject any 3rd distinct or anonymous participant
-        if (room.participants.size >= 2 && (!rawSenderId || !room.participants.has(rawSenderId))) {
+        if (existingRoom && existingRoom.participants.size >= 2 && (!rawSenderId || !existingRoom.participants.has(rawSenderId))) {
           return sendJson(res, 403, { error: 'Room is locked to 2 authorized participants' });
         }
-        if (rawSenderId) {
-          room.participants.add(rawSenderId);
+        if (!rawSenderId) {
+          return sendJson(res, 400, { error: 'senderId is required' });
         }
+        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback);
+        if (roomRes.error) {
+          return sendJson(res, roomRes.statusCode, { error: roomRes.error });
+        }
+        const room = roomRes.room;
+        room.participants.add(rawSenderId);
         const seq = room.nextSeq++;
         room.updatedAt = now;
         const msg = {
@@ -585,6 +727,7 @@ function createWorkbenchServer(options = {}) {
           room.bytes = Math.max(0, room.bytes - b);
           qveilGlobalBytes = Math.max(0, qveilGlobalBytes - b);
         }
+        enforceQveilRoomCap(room, maxQveilBytesPerRoom);
         enforceQveilGlobalCap(roomId);
         broadcastQveilSse(room, formatQveilWireMessage(msg));
         return sendJson(res, 200, {
@@ -596,6 +739,10 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'GET' && pathname === '/api/qveil/chunk') {
+        const rl = checkQveilRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req), 0.25);
+        if (!rl.allowed) {
+          return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+        }
         const roomId = String(urlObj.searchParams.get('roomId') || '').trim();
         if (!/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
           return sendJson(res, 400, { error: 'Invalid roomId' });
@@ -627,7 +774,9 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'GET' && pathname === '/api/qveil/stream') {
-        const rl = checkQveilRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req));
+        const clientIp = getClientIp(req);
+        const loopback = isRequestLoopback(req);
+        const rl = checkQveilRateLimit(clientIp, Date.now(), loopback);
         if (!rl.allowed) {
           return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
         }
@@ -649,10 +798,11 @@ function createWorkbenchServer(options = {}) {
         const since = Math.max(sinceQuery, lastEventId);
         const now = Date.now();
         pruneQveilRooms(now);
-        const room = getOrCreateQveilRoom(roomId, now, maxQveilRooms);
-        if (!room) {
-          return sendJson(res, 503, { error: 'Relay at capacity — retry shortly' });
+        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback);
+        if (roomRes.error) {
+          return sendJson(res, roomRes.statusCode, { error: roomRes.error });
         }
+        const room = roomRes.room;
         if (room.sseClients.size >= QVEIL_MAX_SSE_PER_ROOM) {
           return sendJson(res, 429, { error: 'Too many active SSE streams for this room' });
         }
@@ -671,6 +821,7 @@ function createWorkbenchServer(options = {}) {
             res.write(`id: ${wire.seq}\ndata: ${JSON.stringify(wire)}\n\n`);
           }
         }
+        res._qveilRole = role;
         room.sseClients.add(res);
         let cleaned = false;
         const cleanup = () => {
@@ -682,6 +833,11 @@ function createWorkbenchServer(options = {}) {
         const keepalive = setInterval(() => {
           if (res.writableEnded || res.destroyed) {
             cleanup();
+            return;
+          }
+          if ((res.writableLength || 0) > QVEIL_SSE_MAX_BACKPRESSURE_BYTES) {
+            cleanup();
+            try { res.end(); } catch {}
             return;
           }
           try {
@@ -697,6 +853,10 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'GET' && pathname === '/api/qveil/poll') {
+        const rl = checkQveilRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req), 0.25);
+        if (!rl.allowed) {
+          return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+        }
         const roomId = String(urlObj.searchParams.get('roomId') || '').trim();
         const role = String(urlObj.searchParams.get('role') || '').trim();
         const rawSince = Number(urlObj.searchParams.get('since') || '0');
@@ -727,6 +887,10 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/export-intoto') {
+        const rl = checkComputeRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req));
+        if (!rl.allowed) {
+          return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+        }
         const body = await readJsonBody(req);
         const card = body.card || body;
         if (!card || !card.job) return sendJson(res, 400, { error: 'card object required' });
@@ -759,14 +923,27 @@ function createWorkbenchServer(options = {}) {
         return res.end('Not found');
       }
       const ext = path.extname(filePath);
-      res.writeHead(200, {
-        'Content-Type': MIME[ext] || 'application/octet-stream',
-        'Cache-Control': 'no-cache',
-        'X-Content-Type-Options': 'nosniff',
-        'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'",
+      const fileStream = fs.createReadStream(filePath);
+      fileStream.on('error', () => {
+        if (!res.headersSent) res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end();
       });
-      fs.createReadStream(filePath).pipe(res);
+      fileStream.on('open', () => {
+        if (res.writableEnded || res.destroyed) {
+          fileStream.destroy();
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': MIME[ext] || 'application/octet-stream',
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
+          'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'",
+        });
+        fileStream.pipe(res);
+      });
+      res.on('close', () => fileStream.destroy());
     } catch (err) {
       const code = Number.isInteger(err && err.statusCode) ? err.statusCode : 400;
       if (!res.headersSent) {
@@ -788,6 +965,10 @@ module.exports = {
   GALLERY,
   QVEIL_ROOMS,
   QVEIL_MAX_ROOMS,
+  QVEIL_MAX_ROOMS_PER_IP,
+  QVEIL_MAX_BYTES_PER_ROOM,
   deleteQveilRoom,
   checkQveilRateLimit,
+  checkComputeRateLimit,
+  isValidAgentCert,
 };

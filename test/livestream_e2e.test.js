@@ -292,3 +292,343 @@ test('Livestream #5: Security hardening (no transcriptHashHex fallback, epoch Do
     if (globalThis.URL && origCreateObjUrl) globalThis.URL.createObjectURL = origCreateObjUrl;
   }
 });
+
+test('Livestream #6 (P2-1): Distinct streamIds derive distinct epoch keys & IVs; live_start resets RX state', async () => {
+  const pqRawKey = new Uint8Array(crypto.randomBytes(32));
+  const kA = await deriveMediaEpochKey(pqRawKey, 0, 'ls-initiator-0123456789abcdef');
+  const kB = await deriveMediaEpochKey(pqRawKey, 0, 'ls-initiator-fedcba9876543210');
+  const kDefault = await deriveMediaEpochKey(pqRawKey, 0);
+
+  // Distinct IV prefixes across streamIds (same session key, same epoch 0)
+  assert.notDeepEqual(Buffer.from(kA.ivPrefix), Buffer.from(kB.ivPrefix));
+  assert.notDeepEqual(Buffer.from(kA.ivPrefix), Buffer.from(kDefault.ivPrefix));
+
+  const plain = new Uint8Array(Buffer.from('restart-key-isolation-test'));
+  const frameA = await encryptMediaFrame(kA.mediaKey, kA.ivPrefix, 0, 0, plain, kA.streamId);
+  const frameB = await encryptMediaFrame(kB.mediaKey, kB.ivPrefix, 0, 0, plain, kB.streamId);
+
+  // Same plaintext + same epoch + same seq produces completely different IV & ciphertext
+  assert.notDeepEqual(Buffer.from(frameA), Buffer.from(frameB));
+
+  // Cross-stream decryption fails closed
+  await assert.rejects(() => decryptMediaFrame(kB.mediaKey, kB.ivPrefix, frameA, 0, kB.streamId));
+  await assert.rejects(() => decryptMediaFrame(kA.mediaKey, kA.ivPrefix, frameA, 0, kB.streamId));
+
+  // Correct streamId decrypts cleanly
+  const decA = await decryptMediaFrame(kA.mediaKey, kA.ivPrefix, frameA, 0, kA.streamId);
+  assert.deepEqual(Buffer.from(decA.plainBytes), Buffer.from(plain));
+
+  // Receiver resets _rxEpochKeys and _rxHighestSeq when a new streamId arrives on live_start
+  const rxCtrl = new QVeilLivestreamController({
+    roomClient: { state: 'connected', mediaSessionKey: pqRawKey },
+    epochRotationMs: 0,
+  });
+  await rxCtrl.handleBinaryMessage(
+    { type: 'live_media', streamId: kA.streamId, epoch: 0, seq: 0, isInit: true },
+    frameA
+  );
+  assert.equal(rxCtrl._rxEpochKeys.size, 1);
+  assert.equal(rxCtrl._rxHighestSeq, 0);
+
+  await rxCtrl.handleControlMessage({
+    type: 'live_start',
+    streamId: kB.streamId,
+    epoch: 0,
+    mode: 'camera',
+    mimeType: 'video/webm;codecs=vp8,opus',
+  });
+  assert.equal(rxCtrl._rxEpochKeys.size, 0);
+  assert.equal(rxCtrl._rxHighestSeq, -1);
+  assert.equal(rxCtrl.rxStreamId, kB.streamId);
+
+  // Subsequent frame for new streamId decrypts cleanly
+  const decB = await rxCtrl.handleBinaryMessage(
+    { type: 'live_media', streamId: kB.streamId, epoch: 0, seq: 0, isInit: true },
+    frameB
+  );
+  assert.ok(decB);
+  assert.deepEqual(Buffer.from(decB.plainBytes), Buffer.from(plain));
+  await rxCtrl.stop();
+});
+
+test('Livestream #7 (P3-5): Duplicate and out-of-order frameSeq <= _rxHighestSeq rejected before MSE append', async () => {
+  const pqRawKey = new Uint8Array(crypto.randomBytes(32));
+  const streamId = 'ls-initiator-aabbccddeeff0011';
+  const k0 = await deriveMediaEpochKey(pqRawKey, 0, streamId);
+
+  const origMS = globalThis.MediaSource;
+  const origCreateObjUrl = globalThis.URL && globalThis.URL.createObjectURL;
+  const decryptedFrames = [];
+  try {
+    globalThis.MediaSource = class MockMS {
+      static isTypeSupported() { return true; }
+      addEventListener() {}
+    };
+    if (globalThis.URL) globalThis.URL.createObjectURL = () => 'blob:mock-seq';
+
+    const fakeVideo = { play: () => Promise.resolve(), pause() {}, removeAttribute() {}, load() {} };
+    const rxCtrl = new QVeilLivestreamController({
+      roomClient: { state: 'connected', mediaSessionKey: pqRawKey },
+      remoteVideoEl: fakeVideo,
+      epochRotationMs: 0,
+      onDecryptedFrame: (f) => decryptedFrames.push(f),
+    });
+
+    const f0 = await encryptMediaFrame(k0.mediaKey, k0.ivPrefix, 0, 0, new Uint8Array([0]), streamId);
+    const f1 = await encryptMediaFrame(k0.mediaKey, k0.ivPrefix, 0, 1, new Uint8Array([1]), streamId);
+    const f2 = await encryptMediaFrame(k0.mediaKey, k0.ivPrefix, 0, 2, new Uint8Array([2]), streamId);
+    const f3 = await encryptMediaFrame(k0.mediaKey, k0.ivPrefix, 0, 3, new Uint8Array([3]), streamId);
+
+    // Accept seq 0 (init), then seq 3
+    await rxCtrl.handleBinaryMessage({ type: 'live_media', streamId, epoch: 0, seq: 0, isInit: true }, f0);
+    await rxCtrl.handleBinaryMessage({ type: 'live_media', streamId, epoch: 0, seq: 3, isInit: false }, f3);
+    assert.equal(rxCtrl._rxHighestSeq, 3);
+    assert.equal(rxCtrl._appendQueue.length, 2);
+    assert.equal(decryptedFrames.length, 2);
+
+    // Out-of-order seq 1 and seq 2, and duplicate seq 3 MUST be rejected before MSE append
+    const res1 = await rxCtrl.handleBinaryMessage({ type: 'live_media', streamId, epoch: 0, seq: 1, isInit: false }, f1);
+    const res2 = await rxCtrl.handleBinaryMessage({ type: 'live_media', streamId, epoch: 0, seq: 2, isInit: false }, f2);
+    const res3Dup = await rxCtrl.handleBinaryMessage({ type: 'live_media', streamId, epoch: 0, seq: 3, isInit: false }, f3);
+
+    assert.equal(res1, null);
+    assert.equal(res2, null);
+    assert.equal(res3Dup, null);
+    assert.equal(rxCtrl._rxHighestSeq, 3);
+    assert.equal(rxCtrl._appendQueue.length, 2);
+    assert.equal(decryptedFrames.length, 2);
+    assert.equal(rxCtrl.droppedRxFrames, 3);
+    await rxCtrl.stop();
+  } finally {
+    if (origMS !== undefined) globalThis.MediaSource = origMS;
+    else delete globalThis.MediaSource;
+    if (globalThis.URL && origCreateObjUrl) globalThis.URL.createObjectURL = origCreateObjUrl;
+  }
+});
+
+test('Livestream #8 (P3-4 & P4-3): startBroadcast cleans up media tracks on MediaRecorder error; audio-less screen share codec', async () => {
+  const pqRawKey = new Uint8Array(crypto.randomBytes(32));
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origMR = globalThis.MediaRecorder;
+
+  const stoppedTracks = [];
+  const makeTrack = (kind) => ({
+    kind,
+    enabled: true,
+    onended: null,
+    stop() { stoppedTracks.push(kind); },
+  });
+
+  try {
+    const camTracks = [makeTrack('video'), makeTrack('audio')];
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          async getUserMedia() {
+            return {
+              getTracks: () => camTracks,
+              getAudioTracks: () => camTracks.filter((t) => t.kind === 'audio'),
+            };
+          },
+          async getDisplayMedia() {
+            const screenTracks = [makeTrack('video')]; // audio-less screen share
+            return {
+              getTracks: () => screenTracks,
+              getAudioTracks: () => [],
+            };
+          },
+        },
+      },
+    });
+
+    // 1) MediaRecorder throws -> tracks MUST be stopped and state reset to idle
+    globalThis.MediaRecorder = class ThrowingMediaRecorder {
+      static isTypeSupported() { return true; }
+      constructor() {
+        throw new Error('Unsupported MediaRecorder configuration');
+      }
+    };
+
+    const ctrl = new QVeilLivestreamController({
+      roomClient: { state: 'connected', role: 'initiator', mediaSessionKey: pqRawKey, sendEncrypted: async () => {} },
+      epochRotationMs: 0,
+    });
+    await assert.rejects(() => ctrl.startBroadcast('camera'), /Unsupported MediaRecorder/);
+    assert.deepEqual(stoppedTracks, ['video', 'audio']);
+    assert.equal(ctrl._localStream, null);
+    assert.equal(ctrl.state, 'idle');
+
+    // 2) Audio-less screen share picks video-only MIME and omits audioBitsPerSecond
+    let capturedOptions = null;
+    const sentControl = [];
+    globalThis.MediaRecorder = class MockMediaRecorder {
+      static isTypeSupported(m) {
+        return m === 'video/webm;codecs=vp8' || m === 'video/webm;codecs=vp8,opus';
+      }
+      constructor(_stream, opts) {
+        capturedOptions = opts;
+        this.state = 'inactive';
+        this.mimeType = opts.mimeType || '';
+      }
+      start() { this.state = 'recording'; }
+      stop() { this.state = 'inactive'; }
+    };
+
+    const screenCtrl = new QVeilLivestreamController({
+      roomClient: {
+        state: 'connected',
+        role: 'initiator',
+        mediaSessionKey: pqRawKey,
+        sendEncrypted: async (m) => { sentControl.push(m); },
+      },
+      epochRotationMs: 0,
+    });
+    const res = await screenCtrl.startBroadcast('screen');
+    assert.equal(res.mimeType, 'video/webm;codecs=vp8');
+    assert.equal(capturedOptions.audioBitsPerSecond, undefined);
+    assert.equal(capturedOptions.videoBitsPerSecond, 1200000);
+    assert.ok(sentControl.some((m) => m.type === 'live_start' && m.streamId === res.streamId));
+    await screenCtrl.stop();
+  } finally {
+    if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+    else delete globalThis.navigator;
+    if (origMR !== undefined) globalThis.MediaRecorder = origMR;
+    else delete globalThis.MediaRecorder;
+  }
+});
+
+test('Livestream #9 (P3-3 & P4-3): SourceBuffer trims when paused, drops after 2 QuotaExceededErrors, respects _userPaused', async () => {
+  const pqRawKey = new Uint8Array(crypto.randomBytes(32));
+  let playCalls = 0;
+  const listeners = {};
+  const fakeVideo = {
+    paused: true,
+    currentTime: 0,
+    buffered: { length: 1, start: () => 0, end: () => 25 },
+    play() { playCalls += 1; return Promise.resolve(); },
+    pause() {},
+    removeAttribute() {},
+    load() {},
+    addEventListener(ev, fn) { listeners[ev] = fn; },
+    removeEventListener(ev) { delete listeners[ev]; },
+  };
+
+  const ctrl = new QVeilLivestreamController({
+    roomClient: { state: 'connected', mediaSessionKey: pqRawKey },
+    remoteVideoEl: fakeVideo,
+    epochRotationMs: 0,
+  });
+
+  // P4-3: _seekLiveEdge respects _userPaused
+  ctrl.state = 'watching';
+  ctrl._userPaused = true;
+  ctrl._seekLiveEdge();
+  assert.equal(playCalls, 0);
+  ctrl._userPaused = false;
+  ctrl._seekLiveEdge();
+  assert.equal(playCalls, 1);
+
+  // P3-3: Backgrounded/paused trim when bufferedEnd - start > 20
+  const removedRanges = [];
+  ctrl._mediaSource = { readyState: 'open' };
+  ctrl._sourceBuffer = {
+    updating: false,
+    buffered: { length: 1, start: () => 0, end: () => 25 },
+    remove(s, e) { removedRanges.push([s, e]); },
+    appendBuffer() {},
+  };
+  ctrl._appendQueue = [new Uint8Array([1, 2, 3])];
+  ctrl._pumpSourceBuffer();
+  assert.deepEqual(removedRanges, [[0, 15]]);
+  assert.equal(ctrl._appendQueue.length, 1); // still queued for next updateend
+
+  // P3-3: QuotaExceededError retries once, then drops offending chunk on 2nd consecutive failure
+  fakeVideo.currentTime = 0;
+  const quotaErr = Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+  const quotaRemoved = [];
+  ctrl._sourceBuffer = {
+    updating: false,
+    buffered: { length: 1, start: () => 0, end: () => 5 },
+    remove(s, e) { quotaRemoved.push([s, e]); },
+    appendBuffer() { throw quotaErr; },
+  };
+  ctrl._appendQueue = [new Uint8Array([9, 9]), new Uint8Array([8, 8])];
+  // 1st failure: re-queues chunk, removes [0, 4]
+  ctrl._pumpSourceBuffer();
+  assert.equal(ctrl._appendQueue.length, 2);
+  assert.equal(ctrl._quotaRetries, 1);
+  assert.deepEqual(quotaRemoved, [[0, 4]]);
+  // 2nd consecutive failure: drops offending chunk, resets _quotaRetries
+  ctrl._pumpSourceBuffer();
+  assert.equal(ctrl._appendQueue.length, 1);
+  assert.deepEqual(Array.from(ctrl._appendQueue[0]), [8, 8]);
+  assert.equal(ctrl._quotaRetries, 0);
+  await ctrl.stop();
+});
+
+test('Livestream #10 (P3-2): TX backpressure drops non-init chunks when _pendingTxChunks >= 8', async () => {
+  const pqRawKey = new Uint8Array(crypto.randomBytes(32));
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origMR = globalThis.MediaRecorder;
+  let recorderInstance = null;
+  const releases = [];
+  const statsLog = [];
+
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          async getUserMedia() {
+            const tracks = [{ kind: 'video', enabled: true, onended: null, stop() {} }];
+            return { getTracks: () => tracks, getAudioTracks: () => [] };
+          },
+        },
+      },
+    });
+    globalThis.MediaRecorder = class MockMR {
+      static isTypeSupported() { return true; }
+      constructor() {
+        this.state = 'inactive';
+        this.mimeType = 'video/webm;codecs=vp8';
+        recorderInstance = this;
+      }
+      start() { this.state = 'recording'; }
+      stop() { this.state = 'inactive'; }
+    };
+
+    const ctrl = new QVeilLivestreamController({
+      roomClient: {
+        state: 'connected',
+        role: 'initiator',
+        mediaSessionKey: pqRawKey,
+        sendEncrypted: async () => {},
+        sendBinaryEncrypted: () => new Promise((resolve) => releases.push(resolve)),
+      },
+      epochRotationMs: 0,
+      onStats: (s) => statsLog.push(s),
+    });
+
+    await ctrl.startBroadcast('camera');
+    const makeBlob = (v) => ({ size: 4, async arrayBuffer() { return new Uint8Array([v, v, v, v]).buffer; } });
+
+    // Emit 10 chunks rapidly while uplink is stalled
+    for (let i = 0; i < 10; i++) {
+      recorderInstance.ondataavailable({ data: makeBlob(i) });
+    }
+    assert.equal(ctrl._pendingTxChunks, 8);
+    assert.equal(ctrl.droppedTxFrames, 2);
+    assert.ok(statsLog.some((s) => s.droppedTxFrames === 2));
+
+    // Release pending sends and stop cleanly
+    await ctrl.stop();
+    while (releases.length > 0) releases.shift()();
+    await ctrl._sendQueue;
+  } finally {
+    if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+    else delete globalThis.navigator;
+    if (origMR !== undefined) globalThis.MediaRecorder = origMR;
+    else delete globalThis.MediaRecorder;
+  }
+});

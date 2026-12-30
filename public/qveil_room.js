@@ -13,9 +13,9 @@
   const DC_FRAG_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
   const DC_FRAG_MAX_SLICES = 70;
   const DC_FRAG_TTL_MS = 30 * 1000;
-  const REPLAY_WINDOW_BITS = 256;
-  const REPLAY_WINDOW_BIG = 256n;
-  const REPLAY_WINDOW_MASK = (1n << 256n) - 1n;
+  const REPLAY_WINDOW_BITS = 1024;
+  const REPLAY_WINDOW_BIG = 1024n;
+  const REPLAY_WINDOW_MASK = (1n << 1024n) - 1n;
 
   const subtle = () => globalThis.crypto.subtle;
   const encUtf8 = (s) => new TextEncoder().encode(s);
@@ -157,7 +157,13 @@
 
   async function x25519Shared(priv, pubRaw) {
     if (priv && priv._rawX25519Secret) {
-      return x25519ScalarMult(priv._rawX25519Secret, pubRaw);
+      const shared = x25519ScalarMult(priv._rawX25519Secret, pubRaw);
+      let diff = 0;
+      for (let i = 0; i < shared.length; i++) diff |= shared[i];
+      if (diff === 0) {
+        throw new Error('X25519 low-order point rejected');
+      }
+      return shared;
     }
     const rk = await subtle().importKey('raw', pubRaw, { name: 'X25519' }, false, []);
     return new Uint8Array(await subtle().deriveBits({ name: 'X25519', public: rk }, priv, 256));
@@ -175,7 +181,9 @@
       pqc,
       pairingPin = '',
       expectedInitiatorKeyHash = '',
+      iceServers,
       onStatus,
+      onError,
       onMessage,
       onBinaryMessage,
       onPeerJoined,
@@ -188,7 +196,14 @@
       this.expectedInitiatorKeyHash = typeof expectedInitiatorKeyHash === 'string'
         ? expectedInitiatorKeyHash.trim().toLowerCase()
         : '';
+      this.iceServers = Array.isArray(iceServers)
+        ? iceServers
+        : [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun.cloudflare.com:3478' },
+          ];
       this.onStatus = onStatus || (() => {});
+      this.onError = typeof onError === 'function' ? onError : null;
       this.onMessage = onMessage || (() => {});
       this.onBinaryMessage = onBinaryMessage || (() => {});
       this.onPeerJoined = onPeerJoined || (() => {});
@@ -199,12 +214,16 @@
       this._ackSeq = 0;
       this.pollTimer = null;
       this._es = null;
+      this._stopped = false;
+      this._sseReconnectTimer = null;
+      this._sseBackoffMs = 2000;
       this._seenRelaySeqs = new Set();
       this._inFlightBinSeqs = new Set();
       this.state = 'idle';
       this.locked = false;
       this.transcriptHashHex = null;
       this.sas = null;
+      this.mediaSessionKey = null;
       this.txKey = null;
       this.rxKey = null;
       this.txPrefix = null;
@@ -216,6 +235,7 @@
       this._sseQueue = Promise.resolve();
       this._iEphX = null;
       this._iEphKem = null;
+      this._iEphHqc = null;
       this._msg1 = null;
       this._rPending = null;
       this._hs1InitiatorIdHex = null;
@@ -248,8 +268,17 @@
       return this.identity.scopedIdHex.slice(0, 16);
     }
 
+    _parseRetryAfterMs(res) {
+      const raw = res && res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('retry-after')
+        : null;
+      const parsed = raw !== null && raw !== '' ? Number(raw) : NaN;
+      const sec = Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, 10) : 1;
+      return Math.round(sec * 1000);
+    }
+
     async _post(opaqueEnvelope) {
-      const maxRetries = 3;
+      const maxRetries = 4;
       const bodyStr = JSON.stringify({
         roomId: this.roomId,
         senderId: this.senderId,
@@ -258,6 +287,7 @@
       });
       let lastErr = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        let retryDelayMs = 250 * (2 ** attempt);
         try {
           const res = await fetch(`${this.baseUrl}/api/qveil/relay`, {
             method: 'POST',
@@ -272,29 +302,34 @@
           } catch (_e) {}
           const err = new Error(`Relay POST failed: HTTP ${res.status}${detail}`);
           err.status = res.status;
-          // Never retry client errors (400, 403, 413, etc.)
-          if (res.status >= 400 && res.status < 500) {
+          if (res.status === 429) {
+            retryDelayMs = this._parseRetryAfterMs(res);
+            lastErr = err;
+          } else if (res.status >= 400 && res.status < 500) {
+            // Never retry client errors (400, 403, 413, etc.)
             throw err;
+          } else {
+            lastErr = err;
           }
-          lastErr = err;
         } catch (err) {
-          if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
+          if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500 && err.status !== 429) {
             throw err;
           }
           lastErr = err;
         }
         if (attempt < maxRetries) {
-          await new Promise((r) => setTimeout(r, 250 * (2 ** attempt)));
+          await new Promise((r) => setTimeout(r, retryDelayMs));
         }
       }
       throw lastErr;
     }
 
     async _postBinary(frameBytes) {
-      const maxRetries = 3;
+      const maxRetries = 4;
       const url = `${this.baseUrl}/api/qveil/relay-bin?roomId=${encodeURIComponent(this.roomId)}&senderId=${encodeURIComponent(this.senderId || '')}&senderRole=${encodeURIComponent(this.role)}`;
       let lastErr = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        let retryDelayMs = 250 * (2 ** attempt);
         try {
           const res = await fetch(url, {
             method: 'POST',
@@ -309,27 +344,32 @@
           } catch (_e) {}
           const err = new Error(`Binary relay POST failed: HTTP ${res.status}${detail}`);
           err.status = res.status;
-          if (res.status >= 400 && res.status < 500) {
+          if (res.status === 429) {
+            retryDelayMs = this._parseRetryAfterMs(res);
+            lastErr = err;
+          } else if (res.status >= 400 && res.status < 500) {
             throw err;
+          } else {
+            lastErr = err;
           }
-          lastErr = err;
         } catch (err) {
-          if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
+          if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500 && err.status !== 429) {
             throw err;
           }
           lastErr = err;
         }
         if (attempt < maxRetries) {
-          await new Promise((r) => setTimeout(r, 250 * (2 ** attempt)));
+          await new Promise((r) => setTimeout(r, retryDelayMs));
         }
       }
       throw lastErr;
     }
 
     async _fetchBinaryChunk(seq) {
-      const maxRetries = 3;
+      const maxRetries = 4;
       let lastErr = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        let retryDelayMs = 200 * (2 ** attempt);
         try {
           const ack = this._safeAckSeq();
           let url = `${this.baseUrl}/api/qveil/chunk?roomId=${encodeURIComponent(this.roomId)}&seq=${encodeURIComponent(seq)}`;
@@ -339,14 +379,22 @@
           if (res.ok) return new Uint8Array(await res.arrayBuffer());
           const err = new Error(`Binary chunk GET failed: HTTP ${res.status}`);
           err.status = res.status;
-          if (res.status >= 400 && res.status < 500) throw err;
-          lastErr = err;
+          if (res.status === 429) {
+            retryDelayMs = this._parseRetryAfterMs(res);
+            lastErr = err;
+          } else if (res.status >= 400 && res.status < 500) {
+            throw err;
+          } else {
+            lastErr = err;
+          }
         } catch (err) {
-          if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500) throw err;
+          if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500 && err.status !== 429) {
+            throw err;
+          }
           lastErr = err;
         }
         if (attempt < maxRetries) {
-          await new Promise((r) => setTimeout(r, 200 * (2 ** attempt)));
+          await new Promise((r) => setTimeout(r, retryDelayMs));
         }
       }
       throw lastErr;
@@ -397,11 +445,27 @@
         let url = `${this.baseUrl}/api/qveil/poll?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}`;
         if (ack > 0) url += `&ackSeq=${ack}`;
         if (this.senderId) url += `&senderId=${encodeURIComponent(this.senderId)}`;
-        const res = await fetch(url);
-        if (!res.ok) return;
+        const maxRetries = 4;
+        let res = null;
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          let retryDelayMs = 200 * (2 ** attempt);
+          res = await fetch(url);
+          if (res.ok) break;
+          if (res.status === 429) {
+            retryDelayMs = this._parseRetryAfterMs(res);
+          } else if (res.status >= 400 && res.status < 500) {
+            return;
+          }
+          if (attempt < maxRetries) {
+            await new Promise((r) => setTimeout(r, retryDelayMs));
+          }
+        }
+        if (!res || !res.ok) return;
         const data = await res.json();
+        const items = Array.isArray(data.messages) ? data.messages.slice() : [];
+        items.sort((a, b) => ((a && typeof a.seq === 'number' ? a.seq : 0) - (b && typeof b.seq === 'number' ? b.seq : 0)));
         let batchErr = null;
-        for (const item of data.messages || []) {
+        for (const item of items) {
           try {
             await this._handleRelayItem(item);
           } catch (msgErr) {
@@ -444,20 +508,37 @@
       const ikmParts = [xShared, kemShared];
       if (hqcShared) ikmParts.push(hqcShared);
       let sasHash = t123Hash;
+      let pinBytes = null;
       if (this.pairingPin) {
-        const pinBytes = encUtf8('qveil-pin-v1:' + this.pairingPin);
+        pinBytes = encUtf8('qveil-pin-v1:' + this.pairingPin);
         ikmParts.push(pinBytes);
         sasHash = this.pqc.sha3_256(concatBytes(t123Hash, pinBytes));
       }
       const ikm = concatBytes(...ikmParts);
-      const i2rKey = await subtle().importKey('raw', hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/i2r/key', 32), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-      const r2iKey = await subtle().importKey('raw', hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/r2i/key', 32), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-      const i2rPrefix = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/i2r/iv', 4);
-      const r2iPrefix = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/r2i/iv', 4);
+      let i2rKeyBytes = null;
+      let r2iKeyBytes = null;
+      let i2rKey, r2iKey, i2rPrefix, r2iPrefix, mediaKey;
+      try {
+        i2rKeyBytes = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/i2r/key', 32);
+        r2iKeyBytes = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/r2i/key', 32);
+        i2rKey = await subtle().importKey('raw', i2rKeyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+        r2iKey = await subtle().importKey('raw', r2iKeyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+        i2rPrefix = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/i2r/iv', 4);
+        r2iPrefix = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/r2i/iv', 4);
+        mediaKey = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/media/master', 32);
+      } finally {
+        ikm.fill(0);
+        if (xShared instanceof Uint8Array) xShared.fill(0);
+        if (kemShared instanceof Uint8Array) kemShared.fill(0);
+        if (hqcShared instanceof Uint8Array) hqcShared.fill(0);
+        if (pinBytes instanceof Uint8Array) pinBytes.fill(0);
+        if (i2rKeyBytes instanceof Uint8Array) i2rKeyBytes.fill(0);
+        if (r2iKeyBytes instanceof Uint8Array) r2iKeyBytes.fill(0);
+      }
 
       this.transcriptHashHex = toHex(t123Hash);
       this.sas = toHex(sasHash).slice(0, 16);
-      this.mediaSessionKey = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/media/master', 32);
+      this.mediaSessionKey = mediaKey;
       this.txKey = this.role === 'initiator' ? i2rKey : r2iKey;
       this.rxKey = this.role === 'initiator' ? r2iKey : i2rKey;
       this.txPrefix = this.role === 'initiator' ? i2rPrefix : r2iPrefix;
@@ -488,6 +569,7 @@
     }
 
     async start({ pollIntervalMs = 800 } = {}) {
+      this._stopped = false;
       let genId;
       if (typeof Qip01Browser !== 'undefined') {
         genId = Qip01Browser.generateScopedIdentity;
@@ -545,11 +627,16 @@
     }
 
     _startEventSource() {
-      if (this._es || typeof EventSource !== 'function') return;
+      if (this._stopped || this._es || typeof EventSource !== 'function') return;
       const url = `${this.baseUrl}/api/qveil/stream?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}&senderId=${encodeURIComponent(this.senderId || '')}`;
       const es = new EventSource(url);
       this._es = es;
       es.onopen = () => {
+        this._sseBackoffMs = 2000;
+        if (this._sseReconnectTimer) {
+          clearTimeout(this._sseReconnectTimer);
+          this._sseReconnectTimer = null;
+        }
         if (this.pollTimer) {
           clearInterval(this.pollTimer);
           this.pollTimer = null;
@@ -576,6 +663,37 @@
           });
       };
       es.onerror = () => {
+        if (this._stopped) return;
+        const closedState = typeof EventSource !== 'undefined' && typeof EventSource.CLOSED === 'number'
+          ? EventSource.CLOSED
+          : 2;
+        if (es.readyState === closedState && this._es === es) {
+          try { es.close(); } catch (_e) {}
+          this._es = null;
+          if (!this.pollTimer) {
+            this.pollTimer = setInterval(() => {
+              this._pollOnce().catch((err) => {
+                this.onStatus({
+                  state: 'error',
+                  error: err && err.message ? err.message : String(err),
+                  role: this.role,
+                  roomId: this.roomId,
+                });
+              });
+            }, 2500);
+          }
+          if (!this._sseReconnectTimer) {
+            const delay = this._sseBackoffMs;
+            this._sseBackoffMs = Math.min(this._sseBackoffMs * 2, 30000);
+            this._sseReconnectTimer = setTimeout(() => {
+              this._sseReconnectTimer = null;
+              if (!this._stopped) {
+                this._startEventSource();
+              }
+            }, delay);
+          }
+          return;
+        }
         if (!this.pollTimer && this._es === es) {
           this.pollTimer = setInterval(() => {
             this._pollOnce().catch((err) => {
@@ -592,6 +710,11 @@
     }
 
     stop() {
+      this._stopped = true;
+      if (this._sseReconnectTimer) {
+        clearTimeout(this._sseReconnectTimer);
+        this._sseReconnectTimer = null;
+      }
       if (this._es) {
         try { this._es.close(); } catch (_e) {}
         this._es = null;
@@ -603,10 +726,46 @@
       this._inFlightBinSeqs.clear();
       this._rxInFlight.clear();
       this._sseQueue = Promise.resolve();
-      if (this.mediaSessionKey) {
-        this.mediaSessionKey.fill(0);
-        this.mediaSessionKey = null;
+
+      if (this.mediaSessionKey instanceof Uint8Array) this.mediaSessionKey.fill(0);
+      this.mediaSessionKey = null;
+
+      if (this.identity && this.identity._private && this.identity._private.mldsa87SecretKey instanceof Uint8Array) {
+        this.identity._private.mldsa87SecretKey.fill(0);
       }
+      this.identity = null;
+
+      if (this._iEphKem && this._iEphKem.secretKey instanceof Uint8Array) {
+        this._iEphKem.secretKey.fill(0);
+      }
+      this._iEphKem = null;
+
+      if (this._iEphHqc && this._iEphHqc.secretKey instanceof Uint8Array) {
+        this._iEphHqc.secretKey.fill(0);
+      }
+      this._iEphHqc = null;
+
+      if (this._iEphX && this._iEphX.privateKey && this._iEphX.privateKey._rawX25519Secret instanceof Uint8Array) {
+        this._iEphX.privateKey._rawX25519Secret.fill(0);
+      }
+      this._iEphX = null;
+
+      if (this._rPending) {
+        if (this._rPending.xShared instanceof Uint8Array) this._rPending.xShared.fill(0);
+        if (this._rPending.kemShared instanceof Uint8Array) this._rPending.kemShared.fill(0);
+        if (this._rPending.hqcShared instanceof Uint8Array) this._rPending.hqcShared.fill(0);
+        if (this._rPending.t12Hash instanceof Uint8Array) this._rPending.t12Hash.fill(0);
+      }
+      this._rPending = null;
+
+      if (this.txPrefix instanceof Uint8Array) this.txPrefix.fill(0);
+      this.txPrefix = null;
+      if (this.rxPrefix instanceof Uint8Array) this.rxPrefix.fill(0);
+      this.rxPrefix = null;
+
+      this.txKey = null;
+      this.rxKey = null;
+
       this._closeP2P();
     }
 
@@ -629,10 +788,7 @@
     _createPeerConnection() {
       if (this._pc) return this._pc;
       const pc = new RTCPeerConnection({
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun.cloudflare.com:3478' },
-        ],
+        iceServers: this.iceServers,
       });
       pc.onicecandidate = (ev) => {
         if (ev.candidate && this.state === 'connected') {
@@ -689,10 +845,22 @@
         }
         return totalBytes;
       };
+      const reportDcError = (err) => {
+        const msg = err && err.message ? err.message : String(err);
+        if (this.onError) {
+          try { this.onError(err); } catch (_e) {}
+        }
+        this.onStatus({
+          state: 'error',
+          error: msg,
+          role: this.role,
+          roomId: this.roomId,
+        });
+      };
       const handleDcBinary = (u8) => {
         if (!u8 || u8.length < 2) return;
         if (u8[0] === 0x51) {
-          this._handleBinaryFrame(u8).catch(() => {});
+          this._handleBinaryFrame(u8).catch(reportDcError);
           return;
         }
         if (u8[0] === 0x52 && u8.length >= 9) {
@@ -730,7 +898,7 @@
               full.set(entry.parts[i], off);
               off += entry.parts[i].length;
             }
-            this._handleBinaryFrame(full).catch(() => {});
+            this._handleBinaryFrame(full).catch(reportDcError);
           }
         }
       };
@@ -782,12 +950,12 @@
             if (entry.count === entry.total) {
               this._dcFragBuf.delete(fid);
               const env = JSON.parse(entry.parts.join(''));
-              this._handleRelayMessage(env).catch(() => {});
+              this._handleRelayMessage(env).catch(reportDcError);
             }
             return;
           }
           const env = JSON.parse(text);
-          this._handleRelayMessage(env).catch(() => {});
+          this._handleRelayMessage(env).catch(reportDcError);
         } catch (_e) {}
       };
     }
@@ -1046,6 +1214,9 @@
       }
 
       if (this.role === 'responder' && this.state === 'awaiting_hs1' && env.kind === 'qveil_hs1') {
+        if (env.protocol && env.protocol !== PROTOCOL) {
+          throw new Error(`Q-Veil handshake rejected: unsupported protocol (${env.protocol})`);
+        }
         this.state = 'processing_hs1';
         const hs1IdHex = typeof env.initiatorScopedIdHex === 'string'
           ? env.initiatorScopedIdHex
@@ -1090,6 +1261,9 @@
       }
 
       if (this.role === 'initiator' && this.state === 'awaiting_hs2' && env.kind === 'qveil_hs2') {
+        if (env.protocol && env.protocol !== PROTOCOL) {
+          throw new Error(`Q-Veil handshake rejected: unsupported protocol (${env.protocol})`);
+        }
         this.state = 'processing_hs2';
         const { responderSigs, ...msg2Body } = env;
         const t12Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ msg1: this._msg1, msg2Body })));
@@ -1115,6 +1289,9 @@
       }
 
       if (this.role === 'responder' && this.state === 'awaiting_hs3' && env.kind === 'qveil_hs3') {
+        if (env.protocol && env.protocol !== PROTOCOL) {
+          throw new Error(`Q-Veil handshake rejected: unsupported protocol (${env.protocol})`);
+        }
         this.state = 'processing_hs3';
         const { initiatorSigs, ...msg3Body } = env;
         const t123Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ t12HashHex: toHex(this._rPending.t12Hash), msg3Body })));
@@ -1201,5 +1378,5 @@
     }
   }
 
-  return { QVeilRoomClient };
+  return { QVeilRoomClient, x25519Shared };
 });

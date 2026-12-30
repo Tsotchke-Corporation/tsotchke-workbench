@@ -23,6 +23,10 @@
 (define SCOPE-MESH-EXPOSE  8)
 (define SCOPE-SWARM-SEED   16)
 (define SCOPE-STREAM-VIEW  32)
+(define MAX-SCOPE-MASK     63)
+
+;; Maximum certificate TTL: 30 days in seconds
+(define MAX-CERT-TTL-SEC   2592000)
 
 ;; Role constants
 (define ROLE-INITIATOR      0)
@@ -40,14 +44,21 @@
 
 (define (scope-bit-granted? req-scope-bit cert-scope-mask)
   (and (> req-scope-bit 0)
+       (<= req-scope-bit MAX-SCOPE-MASK)
        (> cert-scope-mask 0)
+       (<= cert-scope-mask MAX-SCOPE-MASK)
        (bitmask-subset? req-scope-bit cert-scope-mask)))
+
+(define (cert-ttl-valid? not-before expires-at)
+  (and (>= not-before 0)
+       (> expires-at not-before)
+       (<= (- expires-at not-before) MAX-CERT-TTL-SEC)))
 
 ;; 1. Formal Agent Approval Certificate Policy Verifier
 ;; Returns 1 (ALLOW) or 0 (DENY)
 (define (verify-agent-cert sig-ok now-unix not-before expires-at cert-rev-epoch machine-rev-epoch req-scope-bit cert-scope-mask)
   (let ((sig-valid (= sig-ok 1))
-        (time-valid (and (>= not-before 0)
+        (time-valid (and (cert-ttl-valid? not-before expires-at)
                          (>= now-unix not-before)
                          (< now-unix expires-at)))
         (epoch-valid (and (>= machine-rev-epoch 0)
@@ -63,9 +74,10 @@
           (if (= role ROLE-AGENT-LISTENER)
               (and (= has-cert 1) (= cert-ok 1))
               (if (or (= role ROLE-INITIATOR) (= role ROLE-JOINER))
-                  (if (= has-cert 0)
-                      (= cert-ok 0)
-                      (and (= has-cert 1) (= cert-ok 1)))
+                  (and (>= active-humans 1)
+                       (if (= has-cert 0)
+                           (= cert-ok 0)
+                           (and (= has-cert 1) (= cert-ok 1))))
                   #f))))
     (if (and humans-ok role-gate-ok) 1 0)))
 
@@ -80,6 +92,8 @@
   (verify-agent-cert 1 1700000000 1700000000 1700003600 5 3 SCOPE-WHISPER-READ 63))
 (define t-cert-allow-multi-scope
   (verify-agent-cert 1 1700001000 1700000000 1700003600 1 1 (+ SCOPE-DROP-LISTEN SCOPE-STREAM-VIEW) (+ SCOPE-DROP-LISTEN SCOPE-STREAM-VIEW SCOPE-WHISPER-READ)))
+(define t-cert-allow-max-ttl
+  (verify-agent-cert 1 1700000500 1700000000 (+ 1700000000 MAX-CERT-TTL-SEC) 2 2 SCOPE-DROP-LISTEN 63))
 
 ;; Agent cert deny cases
 (define t-cert-deny-bad-sig
@@ -94,6 +108,12 @@
   (verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 SCOPE-MESH-EXPOSE (+ SCOPE-DROP-LISTEN SCOPE-WHISPER-READ)))
 (define t-cert-deny-zero-scope
   (verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 0 63))
+(define t-cert-deny-overflow-scope-req
+  (verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 64 64))
+(define t-cert-deny-overflow-scope-mask
+  (verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 1 64))
+(define t-cert-deny-excess-ttl
+  (verify-agent-cert 1 1700000500 1700000000 (+ 1700000000 (+ MAX-CERT-TTL-SEC 1)) 2 2 SCOPE-DROP-LISTEN 63))
 
 ;; Listener isolation allow cases
 (define t-iso-allow-human-init     (verify-listener-isolation ROLE-INITIATOR 0 0 1))
@@ -107,6 +127,8 @@
 (define t-iso-deny-agent-role0-badcert     (verify-listener-isolation ROLE-INITIATOR 1 0 1))
 (define t-iso-deny-agent-role1-badcert     (verify-listener-isolation ROLE-JOINER 1 0 2))
 (define t-iso-deny-three-humans            (verify-listener-isolation ROLE-AGENT-LISTENER 1 1 3))
+(define t-iso-deny-zero-humans-init        (verify-listener-isolation ROLE-INITIATOR 0 0 0))
+(define t-iso-deny-zero-humans-joiner      (verify-listener-isolation ROLE-JOINER 0 0 0))
 (define t-iso-deny-unknown-role            (verify-listener-isolation 3 1 1 1))
 
 ;; Aggregate pass indicators (1 = pass, 0 = fail)
@@ -114,12 +136,16 @@
   (if (and (= t-cert-allow-single-scope 1)
            (= t-cert-allow-higher-epoch 1)
            (= t-cert-allow-multi-scope 1)
+           (= t-cert-allow-max-ttl 1)
            (= t-cert-deny-bad-sig 0)
            (= t-cert-deny-expired-exact 0)
            (= t-cert-deny-not-yet-valid 0)
            (= t-cert-deny-revoked-epoch 0)
            (= t-cert-deny-missing-scope 0)
-           (= t-cert-deny-zero-scope 0))
+           (= t-cert-deny-zero-scope 0)
+           (= t-cert-deny-overflow-scope-req 0)
+           (= t-cert-deny-overflow-scope-mask 0)
+           (= t-cert-deny-excess-ttl 0))
       1 0))
 
 (define listener-isolation-pass
@@ -132,6 +158,8 @@
            (= t-iso-deny-agent-role0-badcert 0)
            (= t-iso-deny-agent-role1-badcert 0)
            (= t-iso-deny-three-humans 0)
+           (= t-iso-deny-zero-humans-init 0)
+           (= t-iso-deny-zero-humans-joiner 0)
            (= t-iso-deny-unknown-role 0))
       1 0))
 

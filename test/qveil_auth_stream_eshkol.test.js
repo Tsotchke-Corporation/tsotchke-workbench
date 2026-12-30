@@ -77,18 +77,22 @@ test('Eshkol Q-Veil Authorized-Stream policy functions enforce all allow and den
 
   const probes = [
     // Room transitions: ALLOW
-    ['allow_idle_to_waiting', '(verify-room-transition 0 0 1 1 1 1)', 1],
-    ['allow_waiting_to_handshake', '(verify-room-transition 1 1 1 1 1 2)', 1],
-    ['allow_handshake_to_authorized_no_pin', '(verify-room-transition 2 1 0 0 1 2)', 1],
-    ['allow_authorized_to_burned', '(verify-room-transition 3 0 0 0 1 2)', 1],
+    ['allow_idle_to_waiting', '(verify-room-transition 0 1 0 1 1 1 1)', 1],
+    ['allow_waiting_to_handshake', '(verify-room-transition 1 2 1 1 1 1 2)', 1],
+    ['allow_handshake_to_authorized_no_pin', '(verify-room-transition 2 3 1 0 0 1 2)', 1],
+    ['allow_authorized_to_burned', '(verify-room-transition 3 4 0 0 0 1 2)', 1],
 
     // Room transitions: DENY
-    ['deny_wrong_pin', '(verify-room-transition 1 1 1 0 1 2)', 0],
-    ['deny_third_party_peer_count_3', '(verify-room-transition 1 1 1 1 1 3)', 0],
-    ['deny_negative_peer_count', '(verify-room-transition 1 1 1 1 1 -1)', 0],
-    ['deny_initiator_key_mismatch', '(verify-room-transition 1 1 1 1 0 2)', 0],
-    ['deny_transition_from_burned', '(verify-room-transition 4 0 0 0 1 1)', 0],
-    ['deny_invalid_role', '(verify-room-transition 1 2 0 0 1 2)', 0],
+    ['deny_wrong_pin', '(verify-room-transition 1 2 1 1 0 1 2)', 0],
+    ['deny_invalid_has_pin_2', '(verify-room-transition 1 2 1 2 1 1 2)', 0],
+    ['deny_invalid_has_pin_neg', '(verify-room-transition 1 2 1 -1 1 1 2)', 0],
+    ['deny_third_party_peer_count_3', '(verify-room-transition 1 2 1 1 1 1 3)', 0],
+    ['deny_negative_peer_count', '(verify-room-transition 1 2 1 1 1 1 -1)', 0],
+    ['deny_initiator_key_mismatch', '(verify-room-transition 1 2 1 1 1 0 2)', 0],
+    ['deny_transition_from_burned', '(verify-room-transition 4 5 0 0 0 1 1)', 0],
+    ['deny_invalid_role', '(verify-room-transition 1 2 2 0 0 1 2)', 0],
+    ['deny_state_rollback_direct', '(verify-room-transition 3 1 0 0 0 1 2)', 0],
+    ['deny_state_skip_direct', '(verify-room-transition 0 3 0 1 1 1 2)', 0],
     ['deny_state_rollback', '(if (room-transition-monotonic? 3 1) 1 0)', 0],
     ['deny_state_skip', '(if (room-transition-monotonic? 0 3) 1 0)', 0],
 
@@ -102,13 +106,17 @@ test('Eshkol Q-Veil Authorized-Stream policy functions enforce all allow and den
     ['deny_oversized_chunk', '(verify-chunk-monotonic 1 1 524289 524288 0 10485760)', 0],
     ['deny_zero_byte_chunk', '(verify-chunk-monotonic 1 1 0 524288 0 10485760)', 0],
     ['deny_exceeded_ram_budget', '(verify-chunk-monotonic 1 1 65536 524288 1000000 1048576)', 0],
+    ['deny_room_bytes_gt_max', '(verify-chunk-monotonic 1 1 1024 524288 2000000 1048576)', 0],
+    ['deny_i64_overflow_ram_sum', '(verify-chunk-monotonic 1 1 524288 524288 9223372036854775800 524288000)', 0],
 
     // Stream ratchet health: ALLOW & DENY
     ['allow_healthy_ratchet', '(verify-stream-ratchet 1 30 300 100 10000)', 1],
+    ['allow_max_valid_epoch', '(verify-stream-ratchet 4294967295 30 300 100 10000)', 1],
     ['deny_expired_ratchet_epoch_exact', '(verify-stream-ratchet 1 300 300 100 10000)', 0],
     ['deny_expired_ratchet_epoch_over', '(verify-stream-ratchet 1 450 300 100 10000)', 0],
     ['deny_exhausted_frame_budget', '(verify-stream-ratchet 1 10 300 10000 10000)', 0],
     ['deny_negative_epoch', '(verify-stream-ratchet -1 10 300 0 10000)', 0],
+    ['deny_overflow_epoch_u32', '(verify-stream-ratchet 4294967296 10 300 0 10000)', 0],
   ];
 
   const harnessLines = [

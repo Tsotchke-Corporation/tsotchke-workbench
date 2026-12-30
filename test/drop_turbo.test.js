@@ -7,9 +7,13 @@ const http = require('node:http');
 const {
   createWorkbenchServer,
   QVEIL_ROOMS,
+  QVEIL_MAX_ROOMS_PER_IP,
   deleteQveilRoom,
   checkQveilRateLimit,
+  checkComputeRateLimit,
+  isValidAgentCert,
 } = require('../server');
+const { canonicalJson } = require('../src/card');
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -447,23 +451,56 @@ test('Drop Turbo #4: Room capacity returns HTTP 503 without evicting active room
     assert.equal(checkQveilRateLimit('::1', tFixed).allowed, true);
 
     // End-to-end HTTP 429 check on /api/qveil/relay using the exhausted floodIp via CF-Connecting-IP
+    // when TRUST_CF_PROXY=1 (Railway/Cloudflare production mode).
     // Spoofed X-Forwarded-For: 127.0.0.1 must NOT bypass the rate limit!
-    const res429 = await fetch(`${base}/api/qveil/relay`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'CF-Connecting-IP': floodIp,
-        'X-Forwarded-For': '127.0.0.1',
-      },
-      body: JSON.stringify({ roomId: roomA, senderId: 'alice', opaqueEnvelope: { flood: 1 } }),
-    });
-    assert.equal(res429.status, 429);
+    const prevTrustCf = process.env.TRUST_CF_PROXY;
+    process.env.TRUST_CF_PROXY = '1';
+    try {
+      const res429 = await fetch(`${base}/api/qveil/relay`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': floodIp,
+          'X-Forwarded-For': '127.0.0.1',
+        },
+        body: JSON.stringify({ roomId: roomA, senderId: 'alice', opaqueEnvelope: { flood: 1 } }),
+      });
+      assert.equal(res429.status, 429);
 
-    // GET /api/qveil/stream must also enforce rate limit (429) for exhausted floodIp
-    const stream429 = await fetch(`${base}/api/qveil/stream?roomId=${roomA}&since=0`, {
-      headers: { 'CF-Connecting-IP': floodIp },
-    });
-    assert.equal(stream429.status, 429);
+      // GET /api/qveil/stream, /poll, and /chunk must also enforce rate limit (429) for exhausted floodIp
+      const stream429 = await fetch(`${base}/api/qveil/stream?roomId=${roomA}&since=0`, {
+        headers: { 'CF-Connecting-IP': floodIp },
+      });
+      assert.equal(stream429.status, 429);
+
+      const poll429 = await fetch(`${base}/api/qveil/poll?roomId=${roomA}&since=0`, {
+        headers: { 'CF-Connecting-IP': floodIp },
+      });
+      assert.equal(poll429.status, 429);
+
+      const chunk429 = await fetch(`${base}/api/qveil/chunk?roomId=${roomA}&seq=1`, {
+        headers: { 'CF-Connecting-IP': floodIp },
+      });
+      assert.equal(chunk429.status, 429);
+    } finally {
+      if (prevTrustCf === undefined) delete process.env.TRUST_CF_PROXY;
+      else process.env.TRUST_CF_PROXY = prevTrustCf;
+    }
+
+    // When TRUST_CF_PROXY and RAILWAY_ENVIRONMENT are unset, spoofed CF-Connecting-IP is ignored
+    const prevRail = process.env.RAILWAY_ENVIRONMENT;
+    const prevTrust2 = process.env.TRUST_CF_PROXY;
+    delete process.env.TRUST_CF_PROXY;
+    delete process.env.RAILWAY_ENVIRONMENT;
+    try {
+      const spoofIgnored = await fetch(`${base}/api/qveil/poll?roomId=${roomA}&since=0`, {
+        headers: { 'CF-Connecting-IP': floodIp },
+      });
+      assert.equal(spoofIgnored.status, 200);
+    } finally {
+      if (prevTrust2 !== undefined) process.env.TRUST_CF_PROXY = prevTrust2;
+      if (prevRail !== undefined) process.env.RAILWAY_ENVIRONMENT = prevRail;
+    }
 
     // GET /api/qveil/stream must cap room.sseClients.size < 4 (5th client gets 429)
     const openStreams = [];
@@ -509,6 +546,225 @@ test('Drop Turbo #4: Room capacity returns HTTP 503 without evicting active room
     deleteQveilRoom(roomA);
     deleteQveilRoom(roomB);
     deleteQveilRoom(roomOverflow);
+    await new Promise((r) => srv.close(r));
+  }
+});
+
+test('Drop Turbo #5 (P2-P6 Hardening): notBefore/scopes/Ed25519 cert, X-QVeil-Agent-Cert, agent_listener ackSeq protection, per-room RAM cap, per-IP room cap, Referrer-Policy, array reject, compute RL', async () => {
+  const srv = createWorkbenchServer({ maxQveilBytesPerRoom: 8192 });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const createdRooms = [];
+  let listenerSse = null;
+
+  const makeCert = (payload) => `QVEIL-AGENT-CERT-V1:${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. P2-3: isValidAgentCert notBefore, scopes, and optional QVEIL_AGENT_ROOT_ED25519_PUB_HEX
+    const basePayload = {
+      agentId: 'agent-p23',
+      machineId: 'node-01',
+      scopes: ['drop:listen'],
+      notBefore: nowSec - 10,
+      expiresAt: nowSec + 3600,
+      signatureHex: 'b'.repeat(64),
+    };
+    assert.equal(isValidAgentCert(makeCert(basePayload), nowSec), true);
+    assert.equal(isValidAgentCert(makeCert({ ...basePayload, scopes: ['read_stream'] }), nowSec), true);
+    // Future notBefore rejected
+    assert.equal(isValidAgentCert(makeCert({ ...basePayload, notBefore: nowSec + 60 }), nowSec), false);
+    // Non-numeric notBefore rejected
+    assert.equal(isValidAgentCert(makeCert({ ...basePayload, notBefore: '2026-01-01' }), nowSec), false);
+    // Disallowed scope rejected
+    assert.equal(isValidAgentCert(makeCert({ ...basePayload, scopes: ['admin:write'] }), nowSec), false);
+    // Empty or non-string scope entry rejected
+    assert.equal(isValidAgentCert(makeCert({ ...basePayload, scopes: ['drop:listen', ''] }), nowSec), false);
+    assert.equal(isValidAgentCert(makeCert({ ...basePayload, scopes: ['drop:listen', 123] }), nowSec), false);
+
+    // Ed25519 root key verification when QVEIL_AGENT_ROOT_ED25519_PUB_HEX is set
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
+    const rawPubHex = spkiDer.subarray(spkiDer.length - 32).toString('hex');
+    const unsigned = {
+      agentId: 'agent-ed25519',
+      machineId: 'node-ed',
+      scopes: ['drop:listen'],
+      notBefore: nowSec - 5,
+      expiresAt: nowSec + 600,
+    };
+    const sigHex = crypto.sign(null, Buffer.from(canonicalJson(unsigned), 'utf8'), privateKey).toString('hex');
+    const signedCert = makeCert({ ...unsigned, signatureHex: sigHex });
+    const tamperedCert = makeCert({ ...unsigned, agentId: 'evil-agent', signatureHex: sigHex });
+
+    const prevRoot = process.env.QVEIL_AGENT_ROOT_ED25519_PUB_HEX;
+    process.env.QVEIL_AGENT_ROOT_ED25519_PUB_HEX = rawPubHex;
+    try {
+      assert.equal(isValidAgentCert(signedCert, nowSec), true);
+      assert.equal(isValidAgentCert(tamperedCert, nowSec), false);
+      assert.equal(isValidAgentCert(makeCert(basePayload), nowSec), false);
+    } finally {
+      if (prevRoot === undefined) delete process.env.QVEIL_AGENT_ROOT_ED25519_PUB_HEX;
+      else process.env.QVEIL_AGENT_ROOT_ED25519_PUB_HEX = prevRoot;
+    }
+
+    // 2. P5-1: Referrer-Policy: no-referrer on /drop and Array opaqueEnvelope rejected with 400
+    const dropRes = await fetch(`${base}/drop`);
+    assert.equal(dropRes.status, 200);
+    assert.equal(dropRes.headers.get('referrer-policy'), 'no-referrer');
+
+    const arrRoom = `arr_${crypto.randomBytes(4).toString('hex')}`;
+    const arrRes = await fetch(`${base}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId: arrRoom, senderId: 'alice', opaqueEnvelope: [1, 2, 3] }),
+    });
+    assert.equal(arrRes.status, 400);
+
+    // 3. P4-1: Missing/empty senderId on fresh room returns 400 on /relay and /relay-bin
+    const anonRoom = `anon_${crypto.randomBytes(4).toString('hex')}`;
+    const noSenderJson = await fetch(`${base}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId: anonRoom, opaqueEnvelope: { kind: 'qveil_hs1' } }),
+    });
+    assert.equal(noSenderJson.status, 400);
+
+    const noSenderBin = await fetch(`${base}/api/qveil/relay-bin?roomId=${anonRoom}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from([1, 2, 3]),
+    });
+    assert.equal(noSenderBin.status, 400);
+
+    // 4. P4-1: X-QVeil-Agent-Cert header (preferred over query) + agent_listener skips ackSeq pruning while attached
+    const listenRoom = `lguard_${crypto.randomBytes(4).toString('hex')}`;
+    createdRooms.push(listenRoom);
+    const validDropCert = makeCert(basePayload);
+
+    // Open SSE as agent_listener via X-QVeil-Agent-Cert header (even with invalid query param, header wins)
+    const sseReq = await new Promise((resolve, reject) => {
+      const req = http.get(
+        `${base}/api/qveil/stream?roomId=${listenRoom}&since=0&role=agent_listener&agentCert=INVALID`,
+        { headers: { 'X-QVeil-Agent-Cert': validDropCert } },
+        (res) => {
+          if (res.statusCode !== 200) {
+            reject(new Error(`Expected 200, got ${res.statusCode}`));
+            return;
+          }
+          resolve({ req, res, close() { req.destroy(); res.destroy(); } });
+        }
+      );
+      req.on('error', (err) => { if (err && err.code !== 'ECONNRESET') reject(err); });
+    });
+    listenerSse = sseReq;
+
+    for (let i = 1; i <= 4; i++) {
+      const r = await fetch(`${base}/api/qveil/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomId: listenRoom,
+          senderId: i === 2 ? 'bob-lg' : 'alice-lg',
+          opaqueEnvelope: { kind: i <= 2 ? `hs${i}` : 'data', i },
+        }),
+      });
+      assert.equal(r.status, 200);
+    }
+
+    // While agent_listener is attached, bob's ackSeq=4 must NOT prune seq 3 or 4
+    const pollWhileAttached = await fetch(`${base}/api/qveil/poll?roomId=${listenRoom}&since=0&ackSeq=4&senderId=bob-lg`).then((r) => r.json());
+    assert.deepEqual(pollWhileAttached.messages.map((m) => m.seq), [1, 2, 3, 4]);
+
+    // Disconnect agent_listener and wait briefly for server cleanup
+    listenerSse.close();
+    listenerSse = null;
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Now bob's ackSeq=4 prunes seq 3 and 4, leaving handshake [1, 2]
+    const pollAfterDetach = await fetch(`${base}/api/qveil/poll?roomId=${listenRoom}&since=0&ackSeq=4&senderId=bob-lg`).then((r) => r.json());
+    assert.deepEqual(pollAfterDetach.messages.map((m) => m.seq), [1, 2]);
+
+    // 5. P2-5: Per-room RAM cap prunes oldest non-handshake messages (seq > 2) from offending room without evicting other rooms
+    const capRoom = `ramcap_${crypto.randomBytes(4).toString('hex')}`;
+    createdRooms.push(capRoom);
+    // Handshake seq 1 & 2 (small)
+    await fetch(`${base}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId: capRoom, senderId: 'alice-c', opaqueEnvelope: { kind: 'hs1' } }),
+    });
+    await fetch(`${base}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId: capRoom, senderId: 'bob-c', opaqueEnvelope: { kind: 'hs2' } }),
+    });
+    // Post 4 binary chunks of 3072 bytes each (12 KiB > 8 KiB room cap)
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`${base}/api/qveil/relay-bin?roomId=${capRoom}&senderId=alice-c`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: Buffer.alloc(3072, i + 1),
+      });
+      assert.equal(r.status, 200);
+    }
+    const capPoll = await fetch(`${base}/api/qveil/poll?roomId=${capRoom}&since=0`).then((r) => r.json());
+    const capSeqs = capPoll.messages.map((m) => m.seq);
+    assert.ok(capSeqs.includes(1) && capSeqs.includes(2), 'handshake seq 1 & 2 must be preserved');
+    assert.ok(!capSeqs.includes(3), 'oldest non-handshake seq 3 must be pruned under per-room RAM cap');
+    assert.ok(capSeqs.includes(6), 'newest chunk seq 6 must be retained');
+    assert.ok(QVEIL_ROOMS.get(capRoom).bytes <= 8192);
+    // Other room (listenRoom) must NOT have been evicted
+    assert.equal(QVEIL_ROOMS.has(listenRoom), true);
+
+    // 6. P2-5: Per-IP room creation cap (QVEIL_MAX_ROOMS_PER_IP = 8) blocks 9th room via /stream or /relay with 429
+    const prevTrustCf = process.env.TRUST_CF_PROXY;
+    process.env.TRUST_CF_PROXY = '1';
+    const ipCap = `203.0.113.${Math.floor(Math.random() * 200) + 1}`;
+    try {
+      for (let i = 0; i < QVEIL_MAX_ROOMS_PER_IP; i++) {
+        const rid = `ipcap_${i}_${crypto.randomBytes(3).toString('hex')}`;
+        createdRooms.push(rid);
+        const r = await fetch(`${base}/api/qveil/relay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ipCap },
+          body: JSON.stringify({ roomId: rid, senderId: 'alice-ip', opaqueEnvelope: { i } }),
+        });
+        assert.equal(r.status, 200);
+      }
+      const ninthRoom = `ipcap_9_${crypto.randomBytes(3).toString('hex')}`;
+      const r9Stream = await fetch(`${base}/api/qveil/stream?roomId=${ninthRoom}&since=0`, {
+        headers: { 'CF-Connecting-IP': ipCap },
+      });
+      assert.equal(r9Stream.status, 429);
+      const r9Post = await fetch(`${base}/api/qveil/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ipCap },
+        body: JSON.stringify({ roomId: ninthRoom, senderId: 'alice-ip', opaqueEnvelope: { i: 9 } }),
+      });
+      assert.equal(r9Post.status, 429);
+
+      // 7. P6-1: Compute endpoint rate-limit (non-loopback exhausted IP -> 429)
+      const computeIp = `198.51.100.${Math.floor(Math.random() * 50) + 201}`;
+      const tNow = Date.now();
+      for (let i = 0; i < 60; i++) {
+        assert.equal(checkComputeRateLimit(computeIp, tNow).allowed, true);
+      }
+      assert.equal(checkComputeRateLimit(computeIp, tNow).allowed, false);
+      const run429 = await fetch(`${base}/api/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': computeIp },
+        body: JSON.stringify({ fixtureId: 'ghz3_144_shots' }),
+      });
+      assert.equal(run429.status, 429);
+    } finally {
+      if (prevTrustCf === undefined) delete process.env.TRUST_CF_PROXY;
+      else process.env.TRUST_CF_PROXY = prevTrustCf;
+    }
+  } finally {
+    if (listenerSse) listenerSse.close();
+    for (const rid of createdRooms) deleteQveilRoom(rid);
     await new Promise((r) => srv.close(r));
   }
 });
