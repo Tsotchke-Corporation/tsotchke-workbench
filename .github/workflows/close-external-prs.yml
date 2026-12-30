@@ -1,0 +1,154 @@
+name: Enforce External PR & Dependabot Advisory Policy
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  enforce-pr-policy:
+    name: Enforce PR Policy (Zero Checkout)
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      # issues: write is required by GitHub REST API POST /repos/{owner}/{repo}/labels
+      # to ensure advisory-only and do-not-merge repository labels exist idempotently.
+      issues: write
+    steps:
+      - name: Classify pull request and enforce policy
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr) {
+              core.info('No pull_request payload present; exiting.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const pullNumber = pr.number;
+            const login = (pr.user && pr.user.login) ? pr.user.login : '';
+            const association = pr.author_association || 'NONE';
+
+            core.info(`PR #${pullNumber}: author=${login}, author_association=${association}`);
+
+            if (login === 'dependabot[bot]') {
+              const requiredLabels = [
+                {
+                  name: 'advisory-only',
+                  color: 'fbca04',
+                  description: 'Dependabot advisory radar signal only',
+                },
+                {
+                  name: 'do-not-merge',
+                  color: 'd93f0b',
+                  description: 'Advisory PR — never merge directly',
+                },
+              ];
+
+              for (const lbl of requiredLabels) {
+                try {
+                  await github.rest.issues.createLabel({
+                    owner,
+                    repo,
+                    name: lbl.name,
+                    color: lbl.color,
+                    description: lbl.description,
+                  });
+                  core.info(`Created repository label: ${lbl.name}`);
+                } catch (err) {
+                  if (err.status === 422) {
+                    core.info(`Label '${lbl.name}' already exists.`);
+                  } else {
+                    throw err;
+                  }
+                }
+              }
+
+              const existingNames = new Set((pr.labels || []).map((l) => l.name));
+              const labelsToAdd = requiredLabels
+                .map((l) => l.name)
+                .filter((name) => !existingNames.has(name));
+
+              if (labelsToAdd.length > 0) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: pullNumber,
+                  labels: labelsToAdd,
+                });
+                core.info(`Applied labels to PR #${pullNumber}: ${labelsToAdd.join(', ')}`);
+              }
+
+              const advisoryBody =
+                'Dependabot advisory radar: per Tsotchke Corporation policy, bot PRs are reviewed for signal only and never merged directly.';
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: pullNumber,
+                per_page: 100,
+              });
+              const alreadyCommented = comments.some(
+                (c) => typeof c.body === 'string' && c.body.includes(advisoryBody)
+              );
+
+              if (!alreadyCommented) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: pullNumber,
+                  body: advisoryBody,
+                });
+                core.info(`Posted one-time advisory comment on PR #${pullNumber}.`);
+              } else {
+                core.info(`Advisory comment already present on PR #${pullNumber}.`);
+              }
+              return;
+            }
+
+            if (association !== 'OWNER' && association !== 'MEMBER') {
+              const noticeBody =
+                'Thank you for your interest in Tsotchke Corporation. This repository is published for transparency, security auditing, and reproducible builds, and does not accept external pull requests. For vulnerability disclosures, please see SECURITY.md.';
+
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: pullNumber,
+                per_page: 100,
+              });
+              const alreadyNoticed = comments.some(
+                (c) => typeof c.body === 'string' && c.body.includes(noticeBody)
+              );
+
+              if (!alreadyNoticed) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: pullNumber,
+                  body: noticeBody,
+                });
+              }
+
+              await github.rest.pulls.update({
+                owner,
+                repo,
+                pull_number: pullNumber,
+                state: 'closed',
+              });
+
+              if (!pr.locked) {
+                await github.rest.issues.lock({
+                  owner,
+                  repo,
+                  issue_number: pullNumber,
+                  lock_reason: 'resolved',
+                });
+              }
+
+              core.info(`Closed and locked external PR #${pullNumber} from ${login} (${association}).`);
+              return;
+            }
+
+            core.info(`Allowing authorized ${association} PR #${pullNumber} from ${login}.`);

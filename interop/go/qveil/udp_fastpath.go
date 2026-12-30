@@ -57,6 +57,13 @@ func addrPortEqual(a, b netip.AddrPort) bool {
 	return a.Port() == b.Port() && a.Addr().Unmap() == b.Addr().Unmap()
 }
 
+func normalizeAddrPort(ap netip.AddrPort) netip.AddrPort {
+	if ap.IsValid() && ap.Addr().Is4In6() {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	}
+	return ap
+}
+
 func exitAddrMatches(src, pinned netip.AddrPort) bool {
 	if src.Port() != pinned.Port() {
 		return false
@@ -142,6 +149,11 @@ func randomRouteID() uint32 {
 	}
 }
 
+type exitRouteKey struct {
+	exitAddr    netip.AddrPort
+	exitRouteID uint32
+}
+
 type guardUDPRoute struct {
 	clientRouteID  uint32
 	exitRouteID    uint32
@@ -158,7 +170,7 @@ type GuardUDPFastPath struct {
 	conn         *net.UDPConn
 	Addr         string
 	byClientID   sync.Map // uint32 -> *guardUDPRoute
-	byExitID     sync.Map // uint32 -> *guardUDPRoute
+	byExitID     sync.Map // exitRouteKey -> *guardUDPRoute
 	closed       atomic.Bool
 	FwdUpPkts    atomic.Uint64
 	FwdDownPkts  atomic.Uint64
@@ -200,27 +212,42 @@ func (g *GuardUDPFastPath) RegisterRouteWithKey(exitUDPAddr string, exitRouteID 
 	if len(roamingKey) == 32 {
 		rk = append([]byte(nil), roamingKey...)
 	}
-	exitAP := eAddr.AddrPort()
-	if exitAP.IsValid() && exitAP.Addr().Is4In6() {
-		exitAP = netip.AddrPortFrom(exitAP.Addr().Unmap(), exitAP.Port())
+	exitAP := normalizeAddrPort(eAddr.AddrPort())
+	if !exitAP.IsValid() {
+		return 0, errors.New("guard UDP fast-path: invalid exit UDP address")
 	}
-	cid := randomRouteID()
-	rt := &guardUDPRoute{
-		clientRouteID: cid,
-		exitRouteID:   exitRouteID,
-		exitAddr:      eAddr,
-		exitAddrPort:  exitAP,
-		roamingKey:    rk,
+	var cid uint32
+	var rt *guardUDPRoute
+	for attempt := 0; attempt < 64; attempt++ {
+		cand := randomRouteID()
+		candRT := &guardUDPRoute{
+			clientRouteID: cand,
+			exitRouteID:   exitRouteID,
+			exitAddr:      eAddr,
+			exitAddrPort:  exitAP,
+			roamingKey:    rk,
+		}
+		if _, loaded := g.byClientID.LoadOrStore(cand, candRT); !loaded {
+			cid = cand
+			rt = candRT
+			break
+		}
 	}
-	g.byClientID.Store(cid, rt)
-	g.byExitID.Store(exitRouteID, rt)
+	if rt == nil {
+		return 0, errors.New("guard UDP fast-path: failed to allocate unique clientRouteID")
+	}
+	exitKey := exitRouteKey{exitAddr: exitAP, exitRouteID: exitRouteID}
+	if _, loaded := g.byExitID.LoadOrStore(exitKey, rt); loaded {
+		g.byClientID.CompareAndDelete(cid, rt)
+		return 0, errors.New("guard UDP fast-path: exit route ID already registered for exit endpoint")
+	}
 	return cid, nil
 }
 
 func (g *GuardUDPFastPath) UnregisterRoute(clientRouteID uint32) {
 	if v, ok := g.byClientID.LoadAndDelete(clientRouteID); ok {
 		rt := v.(*guardUDPRoute)
-		g.byExitID.Delete(rt.exitRouteID)
+		g.byExitID.CompareAndDelete(exitRouteKey{exitAddr: rt.exitAddrPort, exitRouteID: rt.exitRouteID}, rt)
 	}
 }
 
@@ -289,12 +316,15 @@ func (g *GuardUDPFastPath) serveLoop() {
 				}
 			} else if len(rt.roamingKey) == 32 {
 				// Cryptographically authenticated roaming via HMAC-SHA256 roamingKey -> instant 0ms Rebind!
+				// Enforce strict monotonic seq > lastSeq on IP:port change to block replay-triggered
+				// clientAddr hijack / downlink UDP reflection (matches Z3 Theorem 11).
+				if seq == 0 || seq <= rt.lastSeq.Load() {
+					continue
+				}
 				cpAddr := src
 				rt.clientAddr.Store(&cpAddr)
 				rt.lastClientNano.Store(nowNano)
-				if seq > rt.lastSeq.Load() {
-					rt.lastSeq.Store(seq)
-				}
+				rt.lastSeq.Store(seq)
 			} else {
 				// Legacy client fallback (no roamingKey): reject zero/stale seq or zero AEAD tag.
 				tagZero := true
@@ -322,18 +352,24 @@ func (g *GuardUDPFastPath) serveLoop() {
 			continue
 		}
 
-		// 2. Check Exit -> Client direction (matches exitRouteID AND pinned Exit IP:port!)
-		if v, ok := g.byExitID.Load(rid); ok {
-			rt := v.(*guardUDPRoute)
-			var pinnedOK bool
-			if rt.exitAddrPort.IsValid() {
-				pinnedOK = exitAddrMatches(src, rt.exitAddrPort)
+		// 2. Check Exit -> Client direction (matches composite (exitAddr, exitRouteID)!)
+		srcNorm := normalizeAddrPort(src)
+		v, ok := g.byExitID.Load(exitRouteKey{exitAddr: srcNorm, exitRouteID: rid})
+		if !ok && srcNorm.Addr().IsLoopback() {
+			var altLoopback netip.Addr
+			if srcNorm.Addr().Is4() {
+				altLoopback = netip.IPv6Loopback()
 			} else {
-				ipMatch := src.Addr().AsSlice()
-				srcIP := net.IP(ipMatch)
-				pinnedOK = (srcIP.Equal(rt.exitAddr.IP) || (srcIP.IsLoopback() && rt.exitAddr.IP.IsLoopback())) && int(src.Port()) == rt.exitAddr.Port
+				altLoopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 			}
-			if !pinnedOK {
+			v, ok = g.byExitID.Load(exitRouteKey{
+				exitAddr:    netip.AddrPortFrom(altLoopback, srcNorm.Port()),
+				exitRouteID: rid,
+			})
+		}
+		if ok {
+			rt := v.(*guardUDPRoute)
+			if !exitAddrMatches(srcNorm, rt.exitAddrPort) {
 				continue // Reject spoofed non-Exit injection/amplification
 			}
 			if cAddr := rt.clientAddr.Load(); cAddr != nil {
@@ -387,13 +423,21 @@ func StartExitUDPFastPath(listenAddr string) (*ExitUDPFastPath, error) {
 // `(exitRouteID, isReadyFn, replyFn, unregisterFn)`. Calling `replyFn(ipPkt)` seals and sends the
 // downlink L3 packet straight back over raw UDP (zero HoL, zero 32-datagram cap!).
 func (e *ExitUDPFastPath) RegisterSession(sess *Session, onPacket func(ipPkt []byte)) (uint32, func() bool, func([]byte) error, func()) {
-	rid := randomRouteID()
-	es := &exitUDPSession{
-		routeID:  rid,
-		sess:     sess,
-		onPacket: onPacket,
+	var rid uint32
+	var es *exitUDPSession
+	for {
+		cand := randomRouteID()
+		candES := &exitUDPSession{
+			routeID:  cand,
+			sess:     sess,
+			onPacket: onPacket,
+		}
+		if _, loaded := e.sessions.LoadOrStore(cand, candES); !loaded {
+			rid = cand
+			es = candES
+			break
+		}
 	}
-	e.sessions.Store(rid, es)
 
 	isReady := func() bool {
 		return es.guardAddr.Load() != nil
@@ -425,7 +469,7 @@ func (e *ExitUDPFastPath) RegisterSession(sess *Session, onPacket func(ipPkt []b
 		return err
 	}
 	unregister := func() {
-		e.sessions.Delete(rid)
+		e.sessions.CompareAndDelete(rid, es)
 	}
 	return rid, isReady, replyFn, unregister
 }

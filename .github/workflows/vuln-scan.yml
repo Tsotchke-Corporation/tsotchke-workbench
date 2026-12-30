@@ -17,8 +17,10 @@ jobs:
     name: Go govulncheck (CVE Scan)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.x'
       - name: Install govulncheck
@@ -31,9 +33,18 @@ jobs:
     name: Rust cargo-audit (RUSTSEC Scan)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit interop/rust/qveil-tun
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          cargo-lock-path: interop/rust/qveil-tun/Cargo.lock
+          working-directory: interop/rust/qveil-tun
+        continue-on-error: true
+      - name: Audit interop/rust/qveil-stark-prover
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: interop/rust/qveil-stark-prover
         continue-on-error: true

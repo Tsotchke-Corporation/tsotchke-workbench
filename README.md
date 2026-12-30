@@ -85,5 +85,10 @@ Served directly from the static WASM mount in `server.js` with `Content-Type: ap
 - **Bounded simulation (`src/quantum_preflight.js`, `src/ghz_witness.js`, `src/qgt_witness.js`, `src/model_handoff.js`):** Q0 (≤4 qubits, ≤200 ops), Q1 (3-qubit GHZ/Bell witnesses), Q2 (analytic QGT), and H0 (CPU PyTorch fixture). No QPU hardware or quantum advantage claim.
 - **Cryptographic disclosures (`docs/QIP-01.md`, `SECURITY.md`):** QIP-01/Q-Veil over IP/TCP/WebRTC provides computational post-quantum security (not optical QKD and not FIPS 140-3 CMVP certified). Signatures authenticate bytes under pinned keys; timestamps attest existence only—never mathematical correctness.
 
+## Contribution & Security Policy
+- This repository is published for transparency, independent security auditing, and reproducible builds, and does not accept external pull requests.
+- Automated dependency updates are monitored strictly as an internal advisory radar and are never merged directly.
+- For vulnerability disclosures and security inquiries, please see [`SECURITY.md`](SECURITY.md).
+
 ## License
 MIT

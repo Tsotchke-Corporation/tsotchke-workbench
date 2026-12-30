@@ -72,21 +72,22 @@ fun sign_rsa_voucher(bitstring, bitstring, skey) : bitstring.
 reduc forall nul: bitstring, ep: bitstring, k: skey;
   verify_rsa_voucher(sign_rsa_voucher(nul, ep, k), ep, pk_of(k)) = nul.
 
-(* Security Events & Secret Payload *)
+(* Security Events, Honest Client Registry & Secret Payload *)
 free secret_payload : bitstring [private].
+table honest_clients(bitstring).
 event ResponderStarts(bitstring, bitstring, bitstring).
 event InitiatorAccepts(bitstring, bitstring, bitstring).
-event ClientSendsRoam(bitstring, bitstring, bitstring).
-event GuardAcceptsRoam(bitstring, bitstring, bitstring).
+event ClientSendsRoam(bitstring, bitstring, bitstring, bitstring).
+event GuardAcceptsRoam(bitstring, bitstring, bitstring, bitstring).
 event GuardAcceptsVoucherEpoch(bitstring, bitstring).
 
 query attacker(secret_payload).
 (* Injective server authentication & HQC-256 key agreement under pinned IDHex (even with total ECC+Lattice compromise) *)
 query idR: bitstring, t12: bitstring, ss_hqc: bitstring;
   inj-event(InitiatorAccepts(idR, t12, ss_hqc)) ==> inj-event(ResponderStarts(idR, t12, ss_hqc)).
-(* Wave 91: Guard-Client UDP Roaming MAC Unforgeability (even when routeID is public and ECC+Lattice are broken) *)
-query routeID: bitstring, dgram: bitstring, mac: bitstring;
-  inj-event(GuardAcceptsRoam(routeID, dgram, mac)) ==> inj-event(ClientSendsRoam(routeID, dgram, mac)).
+(* Wave 91 + Wave 126A: Guard-Client UDP Roaming MAC Unforgeability for honest clients (even when routeID is public and ECC+Lattice are broken) *)
+query idI: bitstring, routeID: bitstring, dgram: bitstring, mac: bitstring;
+  inj-event(GuardAcceptsRoam(idI, routeID, dgram, mac)) ==> inj-event(ClientSendsRoam(idI, routeID, dgram, mac)).
 (* Wave 92: Stale epochs (epoch != active && epoch != grace) are strictly rejected by Guards *)
 query nul: bitstring; event(GuardAcceptsVoucherEpoch(nul, epoch_stale)).
 
@@ -96,6 +97,7 @@ let Initiator(pinned_idR: bitstring, pkR_ed: pkey, pkR_dsa: pkey, pkR_slh: pkey)
   new skI_dsa: skey;
   new skI_slh: skey;
   let idI = id_hash(pk_of(skI_ed), pk_of(skI_dsa), pk_of(skI_slh)) in
+  insert honest_clients(idI);
   new a: dh_sec;
   new kem_s: kem_sk;
   new hqc_s: hqc_sk;
@@ -125,13 +127,16 @@ let Initiator(pinned_idR: bitstring, pkR_ed: pkey, pkR_dsa: pkey, pkR_slh: pkey)
   let sessKey = kdf_triple(ss_x, ss_kem, ss_hqc, t123) in
   (* Msg3 (matches interop/go/qveil/crypto.go hsMsg3): InitID + triple signature over t123 + encrypted payload *)
   out(net, (pk_of(skI_ed), pk_of(skI_dsa), pk_of(skI_slh), idI, sigI_ed, sigI_dsa, sigI_slh, aead_enc(secret_payload, sessKey)));
-  (* Wave 91: Guard-Client UDP Roaming authenticated by HMAC-SHA256(roamingKey, routeID || dgram) *)
+  (* Wave 91 + Wave 126A: Guard-Client UDP Roaming authenticated by HMAC-SHA256(roamingKey, routeID || dgram).
+     Note: Go's interop/go/qveil/quic_tunnel.go generates a fresh 32-byte random roamingKey and sends it
+     over the AEAD-protected outer session (MsgL3UDPReady), which has symbolically equivalent secrecy to
+     kdf_roaming(sessKey) in this Dolev-Yao model. *)
   new routeID: bitstring;
   new roam_dgram: bitstring;
   out(net, routeID);
   let roamingKey = kdf_roaming(sessKey) in
   let roam_mac = hmac_sha256(roamingKey, (routeID, roam_dgram)) in
-  event ClientSendsRoam(routeID, roam_dgram, roam_mac);
+  event ClientSendsRoam(idI, routeID, roam_dgram, roam_mac);
   out(net, (routeID, roam_dgram, roam_mac)).
 
 let Responder(skR_ed: skey, skR_dsa: skey, skR_slh: skey) =
@@ -159,11 +164,14 @@ let Responder(skR_ed: skey, skR_dsa: skey, skR_slh: skey) =
   if verify_slhdsa(sigI_slh, pkI_slh) = t123 then
   let sessKey = kdf_triple(ss_x, ss_kem, ss_hqc, t123) in
   let pt = aead_dec(enc_m, sessKey) in
-  (* Wave 91: Guard verifies roaming MAC before updating clientAddr *)
+  (* Wave 91 + Wave 126A: Guard verifies roaming MAC before updating clientAddr.
+     Go's interop/go/qveil/quic_tunnel.go sends a fresh 32-byte roamingKey over the AEAD-protected
+     outer session (symbolically equivalent secrecy to kdf_roaming(sessKey)). *)
   let roamingKey = kdf_roaming(sessKey) in
   in(net, (r_routeID: bitstring, r_dgram: bitstring, r_mac: bitstring));
   if r_mac = hmac_sha256(roamingKey, (r_routeID, r_dgram)) then
-  event GuardAcceptsRoam(r_routeID, r_dgram, r_mac);
+  get honest_clients(=claimed_idI) in
+  event GuardAcceptsRoam(claimed_idI, r_routeID, r_dgram, r_mac);
   0.
 
 (* Wave 92: Guard Multi-Epoch Grace-Window Voucher Gate *)
