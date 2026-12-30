@@ -90,11 +90,12 @@
       </div>
 
       <div style="margin-bottom:12px;">
-        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Create a locked 2-party room (optional 6-digit Pairing PIN is mixed into HKDF keys &amp; never put in the URL):</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Create a locked 2-party room or 1:N Broadcast Room (optional 6-digit Pairing PIN is mixed into HKDF keys &amp; never put in the URL):</div>
         <div class="row">
           <input id="create-pin-input" type="text" inputmode="numeric" maxlength="12" aria-label="Optional 6-digit Pairing PIN for new room" placeholder="Optional 6-digit Pairing PIN..." style="flex:1;min-width:180px;max-width:240px;" />
           <button id="gen-pin-btn" class="ghost" type="button">Generate 6-Digit PIN</button>
           <button id="create-room-btn" class="primary">Create Quantum-Safe Room</button>
+          <button id="create-broadcast-btn" class="ghost" type="button">Create 1:N Broadcast Room (64 Viewers)</button>
         </div>
       </div>
 
@@ -128,6 +129,16 @@
         <div class="row">
           <button id="go-live-btn" class="ghost" type="button">🔴 Go Live</button>
           <button id="burn-btn" class="danger">Burn Room &amp; Erase Keys</button>
+        </div>
+      </div>
+
+      <!-- 1:N Broadcast Viewer Invite Banner (shown to broadcaster inside active room) -->
+      <div id="broadcast-invite-box" class="invite-box hidden" style="margin-top:0;margin-bottom:12px;">
+        <div style="font-size:13px;margin-bottom:6px;"><strong>1:N Broadcast Viewer Link (up to 64 read-only viewers)</strong> — the <code>#fragment</code> key never touches the server:</div>
+        <div id="broadcast-invite-link" class="mono"></div>
+        <div id="broadcast-pin-note" class="hidden" style="font-size:12px;color:var(--ok);margin-top:6px;">Pairing PIN active (NOT included in link — share PIN separately): <code id="broadcast-pin-val" class="mono"></code></div>
+        <div class="row" style="margin-top:10px;">
+          <button id="copy-broadcast-link-btn" class="primary" type="button">Copy Viewer Link</button>
         </div>
       </div>
 
@@ -190,12 +201,12 @@
     </footer>
   </div>
 
-  <script src="/moonlab_pqc_wasm.js?v=20261230n"></script>
-  <script src="/qip01_browser.js?v=20261230n"></script>
-  <script src="/qveil_room.js?v=20261230n"></script>
-  <script src="/qveil_fec.js?v=20261230n"></script>
-  <script src="/qveil_webcodecs.js?v=20261230n"></script>
-  <script src="/qveil_livestream.js?v=20261230n"></script>
-  <script src="/drop.js?v=20261230n"></script>
+  <script src="/moonlab_pqc_wasm.js?v=20261230o"></script>
+  <script src="/qip01_browser.js?v=20261230o"></script>
+  <script src="/qveil_room.js?v=20261230o"></script>
+  <script src="/qveil_fec.js?v=20261230o"></script>
+  <script src="/qveil_webcodecs.js?v=20261230o"></script>
+  <script src="/qveil_livestream.js?v=20261230o"></script>
+  <script src="/drop.js?v=20261230o"></script>
 </body>
 </html>

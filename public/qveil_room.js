@@ -21,6 +21,16 @@
   const encUtf8 = (s) => new TextEncoder().encode(s);
   const decUtf8 = (u) => new TextDecoder().decode(u);
   const toHex = (u) => Array.from(u, (b) => b.toString(16).padStart(2, '0')).join('');
+  const fromHex = (hex) => {
+    if (typeof hex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(hex)) {
+      throw new Error('broadcastKeyHex must be a 64-character (32-byte) hex string');
+    }
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  };
   const toB64 = (u) => {
     if (typeof Buffer !== 'undefined') return Buffer.from(u).toString('base64');
     let bin = '';
@@ -191,6 +201,8 @@
       baseUrl = '',
       roomId,
       role,
+      mode = 'p2p',
+      broadcastKeyHex = '',
       pqc,
       pairingPin = '',
       expectedInitiatorKeyHash = '',
@@ -205,6 +217,10 @@
       this.baseUrl = baseUrl;
       this.roomId = roomId;
       this.role = role; // 'initiator' | 'responder'
+      this.mode = mode === 'broadcast' ? 'broadcast' : 'p2p';
+      this.broadcastKeyHex = typeof broadcastKeyHex === 'string'
+        ? broadcastKeyHex.trim().toLowerCase()
+        : '';
       this.pqc = pqc;
       this.pairingPin = typeof pairingPin === 'string' ? pairingPin.trim() : '';
       this.expectedInitiatorKeyHash = typeof expectedInitiatorKeyHash === 'string'
@@ -289,12 +305,16 @@
 
     async _post(opaqueEnvelope) {
       const maxRetries = 4;
-      const bodyStr = JSON.stringify({
+      const bodyObj = {
         roomId: this.roomId,
         senderId: this.senderId,
         senderRole: this.role,
         opaqueEnvelope,
-      });
+      };
+      if (this.mode === 'broadcast' && this.role === 'initiator') {
+        bodyObj.mode = 'broadcast';
+      }
+      const bodyStr = JSON.stringify(bodyObj);
       let lastErr = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         let retryDelayMs = 250 * (2 ** attempt);
@@ -336,7 +356,10 @@
 
     async _postBinary(frameBytes) {
       const maxRetries = 4;
-      const url = `${this.baseUrl}/api/qveil/relay-bin?roomId=${encodeURIComponent(this.roomId)}&senderId=${encodeURIComponent(this.senderId || '')}&senderRole=${encodeURIComponent(this.role)}`;
+      let url = `${this.baseUrl}/api/qveil/relay-bin?roomId=${encodeURIComponent(this.roomId)}&senderId=${encodeURIComponent(this.senderId || '')}&senderRole=${encodeURIComponent(this.role)}`;
+      if (this.mode === 'broadcast' && this.role === 'initiator') {
+        url += '&mode=broadcast';
+      }
       let lastErr = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         let retryDelayMs = 250 * (2 ** attempt);
@@ -453,8 +476,11 @@
       try {
         const ack = this._safeAckSeq();
         let url = `${this.baseUrl}/api/qveil/poll?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}`;
-        if (ack > 0) url += `&ackSeq=${ack}`;
+        if (ack > 0 && !(this.mode === 'broadcast' && this.role === 'responder')) url += `&ackSeq=${ack}`;
         if (this.senderId) url += `&senderId=${encodeURIComponent(this.senderId)}`;
+        if (this.mode === 'broadcast' && this.role === 'responder') {
+          url += '&role=viewer';
+        }
         const maxRetries = 4;
         let res = null;
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -578,6 +604,80 @@
       }
     }
 
+    async _activateBroadcastSession() {
+      let bkBytes;
+      if (this.role === 'initiator') {
+        if (this.broadcastKeyHex) {
+          bkBytes = fromHex(this.broadcastKeyHex);
+        } else {
+          bkBytes = randBytes(32);
+          this.broadcastKeyHex = toHex(bkBytes);
+        }
+      } else {
+        bkBytes = fromHex(this.broadcastKeyHex);
+      }
+
+      const roomContext = this.pqc.sha3_256(encUtf8(`qveil-broadcast-v1:${this.roomId}`));
+      let sasHash = roomContext;
+      let pinBytes = null;
+      const ikmParts = [bkBytes];
+      if (this.pairingPin) {
+        pinBytes = encUtf8('qveil-pin-v1:' + this.pairingPin);
+        ikmParts.push(pinBytes);
+        sasHash = this.pqc.sha3_256(concatBytes(roomContext, pinBytes));
+      }
+      const ikm = concatBytes(...ikmParts);
+      let i2rKeyBytes = null;
+      let r2iKeyBytes = null;
+      let i2rKey, r2iKey, i2rPrefix, r2iPrefix, mediaKey;
+      try {
+        i2rKeyBytes = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/i2r/key', 32);
+        r2iKeyBytes = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/r2i/key', 32);
+        i2rKey = await subtle().importKey('raw', i2rKeyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+        r2iKey = await subtle().importKey('raw', r2iKeyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+        i2rPrefix = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/i2r/iv', 4);
+        r2iPrefix = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/r2i/iv', 4);
+        mediaKey = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/media/master', 32);
+      } finally {
+        ikm.fill(0);
+        if (bkBytes instanceof Uint8Array) bkBytes.fill(0);
+        if (pinBytes instanceof Uint8Array) pinBytes.fill(0);
+        if (i2rKeyBytes instanceof Uint8Array) i2rKeyBytes.fill(0);
+        if (r2iKeyBytes instanceof Uint8Array) r2iKeyBytes.fill(0);
+      }
+
+      this.transcriptHashHex = toHex(roomContext);
+      this.sas = toHex(sasHash).slice(0, 16);
+      this.mediaSessionKey = mediaKey;
+      this.txKey = this.role === 'initiator' ? i2rKey : r2iKey;
+      this.rxKey = this.role === 'initiator' ? r2iKey : i2rKey;
+      this.txPrefix = this.role === 'initiator' ? i2rPrefix : r2iPrefix;
+      this.rxPrefix = this.role === 'initiator' ? r2iPrefix : i2rPrefix;
+      this.txSeq = 0;
+      this.rxHighest = -1;
+      this.rxBitmap = 0n;
+      this._rxInFlight.clear();
+      this.state = 'connected';
+      this.locked = true;
+      this.onStatus({
+        state: 'connected',
+        sas: this.sas,
+        role: this.role,
+        mode: 'broadcast',
+        roomId: this.roomId,
+        locked: true,
+        pinBound: Boolean(this.pairingPin),
+        ...(this.role === 'initiator' ? { broadcastKeyHex: this.broadcastKeyHex } : {}),
+      });
+      this.onPeerJoined({
+        role: this.role,
+        mode: 'broadcast',
+        peerIdHex: null,
+        sas: this.sas,
+        roomId: this.roomId,
+      });
+    }
+
     async start({ pollIntervalMs = 800 } = {}) {
       this._stopped = false;
       let genId;
@@ -591,7 +691,9 @@
       this.identity = await genId(this.pqc, 'ephemeral_client');
       this.senderId = this.identity.scopedIdHex.slice(0, 24);
 
-      if (this.role === 'initiator') {
+      if (this.mode === 'broadcast') {
+        await this._activateBroadcastSession();
+      } else if (this.role === 'initiator') {
         this._iEphX = await genX25519();
         this._iEphKem = this.pqc.mlkem1024Keygen();
         this._iEphHqc = typeof this.pqc.hqc256Keygen === 'function' ? this.pqc.hqc256Keygen() : null;
@@ -638,7 +740,10 @@
 
     _startEventSource() {
       if (this._stopped || this._es || typeof EventSource !== 'function') return;
-      const url = `${this.baseUrl}/api/qveil/stream?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}&senderId=${encodeURIComponent(this.senderId || '')}`;
+      let url = `${this.baseUrl}/api/qveil/stream?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}&senderId=${encodeURIComponent(this.senderId || '')}`;
+      if (this.mode === 'broadcast' && this.role === 'responder') {
+        url += '&role=viewer';
+      }
       const es = new EventSource(url);
       this._es = es;
       es.onopen = () => {
@@ -775,6 +880,7 @@
 
       this.txKey = null;
       this.rxKey = null;
+      this.broadcastKeyHex = '';
 
       this._closeP2P();
     }

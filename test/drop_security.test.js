@@ -439,7 +439,7 @@ test('Drop Security #6: Out-of-order delivery & 10% simulated chunk drop recover
   }
 });
 
-test('Drop UI & Static Assets: /drop serves v=20261230n, Bot Shield, Pairing PIN UI, Live PQ Stream, and 50 GB streaming drop.js', async () => {
+test('Drop UI & Static Assets: /drop serves v=20261230o, Bot Shield, Pairing PIN UI, 1:N Broadcast Room, Live PQ Stream, and 50 GB streaming drop.js', async () => {
   const srv = createWorkbenchServer();
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
@@ -449,10 +449,12 @@ test('Drop UI & Static Assets: /drop serves v=20261230n, Bot Shield, Pairing PIN
     assert.ok(csp.includes("media-src 'self' blob:"));
     assert.ok(csp.includes("connect-src 'self'"));
     const html = await htmlRes.text();
-    assert.ok(html.includes('?v=20261230n'));
-    assert.ok(html.includes('/qveil_livestream.js?v=20261230n'));
+    assert.ok(html.includes('?v=20261230o'));
+    assert.ok(html.includes('/qveil_livestream.js?v=20261230o'));
     assert.ok(html.includes('Encrypted Room Ready — Click to Join'));
     assert.ok(html.includes('Generate 6-Digit PIN'));
+    assert.ok(html.includes('id="create-broadcast-btn"'));
+    assert.ok(html.includes('Create 1:N Broadcast Room (64 Viewers)'));
     assert.ok(html.includes('50 GB'));
 
     const dropJs = await (await fetch(`${base}/drop.js`)).text();
@@ -664,5 +666,137 @@ test('Drop Security #9 (Wave 108A): Zero third-party STUN default, strict privac
     if (prevRTC === undefined) delete globalThis.RTCPeerConnection;
     else globalThis.RTCPeerConnection = prevRTC;
     defaultClient.stop();
+  }
+});
+
+test('Drop Security #10 (Wave 114A): 1:N Broadcast Room E2E — broadcaster + 3 read-only viewers derive matching mediaSessionKey, stream encrypted binary frames, and 2nd writer gets HTTP 403', async () => {
+  const srv = createWorkbenchServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const pqc = await getPqc();
+    const roomId = `bcast_1n_${crypto.randomBytes(5).toString('hex')}`;
+    const pin = '551902';
+
+    const broadcaster = new QVeilRoomClient({
+      baseUrl: base,
+      roomId,
+      role: 'initiator',
+      mode: 'broadcast',
+      pqc,
+      pairingPin: pin,
+    });
+    await broadcaster.start({ pollIntervalMs: 0 });
+
+    assert.equal(broadcaster.state, 'connected');
+    assert.equal(broadcaster.locked, true);
+    assert.match(broadcaster.broadcastKeyHex, /^[0-9a-f]{64}$/);
+    assert.ok(broadcaster.mediaSessionKey instanceof Uint8Array);
+    assert.equal(broadcaster.mediaSessionKey.length, 32);
+
+    // Spawn 3 independent read-only viewers using the #fragment broadcastKeyHex + PIN
+    const viewers = [];
+    const viewerControlMsgs = [[], [], []];
+    const viewerBinaryFrames = [[], [], []];
+
+    for (let i = 0; i < 3; i++) {
+      const v = new QVeilRoomClient({
+        baseUrl: base,
+        roomId,
+        role: 'responder',
+        mode: 'broadcast',
+        broadcastKeyHex: broadcaster.broadcastKeyHex,
+        pqc,
+        pairingPin: pin,
+        onMessage: (m) => viewerControlMsgs[i].push(m),
+        onBinaryMessage: (meta, payload) => viewerBinaryFrames[i].push({ meta, payload: Buffer.from(payload) }),
+      });
+      await v.start({ pollIntervalMs: 0 });
+      assert.equal(v.state, 'connected');
+      assert.equal(v.sas, broadcaster.sas);
+      assert.deepEqual(Buffer.from(v.mediaSessionKey), Buffer.from(broadcaster.mediaSessionKey));
+      viewers.push(v);
+    }
+
+    // Verify viewers stayed 100% read-only (no hs2 or any POSTs sent to relay)
+    const prePoll = await fetch(`${base}/api/qveil/poll?roomId=${roomId}&since=0&role=viewer`).then((r) => r.json());
+    assert.equal(prePoll.messages.length, 0);
+
+    // Broadcaster sends control message + 3 encrypted binary media frames
+    await broadcaster.sendEncrypted({ type: 'live_start', streamId: 'bc-stream-1', mode: 'camera' });
+    const frames = [
+      crypto.randomBytes(1024),
+      crypto.randomBytes(4096),
+      crypto.randomBytes(2048),
+    ];
+    for (let idx = 0; idx < frames.length; idx++) {
+      await broadcaster.sendBinaryEncrypted({ type: 'live_media', frameSeq: idx }, frames[idx]);
+    }
+
+    // All 3 viewers poll and decrypt the exact same control message and binary frames
+    for (let i = 0; i < 3; i++) {
+      await viewers[i]._pollOnce();
+      assert.equal(viewerControlMsgs[i].length, 1);
+      assert.equal(viewerControlMsgs[i][0].type, 'live_start');
+      assert.equal(viewerControlMsgs[i][0].streamId, 'bc-stream-1');
+      assert.equal(viewerBinaryFrames[i].length, frames.length);
+      for (let idx = 0; idx < frames.length; idx++) {
+        assert.equal(viewerBinaryFrames[i][idx].meta.type, 'live_media');
+        assert.equal(viewerBinaryFrames[i][idx].meta.frameSeq, idx);
+        assert.deepEqual(viewerBinaryFrames[i][idx].payload, frames[idx]);
+      }
+    }
+
+    // 2nd writer attempting to POST JSON or binary to the broadcast room MUST get HTTP 403
+    const intruderJson = await fetch(`${base}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomId,
+        senderId: 'second-writer-eve',
+        senderRole: 'initiator',
+        mode: 'broadcast',
+        opaqueEnvelope: { kind: 'qveil_data', fake: true },
+      }),
+    });
+    assert.equal(intruderJson.status, 403);
+    assert.match((await intruderJson.json()).error, /Broadcast room is locked to its single authorized broadcaster/);
+
+    const intruderBin = await fetch(
+      `${base}/api/qveil/relay-bin?roomId=${encodeURIComponent(roomId)}&senderId=second-writer-eve&senderRole=initiator&mode=broadcast`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: crypto.randomBytes(64),
+      }
+    );
+    assert.equal(intruderBin.status, 403);
+
+    // Viewer attempting to write via sendBinaryEncrypted also gets HTTP 403
+    await assert.rejects(
+      () => viewers[0].sendBinaryEncrypted({ type: 'live_media', frameSeq: 99 }, crypto.randomBytes(32)),
+      /HTTP 403/
+    );
+
+    // Wrong PIN viewer derives different mediaSessionKey / SAS and fails closed on decrypt
+    const wrongPinViewer = new QVeilRoomClient({
+      baseUrl: base,
+      roomId,
+      role: 'responder',
+      mode: 'broadcast',
+      broadcastKeyHex: broadcaster.broadcastKeyHex,
+      pqc,
+      pairingPin: '000000',
+    });
+    await assert.rejects(() => wrongPinViewer.start({ pollIntervalMs: 0 }));
+    assert.notEqual(wrongPinViewer.sas, broadcaster.sas);
+    assert.notDeepEqual(Buffer.from(wrongPinViewer.mediaSessionKey), Buffer.from(broadcaster.mediaSessionKey));
+
+    broadcaster.stop();
+    assert.equal(broadcaster.broadcastKeyHex, '');
+    for (const v of viewers) v.stop();
+    wrongPinViewer.stop();
+  } finally {
+    await new Promise((r) => srv.close(r));
   }
 });

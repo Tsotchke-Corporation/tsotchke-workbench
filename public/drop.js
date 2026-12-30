@@ -248,10 +248,12 @@
         const roomId = (hashParams.get('r') || queryParams.get('room') || '').trim();
         const ik = (hashParams.get('ik') || '').trim().toLowerCase();
         const pinRequired = hashParams.get('pin') === '1';
-        if (roomId) return { roomId, ik, pinRequired };
+        const mode = (hashParams.get('m') || '').trim().toLowerCase() === 'broadcast' ? 'broadcast' : 'p2p';
+        const bk = (hashParams.get('bk') || '').trim().toLowerCase();
+        if (roomId) return { roomId, ik, pinRequired, mode, bk };
       }
     } catch (_e) {}
-    return { roomId: trimmed, ik: '', pinRequired: false };
+    return { roomId: trimmed, ik: '', pinRequired: false, mode: 'p2p', bk: '' };
   }
 
   function appendMsg(kind, htmlText) {
@@ -573,7 +575,17 @@
     return livestream;
   }
 
-  async function startRoom(roomId, role, { pairingPin = '', expectedInitiatorKeyHash = '' } = {}) {
+  function setViewerReadOnlyUi(isReadOnly) {
+    const ids = ['chat-input', 'send-btn', 'file-dropzone', 'live-cam-btn', 'live-screen-btn', 'live-audio-btn', 'live-ratchet-btn'];
+    for (const id of ids) {
+      const el = $(id);
+      if (!el) continue;
+      if (isReadOnly) el.classList.add('hidden');
+      else el.classList.remove('hidden');
+    }
+  }
+
+  async function startRoom(roomId, role, { pairingPin = '', expectedInitiatorKeyHash = '', mode = 'p2p', broadcastKeyHex = '' } = {}) {
     try {
       clearRoomTimers();
       if ($('wait-status')) $('wait-status').textContent = 'Loading post-quantum cryptography (Moonlab WASM)…';
@@ -586,6 +598,8 @@
         baseUrl: '',
         roomId,
         role,
+        mode,
+        broadcastKeyHex,
         pqc,
         pairingPin,
         expectedInitiatorKeyHash,
@@ -599,15 +613,53 @@
               if (st.pinBound) $('pin-badge').classList.remove('hidden');
               else $('pin-badge').classList.add('hidden');
             }
-            $('crypto-pill').textContent = 'E2E PQ CONNECTED · SAS ' + st.sas;
             initLivestream(client);
-            if (livestream) {
-              livestream.announceCapabilities().catch(() => {});
+            if (st.mode === 'broadcast') {
+              if ($('live-stage')) $('live-stage').classList.remove('hidden');
+              if (role === 'initiator') {
+                setViewerReadOnlyUi(false);
+                const bk = st.broadcastKeyHex || (client && client.broadcastKeyHex) || '';
+                const viewerLink = `${location.origin}/drop#r=${encodeURIComponent(roomId)}&m=broadcast&bk=${encodeURIComponent(bk)}${pairingPin ? '&pin=1' : ''}`;
+                if ($('broadcast-invite-link')) $('broadcast-invite-link').textContent = viewerLink;
+                if ($('invite-link')) $('invite-link').textContent = viewerLink;
+                if ($('broadcast-invite-box')) $('broadcast-invite-box').classList.remove('hidden');
+                if ($('broadcast-pin-note')) {
+                  if (pairingPin) {
+                    if ($('broadcast-pin-val')) $('broadcast-pin-val').textContent = pairingPin;
+                    $('broadcast-pin-note').classList.remove('hidden');
+                  } else {
+                    $('broadcast-pin-note').classList.add('hidden');
+                  }
+                }
+                $('crypto-pill').textContent = '1:N BROADCAST ROOM · SAS ' + st.sas;
+                if (livestream) {
+                  livestream.announceCapabilities().catch(() => {});
+                }
+                appendMsg(
+                  'sys',
+                  `1:N Broadcast Room ready (HKDF-SHA3-256${st.pinBound ? ' + Pairing PIN' : ''}, up to 64 read-only viewers). Share the viewer link above and click Stream Camera, Share Screen, or Audio Live.`
+                );
+              } else {
+                setViewerReadOnlyUi(true);
+                if ($('broadcast-invite-box')) $('broadcast-invite-box').classList.add('hidden');
+                $('crypto-pill').textContent = '1:N BROADCAST VIEWER (READ-ONLY) · SAS ' + st.sas;
+                appendMsg(
+                  'sys',
+                  `Joined 1:N Broadcast Room as a read-only viewer (HKDF-SHA3-256${st.pinBound ? ' + Pairing PIN' : ''}). Waiting for broadcaster PQ-E2EE stream…`
+                );
+              }
+            } else {
+              setViewerReadOnlyUi(false);
+              if ($('broadcast-invite-box')) $('broadcast-invite-box').classList.add('hidden');
+              $('crypto-pill').textContent = 'E2E PQ CONNECTED · SAS ' + st.sas;
+              if (livestream) {
+                livestream.announceCapabilities().catch(() => {});
+              }
+              appendMsg(
+                'sys',
+                `Quantum-safe mutual handshake complete (X25519 + ML-KEM-1024 + HQC-256 + ML-DSA-87 + Ed25519${st.pinBound ? ' + Pairing PIN' : ''}). Room locked to 2 authorized peers.`
+              );
             }
-            appendMsg(
-              'sys',
-              `Quantum-safe mutual handshake complete (X25519 + ML-KEM-1024 + HQC-256 + ML-DSA-87 + Ed25519${st.pinBound ? ' + Pairing PIN' : ''}). Room locked to 2 authorized peers.`
-            );
           } else if (st.state === 'p2p_upgraded') {
             $('crypto-pill').textContent = 'E2E PQ CONNECTED · SAS ' + (st.sas || (client && client.sas) || '') + ' · ⚡ P2P Direct';
             appendMsg('sys', '<strong>⚡ Direct P2P WebRTC Active</strong> — PQ AES-256-GCM encrypted chunks now flow directly peer-to-peer.');
@@ -1065,16 +1117,32 @@
     }
   });
 
-  $('copy-link-btn').addEventListener('click', async () => {
-    const linkEl = $('invite-link');
+  if ($('create-broadcast-btn')) {
+    $('create-broadcast-btn').addEventListener('click', async () => {
+      if (isStartingRoom) return;
+      const btn = $('create-broadcast-btn');
+      isStartingRoom = true;
+      btn.disabled = true;
+      const id = randomRoomId();
+      const pin = $('create-pin-input').value.trim();
+      try {
+        await startRoom(id, 'initiator', { pairingPin: pin, mode: 'broadcast' });
+      } catch (_e) {
+      } finally {
+        isStartingRoom = false;
+        btn.disabled = false;
+      }
+    });
+  }
+
+  async function copyTextFromElement(linkEl, btn, defaultLabel) {
     const text = linkEl ? linkEl.textContent : '';
-    const btn = $('copy-link-btn');
     if (!text) return;
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(text);
         btn.textContent = 'Copied!';
-        setTimeout(() => { btn.textContent = 'Copy Invite Link'; }, 1500);
+        setTimeout(() => { btn.textContent = defaultLabel; }, 1500);
         return;
       }
       throw new Error('Clipboard API unavailable');
@@ -1106,9 +1174,19 @@
           $('wait-status').textContent = 'Clipboard blocked by browser — please copy the highlighted invite link manually.';
         }
       }
-      setTimeout(() => { btn.textContent = 'Copy Invite Link'; }, 2500);
+      setTimeout(() => { btn.textContent = defaultLabel; }, 2500);
     }
+  }
+
+  $('copy-link-btn').addEventListener('click', () => {
+    copyTextFromElement($('invite-link'), $('copy-link-btn'), 'Copy Invite Link');
   });
+
+  if ($('copy-broadcast-link-btn')) {
+    $('copy-broadcast-link-btn').addEventListener('click', () => {
+      copyTextFromElement($('broadcast-invite-link'), $('copy-broadcast-link-btn'), 'Copy Viewer Link');
+    });
+  }
 
   $('join-room-btn').addEventListener('click', async () => {
     if (isStartingRoom) return;
@@ -1118,10 +1196,15 @@
     isStartingRoom = true;
     btn.disabled = true;
     const pin = $('join-pin-input').value.trim();
+    const usePending = pendingInvite && pendingInvite.roomId === parsed.roomId;
+    const mode = parsed.mode === 'broadcast' || (usePending && pendingInvite.mode === 'broadcast') ? 'broadcast' : 'p2p';
+    const broadcastKeyHex = parsed.bk || (usePending ? pendingInvite.bk : '');
     try {
       await startRoom(parsed.roomId, 'responder', {
         pairingPin: pin,
-        expectedInitiatorKeyHash: parsed.ik || (pendingInvite && pendingInvite.roomId === parsed.roomId ? pendingInvite.ik : ''),
+        expectedInitiatorKeyHash: parsed.ik || (usePending ? pendingInvite.ik : ''),
+        mode,
+        broadcastKeyHex,
       });
     } catch (_e) {
     } finally {
@@ -1146,6 +1229,8 @@
       await startRoom(pendingInvite.roomId, 'responder', {
         pairingPin: pin,
         expectedInitiatorKeyHash: pendingInvite.ik || '',
+        mode: pendingInvite.mode || 'p2p',
+        broadcastKeyHex: pendingInvite.bk || '',
       });
     } catch (_e) {
     } finally {
@@ -1271,6 +1356,8 @@
     }
     forceReleaseWakeLock().catch(() => {});
     $('chat-log').innerHTML = '';
+    setViewerReadOnlyUi(false);
+    if ($('broadcast-invite-box')) $('broadcast-invite-box').classList.add('hidden');
     $('view-room').classList.add('hidden');
     $('view-start').classList.remove('hidden');
     $('invite-box').classList.add('hidden');
@@ -1292,6 +1379,9 @@
         if (invite.ik) {
           $('bot-shield-ik').textContent = invite.ik;
           $('bot-shield-ik-wrap').classList.remove('hidden');
+        }
+        if (invite.mode === 'broadcast') {
+          $('bot-shield-join-btn').textContent = '1:N Broadcast Room Ready — Click to Watch';
         }
         if (invite.pinRequired) {
           $('bot-shield-pin-row').classList.remove('hidden');
