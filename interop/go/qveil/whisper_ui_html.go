@@ -1337,6 +1337,22 @@ const whisperDashboardHTML = `<!doctype html>
           </label>
         </div>
       </div>
+
+      <div class="panel" id="drop-receiver-panel">
+        <div class="panel-title">
+          <span>Background File Drop</span>
+          <span class="chip" style="font-size:9.5px;padding:1px 6px;">No Tab Needed</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:8px;">
+          Paste any <code>/drop#async=...</code> link to decrypt &amp; save directly to <code>~/Downloads</code> in the background.
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <input id="drop-url-input" class="search-input" type="text" placeholder="https://workbench.tsotchke.net/drop#async=..." aria-label="Q-Veil Async File Drop URL" />
+          <input id="drop-pin-input" class="search-input" type="text" inputmode="numeric" maxlength="32" placeholder="6-digit PIN (if required)" aria-label="Optional Pairing PIN" />
+          <button id="btn-drop-receive" class="btn btn-primary full-width" type="button">Download to ~/Downloads</button>
+        </div>
+        <div id="drop-jobs-list" style="display:flex;flex-direction:column;gap:6px;margin-top:8px;"></div>
+      </div>
     </aside>
   </main>
 </div>
@@ -4018,6 +4034,7 @@ const whisperDashboardHTML = `<!doctype html>
         const data = JSON.parse(ev.data || '{}');
         dispatchNativeNotification(data);
       } catch (_) {}
+      loadDropJobs();
     });
     const handleVpnEvent = (ev) => {
       try {
@@ -4110,6 +4127,17 @@ const whisperDashboardHTML = `<!doctype html>
       }
     });
     $('btn-audit').addEventListener('click', runVpnAudit);
+    if ($('btn-drop-receive')) {
+      $('btn-drop-receive').addEventListener('click', submitDropReceive);
+    }
+    if ($('drop-url-input')) {
+      $('drop-url-input').addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          submitDropReceive();
+        }
+      });
+    }
     $('btn-send').addEventListener('click', sendMessage);
     $('btn-cancel-banner').addEventListener('click', () => {
       if (state.editingMsg) { $('msg-input').value = ''; resizeComposer(); }
@@ -4184,9 +4212,156 @@ const whisperDashboardHTML = `<!doctype html>
     });
   }
 
+  let dropJobsPollTimer = null;
+
+  function formatDropBytes(n) {
+    const v = Number(n) || 0;
+    if (v >= 1024 * 1024 * 1024) return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    if (v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
+    if (v >= 1024) return (v / 1024).toFixed(1) + ' KB';
+    return v + ' B';
+  }
+
+  function renderDropJobs(jobs) {
+    const container = $('drop-jobs-list');
+    if (!container) return;
+    container.innerHTML = '';
+    const list = Array.isArray(jobs) ? jobs.slice(0, 6) : [];
+    for (const j of list) {
+      const card = document.createElement('div');
+      card.style.cssText = 'background:var(--bg-0);border:1px solid var(--border);border-radius:8px;padding:7px 8px;font-size:11px;';
+      const title = document.createElement('div');
+      title.style.cssText = 'font-weight:600;color:var(--fg);word-break:break-word;';
+      title.textContent = j.filename || j.dropId || 'Encrypted File Drop';
+      const detail = document.createElement('div');
+      detail.style.cssText = 'color:var(--muted);font-family:var(--font-mono);font-size:10px;margin-top:2px;word-break:break-word;';
+      if (j.status === 'completed') {
+        detail.style.color = 'var(--ok)';
+        detail.textContent = 'Saved (' + formatDropBytes(j.totalBytes) + '): ' + (j.savedPath || '~/Downloads');
+      } else if (j.status === 'failed') {
+        detail.style.color = 'var(--err)';
+        detail.textContent = 'Failed: ' + (j.error || 'download error');
+      } else {
+        const pct = j.totalChunks > 0 ? Math.round((j.doneChunks / j.totalChunks) * 100) : 0;
+        detail.textContent = 'Downloading ' + (j.doneChunks || 0) + '/' + (j.totalChunks || '?') + ' chunks (' + pct + '% · ' + formatDropBytes(j.bytesDone) + ')';
+      }
+      card.appendChild(title);
+      card.appendChild(detail);
+      container.appendChild(card);
+    }
+  }
+
+  async function loadDropJobs() {
+    try {
+      const data = await apiGet('/api/whisper/drop/jobs');
+      const jobs = (data && Array.isArray(data.jobs)) ? data.jobs : [];
+      renderDropJobs(jobs);
+      const anyRunning = jobs.some((j) => j.status === 'running');
+      if (anyRunning && !dropJobsPollTimer) {
+        dropJobsPollTimer = setInterval(() => {
+          loadDropJobs().catch(() => {});
+        }, 1200);
+      } else if (!anyRunning && dropJobsPollTimer) {
+        clearInterval(dropJobsPollTimer);
+        dropJobsPollTimer = null;
+      }
+    } catch (_) {}
+  }
+
+  async function submitDropReceive() {
+    const urlInput = $('drop-url-input');
+    const pinInput = $('drop-pin-input');
+    const btn = $('btn-drop-receive');
+    const dropUrl = urlInput ? urlInput.value.trim() : '';
+    const pin = pinInput ? pinInput.value.trim() : '';
+    if (!dropUrl) {
+      showToast('Paste a /drop#async=... link first', 'err');
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      await apiPost('/api/whisper/drop/receive', { url: dropUrl, pin });
+      if (urlInput) urlInput.value = '';
+      if (pinInput) pinInput.value = '';
+      showToast('Background download started -> ~/Downloads', 'ok');
+      await loadDropJobs();
+    } catch (e) {
+      showToast('Drop receive error: ' + e.message, 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function handleNativeQrScanned(ev) {
+    const detail = (ev && ev.detail) || {};
+    const payload = String(detail.payload || '').trim();
+    const kind = String(detail.kind || '').trim().toLowerCase();
+    const normalized = String(detail.normalized || payload).trim();
+    if (!payload) return;
+
+    if (kind === 'file_drop' || kind === 'drop_link' || /\/(drop|filedrop)#/i.test(payload)) {
+      if (/\/(drop|filedrop)#[^#]*\basync=qd-[0-9a-f]{24}\b/i.test(payload)) {
+        const urlInput = $('drop-url-input');
+        const pinInput = $('drop-pin-input');
+        if (urlInput) urlInput.value = payload;
+        if (/[&#]pin=1\b/i.test(payload)) {
+          if (pinInput) pinInput.focus();
+          showToast('Scanned Async File Drop link — enter 6-digit PIN and tap Download', 'ok');
+        } else {
+          submitDropReceive().catch(() => {});
+        }
+      } else {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(payload).catch(() => {});
+        }
+        showToast('Live Q-Veil Drop room link copied — open it in your browser to join live', 'ok');
+      }
+      return;
+    }
+
+    if (kind === 'safety_number' || /^\d{60}$/.test(normalized.replace(/\D/g, ''))) {
+      const scannedDigits = normalized.replace(/\D/g, '');
+      const currentCode = ($('safety-modal-code') && $('safety-modal-code').textContent || $('safety-code') && $('safety-code').textContent || '').replace(/\D/g, '');
+      if (currentCode && currentCode.length === 60) {
+        if (scannedDigits === currentCode) {
+          showToast('60-digit Safety Number MATCHED!', 'ok');
+        } else {
+          showToast('WARNING: 60-digit Safety Number MISMATCH!', 'err');
+        }
+      } else {
+        showToast('Scanned 60-digit Safety Number: ' + normalized, 'ok');
+      }
+      return;
+    }
+
+    if (kind === 'device_link' || payload.indexOf('QVEIL-LINK-V1:') === 0 || /^qveil(-whisper)?:\/\/link\b/i.test(payload)) {
+      const modal = $('devices-modal');
+      const tabImport = $('tab-dev-import');
+      const bundleInput = $('redeem-bundle-input');
+      if (modal) modal.classList.add('open');
+      if (tabImport) tabImport.click();
+      if (bundleInput) bundleInput.value = normalized || payload;
+      const pinEl = $('redeem-pin-input');
+      if (pinEl) pinEl.focus();
+      showToast('Scanned Device Link QR — enter 6-digit Pairing PIN to import', 'ok');
+      return;
+    }
+
+    // Default: contact invite / PQ PreKey bundle QR
+    const addModal = $('add-modal');
+    const bundleEl = $('add-bundle-json');
+    if (addModal) addModal.classList.add('open');
+    if (bundleEl) bundleEl.value = normalized || payload;
+    const nameEl = $('add-display-name');
+    if (nameEl) nameEl.focus();
+    showToast('Scanned PQ Contact QR — enter a display name and tap Add Contact', 'ok');
+  }
+
+  window.addEventListener('qveil-qr-scanned', handleNativeQrScanned);
+
   async function init() {
     bindEvents();
-    await Promise.all([loadProfile(), loadContacts(), loadGroups(), loadP2PStatus(), refreshVpnStatus(true)]);
+    await Promise.all([loadProfile(), loadContacts(), loadGroups(), loadP2PStatus(), refreshVpnStatus(true), loadDropJobs()]);
     connectEvents();
     checkForAppUpdate();
     setInterval(() => {

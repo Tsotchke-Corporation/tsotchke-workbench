@@ -1,0 +1,62 @@
+# Durable ICC release streams for tsotchke-workbench with explicit scoped runtime readiness targets.
+# Backs every production release surface with authored completion oracles in `.icc/completion-oracles.yaml`
+# and live `icc test-execution-oracle` receipts under `.icc/runtime-traces-oracle-view/`.
+
+streams:
+  - id: surface-interop
+    name: "Q-Veil Go Protocol & Rust qveil-tun L3 Dataplane (interop)"
+    path_prefixes:
+      - interop
+    target: qveil-interop-readiness
+
+  - id: surface-server-and-public
+    name: "Workbench Server, /drop Broadcast, SFrame & WebTransport UI (server.js, public)"
+    path_prefixes:
+      - server.js
+      - public
+    exclude_path_prefixes:
+      - public/vendor
+      - public/wasm
+    target: workbench-web-runtime-readiness
+
+  - id: surface-src-and-bin
+    name: "Offline Q0-Q2 Preflight, H0 Handoff Drill & JS QIP-01 CLI (src, bin)"
+    path_prefixes:
+      - src
+      - bin
+    target: workbench-core-preflight-readiness
+
+  - id: surface-eshkol-and-formal
+    name: "Eshkol WASM Verifiers, Moonlab C Shim & Z3/ProVerif Proofs (eshkol, formal, verifiers)"
+    path_prefixes:
+      - eshkol
+      - formal
+      - verifiers
+    target: workbench-eshkol-formal-readiness
+
+  - id: surface-deploy
+    name: "Multi-ASN Fleet Provisioning & Docker Packaging (deploy)"
+    path_prefixes:
+      - deploy
+    target: qveil-deploy-readiness
+
+  - id: surface-sdk
+    name: "Q-Veil Client & Middleware SDKs (sdk)"
+    path_prefixes:
+      - sdk
+    target: qveil-sdk-readiness
+
+  - id: surface-desktop-packaging
+    name: "Desktop Linux & macOS App Packaging (apps/desktop)"
+    path_prefixes:
+      - apps/desktop
+    target: qveil-desktop-packaging-readiness
+
+  - id: surface-docs
+    name: "Live Documentation Truth Gate (README.md, SECURITY.md, docs)"
+    path_prefixes:
+      - README.md
+      - SECURITY.md
+      - deploy/docker/README.md
+      - docs
+    target: workbench-doc-truth

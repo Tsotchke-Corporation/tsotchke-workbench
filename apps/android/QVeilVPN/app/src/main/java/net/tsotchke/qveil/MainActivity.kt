@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
@@ -103,6 +104,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.io.ByteArrayInputStream
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -125,7 +127,42 @@ class MainActivity : ComponentActivity() {
     private var pendingConnectPreset: CircuitPreset? = null
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingMediaPermissionRequest: Pair<PermissionRequest, Array<String>>? = null
+    private var activeWhisperWebView: WeakReference<WebView>? = null
+    private var pendingQrScanMode: String = QrScanMode.ANY.wireName
     private val selectedTabState = mutableIntStateOf(0)
+
+    private val qrScannerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        val payload = data.getStringExtra(QrScannerActivity.EXTRA_SCANNED_PAYLOAD) ?: return@registerForActivityResult
+        val mode = data.getStringExtra(QrScannerActivity.EXTRA_SCAN_MODE) ?: pendingQrScanMode
+        val kindName = data.getStringExtra(QrScannerActivity.EXTRA_SCANNED_KIND)
+        val kind = kindName?.let {
+            try { QrPayloadKind.valueOf(it) } catch (_: Exception) { null }
+        }
+        val normalized = data.getStringExtra(QrScannerActivity.EXTRA_SCANNED_NORMALIZED)
+        val label = data.getStringExtra(QrScannerActivity.EXTRA_SCANNED_LABEL) ?: "QR Code"
+
+        val wv = activeWhisperWebView?.get()
+        if (wv != null && QrPayloadParser.isAllowedQrBridgeOrigin(wv.url)) {
+            val js = QrPayloadParser.buildScannedEventJs(
+                mode = mode,
+                payload = payload,
+                kind = kind,
+                normalized = normalized
+            )
+            runOnUiThread {
+                if (QrPayloadParser.isAllowedQrBridgeOrigin(wv.url)) {
+                    wv.evaluateJavascript(js, null)
+                }
+            }
+            WhisperDownloadManager.showToast(this, "Scanned $label")
+        } else {
+            WhisperDownloadManager.showToast(this, "Open Whisper tab to apply scanned $label")
+        }
+    }
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -234,6 +271,10 @@ class MainActivity : ComponentActivity() {
                     onShowFileChooser = { cb, params -> handleWebFileChooser(cb, params) },
                     onRequestMediaPermission = { req, resources -> handleWebMediaPermissionRequest(req, resources) },
                     onCancelPermissionRequest = { req -> handleWebPermissionCanceled(req) },
+                    onRegisterWhisperWebView = { wv ->
+                        activeWhisperWebView = if (wv != null) WeakReference(wv) else null
+                    },
+                    onLaunchQrScanner = { mode -> launchQrScanner(mode) },
                     onOpenSystemVpnSettings = {
                         try {
                             startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
@@ -257,6 +298,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        activeWhisperWebView = null
         pendingFilePathCallback?.onReceiveValue(null)
         pendingFilePathCallback = null
         try {
@@ -328,6 +370,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun launchQrScanner(mode: String) {
+        val safeMode = QrScanMode.fromWireName(mode).wireName
+        pendingQrScanMode = safeMode
+        val intent = Intent(this, QrScannerActivity::class.java).apply {
+            putExtra(QrScannerActivity.EXTRA_SCAN_MODE, safeMode)
+        }
+        try {
+            qrScannerLauncher.launch(intent)
+        } catch (_: Exception) {
+            WhisperDownloadManager.showToast(this, "Unable to open camera QR scanner")
+        }
+    }
+
     private fun requestConnect(preset: CircuitPreset) {
         val prep = VpnService.prepare(this)
         if (prep != null) {
@@ -363,6 +418,8 @@ private fun QVeilRootApp(
     onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean,
     onRequestMediaPermission: (PermissionRequest, Array<String>) -> Unit,
     onCancelPermissionRequest: (PermissionRequest?) -> Unit,
+    onRegisterWhisperWebView: (WebView?) -> Unit,
+    onLaunchQrScanner: (String) -> Unit,
     onOpenSystemVpnSettings: () -> Unit
 ) {
     val state by QVeilStateBus.state.collectAsState()
@@ -456,7 +513,9 @@ private fun QVeilRootApp(
                     onRestartWhisper = onRestartWhisper,
                     onShowFileChooser = onShowFileChooser,
                     onRequestMediaPermission = onRequestMediaPermission,
-                    onCancelPermissionRequest = onCancelPermissionRequest
+                    onCancelPermissionRequest = onCancelPermissionRequest,
+                    onRegisterWhisperWebView = onRegisterWhisperWebView,
+                    onLaunchQrScanner = onLaunchQrScanner
                 )
                 2 -> PrivacyAndDnsScreen(
                     state = state,
@@ -479,12 +538,15 @@ private fun WhisperWebViewScreen(
     onRestartWhisper: () -> Unit,
     onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean,
     onRequestMediaPermission: (PermissionRequest, Array<String>) -> Unit,
-    onCancelPermissionRequest: (PermissionRequest?) -> Unit
+    onCancelPermissionRequest: (PermissionRequest?) -> Unit,
+    onRegisterWhisperWebView: (WebView?) -> Unit,
+    onLaunchQrScanner: (String) -> Unit
 ) {
     var ready by remember { mutableStateOf(state.whisperReady) }
     var probeAttempt by remember { mutableIntStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var downloadBridgeRef by remember { mutableStateOf<WhisperDownloadBridge?>(null) }
+    var qrBridgeRef by remember { mutableStateOf<WhisperQrBridge?>(null) }
     var lastLoadedGeneration by remember { mutableLongStateOf(-1L) }
 
     LaunchedEffect(state.whisperReady, probeAttempt) {
@@ -555,21 +617,47 @@ private fun WhisperWebViewScreen(
                     fontFamily = FontFamily.Monospace
                 )
             }
-            IconButton(
-                onClick = {
-                    val wv = webViewRef
-                    if (wv != null && ready) {
-                        val tok = QVeilStateBus.whisperToken
-                        wv.loadUrl(
-                            QVeilEngineClient.whisperBootstrapUrl(tok),
-                            mapOf("X-QVeil-Token" to tok)
-                        )
-                    } else {
-                        probeAttempt++
-                    }
-                }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Icon(Icons.Default.Refresh, contentDescription = "Reload Whisper", tint = QuantumCyan)
+                OutlinedButton(
+                    onClick = { onLaunchQrScanner(QrScanMode.ANY.wireName) },
+                    border = BorderStroke(1.dp, QuantumCyan.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.QrCodeScanner,
+                        contentDescription = "Scan QR",
+                        tint = QuantumCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Scan QR",
+                        color = QuantumCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        val wv = webViewRef
+                        if (wv != null && ready) {
+                            val tok = QVeilStateBus.whisperToken
+                            wv.loadUrl(
+                                QVeilEngineClient.whisperBootstrapUrl(tok),
+                                mapOf("X-QVeil-Token" to tok)
+                            )
+                        } else {
+                            probeAttempt++
+                        }
+                    }
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Reload Whisper", tint = QuantumCyan)
+                }
             }
         }
 
@@ -617,6 +705,12 @@ private fun WhisperWebViewScreen(
                         val downloadBridge = WhisperDownloadBridge(context, this)
                         downloadBridgeRef = downloadBridge
                         addJavascriptInterface(downloadBridge, WhisperDownloadBridge.JS_INTERFACE_NAME)
+
+                        val qrBridge = WhisperQrBridge(this) { mode ->
+                            onLaunchQrScanner(mode)
+                        }
+                        qrBridgeRef = qrBridge
+                        addJavascriptInterface(qrBridge, WhisperQrBridge.JS_INTERFACE_NAME)
 
                         setBackgroundColor(android.graphics.Color.parseColor("#070B12"))
                         settings.javaScriptEnabled = true
@@ -666,11 +760,13 @@ private fun WhisperWebViewScreen(
                                 favicon: android.graphics.Bitmap?
                             ) {
                                 downloadBridge.updateVerifiedPageUrl(url)
+                                qrBridge.updateVerifiedPageUrl(url)
                                 super.onPageStarted(view, url, favicon)
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 downloadBridge.updateVerifiedPageUrl(url)
+                                qrBridge.updateVerifiedPageUrl(url)
                                 if (WhisperWebSecurity.isAllowedWhisperNavigationUrl(url)) {
                                     try {
                                         CookieManager.getInstance().flush()
@@ -754,14 +850,21 @@ private fun WhisperWebViewScreen(
                             mapOf("X-QVeil-Token" to tok)
                         )
                         webViewRef = this
+                        onRegisterWhisperWebView(this)
                     }
                 },
                 onRelease = { view ->
-                    if (webViewRef === view) webViewRef = null
+                    if (webViewRef === view) {
+                        webViewRef = null
+                        onRegisterWhisperWebView(null)
+                    }
                     downloadBridgeRef?.close()
                     downloadBridgeRef = null
+                    qrBridgeRef?.close()
+                    qrBridgeRef = null
                     try {
                         view.removeJavascriptInterface(WhisperDownloadBridge.JS_INTERFACE_NAME)
+                        view.removeJavascriptInterface(WhisperQrBridge.JS_INTERFACE_NAME)
                     } catch (_: Exception) {}
                     view.stopLoading()
                     view.destroy()

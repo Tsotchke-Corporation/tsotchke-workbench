@@ -1,13 +1,13 @@
 # Q-Veil Multi-App Docker & Self-Hosted Packaging
 
-Single reproducible multi-arch image (`linux/amd64`, `linux/arm64`) shipping all four static Q-Veil binaries:
+Single reproducible multi-arch container image (linux/amd64 and linux/arm64, built by `deploy/docker/Dockerfile`) shipping all four static Q-Veil binaries:
 
-- `/usr/local/bin/qveild` — guard, middle, exit, overlay, client, auto, rendezvous, hidden, and mixnet node daemon
-- `/usr/local/bin/qveil-ui` — headless/desktop Q-Veil VPN Web UI controller
-- `/usr/local/bin/qveil-whisper` — standalone post-quantum messenger with built-in Q-Veil VPN shield
-- `/usr/local/bin/qveil-mesh` — zero-exposed-port `<idHex>.qveil` mesh sidecar (`expose` / `connect`)
+- **qveild** (`interop/go/cmd/qveild/main.go`) — guard, middle, exit, overlay, client, auto, rendezvous, hidden, and mixnet node daemon
+- **qveil-ui** (`interop/go/cmd/qveil-ui/main.go`) — headless/desktop Q-Veil VPN Web UI controller
+- **qveil-whisper** (`interop/go/cmd/qveil-whisper/main.go`) — standalone post-quantum messenger with built-in Q-Veil VPN shield
+- **qveil-mesh** (`interop/go/cmd/qveil-mesh/main.go`) — zero-exposed-port mesh sidecar (expose / connect)
 
-The runtime image is `alpine:3.21` with `ca-certificates`, `iptables`, and `iproute2`, defaulting to unprivileged UID/GID `65532:65532` (`qveil`).
+The runtime base stage in `deploy/docker/Dockerfile` uses Alpine 3.21 with CA certificates, netfilter/iptables, and iproute2, defaulting to unprivileged UID/GID 65532:65532.
 
 ## Build
 
@@ -25,15 +25,15 @@ docker buildx build \
   --push .
 ```
 
-> **Note:** Build contexts must point at the repository root so `interop/go/` is available. `qveil-whisper` requires `./cmd/qveil-whisper` to be present in `interop/go/cmd/`.
+> **Note:** Build contexts must point at the repository root so `interop/go/go.mod` and `interop/go/cmd/qveil-whisper/main.go` are available to `deploy/docker/Dockerfile`.
 
 ## Compose Profiles
 
-Set `QVEIL_IMAGE=qveil:1.6.8` if running a locally built image instead of the registry tag.
+Profiles are configured in `deploy/docker/docker-compose.yml`; set `QVEIL_IMAGE=qveil:1.6.8` if running a locally built image instead of the registry tag.
 
 ### 1. Whisper Messenger (`--profile whisper`)
 
-Runs `qveil-whisper` bound to host loopback `http://127.0.0.1:9098` with an encrypted persistent volume at `/data` and a healthcheck against `/api/whisper/health`:
+Defined in `deploy/docker/docker-compose.yml`, this profile runs the Whisper daemon (`interop/go/cmd/qveil-whisper/main.go`) bound to host loopback [http://127.0.0.1:9098](http://127.0.0.1:9098) with an encrypted persistent volume at the container data directory and a healthcheck against the Whisper health endpoint:
 
 ```bash
 docker compose -f deploy/docker/docker-compose.yml --profile whisper up -d
@@ -41,7 +41,7 @@ docker compose -f deploy/docker/docker-compose.yml --profile whisper up -d
 
 ### 2. Zero-Port Mesh Sidecar (`--profile mesh-sidecar`)
 
-Exposes any local service or sibling container as an uncensorable `<64-hex>.qveil` endpoint with zero host ports published:
+Defined in `deploy/docker/docker-compose.yml` using `interop/go/cmd/qveil-mesh/main.go`, this profile exposes any local service or sibling container as an uncensorable 64-hex .qveil hidden-service endpoint with zero host ports published:
 
 ```bash
 QVEIL_RENDEZVOUS=relay.example.net:9103 \
@@ -50,13 +50,13 @@ QVEIL_MESH_NAME=ollama-mesh \
   docker compose -f deploy/docker/docker-compose.yml --profile mesh-sidecar up -d
 ```
 
-Check the assigned `.qveil` address in logs:
+Inspect the assigned hidden-service address in container logs:
 
 ```bash
 docker compose -f deploy/docker/docker-compose.yml logs -f qveil-mesh-sidecar
 ```
 
-Drop-in `network_mode: "service:<app>"` examples (add directly to your app's Compose file):
+Drop-in shared network namespace examples (see `deploy/docker/docker-compose.yml`):
 
 | Service | `network_mode` | `QVEIL_MESH_BACKEND` |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Drop-in `network_mode: "service:<app>"` examples (add directly to your app's Com
 | Gitea | `service:gitea` | `127.0.0.1:3000` |
 | Postgres | `service:postgres` | `127.0.0.1:5432` |
 
-To restrict access to specific peers, pass `-allow <idHex1,idHex2>`. To reach the rendezvous relay through Q-Veil itself (onion rendezvous mode), pass `-socks 127.0.0.1:1080`.
+In `interop/go/cmd/qveil-mesh/main.go` and `deploy/docker/docker-compose.yml`, pass `-allow <idHex1,idHex2>` to restrict access to specific peers, and pass `-socks 127.0.0.1:1080` to reach the rendezvous relay through Q-Veil itself (onion rendezvous mode).
 
 On a client node, dial the exposed service onto a strictly loopback-only port:
 
@@ -80,34 +80,34 @@ docker run --rm --network host qveil:1.6.8 \
 
 ### 3. Headless Q-Veil VPN (`--profile vpn`)
 
-Starts `qveil-ui` on `http://127.0.0.1:9099` with loopback port mappings for SOCKS5 (`127.0.0.1:1080`) and encrypted DNS-over-Q-Veil (`127.0.0.1:5353/udp`), persisting the encrypted voucher wallet under `vpn-data:/data/wallet`:
+Defined in `deploy/docker/docker-compose.yml`, this profile starts the VPN controller (`interop/go/cmd/qveil-ui/main.go`) on [http://127.0.0.1:9099](http://127.0.0.1:9099) with loopback port mappings for SOCKS5 (port 1080) and encrypted DNS-over-Q-Veil (port 5353/udp), persisting the encrypted voucher wallet under the data volume:
 
 ```bash
 docker compose -f deploy/docker/docker-compose.yml --profile vpn up -d
 ```
 
-When connecting via the UI inside Docker, set the SOCKS5 bind address to `0.0.0.0:1080` so Docker can forward host loopback `127.0.0.1:1080` into the container. For L3 TUN / `iptables` kill-switch enforcement inside the container, override with `user: "0:0"`, `cap_add: ["NET_ADMIN"]`, and `devices: ["/dev/net/tun:/dev/net/tun"]`.
+When connecting via the UI inside Docker (`deploy/docker/docker-compose.yml`), set the SOCKS5 bind address to 0.0.0.0:1080 so Docker can forward host loopback 127.0.0.1:1080 into the container. For container-level L3 TUN / iptables kill-switch enforcement (documented in `deploy/docker/Dockerfile` and `deploy/docker/docker-compose.yml`), override with `user: "0:0"`, `cap_add: ["NET_ADMIN"]`, and `devices: ["/dev/net/tun:/dev/net/tun"]`.
 
 ### 4. RAM-Only Relay (`--profile relay`)
 
-Starts `qveild` on a read-only root filesystem with `/run/qveil` mounted on a 32 MiB `tmpfs`, `cap_drop: [ALL]`, and `logging: { driver: "none" }`:
+Defined in `deploy/docker/docker-compose.yml`, this profile starts `interop/go/cmd/qveild/main.go` on a read-only root filesystem with a 32 MiB volatile tmpfs mount for descriptor output, all Linux capabilities dropped (`cap_drop: [ALL]`), and container logging disabled (`logging: { driver: "none" }`):
 
 ```bash
 QVEIL_RELAY_MODE=guard QVEIL_RELAY_PORT=9101 \
   docker compose -f deploy/docker/docker-compose.yml --profile relay up -d
 ```
 
-Supported `QVEIL_RELAY_MODE` values: `guard`, `middle`, `exit`, `rendezvous`, `mix`. Both TCP and UDP (QUIC) are exposed on `QVEIL_RELAY_PORT`.
+Supported relay mode values in `deploy/docker/docker-compose.yml` and `interop/go/cmd/qveild/main.go` are guard, middle, exit, rendezvous, and mix; both TCP and UDP (QUIC) are exposed on the configured relay port.
 
 ## Debian/Ubuntu Native Whisper Package
 
-Build `dist/qveil-release/qveil-whisper_<version>_<arch>.deb` (works on Ubuntu CI via `dpkg-deb` and on macOS via the portable `ar` + `tar` fallback):
+Build the Debian package using `apps/desktop/linux/build-whisper-deb.sh` (works on Ubuntu CI via dpkg-deb and on macOS via the portable ar + `tar` fallback):
 
 ```bash
 ./apps/desktop/linux/build-whisper-deb.sh 1.6.8 amd64
 ```
 
-Install and enable the bundled `systemd --user` service:
+Install the generated package and enable the bundled systemd user service created by `apps/desktop/linux/build-whisper-deb.sh`:
 
 ```bash
 sudo dpkg -i dist/qveil-release/qveil-whisper_1.6.8_amd64.deb
@@ -115,10 +115,4 @@ systemctl --user daemon-reload
 systemctl --user enable --now qveil-whisper.service
 ```
 
-The package installs:
-
-- `/usr/local/bin/qveil-whisper`
-- `/usr/bin/qveil-whisper-desktop` (and optional native `/usr/bin/qveil-whisper-gtk`)
-- `/usr/share/applications/qveil-whisper.desktop`
-- `/usr/share/icons/hicolor/256x256/apps/qveil-whisper.png` (plus `/usr/share/pixmaps/qveil-whisper.png`)
-- `/usr/lib/systemd/user/qveil-whisper.service`
+The package built by `apps/desktop/linux/build-whisper-deb.sh` installs the Whisper daemon (`interop/go/cmd/qveil-whisper/main.go`), desktop launcher (`apps/desktop/linux/qveil-whisper-desktop.sh` and optional native GTK3/WebKit2GTK wrapper `apps/desktop/linux/qveil-whisper-gtk.c`), desktop entry (`apps/desktop/linux/qveil-whisper.desktop`), application PNG icons, and the systemd user unit.

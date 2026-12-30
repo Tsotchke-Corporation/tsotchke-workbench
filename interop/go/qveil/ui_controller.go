@@ -2111,16 +2111,20 @@ func (d *DesktopController) Handler() http.Handler {
 	})
 }
 
-// validateSafeRemoteURL blocks local SSRF (RFC1918, cloud metadata 169.254.169.254, non-HTTPS schemes)
-// on DesktopController proxy endpoints. When allowLoopbackHTTP is true, explicit http://127.0.0.1 or
-// http://localhost is permitted for local daemon testing/zk-proxy bridges.
+// validateSafeRemoteURL blocks local SSRF (loopback, RFC1918, cloud metadata 169.254.169.254, non-HTTPS schemes)
+// on DesktopController proxy and Whisper endpoints. When allowLoopbackHTTP is true, explicit loopback
+// hosts (127.0.0.1 / localhost / ::1) are permitted for local daemon testing/zk-proxy bridges.
 func validateSafeRemoteURL(rawURL string, allowLoopbackHTTP bool) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Hostname() == "" {
 		return fmt.Errorf("malformed URL")
 	}
-	hostLower := strings.ToLower(u.Hostname())
-	isLoopback := hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "::1"
+	hostLower := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	parsedIP := net.ParseIP(hostLower)
+	isLoopback := hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "::1" || (parsedIP != nil && parsedIP.IsLoopback())
+	if isLoopback && !allowLoopbackHTTP {
+		return fmt.Errorf("loopback target blocked")
+	}
 	if u.Scheme == "http" && allowLoopbackHTTP && isLoopback {
 		return nil
 	}
@@ -2129,12 +2133,14 @@ func validateSafeRemoteURL(rawURL string, allowLoopbackHTTP bool) error {
 	}
 	port := 443
 	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err == nil && n > 0 && n <= 65535 {
-			port = n
+		n, pErr := strconv.Atoi(p)
+		if pErr != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("invalid port")
 		}
+		port = n
 	}
 	if !isLoopback {
-		if _, err := ValidateExitTarget(u.Hostname(), port, ExitPolicy{}); err != nil {
+		if _, err := ValidateExitTarget(u.Hostname(), port, ExitPolicy{AllowLoopback: false}); err != nil {
 			return fmt.Errorf("blocked target: %w", err)
 		}
 	}

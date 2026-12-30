@@ -42,10 +42,27 @@
     throw new Error('Write command requires a Uint8Array or ArrayBuffer chunk');
   }
 
-  function createOpfsWorkerHandler(envNavigator) {
+  function createOpfsWorkerHandler(envNavigator, onEvent = null) {
     const sessions = new Map();
     let activeTransferId = null;
     let commandQueue = Promise.resolve();
+    let heartbeatTimer = null;
+    let heartbeatSeq = 0;
+
+    function stopHeartbeatTimer() {
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    }
+
+    function emitEvent(ev) {
+      if (typeof onEvent === 'function') {
+        try { onEvent(ev); } catch (_e) {}
+      } else if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+        try { self.postMessage(ev); } catch (_e) {}
+      }
+    }
 
     function getNavigator() {
       return envNavigator || (typeof navigator !== 'undefined' ? navigator : null);
@@ -83,6 +100,7 @@
     }
 
     async function cleanupAll() {
+      stopHeartbeatTimer();
       const list = Array.from(sessions.values());
       for (const session of list) {
         await closeAndRemoveSession(session);
@@ -100,11 +118,34 @@
       }
 
       try {
+        if (cmd === 'start_heartbeat') {
+          const rawMs = Number(msg.intervalMs);
+          const intervalMs = Number.isFinite(rawMs)
+            ? Math.max(100, Math.min(60_000, Math.floor(rawMs)))
+            : 1000;
+          stopHeartbeatTimer();
+          heartbeatSeq = 0;
+          heartbeatTimer = setInterval(() => {
+            heartbeatSeq += 1;
+            emitEvent({ type: 'heartbeat', seq: heartbeatSeq, ts: Date.now() });
+          }, intervalMs);
+          if (heartbeatTimer && typeof heartbeatTimer.unref === 'function') {
+            heartbeatTimer.unref();
+          }
+          return { id, ok: true, intervalMs };
+        }
+
+        if (cmd === 'stop_heartbeat') {
+          stopHeartbeatTimer();
+          return { id, ok: true, stopped: true };
+        }
+
         if (cmd === 'init') {
           const tid = sanitizeTransferId(msg.transferId);
           if (!tid) {
             throw new Error('Invalid or missing transferId');
           }
+          const resume = Boolean(msg.resume);
           if (sessions.has(tid)) {
             await closeAndRemoveSession(sessions.get(tid));
           }
@@ -112,20 +153,28 @@
           const fileName = tempFileNameFor(tid);
           const fileHandle = await root.getFileHandle(fileName, { create: true });
           if (!fileHandle || typeof fileHandle.createSyncAccessHandle !== 'function') {
-            try { await root.removeEntry(fileName); } catch (_e) {}
+            if (!resume) {
+              try { await root.removeEntry(fileName); } catch (_e) {}
+            }
             throw new Error('FileSystemFileHandle.createSyncAccessHandle() is unavailable');
           }
           let accessHandle = null;
+          let existingSize = 0;
           try {
             accessHandle = await fileHandle.createSyncAccessHandle();
-            if (typeof accessHandle.truncate === 'function') {
+            if (resume && typeof accessHandle.getSize === 'function') {
+              const sz = await accessHandle.getSize();
+              existingSize = Number.isFinite(sz) && sz >= 0 ? sz : 0;
+            } else if (!resume && typeof accessHandle.truncate === 'function') {
               await accessHandle.truncate(0);
             }
           } catch (initErr) {
             if (accessHandle) {
               try { await accessHandle.close(); } catch (_e) {}
             }
-            try { await root.removeEntry(fileName); } catch (_e) {}
+            if (!resume) {
+              try { await root.removeEntry(fileName); } catch (_e) {}
+            }
             throw initErr;
           }
           const session = {
@@ -134,13 +183,13 @@
             fileName,
             fileHandle,
             accessHandle,
-            bytesWritten: 0,
-            maxExtent: 0,
+            bytesWritten: existingSize,
+            maxExtent: existingSize,
             closed: false,
           };
           sessions.set(tid, session);
           activeTransferId = tid;
-          return { id, ok: true, transferId: tid, fileName };
+          return { id, ok: true, transferId: tid, fileName, existingSize, resumed: resume };
         }
 
         if (cmd === 'write') {

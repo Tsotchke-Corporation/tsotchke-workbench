@@ -1,0 +1,334 @@
+# Durable ICC completion oracles for tsotchke-workbench (Q-Veil VPN, Whisper v3, QIP-01 & Workbench).
+# Enforces documentation truth (`documentation-truth-gate`) and scoped runtime readiness targets
+# across all release streams using live `icc test-execution-oracle` receipts (`icc.test_execution.v1`).
+
+oracles:
+  - name: workbench-doc-truth
+    target: workbench-doc-truth
+    subject_model: "Live documentation truth across Tsotchke Workbench and Q-Veil v1.6.8 docs"
+    assumes: "Live repo markdown docs cite real indexed repo files, symbols, and verified formal-proof counts."
+    authored: "2026-12-30"
+    review_by: "2027-03-30"
+    aliases:
+      - documentation-truth-gate
+      - doc-truth
+    runtime_check_scopes:
+      failure_free:
+        include_names:
+          - workbench-core-node-and-formal
+    criteria:
+      - id: live_workbench_doc_truth
+        kind: doc_truth
+        live_only: true
+        scope_prefixes:
+          - README.md
+          - SECURITY.md
+          - deploy/docker/README.md
+          - docs/QIP-01.md
+          - docs/QVEIL_P2P_OVERLAY_MESH.md
+          - docs/SECURITY_KNOWLEDGEBASE.md
+          - docs/SECURITY_AUDIT_PACKET.md
+          - docs/SECURITY_BUG_BOUNTY.md
+          - docs/draft-tsotchke-qip01-00.md
+          - docs/AUDIT_PACKAGE_V15.md
+        max_unsupported: 0
+        max_unresolved_refs: 0
+        max_high_risk: 0
+        severity: high
+        label: Core Workbench and Q-Veil live documentation has zero unsupported claims, unresolved refs, or high-risk defects
+        action: fix_doc_truth_violations
+      - id: doc_cited_formal_and_protocol_tests_pass
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-core-node-and-formal]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: Formal Z3 (16/16 unsat) and QIP-01 protocol tests cited in docs pass via test-execution-oracle
+        action: run_workbench_core_node_and_formal_oracle
+
+  - name: qveil-interop-readiness
+    target: qveil-interop-readiness
+    subject_model: "Q-Veil Go protocol/overlay/WebTransport stack and Rust qveil-tun L3 dataplane (interop/)"
+    assumes: "Go QIP-01 vectors, Wave 124 UFT discovery, OverlayNode, Pure Non-Lattice, and Rust qveil-tun unit suites execute cleanly."
+    authored: "2026-12-30"
+    review_by: "2027-03-30"
+    aliases:
+      - surface-interop
+      - interop-readiness
+    runtime_check_scopes:
+      failure_free:
+        include_names:
+          - workbench-interop-go-and-rust
+    criteria:
+      - id: interop_go_and_rust_tests_pass
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-interop-go-and-rust]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: Go interop vectors, Wave 124/OverlayNode/PureNonLattice, and Rust qveil-tun tests pass
+        action: run_workbench_interop_go_and_rust_oracle
+      - id: interop_no_contract_gaps
+        kind: no_contract_gap
+        gap_kinds:
+          - state_key_produced_without_consumer
+          - missing_expected_contract_kind
+        path_prefixes:
+          - interop
+        severity: high
+        label: Interop surface has no open contract graph gaps
+        action: close_interop_contract_gaps
+      - id: interop_no_blocking_stubs
+        kind: no_stubbed_paths
+        classifications:
+          - production_fallback
+          - synthetic_model_only
+        path_prefixes:
+          - interop
+        severity: high
+        label: Interop production paths contain no unguarded production fallbacks or synthetic-only models
+        action: wire_real_interop_paths
+
+  - name: workbench-web-runtime-readiness
+    target: workbench-web-runtime-readiness
+    subject_model: "Workbench HTTP server, /drop Broadcast, SFrame anti-replay, WebTransport UFT v2, and PUC WASM verify route (server.js, public/)"
+    assumes: "Wave 122 SFrame/PUC WASM, Wave 124 WebTransport discovery, and Wave 109 Reed-Solomon FEC browser-runtime tests execute cleanly."
+    authored: "2026-12-30"
+    review_by: "2027-03-30"
+    aliases:
+      - surface-server-and-public
+      - web-runtime-readiness
+    runtime_check_scopes:
+      failure_free:
+        include_names:
+          - workbench-public-server-webtransport-sframe
+    criteria:
+      - id: web_runtime_sframe_puc_webtransport_tests_pass
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-public-server-webtransport-sframe]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: SFrame 1024-bit replay, Eshkol WASM PUC verify, WebTransport discovery, and RS-FEC tests pass
+        action: run_workbench_public_server_oracle
+      - id: web_runtime_no_contract_gaps
+        kind: no_contract_gap
+        gap_kinds:
+          - state_key_produced_without_consumer
+          - missing_expected_contract_kind
+        path_prefixes:
+          - server.js
+          - public
+        severity: high
+        label: Web runtime surface has no open contract graph gaps
+        action: close_web_runtime_contract_gaps
+      - id: web_runtime_no_blocking_stubs
+        kind: no_stubbed_paths
+        classifications:
+          - production_fallback
+          - synthetic_model_only
+        path_prefixes:
+          - server.js
+          - public
+        exclude_path_prefixes:
+          - public/vendor
+          - public/wasm
+        severity: high
+        label: Web runtime production paths contain no unguarded production fallbacks or synthetic-only models
+        action: wire_real_web_runtime_paths
+
+  - name: workbench-core-preflight-readiness
+    target: workbench-core-preflight-readiness
+    subject_model: "Offline-verifiable Q0-Q2 quantum preflight, H0 PyTorch handoff drill, DSSE/in-toto cards, and JS QIP-01 stack (src/, bin/)"
+    assumes: "Core Node test suite and Python H0 handoff drill smoke run cleanly on CPU."
+    authored: "2026-12-30"
+    review_by: "2027-03-30"
+    aliases:
+      - surface-src-and-bin
+      - preflight-readiness
+    runtime_check_scopes:
+      failure_free:
+        include_names:
+          - workbench-core-node-and-formal
+          - workbench-handoff-drill-smoke
+    criteria:
+      - id: core_preflight_node_tests_pass
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-core-node-and-formal]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: Core Q0-Q2, H0, Moonlab PQC WASM, Eshkol WASM, QIP-01 3-lane router, and Z3 16/16 unsat tests pass
+        action: run_workbench_core_node_and_formal_oracle
+      - id: core_handoff_drill_smoke_passes
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-handoff-drill-smoke]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: Python H0 PyTorch handoff drill smoke fixture passes
+        action: run_workbench_handoff_drill_smoke_oracle
+      - id: core_preflight_no_blocking_stubs
+        kind: no_stubbed_paths
+        classifications:
+          - production_fallback
+          - synthetic_model_only
+        path_prefixes:
+          - src
+          - bin
+        severity: high
+        label: Core preflight and CLI paths contain no blocking production fallbacks
+        action: wire_real_preflight_paths
+
+  - name: workbench-eshkol-formal-readiness
+    target: workbench-eshkol-formal-readiness
+    subject_model: "Compiled Eshkol WASM policy/PUC verifiers, Moonlab C shim, and Z3/ProVerif formal models (eshkol/, formal/, verifiers/)"
+    assumes: "All Eshkol WASM gate suites and Z3 16/16 unsat proof checks execute cleanly."
+    authored: "2026-12-30"
+    review_by: "2027-03-30"
+    aliases:
+      - surface-eshkol-and-formal
+      - eshkol-formal-readiness
+    runtime_check_scopes:
+      failure_free:
+        include_names:
+          - workbench-eshkol-wasm-gates
+          - workbench-core-node-and-formal
+    criteria:
+      - id: eshkol_wasm_policy_gates_pass
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-eshkol-wasm-gates]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: Eshkol PUC verify, authorized-stream, and agent-auth WASM and eshkol-run policy gates pass
+        action: run_workbench_eshkol_wasm_gates_oracle
+      - id: formal_z3_and_wasm_end_to_end_pass
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-core-node-and-formal]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: Z3 16/16 unsat proofs and Eshkol/Moonlab WASM tests pass
+        action: run_workbench_core_node_and_formal_oracle
+      - id: eshkol_formal_no_blocking_stubs
+        kind: no_stubbed_paths
+        classifications:
+          - production_fallback
+          - synthetic_model_only
+        path_prefixes:
+          - eshkol
+          - formal
+          - verifiers
+        severity: high
+        label: Eshkol and verifier sources contain no blocking production fallbacks
+        action: wire_real_eshkol_paths
+
+  - name: qveil-deploy-readiness
+    target: qveil-deploy-readiness
+    subject_model: "Multi-ASN fleet provisioner and self-hosted Docker packaging (deploy/)"
+    assumes: "Multi-ASN provisioner unit tests pass cleanly without touching live relay infrastructure."
+    authored: "2026-12-30"
+    review_by: "2027-03-30"
+    aliases:
+      - surface-deploy
+      - deploy-readiness
+    runtime_check_scopes:
+      failure_free:
+        include_names:
+          - workbench-deploy-and-sdk
+    criteria:
+      - id: deploy_provisioner_tests_pass
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-deploy-and-sdk]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: Multi-ASN fleet provisioner tests pass
+        action: run_workbench_deploy_and_sdk_oracle
+      - id: deploy_no_blocking_stubs
+        kind: no_stubbed_paths
+        classifications:
+          - production_fallback
+          - synthetic_model_only
+        path_prefixes:
+          - deploy
+        severity: high
+        label: Deployment scripts contain no blocking production fallbacks
+        action: wire_real_deploy_paths
+
+  - name: qveil-sdk-readiness
+    target: qveil-sdk-readiness
+    subject_model: "Q-Veil client and middleware SDK packages (sdk/)"
+    assumes: "SDK zero-knowledge middleware unit tests execute cleanly."
+    authored: "2026-12-30"
+    review_by: "2027-03-30"
+    aliases:
+      - surface-sdk
+      - sdk-readiness
+    runtime_check_scopes:
+      failure_free:
+        include_names:
+          - workbench-deploy-and-sdk
+    criteria:
+      - id: sdk_middleware_tests_pass
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-deploy-and-sdk]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: Q-Veil Python ZK middleware SDK unit tests pass
+        action: run_workbench_deploy_and_sdk_oracle
+      - id: sdk_no_blocking_stubs
+        kind: no_stubbed_paths
+        classifications:
+          - production_fallback
+          - synthetic_model_only
+        path_prefixes:
+          - sdk
+        severity: high
+        label: SDK packages contain no blocking production fallbacks
+        action: wire_real_sdk_paths
+
+  - name: qveil-desktop-packaging-readiness
+    target: qveil-desktop-packaging-readiness
+    subject_model: "Desktop Linux and macOS app build and launcher scripts (apps/desktop/)"
+    assumes: "Desktop packaging and launcher shell scripts parse cleanly under bash -n."
+    authored: "2026-12-30"
+    review_by: "2027-03-30"
+    aliases:
+      - surface-desktop-packaging
+      - desktop-packaging-readiness
+    runtime_check_scopes:
+      failure_free:
+        include_names:
+          - workbench-desktop-packaging-syntax
+    criteria:
+      - id: desktop_packaging_syntax_passes
+        kind: runtime_event
+        event_kinds: [test_result]
+        event_names: [workbench-desktop-packaging-syntax]
+        event_statuses: [PASS]
+        event_schemas: [icc.test_execution.v1]
+        severity: high
+        label: Desktop Linux and macOS packaging scripts pass bash -n syntax validation
+        action: run_workbench_desktop_packaging_syntax_oracle
+      - id: desktop_packaging_no_blocking_stubs
+        kind: no_stubbed_paths
+        classifications:
+          - production_fallback
+          - synthetic_model_only
+        path_prefixes:
+          - apps/desktop
+        severity: high
+        label: Desktop packaging surface contains no blocking production fallbacks
+        action: wire_real_desktop_paths

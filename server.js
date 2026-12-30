@@ -1280,6 +1280,466 @@ function sendJson(res, status, data, extraHeaders) {
 const QVEIL_SWEEPER_INTERVAL = setInterval(() => pruneQveilRooms(), 30_000);
 if (typeof QVEIL_SWEEPER_INTERVAL.unref === 'function') QVEIL_SWEEPER_INTERVAL.unref();
 
+// Bounded, disk-backed, zero-knowledge Async Encrypted File Drop store (0 MB server RAM streaming).
+const QVEIL_ASYNC_DROP_ID_RE = /^qd-[0-9a-f]{24}$/;
+const QVEIL_ASYNC_DROP_MAX_FILE_BYTES_DEFAULT = 600 * 1024 * 1024; // 600 MiB
+const QVEIL_ASYNC_DROP_MAX_GLOBAL_BYTES_DEFAULT = 1536 * 1024 * 1024; // 1.5 GiB
+const QVEIL_ASYNC_DROP_TTL_MS_DEFAULT = 2 * 60 * 60 * 1000; // 2 hours
+const QVEIL_ASYNC_DROP_UNFINALIZED_TTL_MS_DEFAULT = 15 * 60 * 1000; // 15 minutes
+const QVEIL_ASYNC_DROP_MAX_CHUNKS_DEFAULT = 2048;
+const QVEIL_ASYNC_DROP_MAX_CHUNK_BYTES = 2 * 1024 * 1024 + 4096;
+const QVEIL_ASYNC_DROP_MAX_META_B64 = 32 * 1024;
+const QVEIL_ASYNC_DROP_MAX_ACTIVE = 128;
+const QVEIL_ASYNC_DROP_MAX_PER_IP = 16;
+
+function parsePositiveIntEnv(val, fallback) {
+  const n = Number(val);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+function extractAsyncDropToken(req, headerName) {
+  const raw = req.headers && req.headers[headerName];
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (/^bearer\s+/i.test(trimmed)) {
+    return trimmed.replace(/^bearer\s+/i, '').trim();
+  }
+  return trimmed;
+}
+
+function timingSafeTokenEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !provided || !expected) {
+    return false;
+  }
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function createAsyncDropStore(options = {}) {
+  const rawDir = typeof options.asyncDropDir === 'string' && options.asyncDropDir.trim()
+    ? options.asyncDropDir.trim()
+    : (String(process.env.QVEIL_ASYNC_DROP_DIR || '').trim() || path.join(os.tmpdir(), 'qveil-async-drops'));
+  const baseDir = path.resolve(rawDir);
+  const maxFileBytes = parsePositiveIntEnv(
+    options.asyncDropMaxFileBytes ?? process.env.QVEIL_ASYNC_DROP_MAX_FILE_BYTES,
+    QVEIL_ASYNC_DROP_MAX_FILE_BYTES_DEFAULT
+  );
+  const maxGlobalBytes = parsePositiveIntEnv(
+    options.asyncDropMaxGlobalBytes ?? process.env.QVEIL_ASYNC_DROP_MAX_GLOBAL_BYTES,
+    QVEIL_ASYNC_DROP_MAX_GLOBAL_BYTES_DEFAULT
+  );
+  const ttlMs = parsePositiveIntEnv(
+    options.asyncDropTtlMs ?? process.env.QVEIL_ASYNC_DROP_TTL_MS,
+    QVEIL_ASYNC_DROP_TTL_MS_DEFAULT
+  );
+  const unfinalizedTtlMs = parsePositiveIntEnv(
+    options.asyncDropUnfinalizedTtlMs ?? process.env.QVEIL_ASYNC_DROP_UNFINALIZED_TTL_MS,
+    QVEIL_ASYNC_DROP_UNFINALIZED_TTL_MS_DEFAULT
+  );
+  const maxChunks = parsePositiveIntEnv(
+    options.asyncDropMaxChunks ?? process.env.QVEIL_ASYNC_DROP_MAX_CHUNKS,
+    QVEIL_ASYNC_DROP_MAX_CHUNKS_DEFAULT
+  );
+  const maxChunkBytes = parsePositiveIntEnv(
+    options.asyncDropMaxChunkBytes,
+    QVEIL_ASYNC_DROP_MAX_CHUNK_BYTES
+  );
+  const nowFn = typeof options.asyncDropNowMs === 'function' ? options.asyncDropNowMs : Date.now;
+
+  const drops = new Map(); // dropId -> record
+  let globalBytes = 0;
+
+  function ensureBaseDir() {
+    fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  }
+
+  function resolveDropDir(dropId) {
+    if (!QVEIL_ASYNC_DROP_ID_RE.test(dropId)) return null;
+    const candidate = path.resolve(baseDir, dropId);
+    if (!candidate.startsWith(baseDir + path.sep)) return null;
+    return candidate;
+  }
+
+  function resolveChunkPath(dropDir, idx) {
+    if (!Number.isInteger(idx) || idx < 0 || idx >= maxChunks) return null;
+    const name = `chunk-${String(idx).padStart(6, '0')}.enc`;
+    const candidate = path.resolve(dropDir, name);
+    if (!candidate.startsWith(dropDir + path.sep)) return null;
+    return candidate;
+  }
+
+  function deleteDrop(dropId) {
+    const rec = drops.get(dropId);
+    if (rec) {
+      rec.deleted = true;
+      globalBytes = Math.max(0, globalBytes - (rec.totalCipherBytes || 0) - (rec.inFlightBytes || 0));
+      rec.inFlightBytes = 0;
+      drops.delete(dropId);
+      try { fs.rmSync(rec.dir, { recursive: true, force: true }); } catch {}
+      return true;
+    }
+    const dir = resolveDropDir(dropId);
+    if (dir && fs.existsSync(dir)) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      return true;
+    }
+    return false;
+  }
+
+  function isRecordExpired(rec, now) {
+    if (!rec) return true;
+    if (rec.expiresAt <= now) return true;
+    if (!rec.finalized && (now - (rec.lastActivityAt || rec.createdAt)) >= unfinalizedTtlMs) {
+      return true;
+    }
+    return false;
+  }
+
+  function purgeStartupOrphans() {
+    if (!fs.existsSync(baseDir)) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !ent.name.startsWith('qd-')) continue;
+      if (ent.name.includes('/') || ent.name.includes('\\') || ent.name === '.' || ent.name === '..') continue;
+      const dir = path.resolve(baseDir, ent.name);
+      if (!dir.startsWith(baseDir + path.sep)) continue;
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  function pruneExpired(now = nowFn()) {
+    for (const [dropId, rec] of drops.entries()) {
+      if (isRecordExpired(rec, now)) {
+        deleteDrop(dropId);
+      }
+    }
+    // Also sweep expired/stale orphan drop directories on disk
+    if (!fs.existsSync(baseDir)) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !QVEIL_ASYNC_DROP_ID_RE.test(ent.name)) continue;
+      if (drops.has(ent.name)) continue;
+      const dir = resolveDropDir(ent.name);
+      if (!dir) continue;
+      let expired = false;
+      const stateFile = path.join(dir, 'state.json');
+      try {
+        if (fs.existsSync(stateFile)) {
+          const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+          if (!parsed || typeof parsed.expiresAt !== 'number' || parsed.expiresAt <= now) {
+            expired = true;
+          }
+        } else {
+          const st = fs.statSync(dir);
+          if (now - st.mtimeMs >= ttlMs) expired = true;
+        }
+      } catch {
+        expired = true;
+      }
+      if (expired) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  }
+
+  function countForIp(ip) {
+    if (!ip) return 0;
+    let n = 0;
+    for (const rec of drops.values()) {
+      if (rec.creatorIp === ip) n += 1;
+    }
+    return n;
+  }
+
+  function persistState(rec) {
+    const stateFile = path.join(rec.dir, 'state.json');
+    const tmpFile = stateFile + '.tmp';
+    const data = JSON.stringify({
+      dropId: rec.dropId,
+      createdAt: rec.createdAt,
+      expiresAt: rec.expiresAt,
+      finalized: rec.finalized,
+      totalChunks: rec.totalChunks,
+      totalCipherBytes: rec.totalCipherBytes,
+      burnAfterDownload: rec.burnAfterDownload,
+    });
+    try {
+      fs.writeFileSync(tmpFile, data, { mode: 0o600 });
+      fs.renameSync(tmpFile, stateFile);
+    } catch {}
+  }
+
+  function createDrop(clientIp, isLoopback, declaredCipherBytes = 0, expectedChunks = 0) {
+    const now = nowFn();
+    pruneExpired(now);
+    if (!isLoopback && clientIp && countForIp(clientIp) >= QVEIL_ASYNC_DROP_MAX_PER_IP) {
+      return { statusCode: 429, error: 'Too many active async drops for this IP' };
+    }
+    if (drops.size >= QVEIL_ASYNC_DROP_MAX_ACTIVE) {
+      return { statusCode: 503, error: 'Async drop storage at capacity — retry shortly' };
+    }
+    if (declaredCipherBytes > maxFileBytes) {
+      return { statusCode: 413, error: `File exceeds async drop limit (${maxFileBytes} bytes)` };
+    }
+    if (expectedChunks > maxChunks) {
+      return { statusCode: 413, error: `Chunk count exceeds async drop limit (${maxChunks})` };
+    }
+    if (globalBytes + Math.max(0, declaredCipherBytes) > maxGlobalBytes) {
+      return { statusCode: 507, error: 'Global async drop storage quota reached — retry later' };
+    }
+    ensureBaseDir();
+    const dropId = 'qd-' + crypto.randomBytes(12).toString('hex');
+    const dir = resolveDropDir(dropId);
+    if (!dir) {
+      return { statusCode: 500, error: 'Failed to resolve drop directory' };
+    }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const rec = {
+      dropId,
+      dir,
+      uploadToken: crypto.randomBytes(32).toString('hex'),
+      deleteToken: crypto.randomBytes(32).toString('hex'),
+      consumeToken: crypto.randomBytes(32).toString('hex'),
+      creatorIp: isLoopback ? '' : (clientIp || ''),
+      createdAt: now,
+      lastActivityAt: now,
+      expiresAt: now + ttlMs,
+      finalized: false,
+      totalChunks: 0,
+      totalCipherBytes: 0,
+      metaCiphertextB64: '',
+      burnAfterDownload: false,
+      chunkSizes: new Map(),
+      inFlightBytes: 0,
+      inFlightUploads: 0,
+    };
+    drops.set(dropId, rec);
+    persistState(rec);
+    return { statusCode: 200, record: rec };
+  }
+
+  function getActiveDrop(dropId) {
+    if (!QVEIL_ASYNC_DROP_ID_RE.test(dropId)) return null;
+    const now = nowFn();
+    const rec = drops.get(dropId);
+    if (!rec) return null;
+    if (isRecordExpired(rec, now)) {
+      deleteDrop(dropId);
+      return null;
+    }
+    return rec;
+  }
+
+  function streamChunkUpload(req, rec, idx) {
+    return new Promise((resolve) => {
+      if (rec.deleted || rec.finalized) {
+        req.resume();
+        return resolve({ statusCode: 409, error: 'Async drop is already finalized or deleted' });
+      }
+      const finalPath = resolveChunkPath(rec.dir, idx);
+      if (!finalPath) {
+        req.resume();
+        return resolve({ statusCode: 400, error: 'Chunk index out of bounds' });
+      }
+
+      rec.inFlightUploads = (rec.inFlightUploads || 0) + 1;
+      rec.lastActivityAt = nowFn();
+      let inFlightReleased = false;
+      const releaseInFlight = () => {
+        if (inFlightReleased) return;
+        inFlightReleased = true;
+        rec.inFlightUploads = Math.max(0, (rec.inFlightUploads || 0) - 1);
+      };
+      const finishResolve = (result) => {
+        releaseInFlight();
+        resolve(result);
+      };
+
+      try {
+        const prevChunkSize = rec.chunkSizes.get(idx) || 0;
+        const contentLenHeader = req.headers && req.headers['content-length'];
+        const declaredLen = contentLenHeader !== undefined ? Number(contentLenHeader) : NaN;
+        if (Number.isFinite(declaredLen)) {
+          if (declaredLen <= 0) {
+            req.resume();
+            return finishResolve({ statusCode: 400, error: 'Empty encrypted chunk body' });
+          }
+          if (declaredLen > maxChunkBytes) {
+            req.resume();
+            return finishResolve({ statusCode: 413, error: `Chunk exceeds max ciphertext size (${maxChunkBytes} bytes)` });
+          }
+          const projectedFile = rec.totalCipherBytes + rec.inFlightBytes - prevChunkSize + declaredLen;
+          if (projectedFile > maxFileBytes) {
+            req.resume();
+            return finishResolve({ statusCode: 413, error: `Drop exceeds max file quota (${maxFileBytes} bytes)` });
+          }
+          const projectedGlobal = globalBytes - prevChunkSize + declaredLen;
+          if (projectedGlobal > maxGlobalBytes) {
+            req.resume();
+            return finishResolve({ statusCode: 507, error: 'Global async drop storage quota exceeded' });
+          }
+        }
+
+        const tmpName = `chunk-${String(idx).padStart(6, '0')}.enc.tmp-${crypto.randomBytes(6).toString('hex')}`;
+        const tmpPath = path.resolve(rec.dir, tmpName);
+        if (!tmpPath.startsWith(rec.dir + path.sep)) {
+          req.resume();
+          return finishResolve({ statusCode: 400, error: 'Invalid chunk destination' });
+        }
+
+        const ws = fs.createWriteStream(tmpPath, { mode: 0o600 });
+        let receivedBytes = 0;
+        let settled = false;
+
+        const fail = (statusCode, errorMsg) => {
+          if (settled) return;
+          settled = true;
+          if (!rec.deleted) {
+            rec.inFlightBytes = Math.max(0, rec.inFlightBytes - receivedBytes);
+            globalBytes = Math.max(0, globalBytes - receivedBytes);
+          }
+          req.removeListener('data', onData);
+          req.removeListener('end', onEnd);
+          req.removeListener('error', onReqError);
+          req.removeListener('aborted', onAborted);
+          ws.destroy();
+          fs.rm(tmpPath, { force: true }, () => {});
+          // Drain unread bytes briefly so the client receives the HTTP error response cleanly
+          req.resume();
+          finishResolve({ statusCode, error: errorMsg });
+        };
+
+        const onData = (buf) => {
+          if (settled) return;
+          if (rec.deleted || rec.finalized) {
+            return fail(409, 'Async drop finalized or deleted during upload');
+          }
+          const len = buf.length;
+          if (receivedBytes + len > maxChunkBytes) {
+            return fail(413, `Chunk exceeds max ciphertext size (${maxChunkBytes} bytes)`);
+          }
+          const projectedFile = rec.totalCipherBytes + rec.inFlightBytes - prevChunkSize + len;
+          if (projectedFile > maxFileBytes) {
+            return fail(413, `Drop exceeds max file quota (${maxFileBytes} bytes)`);
+          }
+          if (globalBytes - prevChunkSize + len > maxGlobalBytes) {
+            return fail(507, 'Global async drop storage quota exceeded');
+          }
+          receivedBytes += len;
+          rec.inFlightBytes += len;
+          globalBytes += len;
+          rec.lastActivityAt = nowFn();
+          if (!ws.write(buf)) {
+            req.pause();
+            ws.once('drain', () => {
+              if (!settled) req.resume();
+            });
+          }
+        };
+
+        const onEnd = () => {
+          if (settled) return;
+          if (receivedBytes === 0) {
+            return fail(400, 'Empty encrypted chunk body');
+          }
+          ws.end();
+        };
+
+        const onReqError = () => fail(400, 'Upload stream interrupted');
+        const onAborted = () => fail(499, 'Upload aborted by client');
+
+        ws.on('error', () => fail(500, 'Failed writing encrypted chunk to disk'));
+        ws.on('finish', () => {
+          if (settled) return;
+          if (rec.deleted || rec.finalized) {
+            return fail(409, 'Async drop finalized or deleted during upload');
+          }
+          fs.rename(tmpPath, finalPath, (renErr) => {
+            if (renErr) {
+              return fail(500, 'Failed committing encrypted chunk');
+            }
+            if (rec.deleted || rec.finalized) {
+              settled = true;
+              if (!rec.deleted) {
+                rec.inFlightBytes = Math.max(0, rec.inFlightBytes - receivedBytes);
+                globalBytes = Math.max(0, globalBytes - receivedBytes);
+              } else {
+                fs.rm(finalPath, { force: true }, () => {});
+              }
+              return finishResolve({ statusCode: 409, error: 'Async drop finalized or deleted during upload' });
+            }
+            settled = true;
+            // Move bytes from inFlightBytes to committed chunkSizes (accounting for overwrites)
+            rec.inFlightBytes = Math.max(0, rec.inFlightBytes - receivedBytes);
+            const oldSize = rec.chunkSizes.get(idx) || 0;
+            if (oldSize > 0) {
+              rec.totalCipherBytes = Math.max(0, rec.totalCipherBytes - oldSize);
+              globalBytes = Math.max(0, globalBytes - oldSize);
+            }
+            rec.chunkSizes.set(idx, receivedBytes);
+            rec.totalCipherBytes += receivedBytes;
+            rec.lastActivityAt = nowFn();
+            finishResolve({ statusCode: 200, cipherBytes: receivedBytes });
+          });
+        });
+
+        req.on('data', onData);
+        req.on('end', onEnd);
+        req.on('error', onReqError);
+        req.on('aborted', onAborted);
+      } catch {
+        req.resume();
+        finishResolve({ statusCode: 500, error: 'Failed starting encrypted chunk upload' });
+      }
+    });
+  }
+
+  // Startup cleanup: purge all pre-existing qd-* orphan directories (tokens/metadata live in RAM only)
+  try {
+    ensureBaseDir();
+    purgeStartupOrphans();
+    pruneExpired();
+  } catch {}
+
+  const sweeper = setInterval(() => pruneExpired(), 30_000);
+  if (typeof sweeper.unref === 'function') sweeper.unref();
+
+  return {
+    baseDir,
+    maxFileBytes,
+    maxGlobalBytes,
+    ttlMs,
+    unfinalizedTtlMs,
+    maxChunks,
+    maxChunkBytes,
+    drops,
+    getGlobalBytes: () => globalBytes,
+    resolveDropDir,
+    resolveChunkPath,
+    createDrop,
+    getActiveDrop,
+    deleteDrop,
+    pruneExpired,
+    persistState,
+    streamChunkUpload,
+    close() {
+      clearInterval(sweeper);
+    },
+  };
+}
+
 function createWorkbenchServer(options = {}) {
   const maxQveilRooms = Number.isInteger(options.maxQveilRooms) && options.maxQveilRooms > 0
     ? options.maxQveilRooms
@@ -1312,7 +1772,8 @@ function createWorkbenchServer(options = {}) {
     pucTimestampWindowSec,
     hasExplicitWalPath ? null : QVEIL_PUC_SEEN_NONCES
   );
-  return http.createServer(async (req, res) => {
+  const asyncDropStore = createAsyncDropStore(options);
+  const server = http.createServer(async (req, res) => {
     try {
       const urlObj = new URL(req.url || '/', 'http://workbench.local');
       const pathname = urlObj.pathname;
@@ -1998,6 +2459,266 @@ function createWorkbenchServer(options = {}) {
         return sendJson(res, 200, { roomId, messages: msgs });
       }
 
+      // ---- Bounded Zero-Knowledge Async Encrypted File Drop Routes (0 MB Server RAM) ----
+      if (pathname === '/api/qveil/drop/async/create' || pathname.startsWith('/api/qveil/drop/async/')) {
+        const clientIp = getClientIp(req);
+        const loopback = isRequestLoopback(req);
+
+        if (req.method === 'POST' && pathname === '/api/qveil/drop/async/create') {
+          const rl = checkQveilRateLimit(clientIp, Date.now(), loopback);
+          if (!rl.allowed) {
+            return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+          }
+          const body = await readJsonBody(req, 16 * 1024);
+          const declaredCipherBytes = Number.isSafeInteger(body.declaredCipherBytes) && body.declaredCipherBytes >= 0
+            ? body.declaredCipherBytes
+            : 0;
+          const expectedChunks = Number.isSafeInteger(body.expectedChunks) && body.expectedChunks >= 0
+            ? body.expectedChunks
+            : 0;
+          const created = asyncDropStore.createDrop(clientIp, loopback, declaredCipherBytes, expectedChunks);
+          if (created.error) {
+            return sendJson(res, created.statusCode, { error: created.error });
+          }
+          const rec = created.record;
+          return sendJson(res, 200, {
+            dropId: rec.dropId,
+            uploadToken: rec.uploadToken,
+            deleteToken: rec.deleteToken,
+            consumeToken: rec.consumeToken,
+            maxFileBytes: asyncDropStore.maxFileBytes,
+            maxChunks: asyncDropStore.maxChunks,
+            maxChunkBytes: asyncDropStore.maxChunkBytes,
+            ttlSec: Math.floor(asyncDropStore.ttlMs / 1000),
+            expiresAt: rec.expiresAt,
+          });
+        }
+
+        const asyncChunkMatch = pathname.match(/^\/api\/qveil\/drop\/async\/([^/]+)\/chunk\/([^/]+)$/);
+        if (asyncChunkMatch && (req.method === 'PUT' || req.method === 'GET')) {
+          const rl = checkQveilRateLimit(clientIp, Date.now(), loopback, 0.25);
+          if (!rl.allowed) {
+            return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+          }
+          let dropId = '';
+          let rawIdx = '';
+          try {
+            dropId = decodeURIComponent(asyncChunkMatch[1]);
+            rawIdx = decodeURIComponent(asyncChunkMatch[2]);
+          } catch {
+            return sendJson(res, 400, { error: 'Invalid async drop path encoding' });
+          }
+          if (!QVEIL_ASYNC_DROP_ID_RE.test(dropId)) {
+            return sendJson(res, 400, { error: 'Invalid dropId format' });
+          }
+          if (!/^\d+$/.test(rawIdx)) {
+            return sendJson(res, 400, { error: 'Invalid chunk index' });
+          }
+          const idx = Number(rawIdx);
+          if (!Number.isSafeInteger(idx) || idx < 0 || idx >= asyncDropStore.maxChunks) {
+            return sendJson(res, 400, { error: 'Chunk index out of bounds' });
+          }
+
+          if (req.method === 'PUT') {
+            const rec = asyncDropStore.getActiveDrop(dropId);
+            if (!rec) {
+              return sendJson(res, 404, { error: 'Async drop not found or expired' });
+            }
+            const providedToken = extractAsyncDropToken(req, 'x-qveil-upload-token');
+            if (!timingSafeTokenEqual(providedToken, rec.uploadToken)) {
+              return sendJson(res, 403, { error: 'Invalid upload token' });
+            }
+            if (rec.finalized) {
+              return sendJson(res, 409, { error: 'Async drop is already finalized' });
+            }
+            const uploadRes = await asyncDropStore.streamChunkUpload(req, rec, idx);
+            if (uploadRes.error) {
+              if (!res.headersSent) {
+                return sendJson(res, uploadRes.statusCode, { error: uploadRes.error });
+              }
+              return;
+            }
+            return sendJson(res, 200, {
+              ok: true,
+              dropId,
+              index: idx,
+              cipherBytes: uploadRes.cipherBytes,
+            });
+          }
+
+          // GET /api/qveil/drop/async/:dropId/chunk/:idx
+          const rec = asyncDropStore.getActiveDrop(dropId);
+          if (!rec || !rec.finalized) {
+            return sendJson(res, 404, { error: 'Async drop not found or expired' });
+          }
+          if (idx >= rec.totalChunks) {
+            return sendJson(res, 404, { error: 'Encrypted chunk not found' });
+          }
+          const chunkPath = asyncDropStore.resolveChunkPath(rec.dir, idx);
+          if (!chunkPath || !fs.existsSync(chunkPath)) {
+            return sendJson(res, 404, { error: 'Encrypted chunk not found' });
+          }
+          let st;
+          try {
+            st = fs.statSync(chunkPath);
+          } catch {
+            return sendJson(res, 404, { error: 'Encrypted chunk not found' });
+          }
+          const rs = fs.createReadStream(chunkPath);
+          rs.on('error', () => {
+            if (!res.headersSent) {
+              sendJson(res, 404, { error: 'Encrypted chunk unreadable' });
+            } else {
+              res.destroy();
+            }
+          });
+          rs.on('open', () => {
+            if (res.writableEnded || res.destroyed) {
+              rs.destroy();
+              return;
+            }
+            res.writeHead(200, {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': String(st.size),
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            rs.pipe(res);
+          });
+          res.on('close', () => rs.destroy());
+          return;
+        }
+
+        const asyncActionMatch = pathname.match(/^\/api\/qveil\/drop\/async\/([^/]+)\/(finalize|meta|consume)$/);
+        if (asyncActionMatch) {
+          const rl = checkQveilRateLimit(clientIp, Date.now(), loopback);
+          if (!rl.allowed) {
+            return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+          }
+          let dropId = '';
+          try {
+            dropId = decodeURIComponent(asyncActionMatch[1]);
+          } catch {
+            return sendJson(res, 400, { error: 'Invalid dropId encoding' });
+          }
+          if (!QVEIL_ASYNC_DROP_ID_RE.test(dropId)) {
+            return sendJson(res, 400, { error: 'Invalid dropId format' });
+          }
+          const action = asyncActionMatch[2];
+
+          if (action === 'finalize' && req.method === 'POST') {
+            const rec = asyncDropStore.getActiveDrop(dropId);
+            if (!rec) {
+              return sendJson(res, 404, { error: 'Async drop not found or expired' });
+            }
+            const providedToken = extractAsyncDropToken(req, 'x-qveil-upload-token');
+            if (!timingSafeTokenEqual(providedToken, rec.uploadToken)) {
+              return sendJson(res, 403, { error: 'Invalid upload token' });
+            }
+            if (rec.finalized) {
+              return sendJson(res, 409, { error: 'Async drop is already finalized' });
+            }
+            if ((rec.inFlightUploads || 0) > 0) {
+              return sendJson(res, 409, { error: 'Cannot finalize while chunk uploads are in flight' });
+            }
+            const body = await readJsonBody(req, 64 * 1024);
+            if (rec.deleted || !asyncDropStore.getActiveDrop(dropId)) {
+              return sendJson(res, 404, { error: 'Async drop not found or expired' });
+            }
+            if (rec.finalized) {
+              return sendJson(res, 409, { error: 'Async drop is already finalized' });
+            }
+            if ((rec.inFlightUploads || 0) > 0) {
+              return sendJson(res, 409, { error: 'Cannot finalize while chunk uploads are in flight' });
+            }
+            const totalChunks = body.totalChunks;
+            if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > asyncDropStore.maxChunks) {
+              return sendJson(res, 400, { error: `totalChunks must be integer 1..${asyncDropStore.maxChunks}` });
+            }
+            const metaCiphertextB64 = typeof body.metaCiphertextB64 === 'string' ? body.metaCiphertextB64.trim() : '';
+            if (
+              !metaCiphertextB64 ||
+              metaCiphertextB64.length > QVEIL_ASYNC_DROP_MAX_META_B64 ||
+              !/^[A-Za-z0-9+/=_-]+$/.test(metaCiphertextB64)
+            ) {
+              return sendJson(res, 400, { error: 'Valid metaCiphertextB64 required' });
+            }
+            if (rec.chunkSizes.size !== totalChunks) {
+              return sendJson(res, 400, { error: `Uploaded chunk count (${rec.chunkSizes.size}) does not match totalChunks (${totalChunks})` });
+            }
+            let actualCipherSum = 0;
+            for (let i = 0; i < totalChunks; i++) {
+              const sz = rec.chunkSizes.get(i);
+              const cp = asyncDropStore.resolveChunkPath(rec.dir, i);
+              if (!sz || !cp || !fs.existsSync(cp)) {
+                return sendJson(res, 400, { error: `Missing uploaded encrypted chunk #${i}` });
+              }
+              actualCipherSum += sz;
+            }
+            if (actualCipherSum !== rec.totalCipherBytes) {
+              return sendJson(res, 409, { error: 'Uploaded chunk byte accounting mismatch — retry finalize' });
+            }
+            if (body.totalCipherBytes !== undefined && body.totalCipherBytes !== actualCipherSum) {
+              return sendJson(res, 400, { error: 'totalCipherBytes mismatch with uploaded chunks' });
+            }
+            if (actualCipherSum > asyncDropStore.maxFileBytes) {
+              return sendJson(res, 413, { error: 'Drop exceeds max file quota' });
+            }
+            rec.finalized = true;
+            rec.totalChunks = totalChunks;
+            rec.metaCiphertextB64 = metaCiphertextB64;
+            rec.burnAfterDownload = Boolean(body.burnAfterDownload);
+            asyncDropStore.persistState(rec);
+            return sendJson(res, 200, {
+              ok: true,
+              dropId: rec.dropId,
+              totalChunks: rec.totalChunks,
+              totalCipherBytes: rec.totalCipherBytes,
+              burnAfterDownload: rec.burnAfterDownload,
+              expiresAt: rec.expiresAt,
+            });
+          }
+
+          if (action === 'meta' && req.method === 'GET') {
+            asyncDropStore.pruneExpired();
+            const rec = asyncDropStore.getActiveDrop(dropId);
+            if (!rec || !rec.finalized) {
+              return sendJson(res, 404, { error: 'Async drop not found or expired' });
+            }
+            return sendJson(res, 200, {
+              dropId: rec.dropId,
+              totalChunks: rec.totalChunks,
+              totalCipherBytes: rec.totalCipherBytes,
+              metaCiphertextB64: rec.metaCiphertextB64,
+              burnAfterDownload: rec.burnAfterDownload,
+              expiresAt: rec.expiresAt,
+            });
+          }
+
+          if (action === 'consume' && req.method === 'POST') {
+            const rec = asyncDropStore.getActiveDrop(dropId);
+            if (!rec) {
+              return sendJson(res, 404, { error: 'Async drop not found or expired' });
+            }
+            const providedDeleteToken = extractAsyncDropToken(req, 'x-qveil-delete-token');
+            const providedConsumeToken = extractAsyncDropToken(req, 'x-qveil-consume-token');
+            const authorizedByDeleteToken = timingSafeTokenEqual(providedDeleteToken, rec.deleteToken);
+            const authorizedByConsumeToken = Boolean(
+              rec.finalized &&
+              rec.burnAfterDownload === true &&
+              timingSafeTokenEqual(providedConsumeToken, rec.consumeToken)
+            );
+            if (!authorizedByDeleteToken && !authorizedByConsumeToken) {
+              return sendJson(res, 403, { error: 'Valid X-QVeil-Delete-Token or X-QVeil-Consume-Token required' });
+            }
+            asyncDropStore.deleteDrop(dropId);
+            return sendJson(res, 200, { ok: true, deleted: true, dropId });
+          }
+        }
+
+        return sendJson(res, 400, { error: 'Invalid async drop route or method' });
+      }
+
       if (req.method === 'POST' && pathname === '/api/export-intoto') {
         const rl = checkComputeRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req));
         if (!rl.allowed) {
@@ -2050,16 +2771,20 @@ function createWorkbenchServer(options = {}) {
         const cspHeader = isWhisperPage
           ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' https://vpn.tsotchke.net https://whisper.tsotchke.net https://workbench.tsotchke.net; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
           : isDropPage
-            ? "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self' https://vpn.tsotchke.net https:; object-src 'none'; frame-ancestors 'none'"
+            ? "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self' https://vpn.tsotchke.net https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             : "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'";
-        res.writeHead(200, {
+        const headers = {
           'Content-Type': MIME[ext] || 'application/octet-stream',
           'Cache-Control': 'no-cache',
           'X-Content-Type-Options': 'nosniff',
           'X-Frame-Options': 'DENY',
           'Referrer-Policy': 'no-referrer',
           'Content-Security-Policy': cspHeader,
-        });
+        };
+        if (safePath === '/qveil_drop_sw.js') {
+          headers['Service-Worker-Allowed'] = '/';
+        }
+        res.writeHead(200, headers);
         fileStream.pipe(res);
       });
       res.on('close', () => fileStream.destroy());
@@ -2070,6 +2795,11 @@ function createWorkbenchServer(options = {}) {
       }
     }
   });
+  server.on('close', () => {
+    asyncDropStore.close();
+  });
+  server.asyncDropStore = asyncDropStore;
+  return server;
 }
 
 if (require.main === module) {

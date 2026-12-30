@@ -66,6 +66,8 @@ const (
 	whisperSyncChunkMagic      = "QVSC"
 	whisperSyncChunkHeaderLen  = 4 + 16 + 2 + 2 + 2 // magic + chunkSetID + chunkIdx + chunkCount + chunkLen
 	whisperSyncChunkMaxData    = (WhisperCellSize + chacha20poly1305.Overhead) - whisperSyncChunkHeaderLen
+
+	maxConcurrentDropJobs = 4
 )
 
 // WhisperCallSignal represents an end-to-end PQ-ratchet-encrypted 1:1 voice/video call signaling payload.
@@ -186,10 +188,11 @@ type WhisperAppService struct {
 	store             *WhisperStore
 	p2p               *WhisperP2PNode
 	displayName       string
-	relayURL          string
-	burnSecret        []byte
-	requireVPN        bool
-	allowLoopbackHTTP bool
+	relayURL              string
+	burnSecret            []byte
+	requireVPN            bool
+	allowLoopbackHTTP     bool
+	allowLoopbackDropHTTP bool // H-4: strictly false in production Whisper; only unit tests in package qveil may inject true
 
 	mu       sync.Mutex
 	sessions map[string]*WhisperRatchetSession
@@ -217,9 +220,30 @@ type WhisperAppService struct {
 	updateCache         *WhisperUpdateCheckResponse
 	updateCacheAt       time.Time
 
+	dropJobsMu   sync.Mutex
+	dropJobs     map[string]*WhisperDropJob
+	dropJobOrder []string
+
 	stopCh    chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
+}
+
+// WhisperDropJob tracks a background Q-Veil Async File Drop download initiated via Whisper.
+type WhisperDropJob struct {
+	ID          string `json:"id"`
+	DropID      string `json:"dropId"`
+	Status      string `json:"status"` // "running" | "completed" | "failed"
+	Filename    string `json:"filename"`
+	DoneChunks  int    `json:"doneChunks"`
+	TotalChunks int    `json:"totalChunks"`
+	BytesDone   int64  `json:"bytesDone"`
+	TotalBytes  int64  `json:"totalBytes"`
+	SavedPath   string `json:"savedPath,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	Error       string `json:"error,omitempty"`
+	StartedAt   int64  `json:"startedAt"`
+	CompletedAt int64  `json:"completedAt,omitempty"`
 }
 
 type whisperRelayFileMeta struct {
@@ -497,6 +521,7 @@ func NewWhisperAppService(cfg WhisperServiceConfig) (*WhisperAppService, error) 
 		syncPushCh:         make(chan syncPushJob, 128),
 		subs:               make(map[chan WhisperEvent]struct{}),
 		updateCheckURL:     strings.TrimSpace(cfg.UpdateCheckURL),
+		dropJobs:           make(map[string]*WhisperDropJob),
 		stopCh:             make(chan struct{}),
 	}
 
@@ -746,7 +771,8 @@ func (s *WhisperAppService) httpClient() (*http.Client, bool, error) {
 		return nil, false, errors.New("FAIL-CLOSED: Q-Veil VPN is required for Whisper relay traffic but is disconnected")
 	}
 	return &http.Client{
-		Timeout: 15 * time.Second,
+		Transport: NewSafeDropTransport(s.allowLoopbackHTTP),
+		Timeout:   15 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -2739,6 +2765,10 @@ func (s *WhisperAppService) HandlerWithOptions(allowLAN bool) http.Handler {
 	mux.HandleFunc("/api/whisper/call/signal", authed(s.handleCallSignal))
 	mux.HandleFunc("/api/whisper/update-check", authed(s.handleUpdateCheck))
 	mux.HandleFunc("/api/whisper/preferences", authed(s.handlePreferences))
+
+	// Background Q-Veil Async File Drop receiver (zero open browser tab required)
+	mux.HandleFunc("/api/whisper/drop/receive", authed(s.handleDropReceive))
+	mux.HandleFunc("/api/whisper/drop/jobs", authed(s.handleDropJobs))
 
 	// Strict loopback Host-header & anti-framing guard matching DesktopController.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -5623,4 +5653,232 @@ func (s *WhisperAppService) handleUpdateCheck(w http.ResponseWriter, r *http.Req
 	s.updateMu.Unlock()
 
 	_ = json.NewEncoder(w).Encode(result)
+}
+
+func (s *WhisperAppService) handleDropJobs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.dropJobsMu.Lock()
+	jobs := make([]WhisperDropJob, 0, len(s.dropJobOrder))
+	for i := len(s.dropJobOrder) - 1; i >= 0; i-- {
+		id := s.dropJobOrder[i]
+		if j, ok := s.dropJobs[id]; ok && j != nil {
+			jobs = append(jobs, *j)
+		}
+	}
+	s.dropJobsMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"jobs": jobs,
+	})
+}
+
+func (s *WhisperAppService) handleDropReceive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+	var req struct {
+		URL    string `json:"url"`
+		PIN    string `json:"pin"`
+		OutDir string `json:"outDir"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	parsed, err := ParseDropURL(req.URL)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if parsed.Mode != "async" {
+		http.Error(w, "only #async=... offline drop URLs are supported for background download", http.StatusBadRequest)
+		return
+	}
+	if err := validateSafeRemoteURL(parsed.BaseURL, s.allowLoopbackDropHTTP); err != nil {
+		http.Error(w, "unsafe drop server URL: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if parsed.PinRequired && strings.TrimSpace(req.PIN) == "" {
+		http.Error(w, "pairing PIN is required for this drop", http.StatusBadRequest)
+		return
+	}
+
+	// H-4: Strictly confine Whisper drop downloads to ~/Downloads (never allow API callers to write
+	// to arbitrary paths like ~/Library/LaunchAgents or ~/.ssh/authorized_keys).
+	downloadsDir, err := ResolveDefaultDownloadsDir()
+	if err != nil {
+		http.Error(w, "failed to resolve ~/Downloads directory: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	cleanDownloads, err := filepath.Abs(filepath.Clean(downloadsDir))
+	if err != nil {
+		http.Error(w, "failed to resolve ~/Downloads directory: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if strings.TrimSpace(req.OutDir) != "" {
+		expandedReqDir, expErr := ExpandDropOutputDir(req.OutDir)
+		if expErr != nil {
+			http.Error(w, "custom outDir outside ~/Downloads is forbidden", http.StatusBadRequest)
+			return
+		}
+		absReqDir, absErr := filepath.Abs(filepath.Clean(expandedReqDir))
+		if absErr != nil || absReqDir != cleanDownloads {
+			http.Error(w, "custom outDir outside ~/Downloads is forbidden", http.StatusBadRequest)
+			return
+		}
+	}
+	outDir := cleanDownloads
+
+	baseCli, usingProxy, cliErr := s.httpClient()
+	if cliErr != nil {
+		http.Error(w, cliErr.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	var dropTransport http.RoundTripper
+	if usingProxy {
+		dropTransport = baseCli.Transport
+	} else {
+		dropTransport = NewSafeDropTransport(s.allowLoopbackDropHTTP)
+	}
+	dlClient := &http.Client{
+		Transport:     dropTransport,
+		Timeout:       60 * time.Second,
+		CheckRedirect: baseCli.CheckRedirect,
+	}
+
+	var idRand [8]byte
+	_, _ = rand.Read(idRand[:])
+	jobID := "dj-" + hex.EncodeToString(idRand[:])
+	nowUnix := time.Now().UTC().Unix()
+	job := &WhisperDropJob{
+		ID:        jobID,
+		DropID:    parsed.DropID,
+		Status:    "running",
+		StartedAt: nowUnix,
+	}
+
+	s.dropJobsMu.Lock()
+	if s.dropJobs == nil {
+		s.dropJobs = make(map[string]*WhisperDropJob)
+	}
+	activeRunning := 0
+	for _, existing := range s.dropJobs {
+		if existing != nil && existing.Status == "running" {
+			activeRunning++
+		}
+	}
+	if activeRunning >= maxConcurrentDropJobs {
+		s.dropJobsMu.Unlock()
+		http.Error(w, fmt.Sprintf("too many concurrent drop downloads (limit %d)", maxConcurrentDropJobs), http.StatusTooManyRequests)
+		return
+	}
+	s.dropJobs[jobID] = job
+	s.dropJobOrder = append(s.dropJobOrder, jobID)
+	// Keep at most 50 recent jobs in memory
+	for len(s.dropJobOrder) > 50 {
+		evictIdx := -1
+		for idx, oldID := range s.dropJobOrder {
+			if oldJob, ok := s.dropJobs[oldID]; ok && oldJob.Status != "running" {
+				evictIdx = idx
+				break
+			}
+		}
+		if evictIdx == -1 {
+			break
+		}
+		evictID := s.dropJobOrder[evictIdx]
+		s.dropJobOrder = append(s.dropJobOrder[:evictIdx], s.dropJobOrder[evictIdx+1:]...)
+		delete(s.dropJobs, evictID)
+	}
+	snapshot := *job
+	s.dropJobsMu.Unlock()
+
+	s.wg.Add(1)
+	go func(rawURL, pin, targetDir string, allowLoopbackDrop bool) {
+		defer s.wg.Done()
+		dlCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-s.stopCh:
+				cancel()
+			case <-dlCtx.Done():
+			}
+		}()
+
+		res, dlErr := ReceiveAsyncDrop(dlCtx, AsyncDropReceiveOptions{
+			URL:               rawURL,
+			PIN:               pin,
+			OutputDir:         targetDir,
+			HTTPClient:        dlClient,
+			Concurrency:       4,
+			AllowLoopbackHTTP: allowLoopbackDrop,
+			OnProgress: func(p AsyncDropProgress) {
+				s.dropJobsMu.Lock()
+				if cur, ok := s.dropJobs[jobID]; ok {
+					cur.Filename = p.Filename
+					cur.DoneChunks = p.DoneChunks
+					cur.TotalChunks = p.TotalChunks
+					cur.BytesDone = p.BytesDone
+					cur.TotalBytes = p.TotalBytes
+				}
+				s.dropJobsMu.Unlock()
+			},
+		})
+
+		doneAt := time.Now().UTC().Unix()
+		if dlErr != nil {
+			s.dropJobsMu.Lock()
+			if cur, ok := s.dropJobs[jobID]; ok {
+				cur.Status = "failed"
+				cur.Error = dlErr.Error()
+				cur.CompletedAt = doneAt
+			}
+			s.dropJobsMu.Unlock()
+			s.publishEvent(WhisperEvent{
+				Type:          "notification",
+				SenderName:    "Q-Veil File Drop",
+				Preview:       "Background file drop failed: " + sanitizeNotificationPreview(dlErr.Error()),
+				Timestamp:     doneAt,
+				TimestampUnix: doneAt,
+			})
+			return
+		}
+
+		s.dropJobsMu.Lock()
+		if cur, ok := s.dropJobs[jobID]; ok {
+			cur.Status = "completed"
+			cur.Filename = res.Filename
+			cur.DoneChunks = res.TotalChunks
+			cur.TotalChunks = res.TotalChunks
+			cur.BytesDone = res.Size
+			cur.TotalBytes = res.Size
+			cur.SavedPath = res.SavedPath
+			cur.SHA256 = res.SHA256
+			cur.CompletedAt = doneAt
+		}
+		s.dropJobsMu.Unlock()
+
+		s.publishEvent(WhisperEvent{
+			Type:          "notification",
+			SenderName:    "Q-Veil File Drop",
+			Preview:       sanitizeNotificationPreview("Downloaded " + res.Filename + " to " + res.SavedPath),
+			Timestamp:     doneAt,
+			TimestampUnix: doneAt,
+		})
+	}(req.URL, req.PIN, outDir, s.allowLoopbackDropHTTP)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(snapshot)
 }

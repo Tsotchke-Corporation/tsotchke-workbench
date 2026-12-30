@@ -9,15 +9,30 @@
     * { box-sizing:border-box; }
     body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); min-height:100vh; display:flex; justify-content:center; padding:24px 16px; }
     .wrap { width:100%; max-width:780px; }
-    .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; flex-wrap:wrap; gap:10px; }
+    .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; flex-wrap:wrap; gap:10px; }
     .brand { font-size:20px; font-weight:700; letter-spacing:.02em; }
     .brand span { color:var(--accent); }
     .pill { font-size:12px; padding:5px 11px; border-radius:999px; background:#152035; border:1px solid var(--border); color:var(--muted); font-weight:600; }
     .pill.ok { background:rgba(52,211,153,.14); border-color:rgba(52,211,153,.4); color:var(--ok); }
     .pill.err { background:rgba(248,113,113,.16); border-color:rgba(248,113,113,.5); color:#fca5a5; }
+    .prefs-bar { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px; padding:10px 14px; background:#0c1322; border:1px solid var(--border); border-radius:12px; font-size:13px; }
+    .toggle-label { display:inline-flex; align-items:center; gap:8px; cursor:pointer; color:var(--fg); font-weight:500; }
+    .toggle-label input[type=checkbox] { width:16px; height:16px; accent-color:var(--accent); cursor:pointer; }
+    .vault-banner { background:rgba(16,185,129,.09); border:1px solid rgba(52,211,153,.45); border-radius:14px; padding:14px 16px; margin-bottom:16px; }
+    .vault-header { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+    .vault-title { font-size:14px; font-weight:700; color:var(--ok); }
+    .vault-sub { font-size:12px; color:var(--muted); margin-bottom:10px; }
+    .vault-list { display:flex; flex-direction:column; gap:8px; }
+    .vault-item { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; background:#0a101d; border:1px solid var(--border); border-radius:10px; padding:10px 12px; }
+    .vault-item-meta { display:flex; flex-direction:column; gap:2px; min-width:0; }
+    .vault-item-name { font-size:13px; font-weight:700; color:var(--fg); word-break:break-word; }
+    .vault-item-info { font-size:11px; color:var(--muted); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .vault-item-actions { display:flex; gap:8px; flex-wrap:wrap; }
+    .vault-item-actions button { padding:7px 12px; font-size:12px; }
     .security-alert { background:rgba(153,27,27,.28); border:2px solid var(--err); color:#fecaca; border-radius:12px; padding:12px 14px; margin-bottom:12px; font-size:13px; font-weight:700; line-height:1.45; }
     .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:22px; margin-bottom:16px; }
     h1 { margin:0 0 8px; font-size:26px; }
+    h2 { margin:0 0 8px; font-size:18px; }
     p.sub { margin:0 0 18px; color:var(--muted); font-size:14px; line-height:1.6; }
     .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
     input[type=text], textarea { width:100%; background:#0a101d; border:1px solid var(--border); color:var(--fg); border-radius:10px; padding:11px 13px; font-size:14px; outline:none; }
@@ -28,6 +43,7 @@
     .danger { background:#991b1b; color:#fff; }
     .hidden { display:none !important; }
     .invite-box { background:#0a101d; border:1px dashed var(--accent); border-radius:12px; padding:14px; margin-top:14px; }
+    .async-box { background:#0b1324; border:1px solid rgba(34,211,238,.35); border-radius:14px; padding:16px; margin-bottom:16px; }
     .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#7dd3fc; word-break:break-all; }
     #chat-log { height:300px; overflow-y:auto; background:#0a101d; border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px; display:flex; flex-direction:column; gap:10px; }
     .msg { max-width:82%; padding:10px 13px; border-radius:12px; font-size:14px; line-height:1.5; }
@@ -73,10 +89,42 @@
       <div id="crypto-pill" class="pill" role="status" aria-live="polite">Loading Moonlab PQC WASM (100 KB)...</div>
     </div>
 
-    <!-- Landing / Room Create -->
+    <!-- Auto-Download Preference Bar (persisted in localStorage, ON by default) -->
+    <div class="prefs-bar">
+      <label class="toggle-label">
+        <input id="auto-download-toggle" type="checkbox" checked />
+        <span>Auto-download files immediately when complete</span>
+      </label>
+      <span id="sw-status-pill" class="pill" style="font-size:11px;padding:3px 9px;">Zero-RAM OPFS Streaming Ready</span>
+    </div>
+
+    <!-- Completed OPFS Offline Vault Banner (survives closing tab / browser restart) -->
+    <div id="vault-banner" class="vault-banner hidden" role="region" aria-label="Completed Files Saved Offline">
+      <div class="vault-header">
+        <div class="vault-title">Completed Files Saved Offline (Survives Closing Tab)</div>
+      </div>
+      <div class="vault-sub">Decrypted and verified locally in OPFS disk storage. Re-download anytime within 24 hours with zero re-transfer, or burn to erase immediately.</div>
+      <div id="vault-list" class="vault-list"></div>
+    </div>
+
+    <!-- Landing / Async Drop & Live Room Create -->
     <div id="view-start" class="card">
       <h1>Post-Quantum Secret Room &amp; File Drop</h1>
-      <p class="sub">Share secrets, <code>.env</code> files, seed phrases, or multi-GB models end-to-end encrypted directly in your browser using <strong>X25519 + ML-KEM-1024 + HQC-256 + ML-DSA-87 + AES-256-GCM</strong>. Zero accounts. Zero server decryption. RAM-only blind relay.</p>
+      <p class="sub">Share secrets, <code>.env</code> files, seed phrases, or multi-GB archives end-to-end encrypted directly in your browser using <strong>X25519 + ML-KEM-1024 + HQC-256 + ML-DSA-87 + AES-256-GCM</strong>. Zero accounts. Zero server decryption.</p>
+
+      <!-- Async Receive Box (shown automatically when opening #async=<dropId>&ak=...) -->
+      <div id="async-receive-box" class="async-box hidden">
+        <div style="font-size:15px;font-weight:700;color:var(--accent);margin-bottom:6px;">Async / Offline Encrypted File Drop Ready</div>
+        <div id="async-rx-status" aria-live="polite" style="font-size:13px;color:var(--muted);margin-bottom:10px;">
+          Zero-knowledge AES-256-GCM decryption key stays strictly in your browser URL fragment.
+        </div>
+        <div id="async-rx-pin-row" class="row hidden" style="margin-bottom:10px;">
+          <input id="async-rx-pin-input" type="text" inputmode="numeric" maxlength="32" aria-label="6-digit Pairing PIN for async drop" placeholder="Enter 6-digit Pairing PIN..." style="flex:1;min-width:180px;" />
+          <button id="async-rx-start-btn" class="primary" type="button">Decrypt &amp; Download</button>
+        </div>
+        <div id="async-rx-progress"></div>
+        <div id="async-rx-done" class="hidden" style="margin-top:10px;"></div>
+      </div>
 
       <!-- Click-to-Join Bot Shield (shown when opening #r=... invite links) -->
       <div id="bot-shield-box" class="invite-box hidden" style="margin-top:0;margin-bottom:16px;border-style:solid;">
@@ -95,8 +143,42 @@
         </div>
       </div>
 
+      <!-- Async / Offline Encrypted Drop (No Live Tab Needed) -->
+      <div id="async-send-box" class="async-box">
+        <h2>Async / Offline Encrypted Drop (No Live Tab Needed)</h2>
+        <p style="margin:0 0 12px;color:var(--muted);font-size:13px;line-height:1.5;">
+          Upload up to <strong>600 MB</strong> encrypted with a random 256-bit AES-256-GCM key kept strictly in the <code>#fragment</code> (the server never sees the key, filename, or plaintext). <strong>Both sender and receiver can close their tabs</strong> — opening the link anytime in the next 2 hours auto-downloads straight to disk.
+        </p>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="async-pin-input" type="text" inputmode="numeric" maxlength="32" aria-label="Optional 6-digit Pairing PIN for async drop" placeholder="Optional 6-digit Pairing PIN..." style="flex:1;min-width:170px;max-width:230px;" />
+          <button id="async-gen-pin-btn" class="ghost" type="button">Generate 6-Digit PIN</button>
+          <label class="toggle-label" style="font-size:12.5px;">
+            <input id="async-burn-toggle" type="checkbox" checked />
+            <span>Burn after download</span>
+          </label>
+        </div>
+        <div id="async-file-dropzone" class="dropzone" role="button" tabindex="0" aria-label="Drop or select a file for Async Offline Encrypted Drop" style="margin-top:0;">
+          <span id="async-dropzone-label">Drop a file here (or click to choose, up to 600 MB) — Encrypt &amp; Upload for Offline Auto-Download</span>
+          <input id="async-file-input" type="file" class="hidden" />
+        </div>
+        <div id="async-tx-progress" style="margin-top:10px;"></div>
+        <div id="async-invite-box" class="invite-box hidden">
+          <div style="font-size:13px;margin-bottom:6px;">
+            <strong style="color:var(--ok);">Upload complete — you can safely close this tab now!</strong>
+            Share this zero-knowledge link (valid 2 hours; the <code>#async=...&amp;ak=...</code> key never touches the server):
+          </div>
+          <div id="async-invite-link" class="mono"></div>
+          <div id="async-invite-pin-note" class="hidden" style="font-size:12px;color:var(--ok);margin-top:6px;">Pairing PIN active (NOT in URL — share PIN separately): <code id="async-invite-pin-val" class="mono"></code></div>
+          <div id="async-invite-meta" style="font-size:12px;color:var(--muted);margin-top:6px;"></div>
+          <div class="row" style="margin-top:10px;">
+            <button id="copy-async-link-btn" class="primary" type="button">Copy Async Drop Link</button>
+            <button id="burn-async-drop-btn" class="danger" type="button">Burn Drop Now</button>
+          </div>
+        </div>
+      </div>
+
       <div style="margin-bottom:12px;">
-        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Create a locked 2-party room or 1:N Broadcast Room (optional 6-digit Pairing PIN is mixed into HKDF keys &amp; never put in the URL):</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Or create a live locked 2-party room (up to 50 GB) or 1:N Broadcast Room (optional 6-digit Pairing PIN is mixed into HKDF keys &amp; never put in the URL):</div>
         <div class="row">
           <input id="create-pin-input" type="text" inputmode="numeric" maxlength="12" aria-label="Optional 6-digit Pairing PIN for new room" placeholder="Optional 6-digit Pairing PIN..." style="flex:1;min-width:180px;max-width:240px;" />
           <button id="gen-pin-btn" class="ghost" type="button">Generate 6-Digit PIN</button>
@@ -106,11 +188,11 @@
       </div>
 
       <div style="border-top:1px solid var(--border);padding-top:12px;">
-        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Or join an existing room:</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Or join an existing live room or paste an <code>#async=...</code> link:</div>
         <div class="row">
-          <input id="join-room-input" type="text" aria-label="Room ID or invite link to join" placeholder="Paste room ID or #r=... invite link to join..." style="flex:2;min-width:220px;" />
+          <input id="join-room-input" type="text" aria-label="Room ID or invite link to join" placeholder="Paste room ID, #r=... invite link, or #async=... drop link..." style="flex:2;min-width:220px;" />
           <input id="join-pin-input" type="text" inputmode="numeric" maxlength="12" aria-label="Optional 6-digit Pairing PIN to join room" placeholder="6-digit PIN (optional)" style="flex:1;min-width:140px;max-width:180px;" />
-          <button id="join-room-btn" class="ghost">Join Room</button>
+          <button id="join-room-btn" class="ghost">Join / Open</button>
         </div>
       </div>
 
@@ -216,12 +298,12 @@
     </footer>
   </div>
 
-  <script src="/moonlab_pqc_wasm.js?v=20261230q"></script>
-  <script src="/qip01_browser.js?v=20261230q"></script>
-  <script src="/qveil_room.js?v=20261230q"></script>
-  <script src="/qveil_fec.js?v=20261230q"></script>
-  <script src="/qveil_webcodecs.js?v=20261230q"></script>
-  <script src="/qveil_livestream.js?v=20261230q"></script>
-  <script src="/drop.js?v=20261230q"></script>
+  <script src="/moonlab_pqc_wasm.js?v=20261230r"></script>
+  <script src="/qip01_browser.js?v=20261230r"></script>
+  <script src="/qveil_room.js?v=20261230r"></script>
+  <script src="/qveil_fec.js?v=20261230r"></script>
+  <script src="/qveil_webcodecs.js?v=20261230r"></script>
+  <script src="/qveil_livestream.js?v=20261230r"></script>
+  <script src="/drop.js?v=20261230r"></script>
 </body>
 </html>

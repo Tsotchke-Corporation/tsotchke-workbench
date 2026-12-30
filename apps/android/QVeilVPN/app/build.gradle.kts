@@ -14,8 +14,8 @@ android {
         targetSdk = 35
         val envVerName = System.getenv("QVEIL_VERSION_NAME")?.removePrefix("v")?.takeIf { it.isNotBlank() }
         val envVerCode = System.getenv("QVEIL_VERSION_CODE")?.toIntOrNull()
-        versionCode = envVerCode ?: 168
-        versionName = envVerName ?: "1.6.8"
+        versionCode = envVerCode ?: 10609
+        versionName = envVerName ?: "1.6.9"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -27,12 +27,20 @@ android {
 
     signingConfigs {
         val ksPath = System.getenv("QVEIL_ANDROID_KEYSTORE")
+            ?.takeIf { it.isNotBlank() }
+            ?: System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
         if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
             create("release") {
                 storeFile = file(ksPath)
-                storePassword = System.getenv("QVEIL_ANDROID_STORE_PASS") ?: ""
-                keyAlias = System.getenv("QVEIL_ANDROID_KEY_ALIAS") ?: "qveil-release"
-                keyPassword = System.getenv("QVEIL_ANDROID_KEY_PASS") ?: ""
+                storePassword = System.getenv("QVEIL_ANDROID_STORE_PASS")
+                    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                    ?: ""
+                keyAlias = System.getenv("QVEIL_ANDROID_KEY_ALIAS")
+                    ?: System.getenv("ANDROID_KEY_ALIAS")
+                    ?: "qveil-release"
+                keyPassword = System.getenv("QVEIL_ANDROID_KEY_PASS")
+                    ?: System.getenv("ANDROID_KEY_PASSWORD")
+                    ?: ""
             }
         }
     }
@@ -73,6 +81,14 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+
+    // Apache-2.0 open-source CameraX + ZXing Core (zero Google Play Services / MLKit)
+    val cameraXVersion = "1.4.1"
+    implementation("androidx.camera:camera-core:$cameraXVersion")
+    implementation("androidx.camera:camera-camera2:$cameraXVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
+    implementation("androidx.camera:camera-view:$cameraXVersion")
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
 }

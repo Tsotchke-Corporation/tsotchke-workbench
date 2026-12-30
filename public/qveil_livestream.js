@@ -24,8 +24,28 @@
   const MAX_RATCHET_CATCHUP = 64; // Bounded catch-up steps from a verified broadcast ratchet anchor
   const FEC_PRUNE_INTERVAL_MS = 2000;
   const FEC_MAX_BLOCK_AGE_MS = 5000;
+  const DEFAULT_SEEN_FRAME_WINDOW = 2048; // Bounded sequence-number dedup window for WT + HTTP/SSE dual-delivery
+  const DUAL_DELIVERY_REORDER_WINDOW = 64;
+  const DUAL_DELIVERY_FEC_SHARD_BYTES = 1080; // 1080B shard + 12B FEC hdr + 25B UFTv2 hdr = 1117B <= 1150B datagram!
+  const UFT_V2_CLASS_LIVE_VIDEO = 0x01;
+  const UFT_V2_FLAG_KEYFRAME = 1 << 0;
+  const UFT_V2_FLAG_COVER = 1 << 1;
+  const UFT_V2_FLAG_FEC = 1 << 2;
+  const UFT_V2_FLAG_INIT = 1 << 4;
+  const UFT_V2_FLAG_INIT_REPIN = 1 << 5;
+  const FEC_PACKET_MAGIC = 0x58;
   const HKDF_SALT = new TextEncoder().encode('qveil-pq-livestream-salt-v1');
   const RATCHET_HKDF_SALT = new TextEncoder().encode('qveil-pq-livestream-ratchet-salt-v2');
+
+  function computeStreamSenderKID(streamId) {
+    const str = (typeof streamId === 'string' && streamId.length > 0) ? streamId : 'default';
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+  }
 
   function getQVeilFec(override) {
     if (override && typeof override.FecFramePacketizer === 'function') return override;
@@ -152,6 +172,16 @@
       off += a.length;
     }
     return out;
+  }
+
+  function bytesEqual(a, b) {
+    if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return false;
+    if (a.byteLength !== b.byteLength) return false;
+    let diff = 0;
+    for (let i = 0; i < a.byteLength; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff === 0;
   }
 
   function canonicalizeJson(val) {
@@ -985,8 +1015,17 @@
       fecModule = null,
       webTransportDiscoveryUrl = '',
       enableWebTransportUpgrade = false,
+      enableWebTransportDualDelivery = false,
+      webTransportAutoReconnect = null,
+      webTransportReconnectBaseMs = 500,
+      webTransportMaxReconnectAttempts = 10,
+      webTransportConnectTimeoutMs = 2500,
+      maxWebTransportProbes = 2,
+      seenFrameSeqWindowSize = DEFAULT_SEEN_FRAME_WINDOW,
+      sframeContext = null,
       webCodecsModule = null,
       webTransportFetch = null,
+      webTransport = undefined,
       codecPref = null,
       expectedBroadcasterPin = '',
       pqc = null,
@@ -1012,20 +1051,61 @@
       this._fecModule = fecModule;
       this._txFecPacketizer = null;
       this._rxFecPacketizer = null;
+      this._wtRxFecPacketizer = null;
       this._fecPruneTimer = null;
       this._fecStandbyLogged = false;
       this.fecRecoveredFrames = 0;
+      this.enableWebTransportDualDelivery = Boolean(enableWebTransportDualDelivery);
       this.enableWebTransportUpgrade = Boolean(
         enableWebTransportUpgrade ||
+        this.enableWebTransportDualDelivery ||
         (typeof webTransportDiscoveryUrl === 'string' && webTransportDiscoveryUrl.trim().length > 0)
       );
       this.webTransportDiscoveryUrl = (typeof webTransportDiscoveryUrl === 'string' && webTransportDiscoveryUrl.trim().length > 0)
         ? webTransportDiscoveryUrl.trim()
         : 'https://vpn.tsotchke.net/v1/uft/relays';
+      this._wtAutoReconnect = webTransportAutoReconnect !== null
+        ? Boolean(webTransportAutoReconnect)
+        : this.enableWebTransportDualDelivery;
+      this._wtReconnectBaseMs =
+        typeof webTransportReconnectBaseMs === 'number' && Number.isFinite(webTransportReconnectBaseMs) && webTransportReconnectBaseMs > 0
+          ? webTransportReconnectBaseMs
+          : 500;
+      this._wtMaxReconnectAttempts =
+        typeof webTransportMaxReconnectAttempts === 'number' && webTransportMaxReconnectAttempts >= 0
+          ? webTransportMaxReconnectAttempts
+          : 10;
+      this._wtConnectTimeoutMs =
+        typeof webTransportConnectTimeoutMs === 'number' && Number.isFinite(webTransportConnectTimeoutMs) && webTransportConnectTimeoutMs > 0
+          ? webTransportConnectTimeoutMs
+          : 2500;
+      this.maxWebTransportProbes =
+        Number.isInteger(maxWebTransportProbes) && maxWebTransportProbes > 0
+          ? maxWebTransportProbes
+          : 2;
       this._webCodecsModule = webCodecsModule || null;
       this._webTransportFetch = typeof webTransportFetch === 'function' ? webTransportFetch : null;
+      this._webTransportCtor = webTransport;
       this._wtBridge = null;
       this._wtRelay = null;
+      this._wtSubBridge = null;
+      this._wtSubRelay = null;
+      this._wtSubConnecting = false;
+      this._wtUpgradeGen = 0;
+      this._wtSubGen = 0;
+      this._wtUpgradePromise = null;
+      this.droppedMseOutOfOrderFrames = 0;
+      this._sframeContext = sframeContext || null;
+      this.seenFrameSeqWindowSize =
+        Number.isInteger(seenFrameSeqWindowSize) && seenFrameSeqWindowSize > 0
+          ? seenFrameSeqWindowSize
+          : DEFAULT_SEEN_FRAME_WINDOW;
+      this.seenFrameSeqs = new Set();
+      this._inFlightFrameSeqs = new Map();
+      this.wtFramesRx = 0;
+      this.sseFramesRx = 0;
+      this.dedupedFrames = 0;
+      this.activeMediaTransport = 'http_sse';
       this._transportMode = (roomClient && typeof roomClient.transport === 'string' && roomClient.transport)
         ? roomClient.transport
         : 'relay';
@@ -1186,6 +1266,9 @@
         ? this.roomClient.transport
         : 'relay';
       this._transportMode = fallbackTransport;
+      if (!this._wtSubBridge || !this._wtSubBridge.connected) {
+        this.activeMediaTransport = 'http_sse';
+      }
       if (prev && typeof prev.close === 'function') {
         try {
           await prev.close();
@@ -1196,10 +1279,84 @@
           type: 'webtransport_fallback',
           reason,
           transportMode: this._transportMode,
+          activeMediaTransport: this.activeMediaTransport,
           message: `WebTransport unavailable (${reason}) — using reliable HTTP/SSE relay`,
         });
         this._emitStats();
       }
+    }
+
+    async _teardownSubscriberWebTransport(reason = null) {
+      const prev = this._wtSubBridge;
+      this._wtSubBridge = null;
+      this._wtSubRelay = null;
+      this._wtSubConnecting = false;
+      if (!this._wtBridge || !this._wtBridge.connected) {
+        this.activeMediaTransport = 'http_sse';
+      }
+      if (this._wtRxFecPacketizer) {
+        if (typeof this._wtRxFecPacketizer.destroy === 'function') this._wtRxFecPacketizer.destroy();
+        else if (typeof this._wtRxFecPacketizer.clear === 'function') this._wtRxFecPacketizer.clear();
+        this._wtRxFecPacketizer = null;
+      }
+      if (prev && typeof prev.close === 'function') {
+        try {
+          await prev.close();
+        } catch (_e) {}
+      }
+      if (reason) {
+        this.onEvent({
+          type: 'webtransport_fallback',
+          role: 'subscriber',
+          reason,
+          activeMediaTransport: this.activeMediaTransport,
+          message: `Subscriber WebTransport RX unavailable (${reason}) — continuing on HTTP/SSE`,
+        });
+        this._emitStats();
+      }
+    }
+
+    _markFrameSeqSeen(dedupKey) {
+      if (this.seenFrameSeqs.has(dedupKey)) return;
+      while (this.seenFrameSeqs.size >= this.seenFrameSeqWindowSize) {
+        const oldest = this.seenFrameSeqs.values().next().value;
+        this.seenFrameSeqs.delete(oldest);
+      }
+      this.seenFrameSeqs.add(dedupKey);
+    }
+
+    _clearSeenFrameSeqs() {
+      this.seenFrameSeqs.clear();
+      this._inFlightFrameSeqs.clear();
+    }
+
+    _resolveWebTransportCtor(override) {
+      if (override !== undefined) {
+        return typeof override === 'function' ? override : undefined;
+      }
+      if (this._webTransportCtor !== undefined) {
+        return typeof this._webTransportCtor === 'function' ? this._webTransportCtor : undefined;
+      }
+      return (typeof globalThis !== 'undefined' && typeof globalThis.WebTransport === 'function')
+        ? globalThis.WebTransport
+        : undefined;
+    }
+
+    getTransportTelemetry() {
+      return {
+        wtFramesRx: this.wtFramesRx,
+        sseFramesRx: this.sseFramesRx,
+        dedupedFrames: this.dedupedFrames,
+        activeMediaTransport: this.activeMediaTransport,
+        dualDeliveryEnabled: this.enableWebTransportDualDelivery,
+        webTransportConnected: Boolean(
+          (this._wtBridge && this._wtBridge.connected) ||
+          (this._wtSubBridge && this._wtSubBridge.connected)
+        ),
+        webTransportRelay: this._wtSubRelay
+          ? this._wtSubRelay.webTransportUrl
+          : (this._wtRelay ? this._wtRelay.webTransportUrl : null),
+      };
     }
 
     /**
@@ -1210,26 +1367,26 @@
      */
     async tryUpgradeWebTransport(opts = {}) {
       const options = opts && typeof opts === 'object' ? opts : {};
+      const upgradeGen = this._wtUpgradeGen;
       const fallbackTransport = (this.roomClient && typeof this.roomClient.transport === 'string' && this.roomClient.transport)
         ? this.roomClient.transport
         : 'relay';
       if (!options.force && (!this.roomClient || this.roomClient.mode !== 'broadcast')) {
         this._transportMode = fallbackTransport;
-        return { upgraded: false, transportMode: this._transportMode, reason: 'not_broadcast_mode' };
+        this.activeMediaTransport = 'http_sse';
+        return { upgraded: false, transportMode: this._transportMode, activeMediaTransport: this.activeMediaTransport, reason: 'not_broadcast_mode' };
       }
 
-      const WT = typeof options.WebTransport === 'function'
-        ? options.WebTransport
-        : (typeof globalThis !== 'undefined' ? globalThis.WebTransport : undefined);
+      const WT = this._resolveWebTransportCtor(options.WebTransport);
       if (typeof WT !== 'function') {
         await this._teardownWebTransport('webtransport_unavailable');
-        return { upgraded: false, transportMode: this._transportMode, reason: 'webtransport_unavailable' };
+        return { upgraded: false, transportMode: this._transportMode, activeMediaTransport: this.activeMediaTransport, reason: 'webtransport_unavailable' };
       }
 
       const wcMod = getQVeilWebCodecs(options.webCodecsModule || this._webCodecsModule);
       if (!wcMod) {
         await this._teardownWebTransport('webcodecs_module_unavailable');
-        return { upgraded: false, transportMode: this._transportMode, reason: 'webcodecs_module_unavailable' };
+        return { upgraded: false, transportMode: this._transportMode, activeMediaTransport: this.activeMediaTransport, reason: 'webcodecs_module_unavailable' };
       }
 
       const discoveryUrl = (typeof options.discoveryUrl === 'string' && options.discoveryUrl.trim())
@@ -1239,10 +1396,23 @@
         fetchFn: options.fetchFn || this._webTransportFetch,
         timeoutMs: options.timeoutMs || 3000,
       });
+      if (this._wtUpgradeGen !== upgradeGen) {
+        return { upgraded: false, transportMode: this._transportMode, activeMediaTransport: this.activeMediaTransport, reason: 'stopped_during_upgrade' };
+      }
       if (!Array.isArray(relays) || relays.length === 0) {
         await this._teardownWebTransport('no_pinned_relays');
-        return { upgraded: false, transportMode: this._transportMode, reason: 'no_pinned_relays' };
+        return { upgraded: false, transportMode: this._transportMode, activeMediaTransport: this.activeMediaTransport, reason: 'no_pinned_relays' };
       }
+
+      const maxProbes =
+        Number.isInteger(options.maxWebTransportProbes) && options.maxWebTransportProbes > 0
+          ? options.maxWebTransportProbes
+          : this.maxWebTransportProbes;
+      const connectTimeoutMs =
+        typeof options.connectTimeoutMs === 'number' && Number.isFinite(options.connectTimeoutMs) && options.connectTimeoutMs > 0
+          ? options.connectTimeoutMs
+          : this._wtConnectTimeoutMs;
+      const relaysToProbe = relays.slice(0, maxProbes);
 
       const roomId = (this.roomClient && typeof this.roomClient.roomId === 'string' && this.roomClient.roomId)
         ? this.roomClient.roomId
@@ -1252,7 +1422,10 @@
         : (this.roomClient && this.roomClient.role === 'responder' ? 'subscriber' : 'publisher');
 
       let lastReason = 'connect_failed';
-      for (const relay of relays) {
+      for (const relay of relaysToProbe) {
+        if (this._wtUpgradeGen !== upgradeGen) {
+          return { upgraded: false, transportMode: this._transportMode, activeMediaTransport: this.activeMediaTransport, reason: 'stopped_during_upgrade' };
+        }
         let bridge = null;
         try {
           bridge = new wcMod.UftWebTransportBridge({
@@ -1260,6 +1433,7 @@
             roomId,
             role,
             serverCertificateHashes: relay.serverCertificateHashes,
+            connectTimeoutMs,
             WebTransport: WT,
             onClose: () => {
               if (this._wtBridge === bridge) {
@@ -1267,11 +1441,16 @@
               }
             },
           });
-          await bridge.connect();
+          await bridge.connect({ connectTimeoutMs });
+          if (this._wtUpgradeGen !== upgradeGen) {
+            try { await bridge.close(); } catch (_e) {}
+            return { upgraded: false, transportMode: this._transportMode, activeMediaTransport: this.activeMediaTransport, reason: 'stopped_during_upgrade' };
+          }
           await this._teardownWebTransport(null);
           this._wtBridge = bridge;
           this._wtRelay = relay;
           this._transportMode = 'webtransport-datagram';
+          this.activeMediaTransport = 'webtransport';
           this._fecStandbyLogged = false;
           this.onEvent({
             type: 'webtransport_upgraded',
@@ -1279,12 +1458,15 @@
             jurisdiction: relay.jurisdiction,
             rttMs: relay.rttMs,
             transportMode: this._transportMode,
+            activeMediaTransport: this.activeMediaTransport,
+            dualDelivery: this.enableWebTransportDualDelivery,
             message: `Upgraded broadcast transport to pinned HTTP/3 WebTransport (${relay.jurisdiction || 'edge'})`,
           });
           this._emitStats();
           return {
             upgraded: true,
             transportMode: this._transportMode,
+            activeMediaTransport: this.activeMediaTransport,
             relay,
             bridge,
           };
@@ -1296,8 +1478,260 @@
         }
       }
 
-      await this._teardownWebTransport(lastReason);
-      return { upgraded: false, transportMode: this._transportMode, reason: lastReason };
+      if (this._wtUpgradeGen === upgradeGen) {
+        await this._teardownWebTransport(lastReason);
+      }
+      return { upgraded: false, transportMode: this._transportMode, activeMediaTransport: this.activeMediaTransport, reason: lastReason };
+    }
+
+    /**
+     * Attaches a subscriber-side PQ-pinned HTTP/3 WebTransport RX bridge (`role=subscriber`)
+     * alongside the room SSE stream strictly in 1:N `broadcast` mode when
+     * `enableWebTransportDualDelivery` is enabled and `typeof WebTransport === 'function'`.
+     * 1:1 P2P rooms NEVER connect to or leak `roomId` to external UFT relays.
+     * Falls back cleanly to `http_sse` on Safari, cert-pin mismatch, or UDP block.
+     */
+    async tryAttachSubscriberWebTransport(opts = {}) {
+      const options = opts && typeof opts === 'object' ? opts : {};
+      // M-4: Strictly gate external UFT relay attachment to 1:N broadcast rooms only!
+      if (!this.roomClient || this.roomClient.mode !== 'broadcast') {
+        return { attached: false, activeMediaTransport: this.activeMediaTransport, reason: 'not_broadcast_mode' };
+      }
+      if (!options.force && !this.enableWebTransportDualDelivery) {
+        return { attached: false, activeMediaTransport: this.activeMediaTransport, reason: 'dual_delivery_disabled' };
+      }
+
+      const subGen = this._wtSubGen;
+      const WT = this._resolveWebTransportCtor(options.WebTransport);
+      if (typeof WT !== 'function') {
+        await this._teardownSubscriberWebTransport('webtransport_unavailable');
+        return { attached: false, activeMediaTransport: this.activeMediaTransport, reason: 'webtransport_unavailable' };
+      }
+
+      const wcMod = getQVeilWebCodecs(options.webCodecsModule || this._webCodecsModule);
+      if (!wcMod) {
+        await this._teardownSubscriberWebTransport('webcodecs_module_unavailable');
+        return { attached: false, activeMediaTransport: this.activeMediaTransport, reason: 'webcodecs_module_unavailable' };
+      }
+
+      if (this._wtSubBridge && this._wtSubBridge.connected && !options.force) {
+        return {
+          attached: true,
+          activeMediaTransport: this.activeMediaTransport,
+          relay: this._wtSubRelay,
+          bridge: this._wtSubBridge,
+        };
+      }
+
+      this._wtSubConnecting = true;
+      try {
+        const discoveryUrl = (typeof options.discoveryUrl === 'string' && options.discoveryUrl.trim())
+          ? options.discoveryUrl.trim()
+          : this.webTransportDiscoveryUrl;
+        const relays = Array.isArray(options.relays) && options.relays.length > 0
+          ? options.relays
+          : await wcMod.discoverUftWebTransportRelays(discoveryUrl, {
+            fetchFn: options.fetchFn || this._webTransportFetch,
+            timeoutMs: options.timeoutMs || 3000,
+          });
+        if (this._wtSubGen !== subGen) {
+          return { attached: false, activeMediaTransport: this.activeMediaTransport, reason: 'stopped_during_attach' };
+        }
+        if (!Array.isArray(relays) || relays.length === 0) {
+          await this._teardownSubscriberWebTransport('no_pinned_relays');
+          return { attached: false, activeMediaTransport: this.activeMediaTransport, reason: 'no_pinned_relays' };
+        }
+
+        const maxProbes =
+          Number.isInteger(options.maxWebTransportProbes) && options.maxWebTransportProbes > 0
+            ? options.maxWebTransportProbes
+            : this.maxWebTransportProbes;
+        const connectTimeoutMs =
+          typeof options.connectTimeoutMs === 'number' && Number.isFinite(options.connectTimeoutMs) && options.connectTimeoutMs > 0
+            ? options.connectTimeoutMs
+            : this._wtConnectTimeoutMs;
+        const relaysToProbe = relays.slice(0, maxProbes);
+
+        const roomId = (typeof options.roomId === 'string' && options.roomId.trim())
+          ? options.roomId.trim()
+          : ((this.roomClient && typeof this.roomClient.roomId === 'string' && this.roomClient.roomId)
+            ? this.roomClient.roomId
+            : (this.rxStreamId || 'default'));
+
+        let lastReason = 'connect_failed';
+        for (const relay of relaysToProbe) {
+          if (this._wtSubGen !== subGen) {
+            return { attached: false, activeMediaTransport: this.activeMediaTransport, reason: 'stopped_during_attach' };
+          }
+          let bridge = null;
+          try {
+            bridge = new wcMod.UftWebTransportBridge({
+              relayUrl: relay.webTransportUrl,
+              discoveryUrl,
+              fetchFn: options.fetchFn || this._webTransportFetch,
+              roomId,
+              role: 'subscriber',
+              maxSpatial: options.maxSpatial ?? 2,
+              maxTemporal: options.maxTemporal ?? 2,
+              serverCertificateHashes: relay.serverCertificateHashes,
+              connectTimeoutMs,
+              WebTransport: WT,
+              autoReconnect: options.autoReconnect !== undefined ? Boolean(options.autoReconnect) : this._wtAutoReconnect,
+              reconnectBaseDelayMs: options.reconnectBaseDelayMs ?? this._wtReconnectBaseMs,
+              maxReconnectAttempts: options.maxReconnectAttempts ?? this._wtMaxReconnectAttempts,
+              onFrame: (rawFrame, info) => {
+                this.handleWebTransportFrame(rawFrame, info).catch((err) => {
+                  if (err && err.code && this._securityRejected) return;
+                  this.onEvent({
+                    type: 'webtransport_rx_error',
+                    message: err && err.message ? err.message : String(err),
+                  });
+                });
+              },
+              onClose: (closeInfo) => {
+                if (this._wtSubBridge === bridge) {
+                  this.activeMediaTransport = 'http_sse';
+                  this.onEvent({
+                    type: 'webtransport_fallback',
+                    role: 'subscriber',
+                    reason: (closeInfo && closeInfo.reason) || 'transport_closed',
+                    willReconnect: Boolean(closeInfo && closeInfo.willReconnect),
+                    activeMediaTransport: this.activeMediaTransport,
+                    message: 'Subscriber WebTransport disconnected — seamless HTTP/SSE fallback active',
+                  });
+                  this._emitStats();
+                }
+              },
+              onReconnect: (reconnInfo) => {
+                if (this._wtSubBridge === bridge) {
+                  this.activeMediaTransport = 'webtransport';
+                  this.onEvent({
+                    type: 'webtransport_subscriber_reconnected',
+                    attempt: reconnInfo && reconnInfo.attempt,
+                    url: reconnInfo && reconnInfo.url,
+                    activeMediaTransport: this.activeMediaTransport,
+                  });
+                  this._emitStats();
+                }
+              },
+            });
+            await bridge.connect({ connectTimeoutMs });
+            if (this._wtSubGen !== subGen) {
+              try { await bridge.close(); } catch (_e) {}
+              return { attached: false, activeMediaTransport: this.activeMediaTransport, reason: 'stopped_during_attach' };
+            }
+            await this._teardownSubscriberWebTransport(null);
+            this._wtSubBridge = bridge;
+            this._wtSubRelay = relay;
+            this.activeMediaTransport = 'webtransport';
+            this.onEvent({
+              type: 'webtransport_subscriber_connected',
+              relayUrl: relay.webTransportUrl,
+              jurisdiction: relay.jurisdiction,
+              rttMs: relay.rttMs,
+              activeMediaTransport: this.activeMediaTransport,
+              message: `Subscriber attached to pinned HTTP/3 WebTransport RX (${relay.jurisdiction || 'edge'})`,
+            });
+            this._emitStats();
+            return {
+              attached: true,
+              activeMediaTransport: this.activeMediaTransport,
+              relay,
+              bridge,
+            };
+          } catch (err) {
+            lastReason = err && err.message ? err.message : 'connect_failed';
+            if (bridge) {
+              try { await bridge.close(); } catch (_e) {}
+            }
+          }
+        }
+
+        if (this._wtSubGen === subGen) {
+          await this._teardownSubscriberWebTransport(lastReason);
+        }
+        return { attached: false, activeMediaTransport: this.activeMediaTransport, reason: lastReason };
+      } finally {
+        this._wtSubConnecting = false;
+      }
+    }
+
+    /**
+     * Decodes a raw inbound WebTransport frame (25-byte QVEIL-UFT v2 wire header + encrypted
+     * media frame OR ciphertext-level RS-FEC shard, or raw 0x56/0x57 frame) and feeds it into
+     * `handleBinaryMessage` with `transportSource: 'webtransport'`.
+     */
+    async handleWebTransportFrame(rawFrame, info = {}) {
+      const bytes = toUint8Array(rawFrame);
+      if (bytes.byteLength === 0) return null;
+
+      const wcMod = getQVeilWebCodecs(this._webCodecsModule);
+      const uftDecoded = (wcMod && wcMod.UftBinaryFrame && typeof wcMod.UftBinaryFrame.tryDecode === 'function')
+        ? wcMod.UftBinaryFrame.tryDecode(bytes)
+        : null;
+
+      let encryptedFrame = bytes;
+      let innerFec = false;
+      let fecRecoveredFromOuter = Boolean(info && info.fecRecovered);
+      let isKeyframe = false;
+
+      if (uftDecoded) {
+        const { header, payload } = uftDecoded;
+        // M-4: NEVER trust unauthenticated outer UFT flags (`UFT_V2_FLAG_INIT_REPIN`,
+        // `UFT_V2_FLAG_INIT`) or outer epoch/seq from an untrusted relay to suppress
+        // playback or overwrite the cached MSE init segment.
+        isKeyframe = (header.flags & UFT_V2_FLAG_KEYFRAME) !== 0;
+
+        if ((header.flags & UFT_V2_FLAG_FEC) !== 0) {
+          if (payload.byteLength >= 12 && payload[0] === FEC_PACKET_MAGIC) {
+            const fecMod = getQVeilFec(this._fecModule);
+            if (!fecMod) {
+              throw new Error('QVeilFec module is required to decode WebTransport RS-FEC datagram shards');
+            }
+            if (!this._wtRxFecPacketizer) {
+              this._wtRxFecPacketizer = new fecMod.FecFramePacketizer({
+                maxBlockAgeMs: FEC_MAX_BLOCK_AGE_MS,
+                pruneIntervalMs: FEC_PRUNE_INTERVAL_MS,
+              });
+              this._startFecPruneTimer();
+            }
+            const reassembled = this._wtRxFecPacketizer.receivePacket(payload);
+            if (!reassembled) {
+              return null;
+            }
+            encryptedFrame = reassembled.data;
+            if (reassembled.recoveredFromParity) {
+              fecRecoveredFromOuter = true;
+              this.fecRecoveredFrames += 1;
+            }
+          } else {
+            encryptedFrame = payload;
+            innerFec = true;
+          }
+        } else {
+          encryptedFrame = payload;
+        }
+      }
+
+      // Bind epoch/seq/isInit exclusively to the AES-256-GCM AAD-authenticated inner header.
+      const hdr = peekMediaFrameHeader(encryptedFrame);
+      const meta = {
+        type: 'live_media',
+        streamId: this.rxStreamId || 'default',
+        mimeType: this.rxMimeType || 'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+        mode: this.rxMode || 'camera',
+        epoch: hdr.epoch,
+        seq: hdr.frameSeq,
+        isInit: hdr.frameSeq === 0,
+        ...(isKeyframe ? { isKeyframe: true } : {}),
+        ...(innerFec ? { fec: true } : {}),
+      };
+
+      return this.handleBinaryMessage(meta, encryptedFrame, {
+        transportSource: 'webtransport',
+        fecRecoveredFromOuter,
+        uftHeader: uftDecoded ? uftDecoded.header : null,
+      });
     }
 
     _startFecPruneTimer() {
@@ -1305,6 +1739,9 @@
       this._fecPruneTimer = setInterval(() => {
         if (this._rxFecPacketizer && typeof this._rxFecPacketizer.pruneStaleBlocks === 'function') {
           this._rxFecPacketizer.pruneStaleBlocks(FEC_MAX_BLOCK_AGE_MS);
+        }
+        if (this._wtRxFecPacketizer && typeof this._wtRxFecPacketizer.pruneStaleBlocks === 'function') {
+          this._wtRxFecPacketizer.pruneStaleBlocks(FEC_MAX_BLOCK_AGE_MS);
         }
       }, FEC_PRUNE_INTERVAL_MS);
       if (typeof this._fecPruneTimer.unref === 'function') {
@@ -1411,7 +1848,13 @@
         fecRecoveredFrames: this.fecRecoveredFrames,
         bytesTotal: this._bytesTotal,
         transport: this._transportMode || (this.roomClient && this.roomClient.transport) || 'relay',
-        webTransportRelay: this._wtRelay ? this._wtRelay.webTransportUrl : null,
+        webTransportRelay: this._wtSubRelay
+          ? this._wtSubRelay.webTransportUrl
+          : (this._wtRelay ? this._wtRelay.webTransportUrl : null),
+        wtFramesRx: this.wtFramesRx,
+        sseFramesRx: this.sseFramesRx,
+        dedupedFrames: this.dedupedFrames,
+        activeMediaTransport: this.activeMediaTransport,
         muted: this.muted,
         streamId: this._broadcasting ? this.streamId : this.rxStreamId,
         codecFamily: codecFamilyFromMime(activeMime),
@@ -1694,6 +2137,110 @@
       const relayPinOpts = this.roomClient.mode === 'broadcast'
         ? (isInitFlag ? { pin: 'init' } : (isKeyframeFlag ? { pin: 'keyframe' } : null))
         : null;
+
+      // Mixed Chrome/Safari Dual-Delivery mode:
+      // 1. Encrypt ONCE with unique (epoch, seq) (zero AES-GCM nonce reuse).
+      // 2. ALWAYS deliver MSE init, keyframes, and fallback frames over HTTP/SSE so Safari/Firefox/mobile
+      //    viewers NEVER black-screen!
+      // 3. Simultaneously push Go-bit-exact 25-byte UFT v2 framed media (with optional ciphertext-level
+      //    RS-FEC datagrams) over WebTransport for low-latency Chrome/Edge viewers.
+      if (this.enableWebTransportDualDelivery) {
+        const seq = this.txFrameSeq++;
+        const encryptedFrame = await encryptMediaFrame(
+          keyEntry.mediaKey,
+          keyEntry.ivPrefix,
+          epoch,
+          seq,
+          chunk,
+          this.streamId,
+          { privacyTier: effectiveTier, isCover: Boolean(isCover) }
+        );
+        const meta = {
+          type: 'live_media',
+          streamId: this.streamId,
+          mimeType: effectiveMime,
+          mode: effectiveMode,
+          epoch,
+          seq,
+          isInit: isInitFlag,
+          ...(isKeyframeFlag ? { isKeyframe: true } : {}),
+          ...(isInitRepin ? { isInitRepin: true } : {}),
+        };
+        this._lastTxAt = Date.now();
+
+        let sentViaWt = false;
+        let wtFecShards = null;
+        if (this._wtBridge && this._wtBridge.connected) {
+          const wcMod = getQVeilWebCodecs(this._webCodecsModule);
+          const uftFlags =
+            (isKeyframeFlag ? UFT_V2_FLAG_KEYFRAME : 0) |
+            (isCover ? UFT_V2_FLAG_COVER : 0) |
+            (isInitFlag ? UFT_V2_FLAG_INIT : 0) |
+            (isInitRepin ? UFT_V2_FLAG_INIT_REPIN : 0);
+          const senderKID = computeStreamSenderKID(this.streamId);
+          const encodeUft = (payloadBytes, extraFlags = 0) => {
+            if (wcMod && wcMod.UftBinaryFrame && typeof wcMod.UftBinaryFrame.encode === 'function') {
+              return wcMod.UftBinaryFrame.encode({
+                streamClass: UFT_V2_CLASS_LIVE_VIDEO,
+                epoch,
+                senderKID,
+                seq: BigInt(seq),
+                spatialLayer: 0,
+                temporalLayer: 0,
+                flags: uftFlags | extraFlags,
+              }, payloadBytes);
+            }
+            return payloadBytes;
+          };
+
+          try {
+            if (useFec && fecMod) {
+              if (!this._txFecPacketizer) {
+                this._txFecPacketizer = new fecMod.FecFramePacketizer({ parityCount: FEC_PARITY_SHARDS });
+              }
+              const dataCount = Math.min(64, Math.max(4, Math.ceil(encryptedFrame.length / DUAL_DELIVERY_FEC_SHARD_BYTES)));
+              const fecPackets = this._txFecPacketizer.packetize(encryptedFrame, {
+                dataCount,
+                parityCount: FEC_PARITY_SHARDS,
+              });
+              wtFecShards = [];
+              for (let i = 0; i < fecPackets.length; i++) {
+                const uftShard = encodeUft(fecPackets[i], UFT_V2_FLAG_FEC);
+                await this._wtBridge.sendFrame(uftShard);
+                wtFecShards.push(uftShard);
+              }
+              sentViaWt = true;
+            } else {
+              const uftFrame = encodeUft(encryptedFrame, 0);
+              await this._wtBridge.sendFrame(uftFrame);
+              sentViaWt = true;
+            }
+          } catch (err) {
+            wtFecShards = null;
+            await this._teardownWebTransport(err && err.message ? err.message : 'webtransport_send_failed');
+          }
+        }
+
+        // ALWAYS deliver over HTTP/SSE room relay in dual-delivery mode so Safari/Firefox/mobile
+        // viewers never black-screen and Chrome falls back seamlessly if WebTransport drops!
+        if (this.roomClient && typeof this.roomClient.sendBinaryEncrypted === 'function') {
+          await this.roomClient.sendBinaryEncrypted(meta, encryptedFrame, relayPinOpts);
+        }
+
+        if (isCover) {
+          this.txCoverFrames += 1;
+        } else {
+          this._framesSent += 1;
+        }
+        this._recordTraffic(encryptedFrame.length);
+        this._emitStats();
+        return {
+          meta,
+          encryptedFrame,
+          dualDelivered: sentViaWt,
+          ...(wtFecShards ? { fecShards: wtFecShards } : {}),
+        };
+      }
 
       if (useFec && fecMod) {
         if (!this._txFecPacketizer) {
@@ -1978,8 +2525,10 @@
         this._syncState();
 
         await this._ensureTxEpochKey(this.txEpoch);
+        // B-3: Launch WebTransport upgrade asynchronously WITHOUT await so local preview,
+        // MediaRecorder, and HTTP/SSE start in <100ms even if UDP/443 or QUIC is firewalled!
         if (this.enableWebTransportUpgrade && this.roomClient && this.roomClient.mode === 'broadcast' && !this._wtBridge) {
-          await this.tryUpgradeWebTransport().catch(() => {});
+          this._wtUpgradePromise = this.tryUpgradeWebTransport().catch(() => {});
         }
         if (this.enableFec && !this._isFecTransportEligible() && !this._fecStandbyLogged) {
           this._fecStandbyLogged = true;
@@ -2400,11 +2949,18 @@
     }
 
     /**
-     * Handles an incoming encrypted `live_media` binary message from `roomClient.onBinaryMessage`.
+     * Handles an incoming encrypted `live_media` binary message from `roomClient.onBinaryMessage`
+     * or `handleWebTransportFrame`.
      * Rejects any tampered, unverified-broadcaster, or epoch-mismatched frame fail-closed.
+     * Deduplicates by bounded `(streamId, epoch, frameSeq)` BEFORE decryption / SFrame anti-replay
+     * so frames arriving over both WebTransport and HTTP/SSE are decrypted and appended EXACTLY ONCE.
      */
-    async handleBinaryMessage(meta, encryptedFrameBytes) {
+    async handleBinaryMessage(meta, encryptedFrameBytes, rxOpts = {}) {
       if (!meta || meta.type !== 'live_media') return null;
+
+      const transportSource = (rxOpts && rxOpts.transportSource === 'webtransport')
+        ? 'webtransport'
+        : 'http_sse';
 
       // B-5 fail-closed broadcaster #ik= signature pin verification gate:
       // NEVER derive media keys or accept frames before the broadcaster's signed announcement matches expectedBroadcasterPin!
@@ -2429,6 +2985,34 @@
       const effectiveStreamId = (typeof meta.streamId === 'string' && meta.streamId.length > 0)
         ? meta.streamId
         : 'default';
+
+      // Bounded sequence-number deduplication BEFORE invoking decryption / SFrame anti-replay!
+      // Engaged in dual-delivery / WebTransport RX / SFrame modes; single-transport legacy HTTP/SSE
+      // preserves strict fail-closed AEAD rejection and droppedRxFrames accounting on retransmits.
+      const dedupActive = Boolean(
+        this.enableWebTransportDualDelivery ||
+        transportSource === 'webtransport' ||
+        this._sframeContext
+      );
+      const dedupKey = `${effectiveStreamId}:${epoch}:${hdr.frameSeq}`;
+      if (dedupActive) {
+        if (this.seenFrameSeqs.has(dedupKey)) {
+          this.dedupedFrames += 1;
+          this._emitStats();
+          return null;
+        }
+        if (this._inFlightFrameSeqs.has(dedupKey)) {
+          try {
+            await this._inFlightFrameSeqs.get(dedupKey);
+          } catch (_e) {}
+          if (this.seenFrameSeqs.has(dedupKey)) {
+            this.dedupedFrames += 1;
+            this._emitStats();
+            return null;
+          }
+        }
+      }
+
       const streamChanged = this.rxStreamId !== meta.streamId;
       const isNewStream = streamChanged || !this._rxStreamInitialized;
 
@@ -2450,146 +3034,226 @@
         }
       }
 
-      const keyEntry = await this._getRxEpochKey(epoch, effectiveStreamId);
-      // Fail-closed AES-256-GCM decryption + AAD/epoch/streamId verification
-      const decrypted = await decryptMediaFrame(
-        keyEntry.mediaKey,
-        keyEntry.ivPrefix,
-        encryptedFrameBytes,
-        epoch,
-        effectiveStreamId
-      );
+      const senderKID = (rxOpts && rxOpts.uftHeader && Number.isInteger(rxOpts.uftHeader.senderKID))
+        ? rxOpts.uftHeader.senderKID
+        : computeStreamSenderKID(effectiveStreamId);
 
-      // Authenticated DAITA cover/chaff frame: silently discard without polluting SourceBuffer or onDecryptedFrame
-      if (decrypted.isCover) {
-        if (streamChanged) {
-          this.rxStreamId = meta.streamId;
-          this.rxEpoch = epoch;
-          this._rxHighestSeq = -1;
-        }
-        if (decrypted.frameSeq <= this._rxHighestSeq) {
-          this.droppedRxFrames += 1;
-          return null;
-        }
-        this.rxEpoch = Math.max(this.rxEpoch, epoch);
-        this._rxHighestSeq = Math.max(this._rxHighestSeq, decrypted.frameSeq);
-        this.rxCoverFrames += 1;
-        this._recordTraffic(encryptedFrameBytes.length);
-        this._emitStats();
-        return decrypted;
-      }
+      // Perform AEAD decryption (+ optional SFrame 1024-bit sliding anti-replay window) with
+      // in-flight coordination so concurrent WT + HTTP/SSE arrivals never trigger duplicate decrypt!
+      // M-4: NEVER record dedupKey in seenFrameSeqs until the frame is authenticated AND accepted!
+      let resolveInFlight = null;
+      const inFlightPromise = new Promise((r) => { resolveInFlight = r; });
+      this._inFlightFrameSeqs.set(dedupKey, inFlightPromise);
 
-      if (isNewStream) {
-        if (streamChanged) {
-          for (const [k, v] of this._rxEpochKeys.entries()) {
-            if (v.streamId !== effectiveStreamId) {
-              if (v.ivPrefix instanceof Uint8Array) v.ivPrefix.fill(0);
-              this._rxEpochKeys.delete(k);
-            }
+      let decrypted;
+      let framePlainBytes;
+      let fecRecovered = Boolean(rxOpts && rxOpts.fecRecoveredFromOuter);
+      let isInit = false;
+      let isKeyframe = false;
+      let isOutOfOrderForMse = false;
+      let isVerifiedInitRepin = false;
+      let returnEarly = null;
+
+      try {
+        if (this._sframeContext && typeof this._sframeContext.checkReplay === 'function') {
+          this._sframeContext.checkReplay(epoch, senderKID, hdr.frameSeq);
+        }
+        const keyEntry = await this._getRxEpochKey(epoch, effectiveStreamId);
+        // Fail-closed AES-256-GCM decryption + AAD/epoch/streamId verification
+        decrypted = await decryptMediaFrame(
+          keyEntry.mediaKey,
+          keyEntry.ivPrefix,
+          encryptedFrameBytes,
+          epoch,
+          effectiveStreamId
+        );
+        if (this._sframeContext && typeof this._sframeContext._markReplay === 'function') {
+          this._sframeContext._markReplay(epoch, senderKID, hdr.frameSeq);
+        }
+
+        if (transportSource === 'webtransport') {
+          this.wtFramesRx += 1;
+          this.activeMediaTransport = 'webtransport';
+        } else {
+          this.sseFramesRx += 1;
+          if (!this._wtSubBridge || !this._wtSubBridge.connected) {
+            this.activeMediaTransport = 'http_sse';
           }
-          if (this._rxFecPacketizer) this._rxFecPacketizer.clear();
-          this.fecRecoveredFrames = 0;
-          this.rxCoverFrames = 0;
         }
-        this.rxStreamId = meta.streamId;
-        this.rxEpoch = epoch;
-        this.rxMimeType = meta.mimeType || this.rxMimeType || 'video/webm;codecs=vp8,opus';
-        this.rxMode = meta.mode || this.rxMode || 'camera';
-        if (!this._broadcasting) {
-          this.mode = this.rxMode;
-        }
-        this._rxHighestSeq = -1;
-        this._rxStreamInitialized = true;
-        this._framesReceived = 0;
-        if (!this._broadcasting) {
-          this._bytesTotal = 0;
-          this._statSamples = [];
-        }
-        this._watching = true;
-        this._syncState();
-        this._initRemoteMediaSource(this.rxMimeType);
-        this._startStatsTimer();
-        this.onEvent({ type: 'watching', streamId: this.rxStreamId, mode: this.rxMode, epoch });
-      }
 
-      const isInit = Boolean(meta.isInit) || decrypted.frameSeq === 0;
-      const isInitRepin = Boolean(meta.isInitRepin);
-      const isKeyframe = Boolean(meta.isKeyframe);
-      const isFecShard = Boolean(meta.fec);
-      if (!isInit && !isFecShard && decrypted.frameSeq <= this._rxHighestSeq) {
-        this.droppedRxFrames += 1;
-        return null;
-      }
+        // Re-check stream initialization AFTER async decryption so two concurrently arriving
+        // initial frames never double-initialize MediaSource and wipe _initSegment / _initAppended!
+        const postStreamChanged = this.rxStreamId !== meta.streamId;
+        const postIsNewStream = postStreamChanged || !this._rxStreamInitialized;
 
-      if (epoch > this.rxEpoch) {
-        this.onEvent({ type: 'rx_ratchet', epoch, message: `Peer ratcheted PQ media key to Epoch #${epoch + 1}` });
-      }
-      this.rxEpoch = Math.max(this.rxEpoch, epoch);
-      if (decrypted.frameSeq > this._rxHighestSeq) {
-        this._rxHighestSeq = decrypted.frameSeq;
-      }
-      this._recordTraffic(encryptedFrameBytes.length);
-
-      let framePlainBytes = decrypted.plainBytes;
-      let fecRecovered = false;
-      if (isFecShard) {
-        const fecMod = getQVeilFec(this._fecModule);
-        if (!fecMod) {
-          throw new Error('QVeilFec module is required to reassemble FEC live_media frame');
-        }
-        if (!this._rxFecPacketizer) {
-          this._rxFecPacketizer = new fecMod.FecFramePacketizer({
-            maxBlockAgeMs: FEC_MAX_BLOCK_AGE_MS,
-            pruneIntervalMs: FEC_PRUNE_INTERVAL_MS,
-          });
-          this._startFecPruneTimer();
-        }
-        const reassembled = this._rxFecPacketizer.receivePacket(decrypted.plainBytes);
-        if (!reassembled) {
-          this._emitStats();
-          return null;
-        }
-        framePlainBytes = reassembled.data;
-        fecRecovered = Boolean(reassembled.recoveredFromParity);
-        if (fecRecovered) {
-          this.fecRecoveredFrames += 1;
-        }
-      }
-
-      this._framesReceived += 1;
-
-      if (isInit) {
-        this._initSegment = framePlainBytes;
-        if (!isInitRepin || !this._initAppended) {
-          this._initAppended = false;
-        }
-      }
-
-      if (this.remoteVideoEl && getMediaSourceCtor()) {
-        // If recovering from a SourceBuffer error, wait for a keyframe (or init) and re-prepend _initSegment cleanly
-        if (this._awaitingRecoveryKeyframe) {
-          if (isInit || isKeyframe || this._recoveryDroppedCount >= 10) {
-            this._awaitingRecoveryKeyframe = false;
-            this._recoveryDroppedCount = 0;
-            if (!isInit && this._initSegment) {
-              this._appendQueue.push(this._initSegment);
-            }
-            this._appendQueue.push(framePlainBytes);
-            this._pumpSourceBuffer();
+        // Authenticated DAITA cover/chaff frame: silently discard without polluting SourceBuffer or onDecryptedFrame
+        if (decrypted.isCover) {
+          if (postStreamChanged) {
+            this.rxStreamId = meta.streamId;
+            this.rxEpoch = epoch;
+            this._rxHighestSeq = -1;
+          }
+          if (!this.enableWebTransportDualDelivery && decrypted.frameSeq <= this._rxHighestSeq) {
+            this.droppedRxFrames += 1;
+            returnEarly = { value: null };
           } else {
-            this._recoveryDroppedCount += 1;
+            this._markFrameSeqSeen(dedupKey);
+            this.rxEpoch = Math.max(this.rxEpoch, epoch);
+            this._rxHighestSeq = Math.max(this._rxHighestSeq, decrypted.frameSeq);
+            this.rxCoverFrames += 1;
+            this._recordTraffic(encryptedFrameBytes.length);
+            this._emitStats();
+            returnEarly = { value: decrypted };
           }
-        } else if (!(isInitRepin && this._initAppended)) {
-          this._appendQueue.push(framePlainBytes);
-          // Prevent unbounded queue growth if tab was backgrounded, while pinning the MSE init segment
-          if (this._appendQueue.length > 60) {
-            this._appendQueue.splice(0, this._appendQueue.length - 20);
-            if (!this._initAppended && this._initSegment && this._appendQueue[0] !== this._initSegment) {
-              this._appendQueue.unshift(this._initSegment);
+        }
+
+        if (!returnEarly) {
+          if (postIsNewStream) {
+            if (postStreamChanged) {
+              for (const [k, v] of this._rxEpochKeys.entries()) {
+                if (v.streamId !== effectiveStreamId) {
+                  if (v.ivPrefix instanceof Uint8Array) v.ivPrefix.fill(0);
+                  this._rxEpochKeys.delete(k);
+                }
+              }
+              if (this._rxFecPacketizer) this._rxFecPacketizer.clear();
+              if (this._wtRxFecPacketizer) this._wtRxFecPacketizer.clear();
+              this.fecRecoveredFrames = 0;
+              this.rxCoverFrames = 0;
+            }
+            this.rxStreamId = meta.streamId;
+            this.rxEpoch = epoch;
+            this.rxMimeType = meta.mimeType || this.rxMimeType || 'video/webm;codecs=vp8,opus';
+            this.rxMode = meta.mode || this.rxMode || 'camera';
+            if (!this._broadcasting) {
+              this.mode = this.rxMode;
+            }
+            this._rxHighestSeq = -1;
+            this._rxStreamInitialized = true;
+            this._framesReceived = 0;
+            if (!this._broadcasting) {
+              this._bytesTotal = 0;
+              this._statSamples = [];
+            }
+            this._watching = true;
+            this._syncState();
+            this._initRemoteMediaSource(this.rxMimeType);
+            this._startStatsTimer();
+            this.onEvent({ type: 'watching', streamId: this.rxStreamId, mode: this.rxMode, epoch });
+          }
+
+          isInit = Boolean(meta.isInit) || decrypted.frameSeq === 0;
+          isKeyframe = Boolean(meta.isKeyframe);
+          const isFecShard = Boolean(meta.fec);
+          const tooOldForDualReorder = this.enableWebTransportDualDelivery
+            ? (this._rxHighestSeq - decrypted.frameSeq > DUAL_DELIVERY_REORDER_WINDOW)
+            : (decrypted.frameSeq <= this._rxHighestSeq);
+          if (!isInit && !isFecShard && tooOldForDualReorder) {
+            this.droppedRxFrames += 1;
+            returnEarly = { value: null };
+          } else {
+            framePlainBytes = decrypted.plainBytes;
+            if (isFecShard) {
+              const fecMod = getQVeilFec(this._fecModule);
+              if (!fecMod) {
+                throw new Error('QVeilFec module is required to reassemble FEC live_media frame');
+              }
+              if (!this._rxFecPacketizer) {
+                this._rxFecPacketizer = new fecMod.FecFramePacketizer({
+                  maxBlockAgeMs: FEC_MAX_BLOCK_AGE_MS,
+                  pruneIntervalMs: FEC_PRUNE_INTERVAL_MS,
+                });
+                this._startFecPruneTimer();
+              }
+              const reassembled = this._rxFecPacketizer.receivePacket(decrypted.plainBytes);
+              if (!reassembled) {
+                this._emitStats();
+                returnEarly = { value: null };
+              } else {
+                framePlainBytes = reassembled.data;
+                fecRecovered = Boolean(reassembled.recoveredFromParity);
+                if (fecRecovered) {
+                  this.fecRecoveredFrames += 1;
+                }
+              }
             }
           }
-          this._pumpSourceBuffer();
         }
+
+        if (!returnEarly) {
+          // M-4: For WebTransport frames, NEVER trust unauthenticated outer UFT_V2_FLAG_INIT_REPIN!
+          // Only skip re-appending an init segment when already appended AND either authenticated
+          // HTTP/SSE metadata marked isInitRepin or the AEAD-authenticated plaintext matches _initSegment.
+          isVerifiedInitRepin = Boolean(
+            this._initAppended &&
+            this._initSegment &&
+            (
+              (transportSource !== 'webtransport' && meta.isInitRepin) ||
+              bytesEqual(framePlainBytes, this._initSegment)
+            )
+          );
+
+          // M-4: Enforce strict monotonic sequence ordering before MSE SourceBuffer (mode = 'sequence')
+          // so out-of-order WT vs HTTP/SSE frames NEVER append backward and glitch playback.
+          const prevHighestSeq = this._rxHighestSeq;
+          isOutOfOrderForMse = !isInit && !isVerifiedInitRepin && prevHighestSeq >= 0 && decrypted.frameSeq < prevHighestSeq;
+
+          if (epoch > this.rxEpoch) {
+            this.onEvent({ type: 'rx_ratchet', epoch, message: `Peer ratcheted PQ media key to Epoch #${epoch + 1}` });
+          }
+          this.rxEpoch = Math.max(this.rxEpoch, epoch);
+          if (decrypted.frameSeq > this._rxHighestSeq) {
+            this._rxHighestSeq = decrypted.frameSeq;
+          }
+          this._recordTraffic(encryptedFrameBytes.length);
+
+          // Record in seenFrameSeqs ONLY after AEAD authentication & acceptance for playback!
+          this._markFrameSeqSeen(dedupKey);
+          this._framesReceived += 1;
+
+          if (isInit && !isVerifiedInitRepin) {
+            this._initSegment = framePlainBytes;
+            this._initAppended = false;
+          }
+
+          if (this.remoteVideoEl && getMediaSourceCtor()) {
+            if (isOutOfOrderForMse) {
+              this.droppedMseOutOfOrderFrames += 1;
+            } else if (this._awaitingRecoveryKeyframe) {
+              // If recovering from a SourceBuffer error, wait for a keyframe (or init) and re-prepend _initSegment cleanly
+              if (isInit || isKeyframe || this._recoveryDroppedCount >= 10) {
+                this._awaitingRecoveryKeyframe = false;
+                this._recoveryDroppedCount = 0;
+                if (!isInit && this._initSegment) {
+                  this._appendQueue.push(this._initSegment);
+                }
+                this._appendQueue.push(framePlainBytes);
+                this._pumpSourceBuffer();
+              } else {
+                this._recoveryDroppedCount += 1;
+              }
+            } else if (!isVerifiedInitRepin) {
+              this._appendQueue.push(framePlainBytes);
+              // Prevent unbounded queue growth if tab was backgrounded, while pinning the MSE init segment
+              if (this._appendQueue.length > 60) {
+                this._appendQueue.splice(0, this._appendQueue.length - 20);
+                if (!this._initAppended && this._initSegment && this._appendQueue[0] !== this._initSegment) {
+                  this._appendQueue.unshift(this._initSegment);
+                }
+              }
+              this._pumpSourceBuffer();
+            }
+          }
+        }
+      } finally {
+        if (this._inFlightFrameSeqs.get(dedupKey) === inFlightPromise) {
+          this._inFlightFrameSeqs.delete(dedupKey);
+        }
+        if (resolveInFlight) resolveInFlight();
+      }
+
+      if (returnEarly) {
+        return returnEarly.value;
       }
 
       if (this.onDecryptedFrame) {
@@ -2603,11 +3267,19 @@
           isKeyframe,
           plainBytes: framePlainBytes,
           fecRecovered,
+          mseSkippedOutOfOrder: isOutOfOrderForMse,
+          transport: transportSource,
         });
       }
 
       this._emitStats();
-      return { ...decrypted, plainBytes: framePlainBytes, fecRecovered };
+      return {
+        ...decrypted,
+        plainBytes: framePlainBytes,
+        fecRecovered,
+        mseSkippedOutOfOrder: isOutOfOrderForMse,
+        transport: transportSource,
+      };
     }
 
     /**
@@ -2662,7 +3334,9 @@
         const streamChanged = Boolean(this.rxStreamId && this.rxStreamId !== effectiveStreamId);
         if (streamChanged) {
           this._clearRxEpochKeys();
+          this._clearSeenFrameSeqs();
           if (this._rxFecPacketizer) this._rxFecPacketizer.clear();
+          if (this._wtRxFecPacketizer) this._wtRxFecPacketizer.clear();
           this.fecRecoveredFrames = 0;
           this._rxHighestSeq = -1;
           this._rxStreamInitialized = false;
@@ -2701,6 +3375,17 @@
           epoch: this.rxEpoch,
           broadcasterPin: verifiedResult ? verifiedResult.sha256PinHex.slice(0, 16) : null,
         });
+        if (
+          this.enableWebTransportDualDelivery &&
+          this.roomClient &&
+          this.roomClient.mode === 'broadcast' &&
+          !this._broadcasting &&
+          !this._wtSubBridge &&
+          !this._wtSubConnecting &&
+          typeof this._resolveWebTransportCtor() === 'function'
+        ) {
+          this.tryAttachSubscriberWebTransport().catch(() => {});
+        }
         this._emitStats();
         return;
       }
@@ -2725,7 +3410,9 @@
       } else if (msg.type === 'live_start') {
         if (typeof msg.streamId === 'string' && msg.streamId.length > 0 && msg.streamId !== this.rxStreamId) {
           this._clearRxEpochKeys();
+          this._clearSeenFrameSeqs();
           if (this._rxFecPacketizer) this._rxFecPacketizer.clear();
+          if (this._wtRxFecPacketizer) this._wtRxFecPacketizer.clear();
           this.fecRecoveredFrames = 0;
           this._rxHighestSeq = -1;
           this._rxStreamInitialized = false;
@@ -2737,12 +3424,28 @@
             this.mode = this.rxMode;
           }
           this.onEvent({ type: 'remote_started', streamId: this.rxStreamId, mode: this.rxMode, epoch: this.rxEpoch });
+          if (
+            this.enableWebTransportDualDelivery &&
+            this.roomClient &&
+            this.roomClient.mode === 'broadcast' &&
+            !this._broadcasting &&
+            !this._wtSubBridge &&
+            !this._wtSubConnecting &&
+            typeof this._resolveWebTransportCtor() === 'function'
+          ) {
+            this.tryAttachSubscriberWebTransport().catch(() => {});
+          }
           this._emitStats();
         }
       } else if (msg.type === 'live_stop') {
         if (!msg.streamId || msg.streamId === this.rxStreamId) {
           this._teardownMediaSource();
           this._stopFecPruneTimer();
+          await this._teardownSubscriberWebTransport(null);
+          this._clearSeenFrameSeqs();
+          this.wtFramesRx = 0;
+          this.sseFramesRx = 0;
+          this.dedupedFrames = 0;
           this.rxStreamId = null;
           this.rxEpoch = 0;
           this.rxMimeType = null;
@@ -2779,6 +3482,8 @@
     async stop() {
       const wasBroadcasting = this._broadcasting || this.state === 'broadcasting';
       const stoppedStreamId = this.streamId;
+      this._wtUpgradeGen += 1;
+      this._wtSubGen += 1;
 
       if (this._epochTimer) {
         clearInterval(this._epochTimer);
@@ -2791,6 +3496,15 @@
       const wtToClose = this._wtBridge;
       this._wtBridge = null;
       this._wtRelay = null;
+      const wtSubToClose = this._wtSubBridge;
+      this._wtSubBridge = null;
+      this._wtSubRelay = null;
+      this._wtSubConnecting = false;
+      this.activeMediaTransport = 'http_sse';
+      this.wtFramesRx = 0;
+      this.sseFramesRx = 0;
+      this.dedupedFrames = 0;
+      this._clearSeenFrameSeqs();
       this._transportMode = (this.roomClient && typeof this.roomClient.transport === 'string' && this.roomClient.transport)
         ? this.roomClient.transport
         : 'relay';
@@ -2841,6 +3555,11 @@
         if (typeof this._rxFecPacketizer.destroy === 'function') this._rxFecPacketizer.destroy();
         else this._rxFecPacketizer.clear();
       }
+      if (this._wtRxFecPacketizer) {
+        if (typeof this._wtRxFecPacketizer.destroy === 'function') this._wtRxFecPacketizer.destroy();
+        else this._wtRxFecPacketizer.clear();
+        this._wtRxFecPacketizer = null;
+      }
       this._txFecPacketizer = null;
       this.fecRecoveredFrames = 0;
       this._rxHighestSeq = -1;
@@ -2863,6 +3582,11 @@
       if (wtToClose && typeof wtToClose.close === 'function') {
         try {
           await wtToClose.close();
+        } catch (_e) {}
+      }
+      if (wtSubToClose && typeof wtSubToClose.close === 'function') {
+        try {
+          await wtSubToClose.close();
         } catch (_e) {}
       }
 

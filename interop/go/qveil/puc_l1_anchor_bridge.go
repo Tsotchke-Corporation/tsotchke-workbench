@@ -3,11 +3,13 @@ package qveil
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -83,7 +85,44 @@ var (
 
 	// ErrInvalidAnchorInstructionData is returned when Borsh anchor data fails decoding or discriminator check.
 	ErrInvalidAnchorInstructionData = errors.New("puc l1 bridge: invalid Solana create_pq_anchor instruction data")
+
+	// ErrTokenomicsInvariantViolation is returned fail-closed when StakingYieldBps != 0,
+	// ConsensusWeight != 0, ClaimBondApuc != "0", or settlement/economic model deviates from
+	// consumption / compute-credit burn-only guardrails.
+	ErrTokenomicsInvariantViolation = errors.New("puc l1 bridge: tokenomics legal guardrail violated (must be consumption/burn-only with StakingYieldBps=0 and ConsensusWeight=0)")
+
+	// ErrInvalidQBAmount is returned when a quantum_blockchain integer amount violates jamount rules.
+	ErrInvalidQBAmount = errors.New("puc l1 bridge: invalid quantum_blockchain positive integer amount")
+
+	// ErrZeroL1Root is returned fail-closed when a required 32-byte or 48-byte L1 root is all zeros.
+	ErrZeroL1Root = errors.New("puc l1 bridge: zero L1 cryptographic root forbidden")
+
+	// ErrExternalRecordRootMismatch is returned when recomputed ExternalRecordRoot or DerivedJobID disagrees with stored fields.
+	ErrExternalRecordRootMismatch = errors.New("puc l1 bridge: ExternalRecordRoot or DerivedJobID mismatch")
 )
+
+const (
+	// QuantumBlockchainExternalSemanticDomain matches quantum_blockchain/x/jobs/types.ExternalSemanticKey.
+	QuantumBlockchainExternalSemanticDomain = "PUC-EXTERNAL-SEMANTIC-v1.1"
+)
+
+func isZeroRoot48(r [QuantumBlockchainRootSize]byte) bool {
+	var zero [QuantumBlockchainRootSize]byte
+	return subtle.ConstantTimeCompare(r[:], zero[:]) == 1
+}
+
+// validateQBPositiveAmount matches quantum_blockchain/x/jobs/types/validation.go:jamount bit-for-bit:
+// strictly positive canonical base-10 integer string (<= 256 bits, no sign, no whitespace, no leading zero).
+func validateQBPositiveAmount(name, value string) error {
+	if value == "" || value[0] == '+' || value[0] == '-' || value[0] == ' ' || value[len(value)-1] == ' ' {
+		return fmt.Errorf("%w: %s", ErrInvalidQBAmount, name)
+	}
+	z, ok := new(big.Int).SetString(value, 10)
+	if !ok || z.Sign() <= 0 || z.BitLen() > 256 || (len(value) > 1 && value[0] == '0') {
+		return fmt.Errorf("%w: %s=%q", ErrInvalidQBAmount, name, value)
+	}
+	return nil
+}
 
 // ============================================================================
 // PART 1: CANONICAL CBOR + SHA3-384 HELPERS (BIT-EXACT WITH quantum_blockchain)
@@ -378,6 +417,13 @@ func ToQuantumBlockchainRecord(r *PUCJobReceipt, opts ...QBRecordOption) (*Quant
 	outputsDigest := qbExpandDomainSHA3_384("outputs", []byte{byte(r.JobClass)}, r.OutputMerkleRoot[:])
 	envDigest := qbExpandDomainSHA3_384("environment", []byte(adapterID), []byte(r.WorkerID), []byte(r.WorkerPub.Role))
 
+	// Canonicalize verifier attestation order by VerifierID so VerificationDigest,
+	// ClaimedResultRoot, ExternalRecordRoot, and DerivedJobID are order-independent.
+	sortedAttestations := append([]PUCVerifierAttestation(nil), cfg.attestations...)
+	sort.SliceStable(sortedAttestations, func(i, j int) bool {
+		return sortedAttestations[i].VerifierID < sortedAttestations[j].VerifierID
+	})
+
 	// Verification digest binds receipt BLAKE2b digest + worker PQ pubkey/sig + verifier attestations.
 	verifyParts := [][]byte{
 		receiptDigest[:],
@@ -389,7 +435,7 @@ func ToQuantumBlockchainRecord(r *PUCJobReceipt, opts ...QBRecordOption) (*Quant
 		r.WorkerSig.SlhSig,
 		r.WorkerSig.DsaSig,
 	}
-	for _, att := range cfg.attestations {
+	for _, att := range sortedAttestations {
 		verifyParts = append(verifyParts,
 			[]byte(att.VerifierID),
 			att.VerifierPub.EdPub,
@@ -422,38 +468,6 @@ func ToQuantumBlockchainRecord(r *PUCJobReceipt, opts ...QBRecordOption) (*Quant
 	// Deterministic 32-byte nonce (matching x/jobs NonceSize = 32 for any 16..64 byte PUC nonce).
 	nonceHash := sha3.Sum256(append([]byte(QuantumBlockchainExecDomain+":nonce:"), []byte(normNonce)...))
 
-	// Compute canonical quantum_blockchain ExternalRecordRoot over exact fields 1..18.
-	canonicalRecord := qbCanonicalMap{
-		"adapter_id":              adapterID,
-		"adapter_version":         cfg.adapterVersion,
-		"adapter_profile_root":    qbCanonicalBytes(adapterProfileRoot[:]),
-		"inputs_digest":           qbCanonicalBytes(inputsDigest[:]),
-		"input_availability":      uint64(QBInputAvailabilityContentAddressedURI),
-		"input_blob":              qbCanonicalBytes(nil),
-		"input_uri":               cfg.inputURI,
-		"environment_digest":      qbCanonicalBytes(envDigest[:]),
-		"environment_binding":     uint64(QBEnvironmentBindingDeclared),
-		"environment_attestation": qbCanonicalBytes(nil),
-		"outputs_digest":          qbCanonicalBytes(outputsDigest[:]),
-		"claimed_result_root":     qbCanonicalBytes(claimedResultRoot[:]),
-		"shards":                  uint64(1),
-		"nonce":                   qbCanonicalBytes(nonceHash[:]),
-		"claim_bond_apuc":         QuantumBlockchainReservedClaimBond,
-		"execution_kind":          uint64(QBExecutionKindNewExecution),
-		"prior_receipt_ref":       nil,
-		"production_event_digest": qbCanonicalBytes(nil),
-	}
-	encodedRecord, err := qbEncodeCanonicalCBOR(canonicalRecord)
-	if err != nil {
-		return nil, fmt.Errorf("encode ExternalExecutionRecord CBOR: %w", err)
-	}
-	externalRecordRoot := qbHashSHA3_384(QuantumBlockchainExternalRecordRootDomain, encodedRecord)
-
-	derivedJobID, err := DeriveQuantumBlockchainJobID(externalRecordRoot, cfg.requester)
-	if err != nil {
-		return nil, err
-	}
-
 	rec := &QuantumBlockchainExternalRecord{
 		SchemaID:               QuantumBlockchainExternalRecordSchemaV1,
 		AdapterID:              adapterID,
@@ -476,10 +490,6 @@ func ToQuantumBlockchainRecord(r *PUCJobReceipt, opts ...QBRecordOption) (*Quant
 		NonceHex:               hex.EncodeToString(nonceHash[:]),
 		ClaimBondApuc:          QuantumBlockchainReservedClaimBond,
 		ExecutionKind:          QBExecutionKindNewExecution,
-		ExternalRecordRoot:     externalRecordRoot,
-		ExternalRecordRootHex:  hex.EncodeToString(externalRecordRoot[:]),
-		DerivedJobID:           derivedJobID,
-		DerivedJobIDHex:        hex.EncodeToString(derivedJobID[:]),
 		Requester:              cfg.requester,
 		SourceJobID:            r.JobID,
 		WorkerID:               r.WorkerID,
@@ -497,7 +507,7 @@ func ToQuantumBlockchainRecord(r *PUCJobReceipt, opts ...QBRecordOption) (*Quant
 			WorkerID:         r.WorkerID,
 			WorkerPub:        r.WorkerPub,
 			WorkerSig:        r.WorkerSig,
-			Attestations:     cfg.attestations,
+			Attestations:     sortedAttestations,
 			ReceiptDigest32:  receiptDigest,
 			ReceiptDigestHex: hex.EncodeToString(receiptDigest[:]),
 		},
@@ -505,7 +515,173 @@ func ToQuantumBlockchainRecord(r *PUCJobReceipt, opts ...QBRecordOption) (*Quant
 		StakingYieldBps: 0,
 		ConsensusWeight: 0,
 	}
+
+	encodedRecord, err := rec.CanonicalCBOR()
+	if err != nil {
+		return nil, fmt.Errorf("encode ExternalExecutionRecord CBOR: %w", err)
+	}
+	externalRecordRoot := qbHashSHA3_384(QuantumBlockchainExternalRecordRootDomain, encodedRecord)
+
+	derivedJobID, err := DeriveQuantumBlockchainJobID(externalRecordRoot, cfg.requester)
+	if err != nil {
+		return nil, err
+	}
+	rec.ExternalRecordRoot = externalRecordRoot
+	rec.ExternalRecordRootHex = hex.EncodeToString(externalRecordRoot[:])
+	rec.DerivedJobID = derivedJobID
+	rec.DerivedJobIDHex = hex.EncodeToString(derivedJobID[:])
 	return rec, nil
+}
+
+// CanonicalCBOR encodes the exact 18 consensus-committed ExternalExecutionRecord fields
+// matching quantum_blockchain/x/jobs/types/external.go:externalCanonicalValue bit-for-bit.
+func (rec *QuantumBlockchainExternalRecord) CanonicalCBOR() ([]byte, error) {
+	if rec == nil {
+		return nil, errors.New("puc l1 bridge: nil record")
+	}
+	canonicalRecord := qbCanonicalMap{
+		"adapter_id":              rec.AdapterID,
+		"adapter_version":         rec.AdapterVersion,
+		"adapter_profile_root":    qbCanonicalBytes(rec.AdapterProfileRoot[:]),
+		"inputs_digest":           qbCanonicalBytes(rec.InputsDigest[:]),
+		"input_availability":      uint64(rec.InputAvailability),
+		"input_blob":              qbCanonicalBytes(rec.InputBlob),
+		"input_uri":               rec.InputURI,
+		"environment_digest":      qbCanonicalBytes(rec.EnvironmentDigest[:]),
+		"environment_binding":     uint64(rec.EnvironmentBinding),
+		"environment_attestation": qbCanonicalBytes(rec.EnvironmentAttestation),
+		"outputs_digest":          qbCanonicalBytes(rec.OutputsDigest[:]),
+		"claimed_result_root":     qbCanonicalBytes(rec.ClaimedResultRoot[:]),
+		"shards":                  rec.Shards,
+		"nonce":                   qbCanonicalBytes(rec.Nonce[:]),
+		"claim_bond_apuc":         rec.ClaimBondApuc,
+		"execution_kind":          uint64(rec.ExecutionKind),
+		"prior_receipt_ref":       nil,
+		"production_event_digest": qbCanonicalBytes(nil),
+	}
+	return qbEncodeCanonicalCBOR(canonicalRecord)
+}
+
+// ExternalRecordSignatureCBOR encodes the canonical customer-signature preimage matching
+// quantum_blockchain/x/jobs/types/external.go:ExternalRecordSignatureObject.
+func (rec *QuantumBlockchainExternalRecord) ExternalRecordSignatureCBOR() ([]byte, error) {
+	if rec == nil {
+		return nil, errors.New("puc l1 bridge: nil record")
+	}
+	if strings.TrimSpace(rec.Requester) == "" {
+		return nil, errors.New("puc l1 bridge: requester is required")
+	}
+	return qbEncodeCanonicalCBOR(qbCanonicalMap{
+		"external_record_root": qbCanonicalBytes(rec.ExternalRecordRoot[:]),
+		"job_id":               qbCanonicalBytes(rec.DerivedJobID[:]),
+		"requester":            rec.Requester,
+	})
+}
+
+// ExternalSemanticKey computes the exact 48-byte SHA3-384 semantic uniqueness key matching
+// quantum_blockchain/x/jobs/types/external.go:ExternalSemanticKey (domain PUC-EXTERNAL-SEMANTIC-v1.1).
+func (rec *QuantumBlockchainExternalRecord) ExternalSemanticKey() ([QuantumBlockchainRootSize]byte, error) {
+	var zero [QuantumBlockchainRootSize]byte
+	if rec == nil {
+		return zero, errors.New("puc l1 bridge: nil record")
+	}
+	if strings.TrimSpace(rec.Requester) == "" {
+		return zero, errors.New("puc l1 bridge: requester is required")
+	}
+	encoded, err := qbEncodeCanonicalCBOR(qbCanonicalMap{
+		"requester":            rec.Requester,
+		"adapter_profile_root": qbCanonicalBytes(rec.AdapterProfileRoot[:]),
+		"inputs_digest":        qbCanonicalBytes(rec.InputsDigest[:]),
+		"environment_digest":   qbCanonicalBytes(rec.EnvironmentDigest[:]),
+		"claimed_result_root":  qbCanonicalBytes(rec.ClaimedResultRoot[:]),
+	})
+	if err != nil {
+		return zero, err
+	}
+	return qbHashSHA3_384(QuantumBlockchainExternalSemanticDomain, encoded), nil
+}
+
+// Validate enforces every structural, cryptographic, and tokenomics legal guardrail on rec.
+func (rec *QuantumBlockchainExternalRecord) Validate() error {
+	return ValidateQuantumBlockchainRecord(rec)
+}
+
+// ValidateQuantumBlockchainRecord verifies fail-closed that rec satisfies:
+//   - Tokenomics guardrails: StakingYieldBps == 0, ConsensusWeight == 0, ClaimBondApuc == "0",
+//     SettlementModel == SettlementModelConsumptionOnly.
+//   - Exact quantum_blockchain v1 ExternalExecutionRecord shape (non-zero 48-byte roots, valid URI/binding).
+//   - Bit-exact ExternalRecordRoot and DerivedJobID recomputation from canonical CBOR.
+func ValidateQuantumBlockchainRecord(rec *QuantumBlockchainExternalRecord) error {
+	if rec == nil {
+		return errors.New("puc l1 bridge: nil QuantumBlockchainExternalRecord")
+	}
+	if rec.StakingYieldBps != 0 {
+		return fmt.Errorf("%w: staking_yield_bps=%d (must be 0)", ErrTokenomicsInvariantViolation, rec.StakingYieldBps)
+	}
+	if rec.ConsensusWeight != 0 {
+		return fmt.Errorf("%w: consensus_weight=%d (must be 0)", ErrTokenomicsInvariantViolation, rec.ConsensusWeight)
+	}
+	if rec.ClaimBondApuc != QuantumBlockchainReservedClaimBond {
+		return fmt.Errorf("%w: claim_bond_apuc=%q (must be %q)", ErrTokenomicsInvariantViolation, rec.ClaimBondApuc, QuantumBlockchainReservedClaimBond)
+	}
+	if rec.SettlementModel != SettlementModelConsumptionOnly {
+		return fmt.Errorf("%w: settlement_model=%q (must be %q)", ErrTokenomicsInvariantViolation, rec.SettlementModel, SettlementModelConsumptionOnly)
+	}
+	if strings.TrimSpace(rec.AdapterID) == "" || rec.AdapterVersion == 0 || rec.Shards == 0 {
+		return errors.New("puc l1 bridge: adapter_id, adapter_version, and shards must be set")
+	}
+	if rec.InputAvailability != QBInputAvailabilityContentAddressedURI {
+		return fmt.Errorf("puc l1 bridge: unsupported input_availability=%d", rec.InputAvailability)
+	}
+	if len(rec.InputBlob) != 0 || rec.InputURI == "" || len(rec.InputURI) > 256 || !utf8.ValidString(rec.InputURI) {
+		return errors.New("puc l1 bridge: CONTENT_ADDRESSED_URI record requires empty input_blob and valid input_uri (<= 256 bytes)")
+	}
+	if rec.EnvironmentBinding != QBEnvironmentBindingDeclared || len(rec.EnvironmentAttestation) != 0 {
+		return errors.New("puc l1 bridge: v1 record requires ENVIRONMENT_BINDING_DECLARED with empty environment_attestation")
+	}
+	if rec.ExecutionKind != QBExecutionKindNewExecution {
+		return fmt.Errorf("puc l1 bridge: unsupported execution_kind=%d", rec.ExecutionKind)
+	}
+	for _, item := range []struct {
+		name string
+		root [QuantumBlockchainRootSize]byte
+		hex  string
+	}{
+		{"adapter_profile_root", rec.AdapterProfileRoot, rec.AdapterProfileRootHex},
+		{"inputs_digest", rec.InputsDigest, rec.InputsDigestHex},
+		{"environment_digest", rec.EnvironmentDigest, rec.EnvironmentDigestHex},
+		{"outputs_digest", rec.OutputsDigest, rec.OutputsDigestHex},
+		{"claimed_result_root", rec.ClaimedResultRoot, rec.ClaimedResultRootHex},
+		{"external_record_root", rec.ExternalRecordRoot, rec.ExternalRecordRootHex},
+		{"derived_job_id", rec.DerivedJobID, rec.DerivedJobIDHex},
+		{"verification_digest", rec.VerificationDigest, rec.VerificationDigestHex},
+	} {
+		if isZeroRoot48(item.root) {
+			return fmt.Errorf("%w: %s is all zeros", ErrZeroL1Root, item.name)
+		}
+		if hex.EncodeToString(item.root[:]) != strings.ToLower(strings.TrimSpace(item.hex)) {
+			return fmt.Errorf("%w: %s hex field disagrees with 48-byte root", ErrExternalRecordRootMismatch, item.name)
+		}
+	}
+	if isZeroRoot32(rec.Nonce) {
+		return errors.New("puc l1 bridge: zero 32-byte record nonce forbidden")
+	}
+	encoded, err := rec.CanonicalCBOR()
+	if err != nil {
+		return err
+	}
+	wantRoot := qbHashSHA3_384(QuantumBlockchainExternalRecordRootDomain, encoded)
+	if subtle.ConstantTimeCompare(wantRoot[:], rec.ExternalRecordRoot[:]) != 1 {
+		return fmt.Errorf("%w: recomputed ExternalRecordRoot disagrees with stored root", ErrExternalRecordRootMismatch)
+	}
+	wantJobID, err := DeriveQuantumBlockchainJobID(wantRoot, rec.Requester)
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(wantJobID[:], rec.DerivedJobID[:]) != 1 {
+		return fmt.Errorf("%w: recomputed DerivedJobID disagrees with stored job ID", ErrExternalRecordRootMismatch)
+	}
+	return nil
 }
 
 // DeriveQuantumBlockchainJobID computes the exact `quantum_blockchain/x/jobs/types.ExternalJobID`
@@ -576,11 +752,20 @@ func (rec *QuantumBlockchainExternalRecord) BuildSubmitExternalJobPayload(
 	computePriceApuc, protocolFeeApuc, executionBondApuc string,
 	deadlines QBJobDeadlines,
 ) (*QBSubmitExternalJobPayload, error) {
-	if rec == nil {
-		return nil, errors.New("puc l1 bridge: nil QuantumBlockchainExternalRecord")
+	if err := ValidateQuantumBlockchainRecord(rec); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(requester) == "" {
 		requester = rec.Requester
+	}
+	for _, amt := range []struct{ name, val string }{
+		{"compute_price_apuc", computePriceApuc},
+		{"protocol_fee_apuc", protocolFeeApuc},
+		{"execution_bond_apuc", executionBondApuc},
+	} {
+		if err := validateQBPositiveAmount(amt.name, amt.val); err != nil {
+			return nil, err
+		}
 	}
 	if deadlines.FundingDeadlineHeight == 0 ||
 		deadlines.FundingDeadlineHeight >= deadlines.AssignmentDeadlineHeight ||
@@ -650,17 +835,25 @@ type QBCommitReceiptPayload struct {
 }
 
 // BuildCommitReceiptPayload builds a canonical 48-byte SHA3-384 payload for `client.CommitReceipt`.
+// Per `quantum_blockchain/x/jobs/keeper/external.go:externalCommitGuard` (design D-E4),
+// EXTERNAL job commits MUST set `output_root == external_record.claimed_result_root`.
 func (rec *QuantumBlockchainExternalRecord) BuildCommitReceiptPayload(
 	providerAddress string,
 	providerRoot [QuantumBlockchainRootSize]byte,
 	assignmentSequence uint64,
 	traceLeafCount, checkpointLeafCount uint64,
 ) (*QBCommitReceiptPayload, error) {
-	if rec == nil {
-		return nil, errors.New("puc l1 bridge: nil QuantumBlockchainExternalRecord")
+	if err := ValidateQuantumBlockchainRecord(rec); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(providerAddress) == "" {
 		return nil, errors.New("puc l1 bridge: provider_address is required")
+	}
+	if isZeroRoot48(providerRoot) {
+		return nil, fmt.Errorf("%w: provider_root is all zeros", ErrZeroL1Root)
+	}
+	if assignmentSequence == 0 {
+		return nil, errors.New("puc l1 bridge: assignment_sequence must be positive")
 	}
 	if traceLeafCount == 0 || checkpointLeafCount == 0 {
 		return nil, errors.New("puc l1 bridge: external CommitReceipt requires positive trace and checkpoint leaf counts")
@@ -681,13 +874,13 @@ func (rec *QuantumBlockchainExternalRecord) BuildCommitReceiptPayload(
 		ProviderRootHex:     hex.EncodeToString(providerRoot[:]),
 		AssignmentSequence:  assignmentSequence,
 		ReceiptRootHex:      hex.EncodeToString(receiptRoot[:]),
-		OutputRootHex:       rec.OutputsDigestHex,
+		OutputRootHex:       rec.ClaimedResultRootHex,
 		EvidenceRootHex:     hex.EncodeToString(evidenceRoot[:]),
 		TraceRootHex:        hex.EncodeToString(traceRoot[:]),
 		TraceLeafCount:      traceLeafCount,
 		CheckpointLeafCount: checkpointLeafCount,
 		ReceiptRoot:         receiptRoot,
-		OutputRoot:          rec.OutputsDigest,
+		OutputRoot:          rec.ClaimedResultRoot,
 		EvidenceRoot:        evidenceRoot,
 		TraceRoot:           traceRoot,
 		SettlementModel:     SettlementModelConsumptionOnly,
@@ -716,11 +909,14 @@ func (rec *QuantumBlockchainExternalRecord) BuildAttestExternalReceiptPayload(
 	attestorAddress string,
 	traceRoot [QuantumBlockchainRootSize]byte,
 ) (*QBAttestExternalReceiptPayload, error) {
-	if rec == nil {
-		return nil, errors.New("puc l1 bridge: nil QuantumBlockchainExternalRecord")
+	if err := ValidateQuantumBlockchainRecord(rec); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(attestorAddress) == "" {
 		return nil, errors.New("puc l1 bridge: attestor_address is required")
+	}
+	if isZeroRoot48(traceRoot) {
+		return nil, fmt.Errorf("%w: trace_root is all zeros", ErrZeroL1Root)
 	}
 	evidenceRoot := qbExpandDomainSHA3_384("attest_evidence", rec.VerificationDigest[:], []byte(attestorAddress), traceRoot[:])
 	return &QBAttestExternalReceiptPayload{
@@ -995,4 +1191,214 @@ func DecodeSolanaPQAnchorData(data []byte) (rootHash [32]byte, tsaSequence uint6
 		return rootHash, 0, "", fmt.Errorf("%w: metadata_uri is not valid UTF-8", ErrInvalidAnchorInstructionData)
 	}
 	return rootHash, tsaSequence, metadataURI, nil
+}
+
+// Validate enforces every Anchor ABI, pubkey, Borsh payload, and tokenomics guardrail on ix.
+func (ix *SolanaPQAnchorInstruction) Validate() error {
+	return ValidateSolanaPQAnchorInstruction(ix)
+}
+
+// ValidateSolanaPQAnchorInstruction verifies fail-closed that ix satisfies:
+//   - Tokenomics guardrails: StakingYieldBps == 0, ConsensusWeight == 0,
+//     EconomicModel == SolanaEconomicModelBurnForCredits (one-way SPL burn for compute credits ONLY).
+//   - Exact 8-byte Anchor discriminator `sha256("global:create_pq_anchor")[0..8]` and Borsh round-trip.
+//   - Non-zero 32-byte root_hash and exact 9-account CreatePqAnchor ABI order.
+func ValidateSolanaPQAnchorInstruction(ix *SolanaPQAnchorInstruction) error {
+	if ix == nil {
+		return errors.New("puc l1 bridge: nil SolanaPQAnchorInstruction")
+	}
+	if ix.StakingYieldBps != 0 {
+		return fmt.Errorf("%w: stakingYieldBps=%d (must be 0)", ErrTokenomicsInvariantViolation, ix.StakingYieldBps)
+	}
+	if ix.ConsensusWeight != 0 {
+		return fmt.Errorf("%w: consensusWeight=%d (must be 0)", ErrTokenomicsInvariantViolation, ix.ConsensusWeight)
+	}
+	if ix.EconomicModel != SolanaEconomicModelBurnForCredits {
+		return fmt.Errorf("%w: economicModel=%q (must be %q)", ErrTokenomicsInvariantViolation, ix.EconomicModel, SolanaEconomicModelBurnForCredits)
+	}
+	if err := validateSolanaPubkeyBase58("programId", ix.ProgramID); err != nil {
+		return err
+	}
+	if ix.InstructionName != SolanaCreatePQAnchorInstructionName {
+		return fmt.Errorf("%w: instructionName=%q", ErrInvalidAnchorInstructionData, ix.InstructionName)
+	}
+	wantDisc := SolanaCreatePQAnchorDiscriminator()
+	if subtle.ConstantTimeCompare(ix.Discriminator[:], wantDisc[:]) != 1 ||
+		hex.EncodeToString(wantDisc[:]) != strings.ToLower(strings.TrimSpace(ix.DiscriminatorHex)) {
+		return fmt.Errorf("%w: discriminator mismatch", ErrInvalidAnchorInstructionData)
+	}
+	if isZeroRoot32(ix.RootHash) {
+		return fmt.Errorf("%w: Solana root_hash is all zeros", ErrZeroL1Root)
+	}
+	if hex.EncodeToString(ix.RootHash[:]) != strings.ToLower(strings.TrimSpace(ix.RootHashHex)) {
+		return fmt.Errorf("%w: rootHashHex disagrees with 32-byte RootHash", ErrInvalidAnchorInstructionData)
+	}
+	if hex.EncodeToString(ix.Data) != strings.ToLower(strings.TrimSpace(ix.DataHex)) {
+		return fmt.Errorf("%w: dataHex disagrees with Data bytes", ErrInvalidAnchorInstructionData)
+	}
+	decRoot, decSeq, decURI, err := DecodeSolanaPQAnchorData(ix.Data)
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(decRoot[:], ix.RootHash[:]) != 1 || decSeq != ix.TSASequence || decURI != ix.MetadataURI {
+		return fmt.Errorf("%w: decoded Borsh arguments disagree with struct fields", ErrInvalidAnchorInstructionData)
+	}
+	wantAccounts := []string{
+		"submitter", "config", "anchor", "tsotchke_mint",
+		"submitter_token_account", "treasury_token_account",
+		"referrer_token_account", "token_program", "system_program",
+	}
+	if len(ix.Accounts) != len(wantAccounts) {
+		return fmt.Errorf("%w: expected %d accounts, got %d", ErrInvalidAnchorInstructionData, len(wantAccounts), len(ix.Accounts))
+	}
+	for i, name := range wantAccounts {
+		if ix.Accounts[i].Name != name {
+			return fmt.Errorf("%w: account[%d] name=%q want %q", ErrInvalidAnchorInstructionData, i, ix.Accounts[i].Name, name)
+		}
+	}
+	if !ix.Accounts[0].IsSigner || !ix.Accounts[0].IsWritable {
+		return fmt.Errorf("%w: submitter must be signer and writable", ErrInvalidAnchorInstructionData)
+	}
+	if ix.Accounts[7].Pubkey != SolanaSPLTokenProgramID || ix.Accounts[7].IsWritable || ix.Accounts[7].IsSigner {
+		return fmt.Errorf("%w: invalid token_program account meta", ErrInvalidAnchorInstructionData)
+	}
+	if ix.Accounts[8].Pubkey != SolanaSystemProgramID || ix.Accounts[8].IsWritable || ix.Accounts[8].IsSigner {
+		return fmt.Errorf("%w: invalid system_program account meta", ErrInvalidAnchorInstructionData)
+	}
+	return nil
+}
+
+// ============================================================================
+// PART 4: FAIL-CLOSED CRYPTOGRAPHICALLY VERIFIED L1 BRIDGE ENTRYPOINTS
+// ============================================================================
+
+func verifyPUCReceiptAndQuorumForBridge(
+	r *PUCJobReceipt,
+	workerPub PublicIdentity,
+	attestations []PUCVerifierAttestation,
+	minQuorum int,
+	trustedVerifiers map[string]PublicIdentity,
+) ([]PUCVerifierAttestation, error) {
+	if len(trustedVerifiers) == 0 {
+		return nil, ErrNoTrustedVerifiers
+	}
+	if minQuorum < 1 {
+		return nil, fmt.Errorf("%w: minQuorum must be >= 1", ErrPUCInsufficientQuorum)
+	}
+	if err := VerifyPUCReceipt(r, workerPub); err != nil {
+		return nil, err
+	}
+	if len(attestations) < minQuorum {
+		return nil, fmt.Errorf("%w: got %d attestations, need >= %d", ErrPUCInsufficientQuorum, len(attestations), minQuorum)
+	}
+	receiptDigest, err := PUCReceiptDigest(r)
+	if err != nil {
+		return nil, err
+	}
+
+	pinnedTrusted := make(map[string]PublicIdentity, len(trustedVerifiers))
+	for id, pub := range trustedVerifiers {
+		if err := pub.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: invalid trusted verifier %q: %v", ErrPUCUntrustedVerifier, id, err)
+		}
+		if id != "" && id != pub.IDHex {
+			return nil, fmt.Errorf("%w: trusted verifier key %q disagrees with IDHex %q", ErrPUCUntrustedVerifier, id, pub.IDHex)
+		}
+		pinnedTrusted[pub.IDHex] = pub
+	}
+
+	seen := make(map[string]struct{}, len(attestations))
+	verified := make([]PUCVerifierAttestation, 0, len(attestations))
+	untrustedCount := 0
+	for _, att := range attestations {
+		if err := att.VerifierPub.Validate(); err != nil {
+			continue
+		}
+		if att.VerifierID != att.VerifierPub.IDHex {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(att.VerifierID), []byte(r.WorkerID)) == 1 {
+			continue
+		}
+		if _, dup := seen[att.VerifierID]; dup {
+			continue
+		}
+		pinned, ok := pinnedTrusted[att.VerifierID]
+		if !ok {
+			untrustedCount++
+			continue
+		}
+		attestDigest, err := pucVerifierAttestDigest(receiptDigest, att.VerifierID)
+		if err != nil {
+			continue
+		}
+		if err := DualVerify(pinned, attestDigest[:], att.Signature); err != nil {
+			continue
+		}
+		seen[att.VerifierID] = struct{}{}
+		att.VerifierPub = pinned
+		verified = append(verified, att)
+	}
+	if len(verified) < minQuorum {
+		if untrustedCount > 0 {
+			return nil, fmt.Errorf("%w (%w): got %d valid trusted verifiers (%d untrusted rejected), need >= %d",
+				ErrPUCInsufficientQuorum, ErrPUCUntrustedVerifier, len(verified), untrustedCount, minQuorum)
+		}
+		return nil, fmt.Errorf("%w: got %d valid independent verifiers, need >= %d",
+			ErrPUCInsufficientQuorum, len(verified), minQuorum)
+	}
+	return verified, nil
+}
+
+// BridgeVerifiedPUCReceiptToQuantumBlockchain cryptographically verifies a Triple-Family PQ
+// PUCJobReceipt and its independent trusted verifier quorum fail-closed BEFORE constructing
+// and validating the canonical 48-byte SHA3-384 quantum_blockchain ExternalExecutionRecord.
+func BridgeVerifiedPUCReceiptToQuantumBlockchain(
+	r *PUCJobReceipt,
+	workerPub PublicIdentity,
+	attestations []PUCVerifierAttestation,
+	minQuorum int,
+	trustedVerifiers map[string]PublicIdentity,
+	opts ...QBRecordOption,
+) (*QuantumBlockchainExternalRecord, error) {
+	verifiedAtts, err := verifyPUCReceiptAndQuorumForBridge(r, workerPub, attestations, minQuorum, trustedVerifiers)
+	if err != nil {
+		return nil, err
+	}
+	allOpts := make([]QBRecordOption, 0, len(opts)+1)
+	allOpts = append(allOpts, opts...)
+	allOpts = append(allOpts, WithQBAttestations(verifiedAtts))
+	rec, err := ToQuantumBlockchainRecord(r, allOpts...)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateQuantumBlockchainRecord(rec); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// BridgeVerifiedPUCReceiptToSolana cryptographically verifies a Triple-Family PQ PUCJobReceipt
+// and its independent trusted verifier quorum fail-closed BEFORE constructing and validating
+// the canonical Solana tsotchke_pqc_protocol::create_pq_anchor Anchor instruction.
+func BridgeVerifiedPUCReceiptToSolana(
+	r *PUCJobReceipt,
+	workerPub PublicIdentity,
+	attestations []PUCVerifierAttestation,
+	minQuorum int,
+	trustedVerifiers map[string]PublicIdentity,
+	programID, payer, anchorPDA string,
+	opts ...SolanaAnchorOption,
+) (*SolanaPQAnchorInstruction, error) {
+	if _, err := verifyPUCReceiptAndQuorumForBridge(r, workerPub, attestations, minQuorum, trustedVerifiers); err != nil {
+		return nil, err
+	}
+	ix, err := ToSolanaPQAnchorInstruction(r, programID, payer, anchorPDA, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateSolanaPQAnchorInstruction(ix); err != nil {
+		return nil, err
+	}
+	return ix, nil
 }

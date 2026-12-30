@@ -1,6 +1,6 @@
 ; Q-Veil Post-Quantum VPN — Native Windows Installer (Inno Setup 6)
 #ifndef MyAppVersion
-  #define MyAppVersion "1.6.8"
+  #define MyAppVersion "1.6.9"
 #endif
 
 [Setup]

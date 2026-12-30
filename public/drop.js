@@ -17,10 +17,19 @@
   const NACK_BATCH_LIMIT = 32; // Max missing chunk indices tracked per file_nack (burst capped to ACK_WINDOW_CHUNKS)
   const STALL_NACK_MS = 6000; // Auto-NACK if no new chunk arrives for 6 seconds
   const OUTGOING_TTL_MS = 10 * 60 * 1000; // Expire genuinely IDLE outbound transfers after 10 min of inactivity
-  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261230q';
+  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261230r';
+  const SW_URL = '/qveil_drop_sw.js?v=20261230r';
   const OPFS_WORKER_INIT_TIMEOUT_MS = 15_000;
   const OPFS_WORKER_OP_TIMEOUT_MS = 60_000;
-  const OPFS_POST_DOWNLOAD_CLEANUP_MS = 60_000;
+  const AUTO_DOWNLOAD_STORAGE_KEY = 'qveil_drop_auto_download';
+  const VAULT_MANIFEST_NAME = 'qveil-completed-vault.json';
+  const VAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours local OPFS vault retention
+  const CHECKPOINT_PREFIX = 'qveil-ckpt-';
+  const CHECKPOINT_SUFFIX = '.json';
+  const CHECKPOINT_CADENCE_CHUNKS = 16;
+  const ASYNC_CHUNK_BYTES = 1024 * 1024; // 1 MiB blind-encrypted async chunks
+  const ASYNC_CONCURRENCY = 4;
+  const ASYNC_DROP_ID_RE = /^qd-[0-9a-f]{24}$/;
   const DEFAULT_DROPZONE_TEXT = 'Drop any file here (or click to choose, up to 50 GB \u00b7 streams straight to disk) to send E2E Post-Quantum Encrypted';
   const BROADCAST_DROPZONE_TEXT = 'Drop a file (up to 12 MB in 1:N Broadcast unidirectional mode \u00b7 use a 2-party room for up to 50 GB) to send PQ-Encrypted to all viewers';
 
@@ -28,8 +37,9 @@
   const outgoingFiles = new Map();
   const pendingAcks = new Map();
   const burnCleanupUrls = new Set();
-  const burnCleanupOpfs = new Set();
   const burnCleanupTimers = new Set();
+  const pendingVisibilityDownloads = new Map();
+  const activeOpfsFileNames = new Set();
   let pqc = null;
   let client = null;
   let livestream = null;
@@ -40,6 +50,13 @@
   let isStartingRoom = false;
   let pendingInvite = null;
   let activeBroadcastMeta = null;
+  let activeAsyncUpload = null;
+  let swRegistrationPromise = null;
+  let heartbeatController = null;
+  let activeHeartbeatCount = 0;
+  let originalDocumentTitle = (typeof document !== 'undefined' && typeof document.title === 'string')
+    ? document.title
+    : 'Q-Veil Drop';
 
   function isBroadcastViewerClient(roomClient) {
     return Boolean(roomClient && roomClient.mode === 'broadcast' && roomClient.role !== 'initiator');
@@ -54,6 +71,42 @@
       (name.startsWith('qveil-') && name.endsWith('.bin')) ||
       (name.startsWith('qveil-drop-') && name.endsWith('.part'))
     );
+  }
+
+  function sanitizeDownloadFilename(raw) {
+    const str = String(raw || '').replace(/\\/g, '/');
+    const base = str.split('/').pop() || '';
+    const cleaned = base
+      .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069"<>|:*?]/g, '_')
+      .replace(/^\.+/, '')
+      .trim();
+    if (!cleaned || cleaned === '.' || cleaned === '..') {
+      return 'qveil-decrypted-file.bin';
+    }
+    return cleaned.slice(0, 200);
+  }
+
+  function toSafeDownloadBlob(fileOrParts) {
+    if (Array.isArray(fileOrParts)) {
+      return new Blob(fileOrParts, { type: 'application/octet-stream' });
+    }
+    if (fileOrParts && typeof Blob !== 'undefined') {
+      if (fileOrParts.type === 'application/octet-stream') return fileOrParts;
+      return new Blob([fileOrParts], { type: 'application/octet-stream' });
+    }
+    return fileOrParts;
+  }
+
+  function detectUserActivation(navOverride = null) {
+    const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
+    if (nav && nav.userActivation && typeof nav.userActivation.isActive === 'boolean') {
+      return {
+        supported: true,
+        isActive: nav.userActivation.isActive,
+        hasBeenActive: Boolean(nav.userActivation.hasBeenActive),
+      };
+    }
+    return { supported: false, isActive: true, hasBeenActive: true };
   }
 
   async function requestWakeLockSentinel() {
@@ -72,10 +125,825 @@
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && activeWakeTransfers > 0 && !wakeLockSentinel) {
-        requestWakeLockSentinel().catch(() => {});
+      if (document.visibilityState === 'visible') {
+        if (activeWakeTransfers > 0 && !wakeLockSentinel) {
+          requestWakeLockSentinel().catch(() => {});
+        }
+        flushPendingVisibilityDownloads().catch(() => {});
       }
     });
+    document.addEventListener('click', () => {
+      if (pendingVisibilityDownloads.size > 0) {
+        flushPendingVisibilityDownloads().catch(() => {});
+      }
+    });
+  }
+
+  // ---- Auto-Download Preferences, Service Worker & Background-Tab Recovery ----
+
+  function isAutoDownloadEnabled(storageOverride = null) {
+    const store = storageOverride || (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (!store || typeof store.getItem !== 'function') return true;
+    try {
+      const val = store.getItem(AUTO_DOWNLOAD_STORAGE_KEY);
+      if (val === null || val === undefined) return true;
+      return val !== '0' && val !== 'false';
+    } catch (_e) {
+      return true;
+    }
+  }
+
+  function setAutoDownloadEnabled(enabled, storageOverride = null) {
+    const store = storageOverride || (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (!store || typeof store.setItem !== 'function') return;
+    try {
+      store.setItem(AUTO_DOWNLOAD_STORAGE_KEY, enabled ? '1' : '0');
+    } catch (_e) {}
+  }
+
+  function randomTokenHex(bytesLen = 16) {
+    const b = new Uint8Array(bytesLen);
+    crypto.getRandomValues(b);
+    return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function registerDropServiceWorker(navOverride = null) {
+    const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
+    if (!nav || !nav.serviceWorker || typeof nav.serviceWorker.register !== 'function') {
+      return null;
+    }
+    if (!swRegistrationPromise) {
+      swRegistrationPromise = nav.serviceWorker.register(SW_URL, { scope: '/' })
+        .then((reg) => {
+          const pill = $('sw-status-pill');
+          if (pill) {
+            pill.textContent = 'Zero-RAM OPFS + SW Auto-Download Ready';
+            pill.classList.add('ok');
+          }
+          return reg;
+        })
+        .catch(() => null);
+    }
+    return swRegistrationPromise;
+  }
+
+  async function requestSwDownloadUrl({ opfsFileName, filename, mime, size }, navOverride = null) {
+    if (!opfsFileName) return null;
+    const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
+    if (!nav || !nav.serviceWorker) return null;
+    let sw = nav.serviceWorker.controller || null;
+    if (!sw) {
+      try {
+        const reg = await registerDropServiceWorker(nav);
+        sw = (reg && (reg.active || reg.waiting)) || nav.serviceWorker.controller || null;
+      } catch (_e) {
+        sw = null;
+      }
+    }
+    if (!sw || sw.state === 'redundant' || typeof sw.postMessage !== 'function' || typeof MessageChannel === 'undefined') {
+      return null;
+    }
+    // Only use SW URL if this page is currently controlled by the service worker (so fetch event intercepts it!)
+    if (!nav.serviceWorker.controller || nav.serviceWorker.controller.state === 'redundant') {
+      return null;
+    }
+    const token = randomTokenHex(16);
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      const timer = setTimeout(() => resolve(null), 1500);
+      if (typeof timer.unref === 'function') timer.unref();
+      ch.port1.onmessage = (ev) => {
+        clearTimeout(timer);
+        const data = ev && ev.data ? ev.data : null;
+        if (data && data.ok && typeof data.downloadUrl === 'string') {
+          resolve(data.downloadUrl);
+        } else {
+          resolve(null);
+        }
+      };
+      try {
+        sw.postMessage({
+          type: 'register_download',
+          token,
+          opfsFileName,
+          filename: sanitizeDownloadFilename(filename),
+          mime: 'application/octet-stream',
+          size: Number.isSafeInteger(size) ? size : null,
+        }, [ch.port2]);
+      } catch (_e) {
+        clearTimeout(timer);
+        resolve(null);
+      }
+    });
+  }
+
+  function maybeRequestNotificationPermission() {
+    if (typeof Notification === 'undefined' || typeof Notification.requestPermission !== 'function') return;
+    if (Notification.permission === 'default') {
+      try { Notification.requestPermission().catch(() => {}); } catch (_e) {}
+    }
+  }
+
+  function notifyFileReadyInBackground(filename, NotificationCtor = (typeof Notification !== 'undefined' ? Notification : null)) {
+    if (!NotificationCtor) return false;
+    try {
+      if (NotificationCtor.permission === 'granted') {
+        new NotificationCtor(`Encrypted file ready: ${filename}`, {
+          body: 'Return to Q-Veil Drop tab to trigger immediate download to your Downloads folder.',
+          tag: 'qveil-drop-ready',
+        });
+        return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  function clickDownloadAnchor(downloadUrl, filename, docOverride = null) {
+    const doc = docOverride || (typeof document !== 'undefined' ? document : null);
+    if (!doc || typeof doc.createElement !== 'function') return false;
+    const a = doc.createElement('a');
+    a.href = downloadUrl;
+    a.download = sanitizeDownloadFilename(filename);
+    if (a.style) a.style.display = 'none';
+    const host = doc.body || doc.documentElement;
+    if (host && typeof host.appendChild === 'function') {
+      host.appendChild(a);
+    }
+    if (typeof a.click === 'function') {
+      a.click();
+    }
+    if (host && typeof host.removeChild === 'function') {
+      try { host.removeChild(a); } catch (_e) {}
+    } else if (typeof a.remove === 'function') {
+      try { a.remove(); } catch (_e) {}
+    }
+    return true;
+  }
+
+  async function triggerAutoDownload(
+    { url, filename, opfsFileName = '', mime = 'application/octet-stream', size = 0, transferId = '' },
+    deps = {}
+  ) {
+    const safeFilename = sanitizeDownloadFilename(filename);
+    const autoEnabled = deps.autoEnabled !== undefined ? Boolean(deps.autoEnabled) : isAutoDownloadEnabled(deps.storage);
+    if (!autoEnabled) {
+      return { triggered: false, deferred: false, reason: 'disabled' };
+    }
+    const doc = deps.doc || (typeof document !== 'undefined' ? document : null);
+    const nav = deps.nav || (typeof navigator !== 'undefined' ? navigator : null);
+    const NotificationCtor = deps.NotificationCtor !== undefined
+      ? deps.NotificationCtor
+      : (typeof Notification !== 'undefined' ? Notification : null);
+    const ua = detectUserActivation(nav);
+    const userActivated = !(ua.supported && ua.isActive === false);
+
+    if (doc && typeof doc.visibilityState === 'string' && doc.visibilityState !== 'visible') {
+      const key = transferId || opfsFileName || safeFilename || String(Date.now());
+      pendingVisibilityDownloads.set(key, { url, filename: safeFilename, opfsFileName, mime: 'application/octet-stream', size, transferId });
+      if (typeof doc.title === 'string') {
+        if (!doc.title.startsWith('[\u2713 Ready]')) {
+          originalDocumentTitle = doc.title || originalDocumentTitle;
+        }
+        doc.title = `[\u2713 Ready] ${safeFilename}`;
+      }
+      const notified = notifyFileReadyInBackground(safeFilename, NotificationCtor);
+      return { triggered: false, deferred: true, reason: 'tab_hidden', notified, userActivated };
+    }
+
+    let downloadUrl = url || '';
+    let usedServiceWorker = false;
+    if (opfsFileName) {
+      const swUrl = deps.requestSwUrl
+        ? await deps.requestSwUrl({ opfsFileName, filename: safeFilename, mime: 'application/octet-stream', size })
+        : await requestSwDownloadUrl({ opfsFileName, filename: safeFilename, mime: 'application/octet-stream', size }, nav);
+      if (swUrl) {
+        downloadUrl = swUrl;
+        usedServiceWorker = true;
+      }
+    }
+    if (!downloadUrl) {
+      return { triggered: false, deferred: false, reason: 'no_url', userActivated };
+    }
+    const clicked = clickDownloadAnchor(downloadUrl, safeFilename, doc);
+    return {
+      triggered: clicked,
+      deferred: false,
+      usedServiceWorker,
+      userActivated,
+      mayBeBlockedByBrowser: !userActivated || usedServiceWorker,
+      downloadUrl,
+    };
+  }
+
+  async function flushPendingVisibilityDownloads(deps = {}) {
+    if (pendingVisibilityDownloads.size === 0) return [];
+    const doc = deps.doc || (typeof document !== 'undefined' ? document : null);
+    if (doc && typeof doc.visibilityState === 'string' && doc.visibilityState !== 'visible') {
+      return [];
+    }
+    const queued = Array.from(pendingVisibilityDownloads.entries());
+    pendingVisibilityDownloads.clear();
+    if (doc && typeof doc.title === 'string' && doc.title.startsWith('[\u2713 Ready]')) {
+      doc.title = originalDocumentTitle || 'Q-Veil Drop';
+    }
+    const results = [];
+    for (const [, item] of queued) {
+      results.push(await triggerAutoDownload(item, { ...deps, autoEnabled: true }));
+    }
+    return results;
+  }
+
+  // ---- Background-Tab Anti-Throttle: Web Locks + Unthrottled Worker Heartbeat ----
+
+  function acquireTransferWebLock(transferId, navOverride = null) {
+    const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
+    let released = false;
+    let releaseResolve = null;
+    let acquired = false;
+    const lockName = `qveil-drop-active-${String(transferId || 'transfer')}`;
+    if (nav && nav.locks && typeof nav.locks.request === 'function') {
+      acquired = true;
+      try {
+        nav.locks.request(lockName, () => new Promise((resolve) => {
+          if (released) {
+            resolve();
+          } else {
+            releaseResolve = resolve;
+          }
+        })).catch(() => {});
+      } catch (_e) {
+        acquired = false;
+      }
+    }
+    return {
+      lockName,
+      acquired,
+      release() {
+        if (released) return;
+        released = true;
+        if (typeof releaseResolve === 'function') {
+          const fn = releaseResolve;
+          releaseResolve = null;
+          fn();
+        }
+      },
+    };
+  }
+
+  function createHeartbeatController({
+    WorkerCtor = (typeof Worker === 'function' ? Worker : null),
+    intervalMs = 1000,
+    onTick = null,
+  } = {}) {
+    let worker = null;
+    let running = false;
+
+    function start() {
+      if (running || typeof WorkerCtor !== 'function') return false;
+      try {
+        worker = new WorkerCtor(OPFS_WORKER_URL);
+        running = true;
+        worker.onmessage = (ev) => {
+          const data = ev && ev.data ? ev.data : null;
+          if (data && data.type === 'heartbeat' && typeof onTick === 'function') {
+            onTick(data);
+          }
+        };
+        worker.onerror = () => {
+          stop();
+        };
+        worker.postMessage({ id: 1, cmd: 'start_heartbeat', intervalMs });
+        return true;
+      } catch (_e) {
+        stop();
+        return false;
+      }
+    }
+
+    function stop() {
+      running = false;
+      if (worker) {
+        const w = worker;
+        worker = null;
+        try { w.postMessage({ id: 2, cmd: 'stop_heartbeat' }); } catch (_e) {}
+        try { w.terminate(); } catch (_e) {}
+      }
+    }
+
+    return {
+      start,
+      stop,
+      get running() { return running; },
+    };
+  }
+
+  function onWorkerHeartbeatTick() {
+    const now = Date.now();
+    for (const st of incomingFiles.values()) {
+      if (!st || st.aborted || st.closed || st.opfsPending || st.mode === 'awaiting_disk') continue;
+      if (st.receivedSet.size < st.totalChunks && now - (st.lastChunkAt || st.startedAt) >= STALL_NACK_MS) {
+        st.lastChunkAt = now;
+        requestMissingChunks(st);
+      }
+    }
+  }
+
+  function acquireTransferHeartbeat() {
+    activeHeartbeatCount += 1;
+    if (!heartbeatController) {
+      heartbeatController = createHeartbeatController({ intervalMs: 1000, onTick: onWorkerHeartbeatTick });
+    }
+    if (activeHeartbeatCount === 1) {
+      heartbeatController.start();
+    }
+  }
+
+  function releaseTransferHeartbeat() {
+    activeHeartbeatCount = Math.max(0, activeHeartbeatCount - 1);
+    if (activeHeartbeatCount === 0 && heartbeatController) {
+      heartbeatController.stop();
+    }
+  }
+
+  // ---- OPFS Completed Files Vault (Survives Closing Tab) & Partial Checkpoints ----
+
+  async function writeOpfsJsonFile(fileName, obj, navOverride = null) {
+    const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
+    if (!nav || !nav.storage || typeof nav.storage.getDirectory !== 'function') return false;
+    try {
+      const root = await nav.storage.getDirectory();
+      const handle = await root.getFileHandle(fileName, { create: true });
+      const text = JSON.stringify(obj);
+      if (typeof handle.createWritable === 'function') {
+        const writable = await handle.createWritable();
+        await writable.write(text);
+        await writable.close();
+        return true;
+      }
+      // Fallback for environments where main-thread createWritable is unavailable (e.g., Safari):
+      // mirror manifest safely in localStorage under a dedicated key so vault survives reloads!
+      if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+        localStorage.setItem('qveil_opfs_meta:' + fileName, text);
+        return true;
+      }
+      return false;
+    } catch (_e) {
+      try {
+        if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+          localStorage.setItem('qveil_opfs_meta:' + fileName, JSON.stringify(obj));
+          return true;
+        }
+      } catch (_e2) {}
+      return false;
+    }
+  }
+
+  async function readOpfsJsonFile(fileName, navOverride = null) {
+    const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
+    if (nav && nav.storage && typeof nav.storage.getDirectory === 'function') {
+      try {
+        const root = await nav.storage.getDirectory();
+        const handle = await root.getFileHandle(fileName, { create: false });
+        const file = await handle.getFile();
+        const text = await file.text();
+        if (text) return JSON.parse(text);
+      } catch (_e) {}
+    }
+    try {
+      if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+        const raw = localStorage.getItem('qveil_opfs_meta:' + fileName);
+        if (raw) return JSON.parse(raw);
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  async function deleteOpfsJsonFile(fileName, navOverride = null) {
+    await removeOpfsEntryByName(fileName, null, navOverride);
+    try {
+      if (typeof localStorage !== 'undefined' && typeof localStorage.removeItem === 'function') {
+        localStorage.removeItem('qveil_opfs_meta:' + fileName);
+      }
+    } catch (_e) {}
+  }
+
+  async function readCompletedVaultManifest(navOverride = null) {
+    const raw = await readOpfsJsonFile(VAULT_MANIFEST_NAME, navOverride);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((e) => e && typeof e.transferId === 'string' && typeof e.opfsFileName === 'string' && typeof e.name === 'string');
+  }
+
+  async function writeCompletedVaultManifest(entries, navOverride = null) {
+    const clean = Array.isArray(entries) ? entries : [];
+    return writeOpfsJsonFile(VAULT_MANIFEST_NAME, clean, navOverride);
+  }
+
+  async function pruneExpiredVaultEntries(navOverride = null, nowFn = Date.now) {
+    const now = nowFn();
+    const entries = await readCompletedVaultManifest(navOverride);
+    if (entries.length === 0) return [];
+    const kept = [];
+    let changed = false;
+    for (const entry of entries) {
+      const completedAt = Number(entry.completedAt) || 0;
+      if (completedAt > 0 && now - completedAt >= VAULT_TTL_MS) {
+        changed = true;
+        await removeOpfsEntryByName(entry.opfsFileName, null, navOverride);
+      } else {
+        kept.push(entry);
+      }
+    }
+    if (changed) {
+      await writeCompletedVaultManifest(kept, navOverride);
+    }
+    return kept;
+  }
+
+  async function addCompletedVaultEntry(entry, navOverride = null) {
+    if (!entry || !entry.transferId || !entry.opfsFileName) return [];
+    const entries = await pruneExpiredVaultEntries(navOverride);
+    const filtered = entries.filter((e) => e.transferId !== entry.transferId);
+    filtered.unshift({
+      transferId: String(entry.transferId),
+      opfsFileName: String(entry.opfsFileName),
+      name: sanitizeDownloadFilename(entry.name || 'qveil-file.bin'),
+      size: Number(entry.size) || 0,
+      mime: 'application/octet-stream',
+      sha256: entry.sha256 ? String(entry.sha256) : null,
+      completedAt: Number(entry.completedAt) || Date.now(),
+      downloaded: Boolean(entry.downloaded),
+    });
+    await writeCompletedVaultManifest(filtered, navOverride);
+    renderCompletedVaultBanner(navOverride).catch(() => {});
+    return filtered;
+  }
+
+  async function markCompletedVaultDownloaded(transferId, navOverride = null) {
+    if (!transferId) return false;
+    const entries = await readCompletedVaultManifest(navOverride);
+    let updated = false;
+    for (const e of entries) {
+      if (e.transferId === transferId && !e.downloaded) {
+        e.downloaded = true;
+        updated = true;
+      }
+    }
+    if (updated) {
+      await writeCompletedVaultManifest(entries, navOverride);
+      renderCompletedVaultBanner(navOverride).catch(() => {});
+    }
+    return updated;
+  }
+
+  async function burnCompletedVaultEntry(transferId, navOverride = null) {
+    const entries = await readCompletedVaultManifest(navOverride);
+    const target = entries.find((e) => e.transferId === transferId);
+    const remaining = entries.filter((e) => e.transferId !== transferId);
+    if (target && target.opfsFileName) {
+      await removeOpfsEntryByName(target.opfsFileName, null, navOverride);
+    }
+    await writeCompletedVaultManifest(remaining, navOverride);
+    renderCompletedVaultBanner(navOverride).catch(() => {});
+    return remaining;
+  }
+
+  async function getOpfsFileFromVault(opfsFileName, navOverride = null) {
+    const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
+    if (!nav || !nav.storage || typeof nav.storage.getDirectory !== 'function') return null;
+    try {
+      const root = await nav.storage.getDirectory();
+      const handle = await root.getFileHandle(opfsFileName, { create: false });
+      return await handle.getFile();
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  async function downloadVaultEntry(entry, deps = {}) {
+    const nav = deps.nav || (typeof navigator !== 'undefined' ? navigator : null);
+    const doc = deps.doc || (typeof document !== 'undefined' ? document : null);
+    const safeName = sanitizeDownloadFilename(entry && entry.name);
+    const opfsFileName = entry && entry.opfsFileName ? String(entry.opfsFileName) : '';
+
+    let file = null;
+    if (opfsFileName) {
+      file = await getOpfsFileFromVault(opfsFileName, nav);
+      if (!file) {
+        if (entry && entry.transferId) {
+          await burnCompletedVaultEntry(entry.transferId, nav);
+        }
+        return { ok: false, triggered: false, reason: 'missing_opfs_file' };
+      }
+    }
+
+    // Always request a fresh SW token on click (never reuse a stale SW URL that could 404 after idle termination)
+    let downloadUrl = '';
+    let usedServiceWorker = false;
+    if (opfsFileName) {
+      const swUrl = deps.requestSwUrl
+        ? await deps.requestSwUrl({
+          opfsFileName,
+          filename: safeName,
+          mime: 'application/octet-stream',
+          size: entry && entry.size,
+        })
+        : await requestSwDownloadUrl({
+          opfsFileName,
+          filename: safeName,
+          mime: 'application/octet-stream',
+          size: entry && entry.size,
+        }, nav);
+      if (swUrl) {
+        downloadUrl = swUrl;
+        usedServiceWorker = true;
+      }
+    }
+
+    // Clean fallback to safe octet-stream Blob ObjectURL when SW is unavailable or terminated
+    if (!downloadUrl) {
+      if (file && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        downloadUrl = URL.createObjectURL(toSafeDownloadBlob(file));
+        burnCleanupUrls.add(downloadUrl);
+      } else if (entry && entry.fallbackUrl) {
+        downloadUrl = entry.fallbackUrl;
+      }
+    }
+
+    if (!downloadUrl) {
+      return { ok: false, triggered: false, reason: 'no_url' };
+    }
+
+    const triggered = clickDownloadAnchor(downloadUrl, safeName, doc);
+    if (entry && entry.transferId) {
+      await markCompletedVaultDownloaded(entry.transferId, nav);
+    }
+    return { ok: triggered, triggered, usedServiceWorker, downloadUrl };
+  }
+
+  async function renderCompletedVaultBanner(navOverride = null) {
+    const banner = $('vault-banner');
+    const list = $('vault-list');
+    if (!banner || !list) return;
+    const entries = await pruneExpiredVaultEntries(navOverride);
+    // Filter out entries whose backing OPFS file was evicted by the browser
+    const liveEntries = [];
+    let droppedMissing = false;
+    for (const entry of entries) {
+      const f = await getOpfsFileFromVault(entry.opfsFileName, navOverride);
+      if (f) {
+        liveEntries.push(entry);
+      } else {
+        droppedMissing = true;
+      }
+    }
+    if (droppedMissing) {
+      await writeCompletedVaultManifest(liveEntries, navOverride);
+    }
+    if (liveEntries.length === 0) {
+      banner.classList.add('hidden');
+      list.innerHTML = '';
+      return;
+    }
+    banner.classList.remove('hidden');
+    list.innerHTML = '';
+    for (const entry of liveEntries) {
+      const row = document.createElement('div');
+      row.className = 'vault-item';
+
+      const metaDiv = document.createElement('div');
+      metaDiv.className = 'vault-item-meta';
+      const nameDiv = document.createElement('div');
+      nameDiv.className = 'vault-item-name';
+      nameDiv.textContent = entry.name;
+      const infoDiv = document.createElement('div');
+      infoDiv.className = 'vault-item-info';
+      const shaShort = entry.sha256 ? ` · SHA-256 ${entry.sha256.slice(0, 12)}…` : '';
+      const dlTag = entry.downloaded ? ' · Downloaded' : ' · Ready';
+      infoDiv.textContent = `${formatSize(entry.size)}${shaShort}${dlTag}`;
+      metaDiv.appendChild(nameDiv);
+      metaDiv.appendChild(infoDiv);
+
+      const actionsDiv = document.createElement('div');
+      actionsDiv.className = 'vault-item-actions';
+
+      const dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.className = 'primary';
+      dlBtn.textContent = 'Download Now';
+      dlBtn.addEventListener('click', async () => {
+        await downloadVaultEntry(entry, { nav: navOverride });
+      });
+
+      const burnBtn = document.createElement('button');
+      burnBtn.type = 'button';
+      burnBtn.className = 'danger';
+      burnBtn.textContent = 'Burn / Delete';
+      burnBtn.addEventListener('click', async () => {
+        await burnCompletedVaultEntry(entry.transferId, navOverride);
+      });
+
+      actionsDiv.appendChild(dlBtn);
+      actionsDiv.appendChild(burnBtn);
+      row.appendChild(metaDiv);
+      row.appendChild(actionsDiv);
+      list.appendChild(row);
+    }
+  }
+
+  function checkpointFileNameFor(transferId) {
+    return CHECKPOINT_PREFIX + String(transferId || '').replace(/[^a-zA-Z0-9_-]/g, '') + CHECKPOINT_SUFFIX;
+  }
+
+  async function savePartialCheckpoint(st, navOverride = null) {
+    if (!st || !st.transferId || !st.opfsFileName) return false;
+    const ckpt = {
+      transferId: st.transferId,
+      name: st.name,
+      mime: st.mime,
+      size: st.size,
+      chunkBytes: st.chunkBytes,
+      totalChunks: st.totalChunks,
+      opfsFileName: st.opfsFileName,
+      receivedIndices: Array.from(st.writtenSet && st.writtenSet.size > 0 ? st.writtenSet : st.receivedSet).sort((a, b) => a - b),
+      updatedAt: Date.now(),
+    };
+    return writeOpfsJsonFile(checkpointFileNameFor(st.transferId), ckpt, navOverride);
+  }
+
+  async function loadPartialCheckpoint(transferId, navOverride = null) {
+    if (!transferId) return null;
+    const ckpt = await readOpfsJsonFile(checkpointFileNameFor(transferId), navOverride);
+    if (!ckpt || ckpt.transferId !== transferId || !Array.isArray(ckpt.receivedIndices)) return null;
+    if (Date.now() - (Number(ckpt.updatedAt) || 0) >= VAULT_TTL_MS) {
+      await deletePartialCheckpoint(transferId, navOverride);
+      return null;
+    }
+    return ckpt;
+  }
+
+  async function deletePartialCheckpoint(transferId, navOverride = null) {
+    if (!transferId) return;
+    await deleteOpfsJsonFile(checkpointFileNameFor(transferId), navOverride);
+  }
+
+  function buildFileResumeMessage(st) {
+    if (!st || !st.transferId) return null;
+    const haveSet = (st.writtenSet && st.writtenSet.size > 0) ? st.writtenSet : st.receivedSet;
+    const missing = [];
+    for (let i = 0; i < st.totalChunks; i++) {
+      if (!haveSet.has(i)) missing.push(i);
+    }
+    return {
+      type: 'file_resume',
+      transferId: st.transferId,
+      haveCount: haveSet.size,
+      missing,
+    };
+  }
+
+  async function handleFileResumeOnSender(out, msg, sendChunkFn, sendEndFn = null, nowFn = Date.now) {
+    if (!out || out.expired || out.completed || out.isBroadcast || !msg || !Array.isArray(msg.missing)) {
+      return { sent: [], deferred: [], paused: false };
+    }
+    touchOutgoingTransfer(out, nowFn());
+    const validMissing = msg.missing
+      .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < out.totalChunks)
+      .sort((a, b) => a - b);
+    if (validMissing.length === 0) {
+      out.ackedUpTo = out.totalChunks - 1;
+      if (typeof sendEndFn === 'function') await sendEndFn();
+      return { sent: [], deferred: [], paused: false };
+    }
+    const firstMissing = validMissing[0];
+    if (firstMissing - 1 > out.ackedUpTo) {
+      out.ackedUpTo = firstMissing - 1;
+    }
+    return enqueueAndDrainFileNack(out, { missing: validMissing }, sendChunkFn, sendEndFn, nowFn);
+  }
+
+  // ---- Pure-JS Streaming FIPS 180-4 SHA-256 (0 MB whole-file RAM spike) ----
+
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+
+  function createSha256Hasher() {
+    let h0 = 0x6a09e667;
+    let h1 = 0xbb67ae85;
+    let h2 = 0x3c6ef372;
+    let h3 = 0xa54ff53a;
+    let h4 = 0x510e527f;
+    let h5 = 0x9b05688c;
+    let h6 = 0x1f83d9ab;
+    let h7 = 0x5be0cd19;
+    const block = new Uint8Array(64);
+    const w = new Uint32Array(64);
+    let blockLen = 0;
+    let totalBytes = 0;
+
+    function compress(buf, off) {
+      for (let i = 0; i < 16; i++) {
+        const j = off + i * 4;
+        w[i] = ((buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3]) >>> 0;
+      }
+      for (let i = 16; i < 64; i++) {
+        const x = w[i - 15];
+        const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+        const y = w[i - 2];
+        const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + temp1) >>> 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+
+    return {
+      update(chunk) {
+        const data = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+        let offset = 0;
+        let remaining = data.length;
+        totalBytes += remaining;
+        if (blockLen > 0) {
+          const take = Math.min(64 - blockLen, remaining);
+          block.set(data.subarray(0, take), blockLen);
+          blockLen += take;
+          offset += take;
+          remaining -= take;
+          if (blockLen === 64) {
+            compress(block, 0);
+            blockLen = 0;
+          }
+        }
+        while (remaining >= 64) {
+          compress(data, offset);
+          offset += 64;
+          remaining -= 64;
+        }
+        if (remaining > 0) {
+          block.set(data.subarray(offset, offset + remaining), 0);
+          blockLen = remaining;
+        }
+        return this;
+      },
+      digestHex() {
+        const totalBits = BigInt(totalBytes) * 8n;
+        block[blockLen++] = 0x80;
+        if (blockLen > 56) {
+          block.fill(0, blockLen, 64);
+          compress(block, 0);
+          blockLen = 0;
+        }
+        block.fill(0, blockLen, 56);
+        const hi = Number((totalBits >> 32n) & 0xffffffffn);
+        const lo = Number(totalBits & 0xffffffffn);
+        block[56] = (hi >>> 24) & 0xff;
+        block[57] = (hi >>> 16) & 0xff;
+        block[58] = (hi >>> 8) & 0xff;
+        block[59] = hi & 0xff;
+        block[60] = (lo >>> 24) & 0xff;
+        block[61] = (lo >>> 16) & 0xff;
+        block[62] = (lo >>> 8) & 0xff;
+        block[63] = lo & 0xff;
+        compress(block, 0);
+        return [h0, h1, h2, h3, h4, h5, h6, h7]
+          .map((v) => v.toString(16).padStart(8, '0'))
+          .join('');
+      },
+    };
+  }
+
+  async function sha256FileStream(file, sliceBytes = 1024 * 1024) {
+    const hasher = createSha256Hasher();
+    if (!file) return hasher.digestHex();
+    if (typeof file.slice === 'function' && typeof file.size === 'number') {
+      for (let off = 0; off < file.size; off += sliceBytes) {
+        const end = Math.min(file.size, off + sliceBytes);
+        const buf = new Uint8Array(await file.slice(off, end).arrayBuffer());
+        hasher.update(buf);
+      }
+      return hasher.digestHex();
+    }
+    const full = new Uint8Array(await file.arrayBuffer());
+    hasher.update(full);
+    return hasher.digestHex();
   }
 
   async function releaseWakeLock() {
@@ -123,10 +991,10 @@
   }
 
   /**
-   * Storage selection hierarchy for incoming large files:
-   *  1. window.showSaveFilePicker (Chromium desktop direct-to-disk for > 100 MB)
-   *  2. OPFS main-thread createWritable() (Chromium / Firefox)
-   *  3. OPFS Dedicated Web Worker (qveil_opfs_worker.js with createSyncAccessHandle() for macOS/iOS Safari)
+   * Storage selection hierarchy for incoming large files (ZERO blocking clicks!):
+   *  1. OPFS main-thread createWritable() (Chromium / Firefox) -> auto-streams immediately with zero click
+   *  2. OPFS Dedicated Web Worker (qveil_opfs_worker.js with createSyncAccessHandle() for macOS/iOS Safari)
+   *  3. Optional Chromium Save Directly to Disk upgrade button offered while streaming (NEVER pauses in awaiting_disk!)
    *  4. Graceful RAM fallback ONLY if OPFS is unavailable (e.g., Private Browsing quota 0)
    */
   function selectIncomingStoragePlan({
@@ -142,14 +1010,7 @@
         initialMode: 'blob',
         tryOpfs: false,
         ramFallbackNotice: false,
-      };
-    }
-    if (!isBroadcastViewer && canShowSaveFilePicker && size > LARGE_FILE_DISK_THRESHOLD) {
-      return {
-        tier: 'save_file_picker',
-        initialMode: 'awaiting_disk',
-        tryOpfs: false,
-        ramFallbackNotice: false,
+        allowDiskUpgrade: false,
       };
     }
     if (hasOpfsDirectory || hasWorker) {
@@ -158,6 +1019,7 @@
         initialMode: 'opfs_pending',
         tryOpfs: true,
         ramFallbackNotice: false,
+        allowDiskUpgrade: Boolean(!isBroadcastViewer && canShowSaveFilePicker && size > LARGE_FILE_DISK_THRESHOLD),
       };
     }
     return {
@@ -165,25 +1027,29 @@
       initialMode: 'blob',
       tryOpfs: false,
       ramFallbackNotice: true,
+      allowDiskUpgrade: Boolean(!isBroadcastViewer && canShowSaveFilePicker && size > LARGE_FILE_DISK_THRESHOLD),
     };
   }
 
-  async function tryOpenOpfsMainThread(transferId, navOverride = null) {
+  async function tryOpenOpfsMainThread(transferId, navOverride = null, { resume = false } = {}) {
     const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
     if (!nav || !nav.storage || typeof nav.storage.getDirectory !== 'function') {
       return null;
     }
+    const fileName = `qveil-${transferId}.bin`;
+    activeOpfsFileNames.add(fileName);
     try {
       const root = await nav.storage.getDirectory();
-      const fileName = `qveil-${transferId}.bin`;
       const handle = await root.getFileHandle(fileName, { create: true });
       if (!handle || typeof handle.createWritable !== 'function') {
-        await root.removeEntry(fileName).catch(() => {});
+        if (!resume) await root.removeEntry(fileName).catch(() => {});
+        activeOpfsFileNames.delete(fileName);
         return null;
       }
-      const writable = await handle.createWritable();
+      const writable = await handle.createWritable(resume ? { keepExistingData: true } : undefined);
       return { mode: 'opfs', root, fileName, handle, writable };
     } catch (_e) {
+      activeOpfsFileNames.delete(fileName);
       return null;
     }
   }
@@ -299,6 +1165,7 @@
           }
         } catch (_e) {
         } finally {
+          activeOpfsFileNames.delete(fileName);
           terminateWorker();
         }
       },
@@ -309,6 +1176,7 @@
           }
         } catch (_e) {
         } finally {
+          activeOpfsFileNames.delete(fileName);
           terminateWorker();
         }
       },
@@ -316,25 +1184,35 @@
     };
   }
 
-  async function tryOpenOpfsWorker(transferId, expectedSize = 0, WorkerCtor = (typeof Worker === 'function' ? Worker : null)) {
+  async function tryOpenOpfsWorker(
+    transferId,
+    expectedSize = 0,
+    WorkerCtor = (typeof Worker === 'function' ? Worker : null),
+    { resume = false } = {}
+  ) {
     if (typeof WorkerCtor !== 'function') return null;
+    const expectedFileName = `qveil-drop-${transferId}.part`;
+    activeOpfsFileNames.add(expectedFileName);
     let worker = null;
     let handle = null;
     try {
       worker = new WorkerCtor(OPFS_WORKER_URL);
-      handle = createOpfsWorkerHandle(worker, transferId, `qveil-drop-${transferId}.part`);
+      handle = createOpfsWorkerHandle(worker, transferId, expectedFileName);
       const initRes = await handle.sendCommand(
-        { cmd: 'init', transferId, expectedSize },
+        { cmd: 'init', transferId, expectedSize, resume: Boolean(resume) },
         [],
         OPFS_WORKER_INIT_TIMEOUT_MS
       );
       if (!initRes || !initRes.ok) {
         handle.terminate();
+        activeOpfsFileNames.delete(expectedFileName);
         return null;
       }
       handle.fileName = initRes.fileName || handle.fileName;
+      if (handle.fileName) activeOpfsFileNames.add(handle.fileName);
       return handle;
     } catch (_e) {
+      activeOpfsFileNames.delete(expectedFileName);
       if (handle) {
         handle.terminate();
       } else if (worker) {
@@ -344,24 +1222,24 @@
     }
   }
 
-  async function openOpfsWithFallback(transferId, expectedSize = 0) {
-    // Tier 2: OPFS main-thread createWritable() (Chromium / Firefox)
-    const mainThread = await tryOpenOpfsMainThread(transferId);
+  async function openOpfsWithFallback(transferId, expectedSize = 0, opts = {}) {
+    // Tier 1: OPFS main-thread createWritable() (Chromium / Firefox)
+    const mainThread = await tryOpenOpfsMainThread(transferId, opts.navOverride || null, opts);
     if (mainThread) return mainThread;
-    // Tier 3: OPFS Dedicated Web Worker createSyncAccessHandle() (macOS Safari / iOS Safari)
-    const workerHandle = await tryOpenOpfsWorker(transferId, expectedSize);
+    // Tier 2: OPFS Dedicated Web Worker createSyncAccessHandle() (macOS Safari / iOS Safari)
+    const workerHandle = await tryOpenOpfsWorker(transferId, expectedSize, opts.WorkerCtor, opts);
     if (workerHandle) return workerHandle;
     return null;
   }
 
-  async function removeOpfsEntryByName(fileName, rootOverride = null) {
+  async function removeOpfsEntryByName(fileName, rootOverride = null, navOverride = null) {
     if (!fileName || typeof fileName !== 'string') return;
+    activeOpfsFileNames.delete(fileName);
     try {
+      const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
       const root = rootOverride || (
-        typeof navigator !== 'undefined' &&
-        navigator.storage &&
-        typeof navigator.storage.getDirectory === 'function'
-          ? await navigator.storage.getDirectory()
+        nav && nav.storage && typeof nav.storage.getDirectory === 'function'
+          ? await nav.storage.getDirectory()
           : null
       );
       if (root && typeof root.removeEntry === 'function') {
@@ -370,48 +1248,46 @@
     } catch (_e) {}
   }
 
-  async function sweepStaleOpfsFiles() {
-    if (typeof navigator === 'undefined' || !navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+  async function sweepStaleOpfsFiles(navOverride = null, nowFn = Date.now) {
+    const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : null);
+    if (!nav || !nav.storage || typeof nav.storage.getDirectory !== 'function') {
       return;
     }
     try {
-      const root = await navigator.storage.getDirectory();
+      const validVaultEntries = await pruneExpiredVaultEntries(nav, nowFn);
+      const protectedFiles = new Set([VAULT_MANIFEST_NAME]);
+      for (const activeName of activeOpfsFileNames) {
+        protectedFiles.add(activeName);
+      }
+      for (const e of validVaultEntries) {
+        if (e.opfsFileName) protectedFiles.add(e.opfsFileName);
+      }
+      const root = await nav.storage.getDirectory();
+      const names = [];
       if (typeof root.entries === 'function') {
-        for await (const [name] of root.entries()) {
-          if (isStaleOpfsTempFile(name)) {
-            await root.removeEntry(name).catch(() => {});
-          }
-        }
+        for await (const [name] of root.entries()) names.push(name);
       } else if (typeof root.keys === 'function') {
-        for await (const name of root.keys()) {
-          if (isStaleOpfsTempFile(name)) {
+        for await (const name of root.keys()) names.push(name);
+      }
+      // Protect non-expired checkpoint metadata and their partial files so resume survives reload
+      for (const name of names) {
+        if (name.startsWith(CHECKPOINT_PREFIX) && name.endsWith(CHECKPOINT_SUFFIX)) {
+          const ckpt = await readOpfsJsonFile(name, nav);
+          if (ckpt && nowFn() - (Number(ckpt.updatedAt) || 0) < VAULT_TTL_MS) {
+            protectedFiles.add(name);
+            if (ckpt.opfsFileName) protectedFiles.add(ckpt.opfsFileName);
+          } else {
             await root.removeEntry(name).catch(() => {});
           }
         }
       }
+      for (const name of names) {
+        if (protectedFiles.has(name) || activeOpfsFileNames.has(name)) continue;
+        if (isStaleOpfsTempFile(name)) {
+          await root.removeEntry(name).catch(() => {});
+        }
+      }
     } catch (_e) {}
-  }
-
-  function schedulePostDownloadOpfsCleanup(fileName, blobUrl, anchorEl) {
-    if (!anchorEl || typeof anchorEl.addEventListener !== 'function') return;
-    let scheduled = false;
-    anchorEl.addEventListener('click', () => {
-      if (scheduled) return;
-      scheduled = true;
-      const timer = setTimeout(() => {
-        burnCleanupTimers.delete(timer);
-        if (fileName && burnCleanupOpfs.has(fileName)) {
-          burnCleanupOpfs.delete(fileName);
-          removeOpfsEntryByName(fileName).catch(() => {});
-        }
-        if (blobUrl && burnCleanupUrls.has(blobUrl)) {
-          burnCleanupUrls.delete(blobUrl);
-          try { URL.revokeObjectURL(blobUrl); } catch (_e) {}
-        }
-      }, OPFS_POST_DOWNLOAD_CLEANUP_MS);
-      if (typeof timer.unref === 'function') timer.unref();
-      burnCleanupTimers.add(timer);
-    });
   }
 
   async function cleanupOpfsFile(st) {
@@ -426,8 +1302,10 @@
       const root = st.opfsRoot || null;
       st.opfsRoot = null;
       st.opfsFileName = null;
-      burnCleanupOpfs.delete(name);
       await removeOpfsEntryByName(name, root);
+    }
+    if (st.transferId) {
+      await deletePartialCheckpoint(st.transferId);
     }
   }
 
@@ -436,6 +1314,8 @@
     st.aborted = true;
     clearStallTimer(st);
     incomingFiles.delete(st.transferId);
+    if (st.webLock) { st.webLock.release(); st.webLock = null; }
+    if (st.heartbeatHeld) { st.heartbeatHeld = false; releaseTransferHeartbeat(); }
     if (st.writable) {
       try { await st.writable.abort(); } catch (_e) {}
       st.writable = null;
@@ -455,33 +1335,43 @@
     st.closed = true;
     clearStallTimer(st);
     incomingFiles.delete(st.transferId);
+    if (st.webLock) { st.webLock.release(); st.webLock = null; }
+    if (st.heartbeatHeld) { st.heartbeatHeld = false; releaseTransferHeartbeat(); }
     if (st.wakeLockHeld) {
       st.wakeLockHeld = false;
       await releaseWakeLock();
     }
-    const blob = new Blob(st.chunks, { type: st.mime });
-    let ok = true;
+    const safeName = sanitizeDownloadFilename(st.name);
+    const blob = new Blob(st.chunks, { type: 'application/octet-stream' });
+    let computedSha = null;
     if (st.sha256) {
-      const fullBuf = new Uint8Array(await blob.arrayBuffer());
-      ok = (await sha256Hex(fullBuf)) === st.sha256;
-    }
-    if (!ok) {
-      st.chunks = null;
-      appendMsg(
-        'sys',
-        `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted data discarded (no download link created).</span>`
-      );
-      return;
+      computedSha = await sha256FileStream(blob);
+      if (computedSha !== st.sha256) {
+        st.chunks = null;
+        appendMsg(
+          'sys',
+          `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(safeName)} — corrupted data discarded (no download link created).</span>`
+        );
+        return;
+      }
     }
     if (canSendControlToRoom(client)) {
       client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
     }
     const url = URL.createObjectURL(blob);
     burnCleanupUrls.add(url);
+    const dlId = 'dl-' + st.transferId;
     appendMsg(
       'peer',
-      `<strong>Encrypted File Received:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+      `<strong>Encrypted File Received:</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
     );
+    await triggerAutoDownload({
+      url,
+      filename: safeName,
+      mime: 'application/octet-stream',
+      size: st.size,
+      transferId: st.transferId,
+    });
   }
 
   async function finalizeOpfsWorkerTransfer(st) {
@@ -489,6 +1379,8 @@
     st.closed = true;
     clearStallTimer(st);
     incomingFiles.delete(st.transferId);
+    if (st.webLock) { st.webLock.release(); st.webLock = null; }
+    if (st.heartbeatHeld) { st.heartbeatHeld = false; releaseTransferHeartbeat(); }
     const worker = st.opfsWorker;
     st.opfsWorker = null;
     if (st.wakeLockHeld) {
@@ -501,6 +1393,7 @@
       finalized = await worker.finalize(st.size);
     } catch (err) {
       await removeOpfsEntryByName(st.opfsFileName);
+      await deletePartialCheckpoint(st.transferId);
       st.opfsFileName = null;
       appendMsg(
         'sys',
@@ -512,11 +1405,12 @@
     const fileName = finalized.fileName || st.opfsFileName;
     st.opfsFileName = fileName;
 
-    if (st.sha256 && opfsFile && typeof opfsFile.arrayBuffer === 'function') {
-      const fullBuf = new Uint8Array(await opfsFile.arrayBuffer());
-      const ok = (await sha256Hex(fullBuf)) === st.sha256;
-      if (!ok) {
+    let verifiedSha = st.sha256 || null;
+    if (st.sha256 && opfsFile) {
+      const gotSha = await sha256FileStream(opfsFile);
+      if (gotSha !== st.sha256) {
         await removeOpfsEntryByName(fileName);
+        await deletePartialCheckpoint(st.transferId);
         st.opfsFileName = null;
         appendMsg(
           'sys',
@@ -524,20 +1418,47 @@
         );
         return;
       }
+      verifiedSha = gotSha;
     }
+    await deletePartialCheckpoint(st.transferId);
 
     if (canSendControlToRoom(client)) {
       client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
     }
-    const url = URL.createObjectURL(opfsFile);
+    const safeName = sanitizeDownloadFilename(st.name);
+    if (fileName) {
+      await addCompletedVaultEntry({
+        transferId: st.transferId,
+        opfsFileName: fileName,
+        name: safeName,
+        size: st.size,
+        mime: 'application/octet-stream',
+        sha256: verifiedSha,
+        completedAt: Date.now(),
+        downloaded: false,
+      });
+    }
+    const url = URL.createObjectURL(toSafeDownloadBlob(opfsFile));
     burnCleanupUrls.add(url);
-    if (fileName) burnCleanupOpfs.add(fileName);
     const dlId = 'dl-' + st.transferId;
     appendMsg(
       'peer',
-      `<strong>Encrypted File Ready (OPFS Worker Zero-RAM Disk Stream):</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+      `<strong>Encrypted File Ready (OPFS Worker Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
     );
-    schedulePostDownloadOpfsCleanup(fileName, url, $(dlId));
+    const dlAnchor = $(dlId);
+    if (dlAnchor) {
+      dlAnchor.addEventListener('click', () => {
+        markCompletedVaultDownloaded(st.transferId).catch(() => {});
+      });
+    }
+    await triggerAutoDownload({
+      url,
+      filename: safeName,
+      opfsFileName: fileName,
+      mime: 'application/octet-stream',
+      size: st.size,
+      transferId: st.transferId,
+    });
   }
 
   function clearRoomTimers() {
@@ -677,6 +1598,616 @@
   async function sha256Hex(uint8) {
     const h = await crypto.subtle.digest('SHA-256', uint8);
     return Array.from(new Uint8Array(h), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function bytesToBase64(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function bytesToBase64Url(bytes) {
+    return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function base64UrlToBytes(str) {
+    const clean = String(str || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+    const pad = clean.length % 4 === 0 ? '' : '='.repeat(4 - (clean.length % 4));
+    return b64ToBytes(clean + pad);
+  }
+
+  function parseAsyncDropUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return null;
+    try {
+      const originFallback = (typeof location !== 'undefined' && location && location.origin)
+        ? location.origin
+        : 'https://workbench.local';
+      const url = trimmed.startsWith('http://') || trimmed.startsWith('https://')
+        ? new URL(trimmed)
+        : trimmed.startsWith('#') || trimmed.startsWith('?')
+          ? new URL(originFallback + '/drop' + trimmed)
+          : null;
+      if (!url || !url.hash) return null;
+      const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
+      const dropId = (hashParams.get('async') || '').trim();
+      const ak = (hashParams.get('ak') || '').trim();
+      if (!dropId || !ak) return null;
+      if (!ASYNC_DROP_ID_RE.test(dropId)) return null;
+      const keyBytes = base64UrlToBytes(ak);
+      if (keyBytes.length !== 32) return null;
+      return {
+        mode: 'async',
+        origin: url.origin,
+        dropId,
+        dropKeyB64Url: ak,
+        dropKeyBytes: keyBytes,
+        pinRequired: hashParams.get('pin') === '1',
+      };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function buildAsyncDropUrl({ origin = '', dropId, dropKeyB64Url, pinRequired = false }) {
+    const base = String(origin || '').replace(/\/+$/, '');
+    return `${base}/drop#async=${encodeURIComponent(dropId)}&ak=${encodeURIComponent(dropKeyB64Url)}${pinRequired ? '&pin=1' : ''}`;
+  }
+
+  async function deriveAsyncAesKey(dropKeyBytes, dropId, pin = '') {
+    if (!(dropKeyBytes instanceof Uint8Array) || dropKeyBytes.length !== 32) {
+      throw new Error('Invalid 256-bit async drop key');
+    }
+    if (!ASYNC_DROP_ID_RE.test(dropId)) {
+      throw new Error('Invalid async dropId');
+    }
+    const trimmedPin = String(pin || '').trim();
+    if (!trimmedPin) {
+      return crypto.subtle.importKey('raw', dropKeyBytes, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    }
+    const enc = new TextEncoder();
+    const hkdfKey = await crypto.subtle.importKey('raw', dropKeyBytes, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: enc.encode(`qveil-async-pin-v1:${dropId}`),
+        info: enc.encode(trimmedPin),
+      },
+      hkdfKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  async function encryptAsyncMeta(aesKey, dropId, metaObj) {
+    const enc = new TextEncoder();
+    const iv = new Uint8Array(12);
+    crypto.getRandomValues(iv);
+    const aad = enc.encode(`qveil-async-meta-v1:${dropId}`);
+    const pt = enc.encode(JSON.stringify(metaObj));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, pt));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(iv, 0);
+    out.set(ct, 12);
+    return bytesToBase64(out);
+  }
+
+  async function decryptAsyncMeta(aesKey, dropId, metaCiphertextB64) {
+    const raw = b64ToBytes(metaCiphertextB64);
+    if (raw.length < 28) throw new Error('Truncated encrypted drop metadata');
+    const iv = raw.subarray(0, 12);
+    const ct = raw.subarray(12);
+    const aad = new TextEncoder().encode(`qveil-async-meta-v1:${dropId}`);
+    const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, ct);
+    const parsed = JSON.parse(new TextDecoder().decode(ptBuf));
+    if (
+      !parsed ||
+      typeof parsed.name !== 'string' ||
+      parsed.name.length === 0 ||
+      !Number.isSafeInteger(parsed.size) ||
+      parsed.size <= 0 ||
+      !Number.isSafeInteger(parsed.chunkSize) ||
+      parsed.chunkSize <= 0 ||
+      parsed.chunkSize > 2 * 1024 * 1024 ||
+      !Number.isSafeInteger(parsed.totalChunks) ||
+      parsed.totalChunks !== Math.ceil(parsed.size / parsed.chunkSize) ||
+      typeof parsed.sha256 !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(parsed.sha256)
+    ) {
+      throw new Error('Decrypted async drop metadata failed validation');
+    }
+    return {
+      name: sanitizeDownloadFilename(parsed.name),
+      size: parsed.size,
+      mime: typeof parsed.mime === 'string' && parsed.mime ? parsed.mime : 'application/octet-stream',
+      totalChunks: parsed.totalChunks,
+      chunkSize: parsed.chunkSize,
+      sha256: parsed.sha256,
+      consumeToken: typeof parsed.consumeToken === 'string' ? parsed.consumeToken.trim() : '',
+    };
+  }
+
+  async function encryptAsyncChunk(aesKey, dropId, chunkIdx, totalChunks, plaintextBytes) {
+    const iv = new Uint8Array(12);
+    crypto.getRandomValues(iv);
+    const aad = new TextEncoder().encode(`qveil-async-v1:${dropId}:${chunkIdx}:${totalChunks}`);
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, plaintextBytes)
+    );
+    const out = new Uint8Array(12 + ct.length);
+    out.set(iv, 0);
+    out.set(ct, 12);
+    return out;
+  }
+
+  async function decryptAsyncChunk(aesKey, dropId, chunkIdx, totalChunks, cipherBytes) {
+    const raw = cipherBytes instanceof Uint8Array ? cipherBytes : new Uint8Array(cipherBytes);
+    if (raw.length < 28) throw new Error(`Chunk #${chunkIdx} ciphertext truncated`);
+    const iv = raw.subarray(0, 12);
+    const ct = raw.subarray(12);
+    const aad = new TextEncoder().encode(`qveil-async-v1:${dropId}:${chunkIdx}:${totalChunks}`);
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, ct);
+    return new Uint8Array(pt);
+  }
+
+  async function uploadAsyncDropFile(
+    file,
+    {
+      pin = '',
+      burnAfterDownload = true,
+      baseUrl = '',
+      chunkSize = ASYNC_CHUNK_BYTES,
+      concurrency = ASYNC_CONCURRENCY,
+      fetchImpl = (typeof fetch === 'function' ? fetch : null),
+      onProgress = null,
+    } = {}
+  ) {
+    if (!file || !Number.isFinite(file.size) || file.size <= 0) {
+      throw new Error('Cannot upload empty 0-byte file');
+    }
+    if (typeof fetchImpl !== 'function') {
+      throw new Error('fetch API unavailable');
+    }
+    const base = String(baseUrl || '').replace(/\/+$/, '');
+    const effectiveChunkSize = Math.max(1024, Math.min(2 * 1024 * 1024, Math.floor(chunkSize)));
+    const totalChunks = Math.ceil(file.size / effectiveChunkSize);
+    const expectedCipherBytes = file.size + totalChunks * 28;
+    const startedAt = Date.now();
+
+    const createRes = await fetchImpl(`${base}/api/qveil/drop/async/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ declaredCipherBytes: expectedCipherBytes, expectedChunks: totalChunks }),
+    });
+    const createJson = await createRes.json().catch(() => ({}));
+    if (!createRes.ok) {
+      throw new Error(createJson.error || `Failed to initialize async drop (HTTP ${createRes.status})`);
+    }
+
+    const { dropId, uploadToken, deleteToken, consumeToken, expiresAt, ttlSec } = createJson;
+    const dropKeyBytes = new Uint8Array(32);
+    crypto.getRandomValues(dropKeyBytes);
+    const dropKeyB64Url = bytesToBase64Url(dropKeyBytes);
+    const trimmedPin = String(pin || '').trim();
+    const aesKey = await deriveAsyncAesKey(dropKeyBytes, dropId, trimmedPin);
+
+    const webLock = acquireTransferWebLock(dropId);
+    await acquireWakeLock();
+    acquireTransferHeartbeat();
+
+    try {
+      const hasher = createSha256Hasher();
+      let doneChunks = 0;
+      let doneBytes = 0;
+      let totalCipherBytes = 0;
+      const workerCount = Math.max(1, Math.min(concurrency, totalChunks));
+
+      // Sequential producer hashes slices in exact order while feeding bounded queue to 4 parallel uploaders (~4 MiB peak RAM)
+      let nextToRead = 0;
+      let fatalErr = null;
+      const readNextSequential = (() => {
+        let chain = Promise.resolve();
+        return () => {
+          const ticket = chain.then(async () => {
+            if (fatalErr || nextToRead >= totalChunks) return null;
+            const idx = nextToRead++;
+            const offset = idx * effectiveChunkSize;
+            const end = Math.min(file.size, offset + effectiveChunkSize);
+            const slice = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+            hasher.update(slice);
+            return { idx, slice };
+          });
+          chain = ticket.catch(() => {});
+          return ticket;
+        };
+      })();
+
+      const uploadWorker = async () => {
+        while (!fatalErr) {
+          const item = await readNextSequential();
+          if (!item || fatalErr) return;
+          const cipherChunk = await encryptAsyncChunk(aesKey, dropId, item.idx, totalChunks, item.slice);
+          const putRes = await fetchImpl(`${base}/api/qveil/drop/async/${encodeURIComponent(dropId)}/chunk/${item.idx}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-QVeil-Upload-Token': uploadToken,
+            },
+            body: cipherChunk,
+          });
+          if (!putRes.ok) {
+            const errJson = await putRes.json().catch(() => ({}));
+            throw new Error(errJson.error || `Chunk #${item.idx} upload failed (HTTP ${putRes.status})`);
+          }
+          doneChunks += 1;
+          doneBytes += item.slice.length;
+          totalCipherBytes += cipherChunk.length;
+          if (typeof onProgress === 'function') {
+            onProgress({
+              phase: 'uploading',
+              dropId,
+              name: file.name,
+              doneChunks,
+              totalChunks,
+              doneBytes,
+              totalBytes: file.size,
+              startedAt,
+            });
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: workerCount }, () => uploadWorker().catch((e) => { if (!fatalErr) fatalErr = e; }))
+      );
+      if (fatalErr) throw fatalErr;
+
+      const sha256 = hasher.digestHex();
+      const metaPayload = {
+        name: file.name || 'qveil-file.bin',
+        size: file.size,
+        mime: file.type || 'application/octet-stream',
+        totalChunks,
+        chunkSize: effectiveChunkSize,
+        sha256,
+        ...(typeof consumeToken === 'string' && consumeToken ? { consumeToken } : {}),
+      };
+      const metaCiphertextB64 = await encryptAsyncMeta(aesKey, dropId, metaPayload);
+
+      const finRes = await fetchImpl(`${base}/api/qveil/drop/async/${encodeURIComponent(dropId)}/finalize`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-QVeil-Upload-Token': uploadToken,
+        },
+        body: JSON.stringify({
+          totalChunks,
+          totalCipherBytes,
+          metaCiphertextB64,
+          burnAfterDownload: Boolean(burnAfterDownload),
+        }),
+      });
+      const finJson = await finRes.json().catch(() => ({}));
+      if (!finRes.ok) {
+        throw new Error(finJson.error || `Finalize failed (HTTP ${finRes.status})`);
+      }
+
+      const origin = base || (typeof location !== 'undefined' && location ? location.origin : '');
+      const shareUrl = buildAsyncDropUrl({
+        origin,
+        dropId,
+        dropKeyB64Url,
+        pinRequired: Boolean(trimmedPin),
+      });
+
+      return {
+        dropId,
+        dropKeyB64Url,
+        shareUrl,
+        deleteToken,
+        consumeToken: typeof consumeToken === 'string' ? consumeToken : '',
+        expiresAt: finJson.expiresAt || expiresAt,
+        ttlSec,
+        sha256,
+        totalChunks,
+        totalCipherBytes,
+        burnAfterDownload: Boolean(burnAfterDownload),
+        pinRequired: Boolean(trimmedPin),
+      };
+    } catch (err) {
+      // Clean up partial server state on failure using deleteToken
+      try {
+        await fetchImpl(`${base}/api/qveil/drop/async/${encodeURIComponent(dropId)}/consume`, {
+          method: 'POST',
+          headers: { 'X-QVeil-Delete-Token': deleteToken },
+        });
+      } catch (_e) {}
+      throw err;
+    } finally {
+      webLock.release();
+      releaseTransferHeartbeat();
+      await releaseWakeLock();
+    }
+  }
+
+  async function burnAsyncDrop({ dropId, deleteToken, baseUrl = '', fetchImpl = (typeof fetch === 'function' ? fetch : null) }) {
+    const base = String(baseUrl || '').replace(/\/+$/, '');
+    const res = await fetchImpl(`${base}/api/qveil/drop/async/${encodeURIComponent(dropId)}/consume`, {
+      method: 'POST',
+      headers: deleteToken ? { 'X-QVeil-Delete-Token': deleteToken } : {},
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json.error || `Burn failed (HTTP ${res.status})`);
+    }
+    return json;
+  }
+
+  async function downloadAsyncDrop({
+    dropId,
+    dropKeyBytes,
+    pin = '',
+    baseUrl = '',
+    concurrency = ASYNC_CONCURRENCY,
+    fetchImpl = (typeof fetch === 'function' ? fetch : null),
+    navOverride = null,
+    WorkerCtor = undefined,
+    autoDownloadDeps = {},
+    onProgress = null,
+  }) {
+    if (!ASYNC_DROP_ID_RE.test(dropId)) {
+      throw new Error('Invalid async dropId');
+    }
+    if (typeof fetchImpl !== 'function') {
+      throw new Error('fetch API unavailable');
+    }
+    const base = String(baseUrl || '').replace(/\/+$/, '');
+    const metaRes = await fetchImpl(`${base}/api/qveil/drop/async/${encodeURIComponent(dropId)}/meta`);
+    const metaJson = await metaRes.json().catch(() => ({}));
+    if (!metaRes.ok) {
+      throw new Error(metaJson.error || `Async drop not found or expired (HTTP ${metaRes.status})`);
+    }
+
+    const aesKey = await deriveAsyncAesKey(dropKeyBytes, dropId, pin);
+    let meta;
+    try {
+      meta = await decryptAsyncMeta(aesKey, dropId, metaJson.metaCiphertextB64);
+    } catch (_e) {
+      throw new Error('Decryption failed — verify the full link and 6-digit Pairing PIN.');
+    }
+    if (meta.totalChunks !== metaJson.totalChunks) {
+      throw new Error('Chunk count mismatch between server manifest and encrypted metadata');
+    }
+
+    const startedAt = Date.now();
+    const webLock = acquireTransferWebLock(dropId, navOverride);
+    await acquireWakeLock();
+    acquireTransferHeartbeat();
+
+    let opfs = null;
+    let ramChunks = null;
+    let opfsFileName = null;
+    let assembledFile = null;
+    const candidateMainOpfsName = `qveil-${dropId}.bin`;
+    const candidateWorkerOpfsName = `qveil-drop-${dropId}.part`;
+    activeOpfsFileNames.add(candidateMainOpfsName);
+    activeOpfsFileNames.add(candidateWorkerOpfsName);
+
+    try {
+      opfs = await openOpfsWithFallback(dropId, meta.size, { navOverride, WorkerCtor });
+      if (!opfs) {
+        activeOpfsFileNames.delete(candidateMainOpfsName);
+        activeOpfsFileNames.delete(candidateWorkerOpfsName);
+        ramChunks = new Array(meta.totalChunks);
+      } else {
+        opfsFileName = opfs.fileName;
+        if (opfsFileName !== candidateMainOpfsName) activeOpfsFileNames.delete(candidateMainOpfsName);
+        if (opfsFileName !== candidateWorkerOpfsName) activeOpfsFileNames.delete(candidateWorkerOpfsName);
+        activeOpfsFileNames.add(opfsFileName);
+      }
+
+      const workerCount = Math.max(1, Math.min(concurrency, meta.totalChunks));
+      const supportsRandomAccessOpfs = Boolean(
+        opfs && opfs.mode === 'opfs' && opfs.writable && typeof opfs.writable.seek === 'function'
+      );
+      const maxPendingOrdered = Math.max(2, workerCount * 2);
+
+      let nextIdx = 0;
+      let doneChunks = 0;
+      let doneBytes = 0;
+      let fatalErr = null;
+      const pendingOrdered = new Map();
+      let nextSeqWrite = 0;
+      let writeChain = Promise.resolve();
+      const orderedWaiters = [];
+
+      const notifyOrderedWaiters = () => {
+        while (orderedWaiters.length > 0) {
+          const fn = orderedWaiters.shift();
+          fn();
+        }
+      };
+
+      const waitForOrderedWindow = async (idx) => {
+        while (!fatalErr && idx >= nextSeqWrite + maxPendingOrdered) {
+          await new Promise((resolve) => orderedWaiters.push(resolve));
+        }
+      };
+
+      const flushOrderedMainOpfs = async () => {
+        if (!opfs || opfs.mode !== 'opfs' || !opfs.writable) return;
+        let advanced = false;
+        while (pendingOrdered.has(nextSeqWrite)) {
+          const buf = pendingOrdered.get(nextSeqWrite);
+          pendingOrdered.delete(nextSeqWrite);
+          await opfs.writable.write(buf);
+          nextSeqWrite += 1;
+          advanced = true;
+        }
+        if (advanced) notifyOrderedWaiters();
+      };
+
+      const dlWorker = async () => {
+        while (!fatalErr) {
+          const idx = nextIdx++;
+          if (idx >= meta.totalChunks) return;
+          if (opfs && opfs.mode === 'opfs' && !supportsRandomAccessOpfs) {
+            await waitForOrderedWindow(idx);
+            if (fatalErr) return;
+          }
+          const chunkRes = await fetchImpl(`${base}/api/qveil/drop/async/${encodeURIComponent(dropId)}/chunk/${idx}`);
+          if (!chunkRes.ok) {
+            throw new Error(`Failed fetching chunk #${idx} (HTTP ${chunkRes.status})`);
+          }
+          const cipherBuf = new Uint8Array(await chunkRes.arrayBuffer());
+          const plain = await decryptAsyncChunk(aesKey, dropId, idx, meta.totalChunks, cipherBuf);
+          const expectedLen = idx === meta.totalChunks - 1
+            ? (meta.size - idx * meta.chunkSize)
+            : meta.chunkSize;
+          if (plain.length !== expectedLen) {
+            throw new Error(`Chunk #${idx} plaintext length mismatch (${plain.length} != ${expectedLen})`);
+          }
+          if (opfs && opfs.mode === 'opfs_worker') {
+            const offset = idx * meta.chunkSize;
+            await opfs.write(offset, plain);
+          } else if (opfs && opfs.mode === 'opfs' && supportsRandomAccessOpfs) {
+            const offset = idx * meta.chunkSize;
+            writeChain = writeChain.then(() => opfs.writable.write({ type: 'write', position: offset, data: plain }));
+            await writeChain;
+          } else if (opfs && opfs.mode === 'opfs') {
+            pendingOrdered.set(idx, plain);
+            writeChain = writeChain.then(flushOrderedMainOpfs);
+            await writeChain;
+          } else {
+            ramChunks[idx] = plain;
+          }
+          doneChunks += 1;
+          doneBytes += expectedLen;
+          if (typeof onProgress === 'function') {
+            onProgress({
+              phase: 'downloading',
+              dropId,
+              name: meta.name,
+              doneChunks,
+              totalChunks: meta.totalChunks,
+              doneBytes,
+              totalBytes: meta.size,
+              startedAt,
+              storageMode: opfs ? opfs.mode : 'blob',
+            });
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: workerCount }, () => dlWorker().catch((e) => {
+          if (!fatalErr) fatalErr = e;
+          notifyOrderedWaiters();
+        }))
+      );
+      if (fatalErr) throw fatalErr;
+      await writeChain;
+
+      if (opfs && opfs.mode === 'opfs_worker') {
+        await opfs.flush();
+        const fin = await opfs.finalize(meta.size);
+        assembledFile = fin.file;
+        opfsFileName = fin.fileName || opfsFileName;
+        opfs = null;
+      } else if (opfs && opfs.mode === 'opfs') {
+        await opfs.writable.close();
+        assembledFile = await opfs.handle.getFile();
+        opfsFileName = opfs.fileName;
+        opfs = null;
+      } else {
+        assembledFile = new Blob(ramChunks, { type: 'application/octet-stream' });
+        ramChunks = null;
+      }
+
+      const actualSha = await sha256FileStream(assembledFile);
+      if (actualSha !== meta.sha256) {
+        if (opfsFileName) {
+          await removeOpfsEntryByName(opfsFileName, null, navOverride);
+        }
+        throw new Error(`Whole-file SHA-256 verification failed for ${meta.name}`);
+      }
+
+      if (opfsFileName) {
+        await addCompletedVaultEntry({
+          transferId: dropId,
+          opfsFileName,
+          name: meta.name,
+          size: meta.size,
+          mime: 'application/octet-stream',
+          sha256: meta.sha256,
+          completedAt: Date.now(),
+          downloaded: false,
+        }, navOverride);
+      }
+
+      let consumed = false;
+      if (metaJson.burnAfterDownload) {
+        try {
+          const consumeHeaders = {};
+          if (meta.consumeToken) {
+            consumeHeaders['X-QVeil-Consume-Token'] = meta.consumeToken;
+          }
+          const cRes = await fetchImpl(`${base}/api/qveil/drop/async/${encodeURIComponent(dropId)}/consume`, {
+            method: 'POST',
+            headers: consumeHeaders,
+          });
+          consumed = cRes.ok;
+        } catch (_e) {}
+      }
+
+      let blobUrl = '';
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        blobUrl = URL.createObjectURL(toSafeDownloadBlob(assembledFile));
+        burnCleanupUrls.add(blobUrl);
+      }
+
+      const autoResult = await triggerAutoDownload({
+        url: blobUrl,
+        filename: meta.name,
+        opfsFileName: opfsFileName || '',
+        mime: 'application/octet-stream',
+        size: meta.size,
+        transferId: dropId,
+      }, autoDownloadDeps);
+
+      return {
+        dropId,
+        meta,
+        file: assembledFile,
+        opfsFileName,
+        url: blobUrl,
+        consumed,
+        burnAfterDownload: Boolean(metaJson.burnAfterDownload),
+        autoDownload: autoResult,
+      };
+    } catch (err) {
+      if (opfs) {
+        if (opfs.mode === 'opfs_worker') {
+          try { await opfs.abort(); } catch (_e) {}
+        } else if (opfs.writable) {
+          try { await opfs.writable.abort(); } catch (_e) {}
+          if (opfs.fileName) await removeOpfsEntryByName(opfs.fileName, opfs.root, navOverride);
+        }
+      }
+      activeOpfsFileNames.delete(candidateMainOpfsName);
+      activeOpfsFileNames.delete(candidateWorkerOpfsName);
+      if (opfsFileName) activeOpfsFileNames.delete(opfsFileName);
+      throw err;
+    } finally {
+      webLock.release();
+      releaseTransferHeartbeat();
+      await releaseWakeLock();
+    }
   }
 
   function b64ToBytes(b64) {
@@ -1011,24 +2542,66 @@
       clearStallTimer(st);
       await st.writable.close();
       incomingFiles.delete(st.transferId);
+      if (st.webLock) { st.webLock.release(); st.webLock = null; }
+      if (st.heartbeatHeld) { st.heartbeatHeld = false; releaseTransferHeartbeat(); }
       if (st.wakeLockHeld) {
         st.wakeLockHeld = false;
         await releaseWakeLock();
       }
+      await deletePartialCheckpoint(st.transferId);
       if (canSendControlToRoom(client)) {
         client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
       }
       if (st.mode === 'opfs' && st.opfsHandle) {
         const opfsFile = await st.opfsHandle.getFile();
-        const url = URL.createObjectURL(opfsFile);
+        let verifiedSha = st.sha256 || null;
+        if (st.sha256 && opfsFile) {
+          const gotSha = await sha256FileStream(opfsFile);
+          if (gotSha !== st.sha256) {
+            await removeOpfsEntryByName(st.opfsFileName, st.opfsRoot);
+            st.opfsFileName = null;
+            appendMsg(
+              'sys',
+              `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted OPFS file discarded.</span>`
+            );
+            return;
+          }
+          verifiedSha = gotSha;
+        }
+        const safeName = sanitizeDownloadFilename(st.name);
+        if (st.opfsFileName) {
+          await addCompletedVaultEntry({
+            transferId: st.transferId,
+            opfsFileName: st.opfsFileName,
+            name: safeName,
+            size: st.size,
+            mime: 'application/octet-stream',
+            sha256: verifiedSha,
+            completedAt: Date.now(),
+            downloaded: false,
+          });
+        }
+        const url = URL.createObjectURL(toSafeDownloadBlob(opfsFile));
         burnCleanupUrls.add(url);
-        if (st.opfsFileName) burnCleanupOpfs.add(st.opfsFileName);
         const dlId = 'dl-' + st.transferId;
         appendMsg(
           'peer',
-          `<strong>Encrypted File Ready (OPFS Zero-RAM Disk Stream):</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+          `<strong>Encrypted File Ready (OPFS Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
         );
-        schedulePostDownloadOpfsCleanup(st.opfsFileName, url, $(dlId));
+        const dlAnchor = $(dlId);
+        if (dlAnchor) {
+          dlAnchor.addEventListener('click', () => {
+            markCompletedVaultDownloaded(st.transferId).catch(() => {});
+          });
+        }
+        await triggerAutoDownload({
+          url,
+          filename: safeName,
+          opfsFileName: st.opfsFileName || '',
+          mime: 'application/octet-stream',
+          size: st.size,
+          transferId: st.transferId,
+        });
       } else {
         appendMsg(
           'peer',
@@ -1104,6 +2677,9 @@
           st.lastAckedSent = st.contiguousAck;
           client.sendEncrypted({ type: 'file_ack', transferId: st.transferId, index: st.contiguousAck }).catch(() => {});
         }
+        if (st.writtenSet.size % CHECKPOINT_CADENCE_CHUNKS === 0 && st.writtenSet.size < st.totalChunks) {
+          savePartialCheckpoint(st).catch(() => {});
+        }
         if (st.writtenSet.size === st.totalChunks && !st.closed && !st.aborted) {
           await finalizeOpfsWorkerTransfer(st);
         }
@@ -1142,6 +2718,7 @@
     st.receivedSet.add(meta.index);
     st.received = st.receivedSet.size;
     st.receivedBytes += bytes.length;
+    st.lastChunkAt = Date.now();
     resetStallTimer(st);
 
     const progEl = $(st.progId);
@@ -1330,13 +2907,15 @@
       livestream = null;
     }
     if (typeof QVeilLivestream === 'undefined') return null;
+    const isBroadcast = Boolean(roomClient && roomClient.mode === 'broadcast');
     livestream = new QVeilLivestream.QVeilLivestreamController({
       roomClient,
       localVideoEl: $('local-video'),
       remoteVideoEl: $('remote-video'),
       enableFec: Boolean($('live-fec-toggle') && $('live-fec-toggle').checked),
-      // Keep broadcast HTTP/SSE universal for mixed Chrome + Safari/iOS viewers until subscriber WebTransport RX is enabled.
-      enableWebTransportUpgrade: false,
+      // Dual-delivery WebTransport (Chrome/Edge low-latency RX+TX) + HTTP/SSE universal mirror (Safari/Firefox/mobile) for 1:N broadcast only.
+      enableWebTransportUpgrade: isBroadcast,
+      enableWebTransportDualDelivery: isBroadcast,
       webTransportDiscoveryUrl: 'https://vpn.tsotchke.net/v1/uft/relays',
       expectedBroadcasterPin: expectedBroadcasterPin || '',
       onAutoplayMuted() {
@@ -1687,6 +3266,30 @@
             const out = outgoingFiles.get(msg.transferId);
             if (!out || out.expired || out.completed || !Array.isArray(msg.missing) || msg.missing.length === 0) return;
             await drainOutgoingNacks(out, msg);
+          } else if (msg.type === 'file_resume') {
+            const out = outgoingFiles.get(msg.transferId);
+            if (!out || out.expired || out.completed || out.isBroadcast) return;
+            await handleFileResumeOnSender(
+              out,
+              msg,
+              async (idx) => {
+                const offset = idx * out.chunkBytes;
+                const end = Math.min(out.file.size, offset + out.chunkBytes);
+                const slice = new Uint8Array(await out.file.slice(offset, end).arrayBuffer());
+                const chunkSha256 = await sha256Hex(slice);
+                await client.sendBinaryEncrypted(
+                  { type: 'file_chunk', transferId: out.transferId, index: idx, chunkSha256 },
+                  slice
+                );
+              },
+              async () => {
+                await client.sendEncrypted({
+                  type: 'file_end',
+                  transferId: out.transferId,
+                  totalChunks: out.totalChunks,
+                });
+              }
+            );
           } else if (msg.type === 'file_complete') {
             const out = outgoingFiles.get(msg.transferId);
             if (out) {
@@ -1742,10 +3345,11 @@
               isBroadcastViewer: isBroadcastViewerClient(client),
             });
             const mode = plan.initialMode === 'opfs_pending' ? 'blob' : plan.initialMode;
+            const safeFileName = sanitizeDownloadFilename(msg.name || 'file.bin');
             const st = {
               transferId: msg.transferId,
-              name: msg.name,
-              mime: msg.mime || 'application/octet-stream',
+              name: safeFileName,
+              mime: 'application/octet-stream',
               size: msg.size,
               sha256: msg.sha256 || null,
               chunkBytes,
@@ -1769,7 +3373,10 @@
               received: 0,
               receivedBytes: 0,
               startedAt: Date.now(),
+              lastChunkAt: Date.now(),
               wakeLockHeld: true,
+              heartbeatHeld: true,
+              webLock: acquireTransferWebLock(msg.transferId),
               stallTimer: null,
               aborted: false,
               closed: false,
@@ -1777,6 +3384,7 @@
             };
             incomingFiles.set(msg.transferId, st);
             acquireWakeLock().catch(() => {});
+            acquireTransferHeartbeat();
             resetStallTimer(st);
 
             if (st.mode === 'awaiting_disk' && canSendControlToRoom(client)) {
@@ -1791,7 +3399,7 @@
             if (plan.ramFallbackNotice) {
               appendMsg(
                 'sys',
-                `Notice: OPFS disk storage is unavailable (e.g., Private Browsing quota 0) — receiving ${esc(msg.name)} (${formatSize(msg.size)}) in browser RAM.`
+                `Notice: OPFS disk storage is unavailable (e.g., Private Browsing quota 0) — receiving ${esc(st.name)} (${formatSize(msg.size)}) in browser RAM.`
               );
             }
 
@@ -1802,7 +3410,7 @@
               'sys',
               `<span id="${esc(progId)}">${renderProgressHtml({
                 direction: 'Receiving',
-                name: msg.name,
+                name: st.name,
                 doneChunks: 0,
                 totalChunks: msg.totalChunks,
                 doneBytes: 0,
@@ -1830,9 +3438,36 @@
               }
             }
             if (plan.tryOpfs) {
-              const opfs = await openOpfsWithFallback(msg.transferId, msg.size);
+              const existingCkpt = await loadPartialCheckpoint(msg.transferId);
+              const canResumeCkpt = Boolean(
+                existingCkpt &&
+                existingCkpt.size === msg.size &&
+                existingCkpt.totalChunks === msg.totalChunks &&
+                existingCkpt.chunkBytes === chunkBytes &&
+                existingCkpt.receivedIndices.length > 0
+              );
+              const opfs = await openOpfsWithFallback(msg.transferId, msg.size, { resume: canResumeCkpt });
               st.opfsPending = false;
               if (opfs && !st.aborted && !st.closed && st.mode !== 'disk') {
+                if (canResumeCkpt && opfs.fileName === existingCkpt.opfsFileName) {
+                  for (const idx of existingCkpt.receivedIndices) {
+                    if (Number.isInteger(idx) && idx >= 0 && idx < st.totalChunks) {
+                      st.receivedSet.add(idx);
+                      st.writtenSet.add(idx);
+                    }
+                  }
+                  st.received = st.receivedSet.size;
+                  while (st.writtenSet.has(st.contiguousAck + 1)) {
+                    st.contiguousAck += 1;
+                  }
+                  st.nextWriteIndex = st.contiguousAck + 1;
+                  if (canSendControlToRoom(client)) {
+                    const resumeMsg = buildFileResumeMessage(st);
+                    if (resumeMsg && resumeMsg.haveCount > 0) {
+                      client.sendEncrypted(resumeMsg).catch(() => {});
+                    }
+                  }
+                }
                 if (opfs.mode === 'opfs_worker') {
                   st.mode = 'opfs_worker';
                   st.opfsWorker = opfs;
@@ -1858,47 +3493,35 @@
                     opfs.abort().catch(() => {});
                   } else if (opfs.writable) {
                     try { await opfs.writable.abort(); } catch (_e) {}
-                    if (opfs.root && opfs.fileName) {
-                      opfs.root.removeEntry(opfs.fileName).catch(() => {});
+                    if (opfs.fileName) {
+                      await removeOpfsEntryByName(opfs.fileName, opfs.root);
                     }
                   }
                 }
                 if (!st.aborted && !st.closed && st.mode !== 'disk') {
-                  if (canDisk && !isBroadcastViewerClient(client) && msg.size > LARGE_FILE_DISK_THRESHOLD) {
-                    st.mode = 'awaiting_disk';
-                    if (canSendControlToRoom(client)) {
-                      client.sendEncrypted({
-                        type: 'file_backpressure',
-                        transferId: st.transferId,
-                        paused: true,
-                        reason: 'awaiting_disk',
-                      }).catch(() => {});
-                    }
-                  } else {
-                    st.mode = 'blob';
-                    st.chunks = new Array(st.totalChunks);
-                    for (const [idx, buf] of st.buffered.entries()) {
-                      st.chunks[idx] = buf;
-                    }
-                    st.buffered.clear();
-                    appendMsg(
-                      'sys',
-                      `Notice: OPFS disk storage unavailable (e.g., Private Browsing quota 0) — falling back to browser RAM for ${esc(st.name)} (${formatSize(st.size)}).`
-                    );
-                    while (st.receivedSet.has(st.contiguousAck + 1)) {
-                      st.contiguousAck += 1;
-                    }
-                    if (canSendControlToRoom(client) && st.contiguousAck > st.lastAckedSent) {
-                      st.lastAckedSent = st.contiguousAck;
-                      client.sendEncrypted({ type: 'file_ack', transferId: st.transferId, index: st.contiguousAck }).catch(() => {});
-                    }
-                    if (st.receivedSet.size === st.totalChunks && !st.closed) {
-                      await finalizeBlobTransfer(st);
-                    }
+                  st.mode = 'blob';
+                  st.chunks = new Array(st.totalChunks);
+                  for (const [idx, buf] of st.buffered.entries()) {
+                    st.chunks[idx] = buf;
+                  }
+                  st.buffered.clear();
+                  appendMsg(
+                    'sys',
+                    `Notice: OPFS disk storage unavailable (e.g., Private Browsing quota 0) — falling back to browser RAM for ${esc(st.name)} (${formatSize(st.size)}).`
+                  );
+                  while (st.receivedSet.has(st.contiguousAck + 1)) {
+                    st.contiguousAck += 1;
+                  }
+                  if (canSendControlToRoom(client) && st.contiguousAck > st.lastAckedSent) {
+                    st.lastAckedSent = st.contiguousAck;
+                    client.sendEncrypted({ type: 'file_ack', transferId: st.transferId, index: st.contiguousAck }).catch(() => {});
+                  }
+                  if (st.receivedSet.size === st.totalChunks && !st.closed) {
+                    await finalizeBlobTransfer(st);
                   }
                 }
               }
-              if (st.endReceived && !st.closed && !st.aborted && st.mode !== 'awaiting_disk' && st.receivedSet.size < st.totalChunks) {
+              if (st.endReceived && !st.closed && !st.aborted && st.receivedSet.size < st.totalChunks) {
                 requestMissingChunks(st);
               }
             }
@@ -1984,7 +3607,9 @@
       scheduleOutgoingExpiry(out, outgoingFiles);
     }
 
+    const txWebLock = acquireTransferWebLock(transferId);
     await acquireWakeLock();
+    acquireTransferHeartbeat();
     try {
       await client.sendEncrypted({
         type: 'file_start',
@@ -2120,6 +3745,8 @@
         `<span style="color:var(--err);">File transfer failed (${esc(file.name)}): ${esc(err && err.message ? err.message : String(err))}</span>`
       );
     } finally {
+      txWebLock.release();
+      releaseTransferHeartbeat();
       await releaseWakeLock();
     }
   }
@@ -2132,8 +3759,23 @@
     for (const st of incomingFiles.values()) {
       st.aborted = true;
       clearStallTimer(st);
+      if (st.webLock) { st.webLock.release(); st.webLock = null; }
+      if (st.heartbeatHeld) { st.heartbeatHeld = false; releaseTransferHeartbeat(); }
       if (st.writable) { try { st.writable.abort(); } catch (_e) {} }
-      cleanupOpfsFile(st).catch(() => {});
+      // Preserve checkpointed partial OPFS files if we already wrote chunks so reload can resume;
+      // otherwise abort and clean up incomplete temp files. Completed vault files are NEVER deleted here.
+      if (st.opfsWorker) {
+        const w = st.opfsWorker;
+        st.opfsWorker = null;
+        if (st.writtenSet && st.writtenSet.size > 0) {
+          savePartialCheckpoint(st).catch(() => {});
+          try { w.terminate(); } catch (_e) {}
+        } else {
+          w.abort().catch(() => {});
+        }
+      } else if (!(st.writtenSet && st.writtenSet.size > 0)) {
+        cleanupOpfsFile(st).catch(() => {});
+      }
     }
     for (const out of outgoingFiles.values()) {
       out.expired = true;
@@ -2148,15 +3790,6 @@
       try { URL.revokeObjectURL(u); } catch (_e) {}
     }
     burnCleanupUrls.clear();
-    if (burnCleanupOpfs.size > 0) {
-      const toRemove = Array.from(burnCleanupOpfs);
-      burnCleanupOpfs.clear();
-      if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.getDirectory === 'function') {
-        navigator.storage.getDirectory()
-          .then((root) => Promise.all(toRemove.map((name) => root.removeEntry(name).catch(() => {}))))
-          .catch(() => {});
-      }
-    }
   }
 
   async function copyTextFromElement(linkEl, btn, defaultLabel) {
@@ -2263,9 +3896,283 @@
       });
     }
 
+    let pendingAsyncDrop = null;
+
+    async function runAsyncReceive(parsedAsync, pinValue = '') {
+      if (!parsedAsync) return;
+      const box = $('async-receive-box');
+      const statusEl = $('async-rx-status');
+      const progEl = $('async-rx-progress');
+      const doneEl = $('async-rx-done');
+      const pinRow = $('async-rx-pin-row');
+      if (box) box.classList.remove('hidden');
+      if (doneEl) {
+        doneEl.classList.add('hidden');
+        doneEl.innerHTML = '';
+      }
+      if (statusEl) {
+        statusEl.textContent = `Fetching & decrypting ${parsedAsync.dropId} straight into OPFS zero-RAM disk…`;
+      }
+      try {
+        const result = await downloadAsyncDrop({
+          dropId: parsedAsync.dropId,
+          dropKeyBytes: parsedAsync.dropKeyBytes,
+          pin: pinValue,
+          baseUrl: (parsedAsync.origin && typeof location !== 'undefined' && parsedAsync.origin === location.origin) ? '' : (parsedAsync.origin || ''),
+          onProgress(p) {
+            if (progEl) {
+              progEl.innerHTML = renderProgressHtml({
+                direction: 'Decrypting',
+                name: p.name,
+                doneChunks: p.doneChunks,
+                totalChunks: p.totalChunks,
+                doneBytes: p.doneBytes,
+                totalBytes: p.totalBytes,
+                startedAt: p.startedAt,
+                extraNote: p.storageMode === 'opfs_worker'
+                  ? 'OPFS Worker zero-RAM disk'
+                  : (p.storageMode === 'opfs' ? 'OPFS zero-RAM disk' : 'RAM fallback'),
+              });
+            }
+          },
+        });
+        if (pinRow) pinRow.classList.add('hidden');
+        if (statusEl) {
+          const burnText = result.consumed ? ' · Server copy burned automatically' : '';
+          const ad = result.autoDownload || {};
+          const autoText = (ad.deferred || ad.userActivated === false || ad.usedServiceWorker || !ad.triggered)
+            ? ' · Saved to Local Vault — click Download below if browser blocked automatic save'
+            : ' · Auto-download attempted — click Download below if browser blocked automatic save';
+          statusEl.textContent = `Verified SHA-256: ${result.meta.name} (${formatSize(result.meta.size)})${burnText}${autoText}`;
+        }
+        if (doneEl) {
+          doneEl.classList.remove('hidden');
+          const row = document.createElement('div');
+          row.className = 'row';
+          if (result.opfsFileName) {
+            const dlBtn = document.createElement('button');
+            dlBtn.type = 'button';
+            dlBtn.className = 'primary';
+            dlBtn.textContent = `Download ${result.meta.name} ↓`;
+            dlBtn.addEventListener('click', async () => {
+              await downloadVaultEntry({
+                transferId: result.dropId,
+                opfsFileName: result.opfsFileName,
+                name: result.meta.name,
+                size: result.meta.size,
+                fallbackUrl: result.url,
+              });
+            });
+            row.appendChild(dlBtn);
+          } else if (result.url) {
+            const a = document.createElement('a');
+            a.className = 'btn primary';
+            a.href = result.url;
+            a.download = sanitizeDownloadFilename(result.meta.name);
+            a.textContent = `Download ${result.meta.name} ↓`;
+            a.addEventListener('click', () => {
+              markCompletedVaultDownloaded(result.dropId).catch(() => {});
+            });
+            row.appendChild(a);
+          }
+          if (result.opfsFileName) {
+            const burnLocal = document.createElement('button');
+            burnLocal.type = 'button';
+            burnLocal.className = 'danger';
+            burnLocal.textContent = 'Burn Offline Copy';
+            burnLocal.addEventListener('click', async () => {
+              await burnCompletedVaultEntry(result.dropId);
+              doneEl.classList.add('hidden');
+            });
+            row.appendChild(burnLocal);
+          }
+          doneEl.appendChild(row);
+        }
+      } catch (err) {
+        if (statusEl) {
+          statusEl.innerHTML = `<span style="color:var(--err);">${esc(err && err.message ? err.message : String(err))}</span>`;
+        }
+        if (parsedAsync.pinRequired && pinRow) {
+          pinRow.classList.remove('hidden');
+        }
+      }
+    }
+
+    async function handleAsyncFileSelected(file) {
+      if (!file) return;
+      maybeRequestNotificationPermission();
+      const progEl = $('async-tx-progress');
+      const invBox = $('async-invite-box');
+      const invLink = $('async-invite-link');
+      const invPinNote = $('async-invite-pin-note');
+      const invPinVal = $('async-invite-pin-val');
+      const invMeta = $('async-invite-meta');
+      const pin = ($('async-pin-input') && $('async-pin-input').value || '').trim();
+      const burnAfterDownload = Boolean(!$('async-burn-toggle') || $('async-burn-toggle').checked);
+      if (invBox) invBox.classList.add('hidden');
+      if (progEl) {
+        progEl.innerHTML = renderProgressHtml({
+          direction: 'Encrypting & Uploading',
+          name: file.name,
+          doneChunks: 0,
+          totalChunks: Math.max(1, Math.ceil(file.size / ASYNC_CHUNK_BYTES)),
+          doneBytes: 0,
+          totalBytes: file.size,
+          startedAt: Date.now(),
+          extraNote: 'AES-256-GCM · 4-way parallel · 0 MB server RAM',
+        });
+      }
+      try {
+        const res = await uploadAsyncDropFile(file, {
+          pin,
+          burnAfterDownload,
+          onProgress(p) {
+            if (progEl) {
+              progEl.innerHTML = renderProgressHtml({
+                direction: 'Encrypting & Uploading',
+                name: p.name,
+                doneChunks: p.doneChunks,
+                totalChunks: p.totalChunks,
+                doneBytes: p.doneBytes,
+                totalBytes: p.totalBytes,
+                startedAt: p.startedAt,
+                extraNote: 'AES-256-GCM · 4-way parallel',
+              });
+            }
+          },
+        });
+        activeAsyncUpload = res;
+        if (invLink) invLink.textContent = res.shareUrl;
+        if (invPinNote && invPinVal) {
+          if (pin) {
+            invPinVal.textContent = pin;
+            invPinNote.classList.remove('hidden');
+          } else {
+            invPinNote.classList.add('hidden');
+          }
+        }
+        if (invMeta) {
+          const ttlMin = Math.round((res.ttlSec || 7200) / 60);
+          invMeta.textContent = `${file.name} (${formatSize(file.size)} · ${res.totalChunks} chunks · SHA-256 ${res.sha256.slice(0, 12)}… · expires in ${ttlMin} min${res.burnAfterDownload ? ' · burn after download' : ''})`;
+        }
+        if (invBox) invBox.classList.remove('hidden');
+      } catch (err) {
+        if (progEl) {
+          progEl.innerHTML = `<span style="color:var(--err);font-size:13px;">Async upload failed: ${esc(err && err.message ? err.message : String(err))}</span>`;
+        }
+      }
+    }
+
+    if ($('auto-download-toggle')) {
+      $('auto-download-toggle').checked = isAutoDownloadEnabled();
+      $('auto-download-toggle').addEventListener('change', (e) => {
+        setAutoDownloadEnabled(Boolean(e.target.checked));
+      });
+    }
+
+    if ($('async-gen-pin-btn') && $('async-pin-input')) {
+      $('async-gen-pin-btn').addEventListener('click', () => {
+        $('async-pin-input').value = generateSixDigitPin();
+      });
+    }
+
+    if ($('async-file-dropzone') && $('async-file-input')) {
+      const adz = $('async-file-dropzone');
+      adz.addEventListener('click', () => $('async-file-input').click());
+      adz.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          $('async-file-input').click();
+        }
+      });
+      $('async-file-input').addEventListener('change', (e) => {
+        const f = e.target.files && e.target.files[0];
+        e.target.value = '';
+        if (f) handleAsyncFileSelected(f);
+      });
+      adz.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        adz.classList.add('drag');
+      });
+      adz.addEventListener('dragleave', () => adz.classList.remove('drag'));
+      adz.addEventListener('drop', (e) => {
+        e.preventDefault();
+        adz.classList.remove('drag');
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+          handleAsyncFileSelected(e.dataTransfer.files[0]);
+        }
+      });
+    }
+
+    if ($('copy-async-link-btn')) {
+      $('copy-async-link-btn').addEventListener('click', () => {
+        copyTextFromElement($('async-invite-link'), $('copy-async-link-btn'), 'Copy Async Drop Link');
+      });
+    }
+
+    if ($('burn-async-drop-btn')) {
+      $('burn-async-drop-btn').addEventListener('click', async () => {
+        if (!activeAsyncUpload) return;
+        const btn = $('burn-async-drop-btn');
+        btn.disabled = true;
+        try {
+          await burnAsyncDrop({
+            dropId: activeAsyncUpload.dropId,
+            deleteToken: activeAsyncUpload.deleteToken,
+          });
+          activeAsyncUpload = null;
+          if ($('async-invite-box')) $('async-invite-box').classList.add('hidden');
+          if ($('async-tx-progress')) {
+            $('async-tx-progress').innerHTML = '<span style="color:var(--ok);font-size:13px;">Async drop burned &amp; erased from server disk.</span>';
+          }
+        } catch (err) {
+          if ($('async-tx-progress')) {
+            $('async-tx-progress').innerHTML = `<span style="color:var(--err);font-size:13px;">${esc(err && err.message ? err.message : String(err))}</span>`;
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+
+    if ($('async-rx-start-btn')) {
+      $('async-rx-start-btn').addEventListener('click', async () => {
+        if (!pendingAsyncDrop) return;
+        maybeRequestNotificationPermission();
+        const pinVal = ($('async-rx-pin-input') && $('async-rx-pin-input').value || '').trim();
+        if (pendingAsyncDrop.pinRequired && !pinVal) {
+          if ($('async-rx-status')) $('async-rx-status').textContent = 'Please enter the 6-digit Pairing PIN to decrypt this drop.';
+          if ($('async-rx-pin-input')) $('async-rx-pin-input').focus();
+          return;
+        }
+        await runAsyncReceive(pendingAsyncDrop, pinVal);
+      });
+    }
+    if ($('async-rx-pin-input')) {
+      $('async-rx-pin-input').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && $('async-rx-start-btn')) {
+          $('async-rx-start-btn').click();
+        }
+      });
+    }
+
     $('join-room-btn').addEventListener('click', async () => {
       if (isStartingRoom) return;
-      const parsed = parseInviteString($('join-room-input').value);
+      const rawInput = $('join-room-input').value;
+      const parsedAsync = parseAsyncDropUrl(rawInput);
+      if (parsedAsync) {
+        pendingAsyncDrop = parsedAsync;
+        const pinVal = ($('join-pin-input') && $('join-pin-input').value || '').trim();
+        if (parsedAsync.pinRequired && !pinVal) {
+          if ($('async-receive-box')) $('async-receive-box').classList.remove('hidden');
+          if ($('async-rx-pin-row')) $('async-rx-pin-row').classList.remove('hidden');
+          if ($('async-rx-pin-input')) $('async-rx-pin-input').focus();
+          return;
+        }
+        await runAsyncReceive(parsedAsync, pinVal);
+        return;
+      }
+      const parsed = parseInviteString(rawInput);
       if (!parsed || !parsed.roomId) return;
       const btn = $('join-room-btn');
       isStartingRoom = true;
@@ -2473,14 +4380,29 @@
       });
     }
 
-    // Boot: load Moonlab PQC WASM immediately & show Click-to-Join Bot Shield if #r=... or ?room=... is in URL
-    // NEVER auto-start handshake on page load (blocks Discord/Slack/iMessage link-preview crawlers!)
-    sweepStaleOpfsFiles().catch(() => {});
+    // Boot: register Service Worker, sweep stale OPFS BEFORE launching async receive, restore vault banner
+    registerDropServiceWorker().catch(() => {});
     (async () => {
       try {
+        await sweepStaleOpfsFiles().catch(() => {});
+        renderCompletedVaultBanner().catch(() => {});
+        const asyncLink = parseAsyncDropUrl(location.href);
+        if (asyncLink) {
+          pendingAsyncDrop = asyncLink;
+          if ($('async-receive-box')) $('async-receive-box').classList.remove('hidden');
+          if (asyncLink.pinRequired) {
+            if ($('async-rx-pin-row')) $('async-rx-pin-row').classList.remove('hidden');
+            if ($('async-rx-status')) {
+              $('async-rx-status').textContent = `Async Drop ${asyncLink.dropId} requires the 6-digit Pairing PIN to decrypt and auto-download.`;
+            }
+            if ($('async-rx-pin-input')) $('async-rx-pin-input').focus();
+          } else {
+            runAsyncReceive(asyncLink, '').catch(() => {});
+          }
+        }
         await ensurePqc();
         const invite = parseInviteString(location.href);
-        if (invite && invite.roomId && (location.hash.includes('r=') || location.search.includes('room='))) {
+        if (!asyncLink && invite && invite.roomId && (location.hash.includes('r=') || location.search.includes('room='))) {
           pendingInvite = invite;
           $('join-room-input').value = invite.roomId;
           $('bot-shield-room').textContent = invite.roomId;
@@ -2517,13 +4439,27 @@
       NACK_BATCH_LIMIT,
       OUTGOING_TTL_MS,
       OPFS_WORKER_URL,
+      SW_URL,
+      AUTO_DOWNLOAD_STORAGE_KEY,
+      VAULT_MANIFEST_NAME,
+      VAULT_TTL_MS,
+      ASYNC_CHUNK_BYTES,
+      ASYNC_CONCURRENCY,
+      ASYNC_DROP_ID_RE,
       isBroadcastViewerClient,
       canSendControlToRoom,
       isStaleOpfsTempFile,
+      sanitizeDownloadFilename,
+      toSafeDownloadBlob,
+      detectUserActivation,
+      activeOpfsFileNames,
+      downloadVaultEntry,
       selectIncomingStoragePlan,
       tryOpenOpfsMainThread,
       createOpfsWorkerHandle,
       tryOpenOpfsWorker,
+      openOpfsWithFallback,
+      sweepStaleOpfsFiles,
       buildBroadcastInviteUrl,
       resolveBroadcasterPinHex,
       parseInviteString,
@@ -2535,6 +4471,42 @@
       sweepExpiredOutgoingTransfers,
       enqueueAndDrainFileNack,
       computeReceiverNackMissing,
+      // Auto-download, OPFS Vault, Anti-Throttle, Partial Resume & Async Drop exports
+      isAutoDownloadEnabled,
+      setAutoDownloadEnabled,
+      registerDropServiceWorker,
+      requestSwDownloadUrl,
+      triggerAutoDownload,
+      flushPendingVisibilityDownloads,
+      pendingVisibilityDownloads,
+      acquireTransferWebLock,
+      createHeartbeatController,
+      readCompletedVaultManifest,
+      writeCompletedVaultManifest,
+      addCompletedVaultEntry,
+      markCompletedVaultDownloaded,
+      burnCompletedVaultEntry,
+      pruneExpiredVaultEntries,
+      savePartialCheckpoint,
+      loadPartialCheckpoint,
+      deletePartialCheckpoint,
+      buildFileResumeMessage,
+      handleFileResumeOnSender,
+      createSha256Hasher,
+      sha256FileStream,
+      bytesToBase64,
+      bytesToBase64Url,
+      base64UrlToBytes,
+      parseAsyncDropUrl,
+      buildAsyncDropUrl,
+      deriveAsyncAesKey,
+      encryptAsyncMeta,
+      decryptAsyncMeta,
+      encryptAsyncChunk,
+      decryptAsyncChunk,
+      uploadAsyncDropFile,
+      downloadAsyncDrop,
+      burnAsyncDrop,
     };
   }
 })();

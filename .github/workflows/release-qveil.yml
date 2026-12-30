@@ -29,7 +29,7 @@ jobs:
       - name: Build Debian/Ubuntu .deb packages (Q-Veil VPN + Q-Veil Whisper)
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.8"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.9"
           bash apps/desktop/linux/build-deb.sh "$VER" amd64 "" interop/go/dist
           bash apps/desktop/linux/build-deb.sh "$VER" arm64 "" interop/go/dist
           bash apps/desktop/linux/build-whisper-deb.sh "$VER" amd64 "" interop/go/dist
@@ -53,11 +53,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
-      - name: Build qveil-ui.exe, qveild.exe, qveil-whisper.exe, qveil-voucher-mint.exe & wintun.dll
+      - name: Build qveil-ui.exe, qveild.exe, qveil-whisper.exe, qveil-drop.exe, qveil-voucher-mint.exe & wintun.dll
         shell: pwsh
         run: |
           $ver = $env:GITHUB_REF_NAME -replace '^v', ''
-          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "1.6.8" }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "1.6.9" }
           $stage = "dist\qveil-release\qveil-v$ver-windows-amd64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Push-Location interop/go
@@ -65,12 +65,62 @@ jobs:
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid= -H=windowsgui" -o "..\..\$stage\qveil-ui.exe" ./cmd/qveil-ui
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveild.exe" ./cmd/qveild
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid= -H=windowsgui" -o "..\..\$stage\qveil-whisper.exe" ./cmd/qveil-whisper
+          go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveil-drop.exe" ./cmd/qveil-drop
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "..\..\$stage\qveil-voucher-mint.exe" ./cmd/qveil-voucher-mint
           Pop-Location
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
           Expand-Archive -Path wintun.zip -DestinationPath wintun_ext -Force
           Copy-Item wintun_ext\wintun\bin\amd64\wintun.dll "$stage\wintun.dll"
-          iscc "/DMyAppVersion=$ver" apps/desktop/windows/qveil-setup.iss
+      - name: Optional Windows Authenticode sign binaries & build Inno Setup installer
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "1.6.9" }
+          $stage = "dist\qveil-release\qveil-v$ver-windows-amd64"
+          $hasCert = (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_B64)) -and (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD))
+          $pfxPath = Join-Path $env:RUNNER_TEMP "qveil-codesign.pfx"
+          $signtool = $null
+
+          try {
+            if ($hasCert) {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+              if (-not $signtool) {
+                throw "signtool.exe not found in Windows Kits 10"
+              }
+              foreach ($bin in @("qveil-ui.exe", "qveild.exe", "qveil-whisper.exe", "qveil-drop.exe", "qveil-voucher-mint.exe")) {
+                $binPath = Join-Path $stage $bin
+                & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $binPath
+                if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $binPath" }
+              }
+            } else {
+              Write-Host "::notice::WINDOWS_CERT_PFX_B64/WINDOWS_CERT_PASSWORD secrets not set; skipping Authenticode signing"
+            }
+
+            iscc "/DMyAppVersion=$ver" apps/desktop/windows/qveil-setup.iss
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
+
+            if ($hasCert) {
+              foreach ($installer in (Get-ChildItem "dist\qveil-release\*.exe")) {
+                & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $installer.FullName
+                if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $($installer.FullName)" }
+                & $signtool verify /pa /v $installer.FullName
+                if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed for $($installer.FullName)" }
+              }
+            }
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+      - name: Clean up ephemeral Windows signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "qveil-codesign.pfx"
+          if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
@@ -143,29 +193,55 @@ jobs:
       - name: Build Android arm64 APK
         working-directory: apps/android/QVeilVPN
         env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           QVEIL_ANDROID_KEYSTORE_B64: ${{ secrets.QVEIL_ANDROID_KEYSTORE_B64 }}
           QVEIL_ANDROID_STORE_PASS: ${{ secrets.QVEIL_ANDROID_STORE_PASS }}
           QVEIL_ANDROID_KEY_ALIAS: ${{ secrets.QVEIL_ANDROID_KEY_ALIAS }}
           QVEIL_ANDROID_KEY_PASS: ${{ secrets.QVEIL_ANDROID_KEY_PASS }}
         run: |
+          set -euo pipefail
+          umask 077
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.8"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.9"
           IFS='.' read -r MAJ MIN PAT <<< "$VER"
-          VER_CODE=$((MAJ * 100 + MIN * 10 + PAT))
+          VER_CODE=$((10#$MAJ * 10000 + 10#$MIN * 100 + 10#$PAT))
           export QVEIL_VERSION_NAME="$VER"
           export QVEIL_VERSION_CODE="$VER_CODE"
           mkdir -p dist
-          if [[ -n "${QVEIL_ANDROID_KEYSTORE_B64:-}" ]]; then
-            echo "$QVEIL_ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/qveil-release.jks"
+
+          KS_B64="${ANDROID_KEYSTORE_B64:-${QVEIL_ANDROID_KEYSTORE_B64:-}}"
+          KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-${QVEIL_ANDROID_STORE_PASS:-}}"
+          KS_ALIAS="${ANDROID_KEY_ALIAS:-${QVEIL_ANDROID_KEY_ALIAS:-}}"
+          KEY_PASS="${ANDROID_KEY_PASSWORD:-${QVEIL_ANDROID_KEY_PASS:-}}"
+
+          if [[ -n "$KS_B64" && -n "$KS_PASS" && -n "$KS_ALIAS" && -n "$KEY_PASS" ]]; then
+            printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/qveil-release.jks"
             export QVEIL_ANDROID_KEYSTORE="$RUNNER_TEMP/qveil-release.jks"
+            export QVEIL_ANDROID_STORE_PASS="$KS_PASS"
+            export QVEIL_ANDROID_KEY_ALIAS="$KS_ALIAS"
+            export QVEIL_ANDROID_KEY_PASS="$KEY_PASS"
             gradle --no-daemon assembleRelease
-            cp app/build/outputs/apk/release/app-release.apk "dist/Q-Veil-v${VER}-android-arm64.apk"
+            rm -f -- "$RUNNER_TEMP/qveil-release.jks"
+            RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+            APKSIGNER="$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$APKSIGNER" && -x "$APKSIGNER" ]]; then
+              "$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK"
+            else
+              echo "::warning::apksigner not found in build-tools; skipping post-build signature verification"
+            fi
+            cp "$RELEASE_APK" "dist/Q-Veil-v${VER}-android-arm64.apk"
           else
-            echo "::warning::QVEIL_ANDROID_KEYSTORE_B64 secret not set; building debug-signed APK"
+            echo "::notice::Android release keystore secrets not set; building debug-signed APK"
             gradle --no-daemon assembleDebug
             cp app/build/outputs/apk/debug/app-debug.apk "dist/Q-Veil-v${VER}-android-arm64.apk"
           fi
           ls -lh "dist/Q-Veil-v${VER}-android-arm64.apk"
+      - name: Clean up ephemeral Android release keystore
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/qveil-release.jks"
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
@@ -185,22 +261,148 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
-      - name: Build Q-Veil & Q-Veil Whisper macOS .app.zip
+      - name: Optional import Apple Developer ID certificate into ephemeral keychain
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_B64 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
+          set -euo pipefail
+          umask 077
+          if [[ -n "${APPLE_DEVELOPER_ID_CERT_P12_B64:-}" && -n "${APPLE_DEVELOPER_ID_CERT_PASSWORD:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/qveil-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            P12_PATH="$RUNNER_TEMP/qveil-dev-id.p12"
+            printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12_B64" | base64 -d > "$P12_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$P12_PATH" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            rm -f -- "$P12_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "$(security default-keychain -d user | tr -d '\"' | xargs)"
+            {
+              echo "APPLE_DEVELOPER_ID=$APPLE_SIGNING_IDENTITY"
+              echo "APPLE_SIGN_IDENTITY=$APPLE_SIGNING_IDENTITY"
+              echo "MACOS_SIGNING_ENABLED=true"
+            } >> "$GITHUB_ENV"
+            echo "Imported Developer ID certificate into ephemeral keychain"
+          else
+            echo "::notice::macOS Developer ID secrets not set; falling back to ad-hoc signing"
+            echo "MACOS_SIGNING_ENABLED=false" >> "$GITHUB_ENV"
+          fi
+      - name: Build Q-Veil, Q-Veil Whisper & Q-Veil Drop macOS arm64 artifacts
+        run: |
+          set -euo pipefail
           VER="${GITHUB_REF_NAME#v}"
-          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.8"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.9"
           bash apps/desktop/macos/build-macos-app.sh "$VER" interop/go/dist
           bash apps/desktop/macos/build-whisper-macos-app.sh "$VER" interop/go/dist arm64
-      - name: Upload macOS app bundle artifact
+          mkdir -p interop/go/dist
+          (
+            cd interop/go
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+              go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" \
+              -o dist/qveil-drop ./cmd/qveil-drop
+          )
+          if [[ "${MACOS_SIGNING_ENABLED:-false}" == "true" && -n "${APPLE_DEVELOPER_ID:-}" ]]; then
+            codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID" interop/go/dist/qveil-drop
+          else
+            codesign --force --sign - interop/go/dist/qveil-drop
+          fi
+          rm -f -- "interop/go/dist/qveil-drop-v${VER}-macos-arm64.zip"
+          (cd interop/go/dist && ditto -c -k --keepParent qveil-drop "qveil-drop-v${VER}-macos-arm64.zip")
+      - name: Optional verify hardened runtime signature & notarize macOS .app bundles & qveil-drop
+        if: env.MACOS_SIGNING_ENABLED == 'true'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          VER="${GITHUB_REF_NAME#v}"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.9"
+          OUT="interop/go/dist"
+          KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          if [[ -n "${APPLE_NOTARY_KEY_B64:-}" && -n "${APPLE_NOTARY_KEY_ID:-}" && -n "${APPLE_NOTARY_ISSUER_ID:-}" ]]; then
+            printf '%s' "$APPLE_NOTARY_KEY_B64" | base64 -d > "$KEY_PATH"
+          fi
+
+          submit_notary() {
+            local zip_path="$1"
+            if [[ -f "$KEY_PATH" && -n "${APPLE_NOTARY_KEY_ID:-}" && -n "${APPLE_NOTARY_ISSUER_ID:-}" ]]; then
+              xcrun notarytool submit "$zip_path" \
+                --key "$KEY_PATH" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                --issuer "$APPLE_NOTARY_ISSUER_ID" \
+                --wait
+              return 0
+            elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
+              xcrun notarytool submit "$zip_path" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                --wait
+              return 0
+            fi
+            return 1
+          }
+
+          notarize_pair() {
+            local app_name="$1"
+            local zip_name="$2"
+            local app_path="$OUT/$app_name"
+            local zip_path="$OUT/$zip_name"
+            codesign --deep --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$app_path"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+            rm -f -- "$zip_path"
+            (cd "$OUT" && ditto -c -k --sequesterRsrc --keepParent "$app_name" "$zip_name")
+
+            if submit_notary "$zip_path"; then
+              xcrun stapler staple "$app_path"
+              xcrun stapler validate "$app_path"
+              rm -f -- "$zip_path"
+              (cd "$OUT" && ditto -c -k --sequesterRsrc --keepParent "$app_name" "$zip_name")
+            else
+              echo "::notice::Notarization secrets not configured; $app_name is Developer ID signed without notarization"
+            fi
+          }
+
+          notarize_pair "Q-Veil VPN.app" "Q-Veil-v${VER}-macos-arm64.app.zip"
+          notarize_pair "Q-Veil Whisper.app" "Q-Veil-Whisper-v${VER}-macos-arm64.app.zip"
+
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$OUT/qveil-drop"
+          codesign --verify --strict --verbose=2 "$OUT/qveil-drop"
+          rm -f -- "$OUT/qveil-drop-v${VER}-macos-arm64.zip"
+          (cd "$OUT" && ditto -c -k --keepParent qveil-drop "qveil-drop-v${VER}-macos-arm64.zip")
+          if ! submit_notary "$OUT/qveil-drop-v${VER}-macos-arm64.zip"; then
+            echo "::notice::Notarization secrets not configured; qveil-drop is Developer ID signed without notarization"
+          fi
+          rm -f -- "$KEY_PATH"
+      - name: Clean up ephemeral macOS signing keychain & temporary keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/qveil-signing.keychain-db" 2>/dev/null || true
+          rm -f -- "$RUNNER_TEMP/qveil-dev-id.p12" "$RUNNER_TEMP/AuthKey.p8"
+      - name: Upload macOS app bundle & qveil-drop artifacts
         uses: actions/upload-artifact@v4
         with:
           name: qveil-macos-app
-          path: interop/go/dist/*.app.zip
-      - name: Attach macOS .app.zip to GitHub Release (on tag push)
+          path: |
+            interop/go/dist/*.app.zip
+            interop/go/dist/qveil-drop-v*-macos-arm64.zip
+      - name: Attach macOS .app.zip & qveil-drop to GitHub Release (on tag push)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: interop/go/dist/*.app.zip
+          files: |
+            interop/go/dist/*.app.zip
+            interop/go/dist/qveil-drop-v*-macos-arm64.zip
 
   finalize-checksums:
     name: Finalize Complete SHA256SUMS.txt (All 5 Platforms)

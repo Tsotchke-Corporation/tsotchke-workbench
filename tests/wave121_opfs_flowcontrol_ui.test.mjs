@@ -386,15 +386,17 @@ test('Test 1c (B-4a): drop.js storage hierarchy (Picker -> OPFS createWritable -
   const bigSize = 600 * 1024 * 1024; // 600 MB
   const medSize = 64 * 1024 * 1024;  // 64 MB
 
-  // Tier 1: Chromium desktop > 100 MB selects showSaveFilePicker
+  // Tier 1: Chromium desktop > 100 MB streams immediately via non-blocking OPFS and still offers optional Save Directly to Disk upgrade
   const tier1 = drop.selectIncomingStoragePlan({
     size: bigSize,
     canShowSaveFilePicker: true,
     hasOpfsDirectory: true,
     hasWorker: true,
   });
-  assert.equal(tier1.tier, 'save_file_picker');
-  assert.equal(tier1.initialMode, 'awaiting_disk');
+  assert.equal(tier1.tier, 'opfs_writable_or_worker');
+  assert.equal(tier1.initialMode, 'opfs_pending');
+  assert.equal(tier1.tryOpfs, true);
+  assert.equal(tier1.allowDiskUpgrade, true);
 
   // Tier 2/3: Safari (no showSaveFilePicker, no createWritable) falls through to OPFS Worker
   const safariPlan = drop.selectIncomingStoragePlan({
@@ -424,7 +426,7 @@ test('Test 1c (B-4a): drop.js storage hierarchy (Picker -> OPFS createWritable -
   }
   const workerHandle = await drop.tryOpenOpfsWorker('qv-safari-600mb', 4096, MockWorkerCtor);
   assert.ok(workerHandle);
-  assert.equal(capturedWorkerUrl, '/qveil_opfs_worker.js?v=20261230q');
+  assert.equal(capturedWorkerUrl, '/qveil_opfs_worker.js?v=20261230r');
   assert.equal(workerHandle.mode, 'opfs_worker');
   assert.equal(workerHandle.fileName, 'qveil-drop-qv-safari-600mb.part');
 
@@ -709,7 +711,7 @@ test('Test 3 (B-5): Broadcast #ik= URL generation/parsing, viewer 403 guards, & 
   assert.equal(drop.isBroadcastViewerClient({ mode: 'p2p', role: 'responder', state: 'connected' }), false);
   assert.equal(drop.canSendControlToRoom({ mode: 'p2p', role: 'responder', state: 'connected' }), true);
 
-  // 3. drop.html checks: ?v=20261230q cache-buster, unmute overlay, viewer controls, security banner, zero CSP violations
+  // 3. drop.html checks: ?v=20261230r cache-buster, unmute overlay, viewer controls, security banner, zero CSP violations
   const dropHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'drop.html'), 'utf8');
   const dropJs = fs.readFileSync(path.join(PUBLIC_DIR, 'drop.js'), 'utf8');
   const workerJs = fs.readFileSync(path.join(PUBLIC_DIR, 'qveil_opfs_worker.js'), 'utf8');
@@ -717,10 +719,10 @@ test('Test 3 (B-5): Broadcast #ik= URL generation/parsing, viewer 403 guards, & 
   const scriptTags = [...dropHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
   assert.ok(scriptTags.length >= 7, 'Expected all external script tags in drop.html');
   for (const [, attrs, body] of scriptTags) {
-    assert.match(attrs, /\bsrc="\/[^"]+\?v=20261230q"/, `Script tag must have ?v=20261230q cache-buster: ${attrs}`);
+    assert.match(attrs, /\bsrc="\/[^"]+\?v=20261230r"/, `Script tag must have ?v=20261230r cache-buster: ${attrs}`);
     assert.equal(body.trim(), '', 'ZERO inline <script> bodies allowed (CSP strict script-src)');
   }
-  assert.equal(dropHtml.includes('?v=20261230o'), false, 'Old cache-buster ?v=20261230o must be completely replaced');
+  assert.equal(dropHtml.includes('?v=20261230q'), false, 'Old cache-buster ?v=20261230q must be completely replaced');
 
   // ZERO inline event handlers (onclick=, onchange=, onerror=, onload=, etc.) in drop.html or drop.js
   assert.equal(/\bon[a-z]+\s*=/i.test(dropHtml), false, 'ZERO inline on*= event handlers allowed in drop.html');
@@ -739,7 +741,7 @@ test('Test 3 (B-5): Broadcast #ik= URL generation/parsing, viewer 403 guards, & 
   assert.ok(dropJs.includes('expectedBroadcasterPin'), 'drop.js must pass expectedBroadcasterPin to QVeilLivestream');
   assert.ok(dropJs.includes('onAutoplayMuted'), 'drop.js must wire onAutoplayMuted callback');
   assert.ok(dropJs.includes('onSecurityError'), 'drop.js must wire onSecurityError callback');
-  assert.ok(dropJs.includes('/qveil_opfs_worker.js?v=20261230q'), 'drop.js must load /qveil_opfs_worker.js?v=20261230q');
+  assert.ok(dropJs.includes('/qveil_opfs_worker.js?v=20261230r'), 'drop.js must load /qveil_opfs_worker.js?v=20261230r');
 
   // ZERO internal names across all 3 public assets
   const forbiddenInternalRe = /\b(wave\s*121\w*|b-4[ab]?|b-5|tsotchke-chan|mothra|selenite|old-donkey|antigravity|claude|codex)\b/i;

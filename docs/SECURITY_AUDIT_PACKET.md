@@ -1,7 +1,7 @@
 # Tsotchke Post-Quantum Stack — Institutional Security & Reproducible-Build Audit Packet
 
-**Date:** 2026-12-20  
-**Scope:** Solana Mainnet `$TSOTCHKE` Compute Stake (`3xhwppMmYz3D7XpYqUquY7WuRdmgsa38ugxKoJXPasQP`), PQ-AEGIS Mainnet Vaults (`3TKLCyovEdQQ8aqgFZUpKaA6dn88dNsiWkWRS7qXGaNu`), Q-Veil Post-Quantum VPN & Whisper P2P Messenger (`QIP-01`), `qveil-issuer`, and Eshkol v1.4.0 LLVM→WASM Formal Invariants.
+**Initial Date:** 2026-12-20 (updated 2026-12-30 for **v1.6.8** verification alignment)  
+**Scope:** Solana Mainnet $TSOTCHKE Compute Stake (program 3xhwppMmYz3D7XpYqUquY7WuRdmgsa38ugxKoJXPasQP in [QuantumFluxSolana](https://github.com/Tsotchke-Corporation/QuantumFluxSolana)), PQ-AEGIS Mainnet Vaults (program 3TKLCyovEdQQ8aqgFZUpKaA6dn88dNsiWkWRS7qXGaNu), Q-Veil Post-Quantum VPN & Whisper P2P Messenger (`interop/go/qveil/crypto.go`, `interop/go/cmd/qveil-issuer/main.go`, `interop/go/cmd/qveil-whisper/main.go`), and Eshkol 1.4.0 LLVM→WASM formal invariants (`verifiers/eshkol_routing_oracle.esk`, `eshkol/qveil_puc_verify.esk`).
 
 ---
 
@@ -24,20 +24,19 @@ Every security-critical layer combines independent post-quantum mathematical fam
 ## 2. Live Solana Mainnet-Beta Bytecode & Zero-Backdoor Audit
 
 ### `tsotchke_compute_stake` (Standalone Non-Custodial Staking Vault)
-- **Mainnet Program ID:** `3xhwppMmYz3D7XpYqUquY7WuRdmgsa38ugxKoJXPasQP`
-- **Hardened Upgrade Tx:** `WwqU2s5LUqZM8thpi2wmPCEYneHpBVvwEDfxhBJiR6aE9cexYwhhMbxBxz7XY8K1hfNcf8g6aKyBPkCfpUzQwf5`
-- **Live Dogfood Stake Tx (100 `$TSOTCHKE`, 7-day lock):** `DmVGJtRdhwMLE571V6BPH6qkUtQwb5ijBH3P1CwErmZY7E4onycQFHcvhM3HJ7n4pfJgUYBFzhHi6gfNLUruWf5`
-- **Binary Size:** `66,064` bytes (pure `solana-program`, zero Anchor, zero external crates)
-- **Compiled `.so` SHA-256:** `354afa6cbb8b550d0d212ae1710f5b1e13580dd0a48d63bb9ab8f0cff1792710`
-- **Pinned Mainnet `$TSOTCHKE` Mint:** `4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump` (hardcoded in bytecode)
+- **Mainnet Program ID:** 3xhwppMmYz3D7XpYqUquY7WuRdmgsa38ugxKoJXPasQP (status endpoint: [https://pq.tsotchke.net/api/treasury/status](https://pq.tsotchke.net/api/treasury/status))
+- **Hardened Upgrade Tx:** WwqU2s5LUqZM8thpi2wmPCEYneHpBVvwEDfxhBJiR6aE9cexYwhhMbxBxz7XY8K1hfNcf8g6aKyBPkCfpUzQwf5
+- **Live Dogfood Stake Tx (100 $TSOTCHKE, 7-day lock):** DmVGJtRdhwMLE571V6BPH6qkUtQwb5ijBH3P1CwErmZY7E4onycQFHcvhM3HJ7n4pfJgUYBFzhHi6gfNLUruWf5
+- **Binary Size:** 66,064 bytes (pure solana-program Rust crate, zero Anchor, zero external crates)
+- **Compiled SBF Binary SHA-256:** `SHA-256 = 354afa6cbb8b550d0d212ae1710f5b1e13580dd0a48d63bb9ab8f0cff1792710`
+- **Pinned Mainnet $TSOTCHKE Mint:** 4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump (hardcoded in bytecode; verified by `interop/go/qveil/stake_verifier.go`)
 
-**Zero-Backdoor Security Invariants (Verified by Unit + Clock-Warp Runtime Tests):**
-1. **Zero Admin Authority:** Only two instructions exist (`stake_tsotchke_compute`, `unstake_tsotchke_compute`). There is no admin withdraw, seize, freeze, or config-override instruction.
-2. **1-Lamport PDA Griefing DoS Defense:** Initializes any `system_program`-owned PDA cleanly via `transfer` (deficit top-up) + `allocate` + `assign`.
-3. **Canonical ATA Enforcement:** On-chain `derive_canonical_ata` prevents vault splitting and enforces `delegate == None && close_authority == None && state == Initialized`.
-4. **Checks-Effects-Interactions:** `staked_amount` is debited prior to PDA-signed SPL Token transfer in `unstake_tsotchke_compute`.
-5. **Immutable Freeze Ready:** After live 7-day unstake verification on `2026-12-27`, freeze permanently via:
-   `solana program set-upgrade-authority 3xhwppMmYz3D7XpYqUquY7WuRdmgsa38ugxKoJXPasQP --final --url mainnet-beta`
+**Zero-Backdoor Security Invariants (Verified in [QuantumFluxSolana](https://github.com/Tsotchke-Corporation/QuantumFluxSolana) & `interop/go/qveil/stake_verifier_test.go`):**
+1. **Zero Admin Authority:** Only two instructions exist (stake and unstake); there is no admin withdraw, seize, freeze, or config-override instruction.
+2. **1-Lamport PDA Griefing DoS Defense:** Initializes any system-program-owned PDA cleanly via deficit lamport transfer, allocate, and assign.
+3. **Canonical ATA Enforcement ([QuantumFluxSolana](https://github.com/Tsotchke-Corporation/QuantumFluxSolana), `interop/go/qveil/stake_verifier.go`):** On-chain canonical ATA derivation prevents vault splitting and enforces `delegate == None && close_authority == None && state == Initialized`.
+4. **Checks-Effects-Interactions:** The staked amount is debited prior to PDA-signed SPL Token transfer during unstake execution.
+5. **Immutable Freeze Procedure:** Once live 7-day unstake verification is complete, permanently freeze upgrade authority via `solana program set-upgrade-authority 3xhwppMmYz3D7XpYqUquY7WuRdmgsa38ugxKoJXPasQP --final --url mainnet-beta` and verify at [https://pq.tsotchke.net/api/treasury/status](https://pq.tsotchke.net/api/treasury/status).
 
 ---
 
@@ -46,9 +45,9 @@ Every security-critical layer combines independent post-quantum mathematical fam
 | Proof Engine | Artifact | Result |
 | :--- | :--- | :--- |
 | **ProVerif 2.05** | `formal/qip01_qveil.pv` | Verified secrecy & mutual authentication under Dolev-Yao adversary |
-| **Z3 SMT Solver** | `formal/qip01_qveil_z3_proof.smt2` | **5/5 UNSAT** (security invariants hold for all states) |
-| **Eshkol v1.4.0 LLVM→WASM** | `eshkol_stake_invariants.wasm` (`SHA-256: f608d3165fd916742b0f8643ffba3f3c682272e2e196c0692ce9a7c82608939a`) | **5/5 Dual-Number AD proofs PASS** in browser (`d(admin)/d(stake) == 0`, `d(link)/d(spend) == 0`, lock bounds, voucher math, burn conservation) |
-| **Eshkol v1.4.0 Routing Oracle** | `public/wasm/eshkol_routing_oracle.wasm` | Proves `d(wire_bytes)/d(payload) == 0` & strict 3-hop anti-correlation |
+| **Z3 SMT Solver** | `formal/qip01_qveil_z3_proof.smt2` | **16/16 UNSAT** (Theorems 1A–12C, verified by `test/formal_z3.test.js`) |
+| **Eshkol 1.4.0 LLVM→WASM (Stake Invariants)** | `pq-tsotchke-net` (`verifiers/eshkol_stake_invariants.esk` in [pq-tsotchke-net](https://github.com/Tsotchke-Corporation/pq-tsotchke-net), `SHA-256 = f608d3165fd916742b0f8643ffba3f3c682272e2e196c0692ce9a7c82608939a`) | **5/5 Dual-Number AD proofs PASS** in browser (`d(admin)/d(stake) == 0`, `d(link)/d(spend) == 0`, lock bounds, voucher math, burn conservation) |
+| **Eshkol 1.4.0 Routing Oracle & PUC Verifier** | `verifiers/eshkol_routing_oracle.esk`, `eshkol/qveil_puc_verify.esk`, `public/eshkol_wasm_runner.js` | Proves `d(wire_bytes)/d(payload) == 0`, strict 3-hop anti-correlation, and PUC receipt verification (`test/eshkol_wasm.test.js`, `tests/wave122_puc_verify_wasm.test.mjs`) |
 
 ---
 
