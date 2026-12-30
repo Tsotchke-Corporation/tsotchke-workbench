@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rsa"
 	"crypto/sha3"
 	"encoding/base64"
 	"encoding/hex"
@@ -305,11 +306,13 @@ type IssuerHTTPServer struct {
 	mu                sync.RWMutex
 	regMu             sync.Mutex
 	operatorRelays    map[string]map[string]struct{}
-	signedDir         *SignedDirectory
-	thresholdDir      *ThresholdSignedDirectory
-	dirTTL            time.Duration
-	relays            []RelayDescriptor
-	prober            *DirectoryHealthProber
+	signedDir          *SignedDirectory
+	thresholdDir       *ThresholdSignedDirectory
+	dirTTL             time.Duration
+	relays             []RelayDescriptor
+	prevEpoch          string
+	prevRSAPubDER      string
+	prober             *DirectoryHealthProber
 	bridgeRateLimiter  *IPRateLimiter
 	billingRateLimiter *IPRateLimiter
 	usedReceipt       map[string]struct{}
@@ -332,6 +335,16 @@ func (s *IssuerHTTPServer) AttachHealthProber(p *DirectoryHealthProber) {
 	s.mu.Unlock()
 }
 
+// CurrentEpoch returns the active billing epoch safely under read lock.
+func (s *IssuerHTTPServer) CurrentEpoch() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.Issuer == nil {
+		return ""
+	}
+	return s.Issuer.Epoch
+}
+
 // UpdateLiveRelays replaces the active relay set in the directory and re-signs it with Ed25519 + SLH-DSA + ML-DSA-87.
 func (s *IssuerHTTPServer) UpdateLiveRelays(live []RelayDescriptor) error {
 	s.mu.Lock()
@@ -343,12 +356,14 @@ func (s *IssuerHTTPServer) UpdateLiveRelays(live []RelayDescriptor) error {
 	now := time.Now().UTC()
 	copied := append([]RelayDescriptor(nil), live...)
 	payload := DirectoryPayload{
-		Version:         "QVEIL-DIR-V1",
-		Epoch:           s.Issuer.Epoch,
-		IssuedAtUnix:    now.Unix(),
-		ExpiresAtUnix:   now.Add(s.dirTTL).Unix(),
-		IssuerRSAPubDER: rsaDER,
-		Relays:          copied,
+		Version:                 "QVEIL-DIR-V1",
+		Epoch:                   s.Issuer.Epoch,
+		PreviousEpoch:           s.prevEpoch,
+		PreviousIssuerRSAPubDER: s.prevRSAPubDER,
+		IssuedAtUnix:            now.Unix(),
+		ExpiresAtUnix:           now.Add(s.dirTTL).Unix(),
+		IssuerRSAPubDER:         rsaDER,
+		Relays:                  copied,
 	}
 	sd, err := SignDirectory(payload, s.Authority)
 	if err != nil {
@@ -393,6 +408,15 @@ func (s *IssuerHTTPServer) AttachNullifierJournals(voucherWAL, receiptWAL *Nulli
 	s.AttachNullifierStores(voucherWAL, receiptWAL)
 }
 
+// PreviousMonthEpoch returns the previous YYYY-MM epoch for a valid YYYY-MM string (e.g. "2027-01" -> "2026-12").
+func PreviousMonthEpoch(epoch string) string {
+	t, err := time.Parse("2006-01", epoch)
+	if err != nil {
+		return ""
+	}
+	return t.AddDate(0, -1, 0).Format("2006-01")
+}
+
 // RotateEpoch transitions qveil-issuer to a new billing epoch while optionally retaining the previous
 // epoch in MultiEpochVoucherVerifier's grace window and re-signing the Relay Directory.
 func (s *IssuerHTTPServer) RotateEpoch(newIssuer *VoucherIssuer, keepPrevEpoch bool) error {
@@ -406,26 +430,51 @@ func (s *IssuerHTTPServer) RotateEpoch(newIssuer *VoucherIssuer, keepPrevEpoch b
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prevEpoch := s.Issuer.Epoch
+	var prevPub *rsa.PublicKey
+	var prevDER string
+	if keepPrevEpoch && prevEpoch != "" && prevEpoch != newIssuer.Epoch && s.Issuer != nil {
+		prevPub = s.Issuer.PublicKey()
+		prevDER, _ = EncodeRSAPublicKeyDER(prevPub)
+	}
 	if err := s.MultiEpoch.AddEpoch(newIssuer.Epoch, newIssuer.PublicKey()); err != nil {
 		return err
 	}
 	if !keepPrevEpoch && prevEpoch != newIssuer.Epoch {
 		s.MultiEpoch.RemoveEpoch(prevEpoch)
 	}
+	if s.VoucherVerifier != nil {
+		_ = s.VoucherVerifier.SetActiveAndGraceEpochs(newIssuer.Epoch, newIssuer.PublicKey(), prevEpoch, prevPub)
+	}
+	if s.PoWVerifier != nil {
+		s.PoWVerifier.SetEpoch(newIssuer.Epoch)
+	}
+	if s.TrialIssuer != nil {
+		cp := *s.TrialIssuer
+		cp.Epoch = newIssuer.Epoch
+		s.TrialIssuer = &cp
+	}
 	now := time.Now().UTC()
 	payload := DirectoryPayload{
-		Version:         "QVEIL-DIR-V1",
-		Epoch:           newIssuer.Epoch,
-		IssuedAtUnix:    now.Unix(),
-		ExpiresAtUnix:   now.Add(s.dirTTL).Unix(),
-		IssuerRSAPubDER: rsaDER,
-		Relays:          s.relays,
+		Version:                 "QVEIL-DIR-V1",
+		Epoch:                   newIssuer.Epoch,
+		PreviousEpoch:           prevEpoch,
+		PreviousIssuerRSAPubDER: prevDER,
+		IssuedAtUnix:            now.Unix(),
+		ExpiresAtUnix:           now.Add(s.dirTTL).Unix(),
+		IssuerRSAPubDER:         rsaDER,
+		Relays:                  s.relays,
+	}
+	if !keepPrevEpoch || prevEpoch == newIssuer.Epoch {
+		payload.PreviousEpoch = ""
+		payload.PreviousIssuerRSAPubDER = ""
 	}
 	sd, err := SignDirectory(payload, s.Authority)
 	if err != nil {
 		return err
 	}
 	s.Issuer = newIssuer
+	s.prevEpoch = payload.PreviousEpoch
+	s.prevRSAPubDER = payload.PreviousIssuerRSAPubDER
 	s.signedDir = sd
 	return nil
 }
@@ -442,13 +491,20 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 	if dirTTL <= 0 {
 		dirTTL = 24 * time.Hour
 	}
+	prevEpoch := PreviousMonthEpoch(issuer.Epoch)
+	prevDER := ""
+	if prevEpoch != "" {
+		prevDER = rsaDER
+	}
 	payload := DirectoryPayload{
-		Version:         "QVEIL-DIR-V1",
-		Epoch:           issuer.Epoch,
-		IssuedAtUnix:    now.Unix(),
-		ExpiresAtUnix:   now.Add(dirTTL).Unix(),
-		IssuerRSAPubDER: rsaDER,
-		Relays:          relays,
+		Version:                 "QVEIL-DIR-V1",
+		Epoch:                   issuer.Epoch,
+		PreviousEpoch:           prevEpoch,
+		PreviousIssuerRSAPubDER: prevDER,
+		IssuedAtUnix:            now.Unix(),
+		ExpiresAtUnix:           now.Add(dirTTL).Unix(),
+		IssuerRSAPubDER:         rsaDER,
+		Relays:                  relays,
 	}
 	sd, err := SignDirectory(payload, authority)
 	if err != nil {
@@ -461,6 +517,10 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 	mev := NewMultiEpochVoucherVerifier()
 	if err := mev.AddEpoch(issuer.Epoch, issuer.PublicKey()); err != nil {
 		return nil, err
+	}
+	if prevEpoch != "" {
+		_ = mev.AddEpoch(prevEpoch, issuer.PublicKey())
+		_ = vv.SetActiveAndGraceEpochs(issuer.Epoch, issuer.PublicKey(), prevEpoch, issuer.PublicKey())
 	}
 	pqv, err := NewPQVoucherVerifier(issuer.Epoch, authority.Public().IDHex, 1)
 	if err != nil {
@@ -480,6 +540,8 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 		signedDir:          sd,
 		dirTTL:             dirTTL,
 		relays:             relays,
+		prevEpoch:          prevEpoch,
+		prevRSAPubDER:      prevDER,
 		bridgeRateLimiter:  NewIPRateLimiter(10, 20),
 		billingRateLimiter: NewIPRateLimiter(60, 120),
 		usedReceipt:        make(map[string]struct{}),
@@ -819,8 +881,8 @@ func (s *IssuerHTTPServer) handlePoWChallenge(w http.ResponseWriter, r *http.Req
 	var chal string
 	var err error
 	if s.PoWVerifier != nil {
-		if s.PoWVerifier.Epoch != "" {
-			epoch = s.PoWVerifier.Epoch
+		if pe := s.PoWVerifier.GetEpoch(); pe != "" {
+			epoch = pe
 		}
 		if s.PoWVerifier.DifficultyBits > 0 {
 			diff = s.PoWVerifier.DifficultyBits

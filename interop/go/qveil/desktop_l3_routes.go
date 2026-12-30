@@ -267,7 +267,7 @@ type DesktopL3RecoveryState struct {
 	PriorDNS map[string][]string `json:"priorDns,omitempty"`
 }
 
-const desktopL3RecoveryPath = "/tmp/qveil-l3-recovery.json"
+const desktopL3RecoveryPath = "/var/run/qveil-l3-recovery.json"
 
 // ActiveDarwinNetworkServices enumerates all active macOS network services (Wi-Fi, Ethernet,
 // USB-C, Thunderbolt, iPhone USB) excluding disabled (*), Bluetooth, and FireWire entries.

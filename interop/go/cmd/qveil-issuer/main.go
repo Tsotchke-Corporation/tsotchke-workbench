@@ -315,6 +315,37 @@ func main() {
 		prober.Start(context.Background())
 	}
 
+	// Wave 92: Automatic monthly UTC epoch rollover (e.g. 2026-12 -> 2027-01 at 00:00 UTC)
+	// retaining the previous month's RSA public key in the grace window so paid month-end vouchers stay valid!
+	if os.Getenv("QVEIL_EPOCH") == "" {
+		go func() {
+			tk := time.NewTicker(60 * time.Second)
+			defer tk.Stop()
+			for range tk.C {
+				targetEpoch := time.Now().UTC().Format("2006-01")
+				if srv.CurrentEpoch() == targetEpoch {
+					continue
+				}
+				var nextIssuer *qveil.VoucherIssuer
+				var rErr error
+				if *issuerKeyFile != "" {
+					nextIssuer, rErr = qveil.LoadOrCreateIssuerRSAKey(*issuerKeyFile, targetEpoch, 2048)
+				} else {
+					nextIssuer, rErr = qveil.NewVoucherIssuer(targetEpoch, 2048)
+				}
+				if rErr != nil {
+					log.Printf("warn: auto epoch rollover to %s failed: %v", targetEpoch, rErr)
+					continue
+				}
+				if rErr := srv.RotateEpoch(nextIssuer, true); rErr != nil {
+					log.Printf("warn: RotateEpoch(%s) failed: %v", targetEpoch, rErr)
+				} else {
+					log.Printf("qveil-issuer automatically rotated billing epoch -> %s (previous epoch retained in grace window)", targetEpoch)
+				}
+			}
+		}()
+	}
+
 	fmt.Printf("qveil-issuer listening on http://%s | epoch=%s | authorityId=%s | relays=%d\n",
 		*listen, *epoch, authority.IDHex, len(relays))
 	log.Fatal(http.ListenAndServe(*listen, srv.Handler()))

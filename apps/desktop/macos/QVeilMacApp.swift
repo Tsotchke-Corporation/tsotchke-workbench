@@ -713,10 +713,17 @@ final class QVeilAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func relaunchElevatedForL3() {
         let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        let existingWalletDir = ProcessInfo.processInfo.environment["QVEIL_WALLET_DIR"] ?? ""
+        let walletDir = existingWalletDir.isEmpty
+            ? (FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Application Support/qveil")
+            : existingWalletDir
         // Single-quote shell escaping prevents $(), backticks, and backslash expansion as root.
-        let singleQuoted = "'" + exe.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let appleEscaped = singleQuoted.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(appleEscaped) >/dev/null 2>&1 &\" with administrator privileges"
+        let singleQuote: (String) -> String = { s in
+            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        let shellCmd = "QVEIL_WALLET_DIR=\(singleQuote(walletDir)) \(singleQuote(exe)) >/dev/null 2>&1 &"
+        let appleEscaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "do shell script \"\(appleEscaped)\" with administrator privileges"
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         proc.arguments = ["-e", script]

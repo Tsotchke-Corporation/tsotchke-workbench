@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"crypto/tls"
 	"encoding/json"
 	"flag"
@@ -195,6 +196,11 @@ func main() {
 			if err != nil {
 				log.Fatalf("FAIL-CLOSED paid guard startup: voucher verifier init: %v", err)
 			}
+			if sd.Payload.PreviousEpoch != "" && sd.Payload.PreviousIssuerRSAPubDER != "" {
+				if prevPK, pErr := qveil.ParseRSAPublicKeyDER(sd.Payload.PreviousIssuerRSAPubDER); pErr == nil {
+					_ = vv.SetActiveAndGraceEpochs(sd.Payload.Epoch, rsaPK, sd.Payload.PreviousEpoch, prevPK)
+				}
+			}
 			if *nullifierWAL != "" {
 				wal, err := qveil.OpenNullifierJournal(*nullifierWAL)
 				if err != nil {
@@ -203,7 +209,31 @@ func main() {
 				vv.AttachNullifierStore(wal)
 			}
 			guardVerifier = vv
-			log.Printf("qveild [guard] PAID ADMISSION ENABLED (epoch=%s, wal=%q)", sd.Payload.Epoch, *nullifierWAL)
+			log.Printf("qveild [guard] PAID ADMISSION ENABLED (epoch=%s, grace=%q, wal=%q)", sd.Payload.Epoch, sd.Payload.PreviousEpoch, *nullifierWAL)
+
+			// Wave 92: Background directory refresh every 5 min so Guards automatically pick up
+			// monthly epoch rollovers (e.g. 2026-12 -> 2027-01) with zero restart and zero downtime!
+			go func(v *qveil.VoucherVerifier, url, authID string) {
+				tk := time.NewTicker(5 * time.Minute)
+				defer tk.Stop()
+				for range tk.C {
+					rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					latest, fErr := qveil.FetchVerifiedDirectory(rCtx, url, authID)
+					cancel()
+					if fErr != nil {
+						continue
+					}
+					actPK, pErr := qveil.ParseRSAPublicKeyDER(latest.Payload.IssuerRSAPubDER)
+					if pErr != nil {
+						continue
+					}
+					var prevPK *rsa.PublicKey
+					if latest.Payload.PreviousEpoch != "" && latest.Payload.PreviousIssuerRSAPubDER != "" {
+						prevPK, _ = qveil.ParseRSAPublicKeyDER(latest.Payload.PreviousIssuerRSAPubDER)
+					}
+					_ = v.SetActiveAndGraceEpochs(latest.Payload.Epoch, actPK, latest.Payload.PreviousEpoch, prevPK)
+				}
+			}(vv, dirURL, *authorityID)
 		}
 		if *useQuic {
 			g, err := qveil.StartGuardQuic(*listen, *padCells, guardVerifier)

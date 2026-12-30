@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -93,20 +95,35 @@ func AutoConnect(ctx context.Context, cfg AutoConnectConfig) (*AutoClient, error
 		if err != nil {
 			return nil, err
 		}
-		dirResp, err := hc.Do(dirReq)
-		if err != nil {
-			return nil, fmt.Errorf("fetch directory: %w", err)
+		dirResp, fetchErr := hc.Do(dirReq)
+		if fetchErr == nil && dirResp.StatusCode == http.StatusOK {
+			decErr := json.NewDecoder(io.LimitReader(dirResp.Body, 4*1024*1024)).Decode(&signedDir)
+			_ = dirResp.Body.Close()
+			if decErr != nil {
+				fetchErr = fmt.Errorf("decode signed directory: %w", decErr)
+			} else {
+				issuerRSAPub, fetchErr = VerifyDirectory(&signedDir, cfg.PinnedAuthorityIDHex, time.Now())
+				if fetchErr == nil {
+					saveCachedSignedDirectory(&signedDir)
+				}
+			}
+		} else {
+			if dirResp != nil {
+				_ = dirResp.Body.Close()
+				fetchErr = fmt.Errorf("directory HTTP status %d", dirResp.StatusCode)
+			} else {
+				fetchErr = fmt.Errorf("fetch directory: %w", fetchErr)
+			}
 		}
-		defer dirResp.Body.Close()
-		if dirResp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("directory HTTP status %d", dirResp.StatusCode)
-		}
-		if err := json.NewDecoder(io.LimitReader(dirResp.Body, 4*1024*1024)).Decode(&signedDir); err != nil {
-			return nil, fmt.Errorf("decode signed directory: %w", err)
-		}
-		issuerRSAPub, err = VerifyDirectory(&signedDir, cfg.PinnedAuthorityIDHex, time.Now())
-		if err != nil {
-			return nil, fmt.Errorf("directory signature verification failed: %w", err)
+		if fetchErr != nil {
+			// Wave 92 Resilience: Fall back to last cryptographically verified cached directory
+			// (still signature-verified against PinnedAuthorityIDHex!) if issuer is briefly unreachable.
+			cachedDir, cachedPub, cacheErr := loadCachedSignedDirectory(cfg.PinnedAuthorityIDHex)
+			if cacheErr != nil {
+				return nil, fetchErr
+			}
+			signedDir = *cachedDir
+			issuerRSAPub = cachedPub
 		}
 	}
 
@@ -292,6 +309,7 @@ func (a *AutoClient) StatusSnapshot() map[string]any {
 		"dnsStub":           dnsAddr,
 		"dnsQueriesProtected": dnsQueries,
 		"guard": map[string]any{
+			"address":      a.Guard.Addr,
 			"region":       a.Guard.Region,
 			"jurisdiction": a.Guard.Jurisdiction,
 			"asn":          a.Guard.ASN,
@@ -317,4 +335,53 @@ func (a *AutoClient) StatusHandler() http.Handler {
 		_ = json.NewEncoder(w).Encode(a.StatusSnapshot())
 	})
 	return mux
+}
+
+func directoryCachePath() string {
+	if custom := os.Getenv("QVEIL_DIRECTORY_CACHE"); custom != "" {
+		return custom
+	}
+	cfgDir, err := os.UserConfigDir()
+	if err != nil || cfgDir == "" {
+		return ""
+	}
+	return filepath.Join(cfgDir, "qveil", "directory-cache.json")
+}
+
+func saveCachedSignedDirectory(sd *SignedDirectory) {
+	p := directoryCachePath()
+	if p == "" || sd == nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return
+	}
+	if raw, err := json.Marshal(sd); err == nil {
+		_ = os.WriteFile(p, raw, 0o600)
+	}
+}
+
+func loadCachedSignedDirectory(pinnedAuthorityIDHex string) (*SignedDirectory, *rsa.PublicKey, error) {
+	p := directoryCachePath()
+	if p == "" {
+		return nil, nil, errors.New("no directory cache path")
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	var sd SignedDirectory
+	if err := json.Unmarshal(raw, &sd); err != nil {
+		return nil, nil, err
+	}
+	// Cryptographically verify the cached directory against the pinned authority (allow up to 7-day
+	// grace on ExpiresAtUnix during a brief control-plane outage, never bypassing signature checks!).
+	pub, err := VerifyDirectory(&sd, pinnedAuthorityIDHex, time.Unix(sd.Payload.IssuedAtUnix, 0))
+	if err != nil {
+		return nil, nil, err
+	}
+	if time.Now().Unix() > sd.Payload.ExpiresAtUnix+int64((7*24*time.Hour).Seconds()) {
+		return nil, nil, errors.New("cached signed directory exceeded 7-day offline grace window")
+	}
+	return &sd, pub, nil
 }

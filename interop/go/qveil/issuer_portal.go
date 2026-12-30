@@ -32,7 +32,7 @@ func (s *IssuerHTTPServer) handleLegalTerms(w http.ResponseWriter, _ *http.Reque
 	}
 	writeLegalPage(w, "Terms of Service — Q-Veil VPN", "Terms of Service", "Effective December 24, 2026 · Operated by Tsotchke Corporation", `
 <div class="card">
-  <h2>1. Service Scope (v1.6.1)</h2>
+  <h2>1. Service Scope (v1.6.2)</h2>
   <p>Q-Veil VPN provides post-quantum encrypted multi-hop routing (<code>X25519 + HQC-256 + ML-KEM-1024</code> key exchange and <code>Ed25519 + SLH-DSA + ML-DSA-87</code> signatures) alongside zero-knowledge blind-voucher LLM inference (<code>api.tsotchke.ai/v1</code>).</p>
   <p>Q-Veil operates 7 independent non-hyperscaler servers across 6 countries (New York dual-IP, San Jose, Stockholm, Zürich, Amsterdam, Montréal, and Tokyo across 3 independent ASNs: UpCloud &amp; EDIS) with full Layer-3 TUN support on Android, Linux, macOS, and Windows plus local <code>SOCKS5</code> routing.</p>
 </div>
@@ -343,7 +343,7 @@ const issuerPortalHTML = `<!doctype html>
 <title>Q-Veil VPN — Post-Quantum Privacy. Zero Accounts. Zero Logs.</title>
 <meta name="description" content="A post-quantum multi-hop VPN with no accounts, no emails, and no logs. Try free in seconds with browser proof-of-work or pay privately with Stripe or Solana $TSOTCHKE.">
 <meta property="og:title" content="Q-Veil VPN — Post-Quantum Privacy Without Accounts">
-<meta property="og:description" content="Zero-account post-quantum multi-hop VPN with RFC 9474 blind access passes. 7 non-hyperscaler cities across 6 countries. v1.6.1 for macOS, Android, Windows, and Linux.">
+<meta property="og:description" content="Zero-account post-quantum multi-hop VPN with RFC 9474 blind access passes. 7 non-hyperscaler cities across 6 countries. v1.6.2 for macOS, Android, Windows, and Linux.">
 <meta property="og:type" content="website">
 <style>
   :root {
@@ -545,7 +545,7 @@ const issuerPortalHTML = `<!doctype html>
     <a class="brand" href="/">
       <span class="brand-dot" aria-hidden="true"></span>
       <span>Q-Veil VPN</span>
-      <span class="pill beta" style="font-size:.68rem;padding:.12rem .5rem;">v1.6.1</span>
+      <span class="pill beta" style="font-size:.68rem;padding:.12rem .5rem;">v1.6.2</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#quickstart">Quickstart</a>
@@ -562,20 +562,20 @@ const issuerPortalHTML = `<!doctype html>
   <!-- 1. HERO -->
   <section class="hero" style="margin-top:0;">
     <div>
-      <span class="pill beta">7 Non-GCP Cities · 6 Countries · v1.6.1</span>
+      <span class="pill beta">7 Non-GCP Cities · 6 Countries · v1.6.2</span>
       <h1>A post-quantum VPN that doesn't know who you are.</h1>
       <p class="lead">
         No account. No email. No activity logs. Q-Veil routes your traffic through separate post-quantum encrypted relays using cryptographically unlinkable access passes. Try it free in seconds — no credit card required.
       </p>
       <div class="hero-ctas">
-        <a class="btn btn-primary" id="hero-dl-btn" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.1">Download Q-Veil v1.6.1 — Free</a>
+        <a class="btn btn-primary" id="hero-dl-btn" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.2">Download Q-Veil v1.6.2 — Free</a>
         <a class="btn btn-ghost" href="#quickstart">3-Step Setup ↓</a>
         <button class="ghost" onclick="scrollToFreeTrial()">Try Free in Browser</button>
       </div>
       <div class="hero-meta">
         <span id="hero-os-note">Android · macOS · Windows · Linux</span>
         <span>· No email or account</span>
-        <span>· Verified <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.1/SHA256SUMS.txt" target="_blank" rel="noopener">SHA-256 &amp; SLSA L3</a></span>
+        <span>· Verified <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/SHA256SUMS.txt" target="_blank" rel="noopener">SHA-256 &amp; SLSA L3</a></span>
       </div>
     </div>
 
@@ -626,7 +626,7 @@ const issuerPortalHTML = `<!doctype html>
         <a href="/v1/directory" target="_blank">Signed Directory JSON</a> ·
         <a href="/v1/health/relays" target="_blank">Relay Health JSON</a> ·
         <a href="/status" target="_blank">Formal Proofs (ProVerif &amp; Z3 5/5 UNSAT)</a> ·
-        <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.1/SHA256SUMS.txt" target="_blank" rel="noopener">v1.6.1 SHA256SUMS.txt</a>
+        <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/SHA256SUMS.txt" target="_blank" rel="noopener">v1.6.2 SHA256SUMS.txt</a>
       </p>
     </details>
   </div>
@@ -640,10 +640,10 @@ const issuerPortalHTML = `<!doctype html>
       <!-- STEP 1 -->
       <div class="card">
         <div class="step-num">1</div>
-        <h3>Download Q-Veil v1.6.1</h3>
+        <h3>Download Q-Veil v1.6.2</h3>
         <p class="muted small">Download the native app or standalone controller for your operating system. SLSA Level 3 attested releases.</p>
         <div class="row" style="margin-top:.9rem;">
-          <a class="btn btn-primary" id="step1-dl-btn" style="width:100%;" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.1">Download for your OS</a>
+          <a class="btn btn-primary" id="step1-dl-btn" style="width:100%;" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.2">Download for your OS</a>
         </div>
         <div style="margin-top:.85rem;" class="small">
           <label for="os-picker" class="muted" style="display:block;margin-bottom:.3rem;">Or choose another platform:</label>
@@ -922,7 +922,7 @@ const issuerPortalHTML = `<!doctype html>
           <tr>
             <th>Capability</th>
             <th>Typical Consumer VPN</th>
-            <th>Q-Veil VPN (v1.6.1)</th>
+            <th>Q-Veil VPN (v1.6.2)</th>
           </tr>
         </thead>
         <tbody>
@@ -975,15 +975,15 @@ const issuerPortalHTML = `<!doctype html>
     <a href="/terms">Terms</a>
     <a href="/privacy">No-Logs Privacy</a>
     <a href="/refunds">30-Day Refunds</a>
-    <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.1" target="_blank" rel="noopener">GitHub v1.6.1</a>
+    <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.2" target="_blank" rel="noopener">GitHub v1.6.2</a>
   </div>
 </footer>
 
 <script>` + BrowserRFC9474JS + `
 const RELEASE_BASE = '/download/';
 const OS_ASSETS = {
-  'darwin-arm64':  { label: 'macOS Native App (Apple Silicon)', file: 'macos-arm64',   cmd: 'Unzip Q-Veil-v1.6.1-macos-arm64.app.zip and open Q-Veil VPN.app' },
-  'android-arm64': { label: 'Android Native App (.apk)',        file: 'android-arm64', cmd: 'Install Q-Veil-v1.6.1-android-arm64.apk on Android' },
+  'darwin-arm64':  { label: 'macOS Native App (Apple Silicon)', file: 'macos-arm64',   cmd: 'Unzip Q-Veil-v1.6.2-macos-arm64.app.zip and open Q-Veil VPN.app' },
+  'android-arm64': { label: 'Android Native App (.apk)',        file: 'android-arm64', cmd: 'Install Q-Veil-v1.6.2-android-arm64.apk on Android' },
   'darwin-amd64':  { label: 'macOS (Intel)',                    file: 'darwin-amd64',  cmd: 'chmod +x qveil-ui-darwin-amd64 && ./qveil-ui-darwin-amd64' },
   'windows-amd64': { label: 'Windows (64-bit)',                 file: 'windows-amd64', cmd: '.\\qveil-ui-windows-amd64.exe' },
   'linux-amd64':   { label: 'Linux (x86_64)',                   file: 'linux-amd64',   cmd: 'chmod +x qveil-ui-linux-amd64 && ./qveil-ui-linux-amd64' },

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -30,11 +31,27 @@ import (
 // ============================================================================
 
 type PoWTrialVerifier struct {
+	mu              sync.RWMutex
 	Epoch           string
 	DifficultyBits  int    // Default 20 leading zero bits (~1-2s in browser WebCrypto)
 	TrialQuota      int    // Default 3 free blind vouchers per solved PoW
 	ChallengeSecret []byte // Optional HMAC-SHA256 key; when set, requires server-issued timestamped challenges (blocks offline GPU farming)
 	ChallengeTTL    time.Duration
+}
+
+// GetEpoch returns the active PoW epoch safely under lock.
+func (p *PoWTrialVerifier) GetEpoch() string {
+	p.mu.RLock()
+	ep := p.Epoch
+	p.mu.RUnlock()
+	return ep
+}
+
+// SetEpoch updates the active PoW epoch safely under lock during monthly rollover.
+func (p *PoWTrialVerifier) SetEpoch(epoch string) {
+	p.mu.Lock()
+	p.Epoch = epoch
+	p.mu.Unlock()
 }
 
 // IssueChallenge mints a 32-hex-char server-bound challenge tied to a 5-minute window:
@@ -65,7 +82,7 @@ func (p *PoWTrialVerifier) IssueChallenge(now time.Time) (string, error) {
 func (p *PoWTrialVerifier) signChallengeBucket(rndHex string, bucket int64) string {
 	mac := hmac.New(sha256.New, p.ChallengeSecret)
 	mac.Write([]byte("qveil-pow-chal-v1:"))
-	mac.Write([]byte(p.Epoch))
+	mac.Write([]byte(p.GetEpoch()))
 	mac.Write([]byte(":"))
 	mac.Write([]byte(strconv.FormatInt(bucket, 10)))
 	mac.Write([]byte(":"))
@@ -122,8 +139,9 @@ func (p *PoWTrialVerifier) VerifyPayment(_ context.Context, receipt string) (int
 		return 0, "", errors.New("invalid PoW receipt format")
 	}
 	epoch, challengeHex, nonceHex := parts[1], parts[2], parts[3]
-	if p.Epoch != "" && epoch != p.Epoch {
-		return 0, "", fmt.Errorf("PoW epoch %q != active epoch %q", epoch, p.Epoch)
+	activeEpoch := p.GetEpoch()
+	if activeEpoch != "" && epoch != activeEpoch {
+		return 0, "", fmt.Errorf("PoW epoch %q != active epoch %q", epoch, activeEpoch)
 	}
 	if len(challengeHex) != 32 {
 		return 0, "", errors.New("challengeHex must be 32 hex chars (16 bytes)")

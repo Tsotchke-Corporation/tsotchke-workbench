@@ -112,8 +112,8 @@ func (s *IssuerHTTPServer) handleStatusJSON(w http.ResponseWriter, r *http.Reque
 		"verification": map[string]string{
 			"proverif":   "formal/qip01_qveil.pv (ProVerif 2.05)",
 			"z3":         "formal/qip01_qveil_z3_proof.smt2 (5/5 UNSAT)",
-			"eshkolWasm": "5 compiled Eshkol v1.4.0 LLVM->WASM engines",
-			"release":    "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.4.0",
+			"eshkolWasm": "5 compiled Eshkol LLVM->WASM engines",
+			"release":    "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.2",
 		},
 		"relays":   relayHealth,
 		"services": probeEcosystemServices(r.Context()),
@@ -184,7 +184,7 @@ const statusPageHTML = `<!doctype html>
 <main>
   <p style="margin:0 0 .5rem;"><a href="/">&larr; Back to Q-Veil VPN</a></p>
   <h1>Live Trust, Network Status &amp; Formal Proofs</h1>
-  <p><span class="badge ok">v1.4.0 Public Beta</span> <span class="badge ok">Zero-Lattice-SPOF PQC</span> <span class="badge ok">Epoch __EPOCH__</span> <span class="badge ok">RAM-Only Relays</span></p>
+  <p><span class="badge ok">v1.6.2 · 7 Non-GCP Cities</span> <span class="badge ok">Zero-Lattice-SPOF PQC</span> <span class="badge ok">Epoch __EPOCH__</span> <span class="badge ok">RAM-Only Relays</span></p>
 
   <div class="card">
     <h2>Live Infrastructure</h2>
@@ -196,8 +196,8 @@ const statusPageHTML = `<!doctype html>
     <ul>
       <li><strong>Zero-Lattice-SPOF Hybrid PQC:</strong> <code>X25519 + HQC-256 (Code-Based) + ML-KEM-1024</code> &amp; <code>Ed25519 + SLH-DSA (Hash-Based) + ML-DSA-87</code></li>
       <li><strong>Unblockable Anti-DPI Stealth:</strong> 3-Hop uTLS (Chrome/Firefox/Safari/iOS/Edge) TLS 1.3 + active-probe decoy + 4096 B uniform cells + DAITA</li>
-      <li><strong>Formal Proofs:</strong> ProVerif 2.05 (<code>formal/qip01_qveil.pv</code>) + Z3 5/5 UNSAT (<code>formal/qip01_qveil_z3_proof.smt2</code>) + 5 compiled Eshkol v1.4.0 LLVM&rarr;WASM engines</li>
-      <li><strong>Reproducible Releases:</strong> <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.4.0" target="_blank" rel="noopener">GitHub Release v1.4.0 + SHA256SUMS.txt &nearr;</a></li>
+      <li><strong>Formal Proofs:</strong> ProVerif 2.05 (<code>formal/qip01_qveil.pv</code>) + Z3 5/5 UNSAT (<code>formal/qip01_qveil_z3_proof.smt2</code>) + 5 compiled Eshkol LLVM&rarr;WASM engines</li>
+      <li><strong>Reproducible Releases:</strong> <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/tag/v1.6.2" target="_blank" rel="noopener">GitHub Release v1.6.2 + SLSA L3 &amp; SHA256SUMS.txt &nearr;</a></li>
     </ul>
     <p style="font-size:.85rem;color:#94a3b8;">Pinned Directory Authority ID: <code>__AUTHORITY_ID__</code></p>
   </div>

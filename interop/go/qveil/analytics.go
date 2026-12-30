@@ -172,13 +172,13 @@ func (a *PrivacyAnalytics) Snapshot() map[string]any {
 }
 
 var downloadReleaseTargets = map[string]string{
-	"macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.1/Q-Veil-v1.6.1-macos-arm64.app.zip",
-	"darwin-arm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.1/Q-Veil-v1.6.1-macos-arm64.app.zip",
-	"darwin-amd64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.1/qveil-ui-darwin-amd64",
-	"android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.1/Q-Veil-v1.6.1-android-arm64.apk",
-	"windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.1/qveil-ui-windows-amd64.exe",
-	"linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.1/qveil-ui-linux-amd64",
-	"linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.1/qveil-ui-linux-arm64",
+	"macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/Q-Veil-v1.6.2-macos-arm64.app.zip",
+	"darwin-arm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/Q-Veil-v1.6.2-macos-arm64.app.zip",
+	"darwin-amd64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/qveil-ui-darwin-amd64",
+	"android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/Q-Veil-v1.6.2-android-arm64.apk",
+	"windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/qveil-ui-windows-amd64.exe",
+	"linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/qveil-ui-linux-amd64",
+	"linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/qveil-ui-linux-arm64",
 }
 
 func (s *IssuerHTTPServer) handleDownloadRedirect(w http.ResponseWriter, r *http.Request) {
@@ -287,7 +287,7 @@ const analyticsPageHTML = `<!doctype html>
   <div class="grid" id="kpis"></div>
 
   <div class="card">
-    <h2 style="margin:0 0 .4rem;font-size:1.1rem;">Downloads by Platform (v1.6.1)</h2>
+    <h2 style="margin:0 0 .4rem;font-size:1.1rem;">Downloads by Platform (v1.6.2)</h2>
     <div id="platforms" style="color:var(--muted);font-size:.92rem;">Loading...</div>
   </div>
 

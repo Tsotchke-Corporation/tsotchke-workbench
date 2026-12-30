@@ -208,9 +208,11 @@ func (j *NullifierJournal) MarkSpent(hexKey string) (bool, error) {
 // atomic NullifierStore such as NullifierJournal WAL or Redis/Postgres CAS) to enforce admission
 // and prevent double-spending across concurrency, multi-replica fleets, and SIGKILL restarts.
 type VoucherVerifier struct {
-	Epoch    string
-	verifier blindrsa.Verifier
-	store    NullifierStore
+	Epoch         string
+	verifier      blindrsa.Verifier
+	graceEpoch    string
+	graceVerifier blindrsa.Verifier
+	store         NullifierStore
 
 	mu    sync.Mutex
 	spent map[string]struct{}
@@ -247,16 +249,65 @@ func (vv *VoucherVerifier) AttachNullifierJournal(j *NullifierJournal) {
 	vv.AttachNullifierStore(j)
 }
 
+// SetActiveAndGraceEpochs atomically updates the active epoch and optional previous-month grace epoch
+// so running Guard relays seamlessly survive monthly epoch rollovers (e.g. 2026-12 -> 2027-01)
+// without invalidating paid vouchers bought near month-end.
+func (vv *VoucherVerifier) SetActiveAndGraceEpochs(activeEpoch string, activePK *rsa.PublicKey, graceEpoch string, gracePK *rsa.PublicKey) error {
+	if activeEpoch == "" || activePK == nil {
+		return errors.New("activeEpoch and activePK are required")
+	}
+	av, err := blindrsa.NewVerifier(blindrsa.SHA384PSSRandomized, activePK)
+	if err != nil {
+		return err
+	}
+	var gv blindrsa.Verifier
+	if graceEpoch != "" && graceEpoch != activeEpoch && gracePK != nil {
+		gv, err = blindrsa.NewVerifier(blindrsa.SHA384PSSRandomized, gracePK)
+		if err != nil {
+			return err
+		}
+	} else {
+		graceEpoch = ""
+	}
+	vv.mu.Lock()
+	vv.Epoch = activeEpoch
+	vv.verifier = av
+	vv.graceEpoch = graceEpoch
+	vv.graceVerifier = gv
+	vv.mu.Unlock()
+	return nil
+}
+
+func (vv *VoucherVerifier) selectVerifier(epoch string) (blindrsa.Verifier, string, error) {
+	vv.mu.Lock()
+	activeEpoch := vv.Epoch
+	av := vv.verifier
+	graceEpoch := vv.graceEpoch
+	gv := vv.graceVerifier
+	vv.mu.Unlock()
+	if epoch == activeEpoch {
+		return av, activeEpoch, nil
+	}
+	if graceEpoch != "" && epoch == graceEpoch {
+		return gv, graceEpoch, nil
+	}
+	if graceEpoch != "" {
+		return blindrsa.Verifier{}, "", fmt.Errorf("voucher epoch mismatch: got %q want %q (or grace %q)", epoch, activeEpoch, graceEpoch)
+	}
+	return blindrsa.Verifier{}, "", fmt.Errorf("voucher epoch mismatch: got %q want %q", epoch, activeEpoch)
+}
+
 // VerifySignatureOnly verifies the RFC 9474 blind signature and epoch without spending the nullifier.
 // Used by voucher-gated bridge distribution (POST /v1/bridges/claim) so claiming bridges does not consume a tunnel voucher.
 func (vv *VoucherVerifier) VerifySignatureOnly(v *AccessVoucher) (string, error) {
 	if v == nil {
 		return "", errors.New("missing access voucher")
 	}
-	if v.Epoch != vv.Epoch {
-		return "", fmt.Errorf("voucher epoch mismatch: got %q want %q", v.Epoch, vv.Epoch)
+	ver, _, err := vv.selectVerifier(v.Epoch)
+	if err != nil {
+		return "", err
 	}
-	if err := vv.verifier.Verify(v.PreparedMessage, v.Signature); err != nil {
+	if err := ver.Verify(v.PreparedMessage, v.Signature); err != nil {
 		return "", fmt.Errorf("invalid RFC 9474 blind voucher signature: %w", err)
 	}
 	h := sha3.Sum256(v.PreparedMessage)
@@ -268,10 +319,11 @@ func (vv *VoucherVerifier) Redeem(v *AccessVoucher) error {
 	if v == nil {
 		return errors.New("missing access voucher")
 	}
-	if v.Epoch != vv.Epoch {
-		return fmt.Errorf("voucher epoch mismatch: got %q want %q", v.Epoch, vv.Epoch)
+	ver, _, err := vv.selectVerifier(v.Epoch)
+	if err != nil {
+		return err
 	}
-	if err := vv.verifier.Verify(v.PreparedMessage, v.Signature); err != nil {
+	if err := ver.Verify(v.PreparedMessage, v.Signature); err != nil {
 		return fmt.Errorf("invalid RFC 9474 blind voucher signature: %w", err)
 	}
 	h := sha3.Sum256(v.PreparedMessage)

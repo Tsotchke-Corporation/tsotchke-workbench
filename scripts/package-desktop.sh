@@ -10,7 +10,7 @@ GO_DIR="$ROOT_DIR/interop/go"
 OUT_DIR="$ROOT_DIR/dist/qveil-release"
 VERSION="${QVEIL_VERSION:-v1.0.0}"
 
-rm -rf "$OUT_DIR"
+rm -rf "${OUT_DIR:?}"
 mkdir -p "$OUT_DIR"
 
 echo "==> Building Q-Veil $VERSION zero-CGO binaries..."

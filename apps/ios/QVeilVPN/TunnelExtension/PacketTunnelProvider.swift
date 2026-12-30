@@ -16,36 +16,60 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let hops = (cfg["hops"] as? Int) ?? 2
         let daitaMs = (cfg["daitaMs"] as? Int) ?? 0
 
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.77.0.1")
-        let ipv4 = NEIPv4Settings(addresses: ["10.77.0.2"], subnetMasks: ["255.255.255.255"])
-        ipv4.includedRoutes = [NEIPv4Route.default()]
-        settings.ipv4Settings = ipv4
-        // Omit IPv6 routes while tunnel is IPv4-only so dual-stack apps (Signal, FaceTime,
-        // Safari) get instant ENETUNREACH on AAAA/IPv6 instead of blackholing, with zero leak.
-        settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1", "1.0.0.1"])
-        settings.mtu = 1280
-        settings.includeAllNetworks = true
-        if #available(iOS 14.2, macOS 11.0, *) {
-            settings.excludeLocalNetworks = true
-        }
-
-        setTunnelNetworkSettings(settings) { [weak self] setErr in
+        // Bootstrap the Q-Veil circuit BEFORE applying tunnel network settings with
+        // includeAllNetworks = true, otherwise the directory fetch and Guard handshake
+        // would be routed into the unstarted TUN interface and deadlock.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            if let setErr = setErr {
-                completionHandler(setErr)
-                return
-            }
+
             var startErr: NSError?
-            _ = MobileStartAutoVPN(issuerURL, authorityId, receipt, "127.0.0.1:1080", hops, daitaMs, &startErr)
+            let statusJSON = MobileStartAutoVPN(issuerURL, authorityId, receipt, "127.0.0.1:1080", hops, daitaMs, &startErr)
             if let startErr = startErr {
                 completionHandler(startErr)
                 return
             }
-            self.running = true
-            self.pumpUplinkPackets()
-            self.pumpDownlinkPackets()
-            completionHandler(nil)
+
+            let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.77.0.1")
+            let ipv4 = NEIPv4Settings(addresses: ["10.77.0.2"], subnetMasks: ["255.255.255.255"])
+            ipv4.includedRoutes = [NEIPv4Route.default()]
+            if let guardIP = self.extractGuardIPv4(from: statusJSON) {
+                ipv4.excludedRoutes = [NEIPv4Route(destinationAddress: guardIP, subnetMask: "255.255.255.255")]
+            }
+            settings.ipv4Settings = ipv4
+            // Omit IPv6 routes while tunnel is IPv4-only so dual-stack apps (Signal, FaceTime,
+            // Safari) get instant ENETUNREACH on AAAA/IPv6 instead of blackholing, with zero leak.
+            settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1", "1.0.0.1"])
+            settings.mtu = 1280
+            settings.includeAllNetworks = true
+            if #available(iOS 14.2, macOS 11.0, *) {
+                settings.excludeLocalNetworks = true
+            }
+
+            self.setTunnelNetworkSettings(settings) { [weak self] setErr in
+                guard let self = self else { return }
+                if let setErr = setErr {
+                    MobileStopVPN()
+                    completionHandler(setErr)
+                    return
+                }
+                self.running = true
+                self.pumpUplinkPackets()
+                self.pumpDownlinkPackets()
+                completionHandler(nil)
+            }
         }
+    }
+
+    private func extractGuardIPv4(from statusJSON: String) -> String? {
+        guard let data = statusJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let guardObj = obj["guard"] as? [String: Any],
+              let addr = guardObj["address"] as? String else {
+            return nil
+        }
+        let host = addr.split(separator: ":").first.map(String.init) ?? addr
+        var sin = in_addr()
+        return inet_pton(AF_INET, host, &sin) == 1 ? host : nil
     }
 
     private func pumpDownlinkPackets() {

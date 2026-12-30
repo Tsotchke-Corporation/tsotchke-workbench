@@ -13,6 +13,7 @@ import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.util.Log
@@ -39,6 +40,9 @@ class QVeilVpnService : VpnService() {
     private var lastNetworkId: String? = null
     private val monitoring = AtomicBoolean(false)
     private val pumping = AtomicBoolean(false)
+    private val engineRunning = AtomicBoolean(false)
+    private var engineCrashCount = 0
+    private val maxEngineCrashRetries = 3
     private var lastConnected = false
     private var lastRxBytes = 0L
     private var lastTxBytes = 0L
@@ -81,6 +85,7 @@ class QVeilVpnService : VpnService() {
         }
 
         startForegroundNotification(lastConnected)
+        engineCrashCount = 0
         startEngineIfNeeded()
         startCircuitMonitor()
         registerNetworkMigrationCallback()
@@ -323,6 +328,10 @@ class QVeilVpnService : VpnService() {
             stopVpnInterface()
         }
 
+        if (connected && uptime >= 30L && engineCrashCount > 0) {
+            engineCrashCount = 0
+        }
+
         val stateChanged = connected != lastConnected
         if (stateChanged) {
             lastConnected = connected
@@ -359,19 +368,132 @@ class QVeilVpnService : VpnService() {
         }
     }
 
+    private fun isProcessAlive(proc: Process?): Boolean {
+        if (proc == null) return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            proc.isAlive
+        } else {
+            try {
+                proc.exitValue()
+                false
+            } catch (_: IllegalThreadStateException) {
+                true
+            }
+        }
+    }
+
+    private fun isScreenInteractive(): Boolean {
+        return try {
+            val pm = getSystemService(PowerManager::class.java)
+            pm?.isInteractive ?: true
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun checkEngineWatchdog(): Boolean {
+        if (!engineRunning.get()) return true
+        if (isProcessAlive(engineProcess)) return true
+
+        val wasConnected = lastConnected || vpnInterface != null
+        engineCrashCount++
+        Log.w(
+            "QVeilWatchdog",
+            "libqveil_engine.so died unexpectedly (retry $engineCrashCount/$maxEngineCrashRetries)"
+        )
+
+        if (engineCrashCount <= maxEngineCrashRetries) {
+            val backoffMs = 1000L * (1 shl (engineCrashCount - 1))
+            QVeilStateBus.update {
+                it.copy(
+                    engineReady = false,
+                    reconnecting = wasConnected,
+                    lastError = "VPN engine crashed; restarting ($engineCrashCount/$maxEngineCrashRetries)..."
+                )
+            }
+            try {
+                Thread.sleep(backoffMs)
+            } catch (_: InterruptedException) {
+                return false
+            }
+            if (!monitoring.get() || !engineRunning.get()) return false
+
+            startEngineIfNeeded()
+            waitForEngineReady(5000L)
+
+            if (isProcessAlive(engineProcess) && QVeilEngineClient.fetchStatus() != null) {
+                Log.i("QVeilWatchdog", "Engine recovered on attempt $engineCrashCount")
+                if (wasConnected) {
+                    val preset = SplitTunnelStore.getSelectedPreset(this)
+                    val daita = SplitTunnelStore.isDaitaStealth(this)
+                    val (ok, err) = QVeilEngineClient.connect(preset, daita)
+                    if (!ok) {
+                        Log.w("QVeilWatchdog", "Reconnect after engine restart failed: $err")
+                        QVeilStateBus.update {
+                            it.copy(reconnecting = false, lastError = friendlyError(err))
+                        }
+                    } else {
+                        QVeilStateBus.update { it.copy(lastError = null) }
+                    }
+                } else {
+                    QVeilStateBus.update { it.copy(lastError = null) }
+                }
+            }
+            return true
+        }
+
+        // Unrecoverable after max retries: tear down TUN so phone internet is never blackholed.
+        Log.e(
+            "QVeilWatchdog",
+            "Engine crashed $maxEngineCrashRetries times; tearing down TUN to restore connectivity"
+        )
+        engineRunning.set(false)
+        stopVpnInterface()
+        stopEngine()
+        lastConnected = false
+        QVeilStateBus.update {
+            it.copy(
+                engineReady = false,
+                connected = false,
+                connecting = false,
+                reconnecting = false,
+                tunActive = false,
+                downMbps = 0f,
+                upMbps = 0f,
+                lastError = "VPN engine crashed repeatedly. Tunnel stopped to restore internet."
+            )
+        }
+        startForegroundNotification(false)
+        requestTileRefresh()
+        return false
+    }
+
     private fun startCircuitMonitor() {
         if (!monitoring.compareAndSet(false, true)) return
         Thread {
             var walletTick = 0
             while (monitoring.get()) {
+                if (!checkEngineWatchdog()) {
+                    try {
+                        Thread.sleep(5000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
                 refreshStatusOnce()
                 if (walletTick % 10 == 0) {
                     val w = QVeilEngineClient.fetchWalletStatus()
                     if (w.loaded) QVeilStateBus.update { it.copy(wallet = w) }
                 }
                 walletTick++
+                val pollMs = when {
+                    QVeilStateBus.current().connecting -> 400L
+                    isScreenInteractive() -> 1500L
+                    else -> 10000L
+                }
                 try {
-                    Thread.sleep(if (QVeilStateBus.current().connecting) 400 else 1000)
+                    Thread.sleep(pollMs)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -586,13 +708,9 @@ class QVeilVpnService : VpnService() {
 
     @Synchronized
     private fun startEngineIfNeeded() {
-        val existing = engineProcess
-        if (existing != null) {
-            try {
-                existing.exitValue()
-            } catch (_: IllegalThreadStateException) {
-                return
-            }
+        if (isProcessAlive(engineProcess)) {
+            engineRunning.set(true)
+            return
         }
         val bin = File(applicationInfo.nativeLibraryDir, "libqveil_engine.so")
         if (!bin.exists()) return
@@ -603,11 +721,13 @@ class QVeilVpnService : VpnService() {
             pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
             pb.redirectErrorStream(true)
             engineProcess = pb.start()
+            engineRunning.set(true)
         } catch (_: Exception) {}
     }
 
     @Synchronized
     private fun stopEngine() {
+        engineRunning.set(false)
         try { engineProcess?.destroy() } catch (_: Exception) {}
         engineProcess = null
     }

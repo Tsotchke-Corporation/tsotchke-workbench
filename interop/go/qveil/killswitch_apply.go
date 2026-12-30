@@ -47,11 +47,14 @@ func BuildKillSwitchPlan(goos, guardIP string, guardPort int) (*KillSwitchPlan, 
 	cleanIP := ip.To4().String()
 	switch goos {
 	case "darwin":
+		// Loaded into the com.tsotchke.qveil pf anchor (requires `anchor "com.tsotchke.qveil"` in /etc/pf.conf).
+		// Allow loopback and L3 utun+ interfaces BEFORE block drop out all so Kill-Switch + L3 TUN coexist cleanly.
 		rules := fmt.Sprintf(
-			"# Q-Veil Fail-Closed Kill-Switch (auto-managed, Mullvad pf state-flush pattern)\n"+
+			"# Q-Veil Fail-Closed Kill-Switch (auto-managed in com.tsotchke.qveil anchor, Mullvad pf state-flush pattern)\n"+
+				"pass quick on lo0 all\n"+
+				"pass quick on utun all\n"+
 				"block drop out all\n"+
 				"block drop out inet6 all\n"+
-				"pass quick on lo0 all\n"+
 				"pass out quick proto udp to 224.0.0.251 port 5353\n"+
 				"pass out quick proto udp from any port 68 to any port 67\n"+
 				"pass out quick proto { tcp, udp } to %s port %d keep state\n"+
@@ -100,7 +103,7 @@ func BuildKillSwitchPlan(goos, guardIP string, guardPort int) (*KillSwitchPlan, 
 			OS:        "windows",
 			GuardIP:   cleanIP,
 			GuardPort: guardPort,
-			Rules:     fmt.Sprintf("Allow TCP/UDP %s:{%s}; block all other outbound", cleanIP, portList),
+			Rules:     fmt.Sprintf("Allow interface=\"Q-Veil\" (Wintun), 127.0.0.1 loopback, and TCP/UDP %s:{%s}; block all other outbound", cleanIP, portList),
 			ApplyCmd:  []string{"netsh", "advfirewall", "firewall", "add", "rule", "name=QVeilKillSwitchGuard", "dir=out", "action=allow", "remoteip=" + cleanIP, "remoteport=" + portList, "protocol=TCP"},
 			RemoveCmd: []string{"netsh", "advfirewall", "firewall", "delete", "rule", "name=QVeilKillSwitchGuard"},
 		}, nil
@@ -133,9 +136,12 @@ func ApplyKillSwitch(plan *KillSwitchPlan) error {
 		_ = exec.Command("pfctl", "-e").Run()
 		_ = exec.Command("pfctl", "-F", "states").Run()
 	}
-	// Windows: allow UDP to Guard (QUIC + :8444 raw-UDP fast-path), then enforce WFP default-outbound-block!
+	// Windows: allow Wintun ("Q-Veil"), loopback (127.0.0.1), and UDP to Guard (QUIC + :8444 raw-UDP fast-path),
+	// before enforcing WFP default-outbound-block so L3 TUN and local UI keep working!
 	if plan.OS == "windows" {
 		portList := fmt.Sprintf("%d,443,8444", plan.GuardPort)
+		_ = exec.Command("netsh", "advfirewall", "firewall", "add", "rule", "name=QVeilKillSwitchWintun", "dir=out", "action=allow", "localip=10.77.0.0/16").Run()
+		_ = exec.Command("netsh", "advfirewall", "firewall", "add", "rule", "name=QVeilKillSwitchLoopback", "dir=out", "action=allow", "remoteip=127.0.0.1").Run()
 		_ = exec.Command("netsh", "advfirewall", "firewall", "add", "rule", "name=QVeilKillSwitchGuardUDP", "dir=out", "action=allow", "remoteip="+plan.GuardIP, "remoteport="+portList, "protocol=UDP").Run()
 		if wOut, wErr := exec.Command("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound").CombinedOutput(); wErr != nil {
 			return fmt.Errorf("enable Windows default-outbound-block failed: %w (%s)", wErr, strings.TrimSpace(string(wOut)))
@@ -152,6 +158,8 @@ func RemoveKillSwitch(plan *KillSwitchPlan) error {
 	if plan.OS == "windows" {
 		_ = exec.Command("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound").Run()
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name=QVeilKillSwitchGuardUDP").Run()
+		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name=QVeilKillSwitchWintun").Run()
+		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name=QVeilKillSwitchLoopback").Run()
 	}
 	cmd := exec.Command(plan.RemoveCmd[0], plan.RemoveCmd[1:]...)
 	out, err := cmd.CombinedOutput()

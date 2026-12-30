@@ -64,8 +64,14 @@ func main() {
 	defer ctrl.Close()
 
 	// Automatically attach an encrypted per-user DurableVoucherWallet so passes persist across restarts!
-	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
-		walDir := filepath.Join(cfgDir, "qveil")
+	// Respect QVEIL_WALLET_DIR (used when macOS elevates to root for L3 utun) before falling back to os.UserConfigDir().
+	walDir := strings.TrimSpace(os.Getenv("QVEIL_WALLET_DIR"))
+	if walDir == "" {
+		if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+			walDir = filepath.Join(cfgDir, "qveil")
+		}
+	}
+	if walDir != "" {
 		if err := os.MkdirAll(walDir, 0o700); err == nil {
 			keyPath := filepath.Join(walDir, "wallet.key")
 			var pass string

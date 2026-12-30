@@ -32,12 +32,14 @@ type RelayDescriptor struct {
 
 // DirectoryPayload is the canonical body signed by the Directory Authority's Ed25519 + ML-DSA-87 keys.
 type DirectoryPayload struct {
-	Version          string            `json:"version"`
-	Epoch            string            `json:"epoch"`
-	IssuedAtUnix     int64             `json:"issuedAtUnix"`
-	ExpiresAtUnix    int64             `json:"expiresAtUnix"`
-	IssuerRSAPubDER  string            `json:"issuerRsaPubDer"` // base64 PKIX DER for RFC 9474 voucher blinding
-	Relays           []RelayDescriptor `json:"relays"`
+	Version                 string            `json:"version"`
+	Epoch                   string            `json:"epoch"`
+	PreviousEpoch           string            `json:"previousEpoch,omitempty"`           // Grace-window epoch so month-end vouchers stay valid across rollover
+	PreviousIssuerRSAPubDER string            `json:"previousIssuerRsaPubDer,omitempty"` // base64 PKIX DER for PreviousEpoch
+	IssuedAtUnix            int64             `json:"issuedAtUnix"`
+	ExpiresAtUnix           int64             `json:"expiresAtUnix"`
+	IssuerRSAPubDER         string            `json:"issuerRsaPubDer"` // base64 PKIX DER for RFC 9474 voucher blinding
+	Relays                  []RelayDescriptor `json:"relays"`
 }
 
 // SignedDirectory wraps a DirectoryPayload with a dual classical (Ed25519) + post-quantum (ML-DSA-87) signature.

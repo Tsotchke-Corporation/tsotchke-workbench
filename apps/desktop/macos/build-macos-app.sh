@@ -10,7 +10,7 @@ OUT="${2:-$REPO/interop/go/dist}"
 mkdir -p "$OUT"
 
 APP="$OUT/Q-Veil VPN.app"
-rm -rf "$APP"
+rm -rf "${APP:?}"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cat >"$APP/Contents/Info.plist" <<PLIST

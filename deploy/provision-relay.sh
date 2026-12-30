@@ -74,7 +74,7 @@ systemctl restart systemd-journald || true
 
 echo "==> [2/5] Downloading & verifying Q-Veil ${VERSION} (linux/${GOARCH})..."
 TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
+trap 'rm -rf "${TMPDIR:?}"' EXIT
 ARCHIVE="qveil-${VERSION}-linux-${GOARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
