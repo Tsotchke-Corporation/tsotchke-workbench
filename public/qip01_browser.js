@@ -43,9 +43,11 @@
 
   function toB64(u8) {
     if (typeof Buffer !== 'undefined') return Buffer.from(u8).toString('base64');
-    let bin = '';
-    for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
-    return btoa(bin);
+    const parts = [];
+    for (let i = 0; i < u8.length; i += 0x8000) {
+      parts.push(String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)));
+    }
+    return btoa(parts.join(''));
   }
 
   function fromB64(b64) {
@@ -94,13 +96,114 @@
     return out.slice(0, len);
   }
 
+  // Pure-JS RFC 7748 X25519 fallback for browsers (e.g. macOS Safari / WebKit)
+  // where WebCrypto X25519 throws NotSupportedError.
+  const X25519_P = (1n << 255n) - 19n;
+  const X25519_A24 = 121665n;
+
+  function x25519Mod(a) {
+    const r = a % X25519_P;
+    return r >= 0n ? r : r + X25519_P;
+  }
+
+  function x25519Pow(base, exp) {
+    let result = 1n;
+    let b = x25519Mod(base);
+    let e = exp;
+    while (e > 0n) {
+      if (e & 1n) result = (result * b) % X25519_P;
+      b = (b * b) % X25519_P;
+      e >>= 1n;
+    }
+    return result;
+  }
+
+  function x25519DecodeLE(bytes) {
+    let v = 0n;
+    for (let i = 31; i >= 0; i--) v = (v << 8n) | BigInt(bytes[i]);
+    return v;
+  }
+
+  function x25519EncodeLE(v) {
+    const out = new Uint8Array(32);
+    let x = x25519Mod(v);
+    for (let i = 0; i < 32; i++) {
+      out[i] = Number(x & 0xffn);
+      x >>= 8n;
+    }
+    return out;
+  }
+
+  function x25519ScalarMult(scalarBytes, uBytes) {
+    const kArr = new Uint8Array(scalarBytes);
+    kArr[0] &= 248;
+    kArr[31] &= 127;
+    kArr[31] |= 64;
+    const k = x25519DecodeLE(kArr);
+
+    const uArr = new Uint8Array(uBytes);
+    uArr[31] &= 127;
+    const u = x25519Mod(x25519DecodeLE(uArr));
+
+    let x1 = u;
+    let x2 = 1n;
+    let z2 = 0n;
+    let x3 = u;
+    let z3 = 1n;
+    let swap = 0n;
+
+    for (let t = 254; t >= 0; t--) {
+      const kt = (k >> BigInt(t)) & 1n;
+      swap ^= kt;
+      if (swap) {
+        [x2, x3] = [x3, x2];
+        [z2, z3] = [z3, z2];
+      }
+      swap = kt;
+
+      const A = x25519Mod(x2 + z2);
+      const AA = (A * A) % X25519_P;
+      const B = x25519Mod(x2 - z2);
+      const BB = (B * B) % X25519_P;
+      const E = x25519Mod(AA - BB);
+      const C = x25519Mod(x3 + z3);
+      const D = x25519Mod(x3 - z3);
+      const DA = (D * A) % X25519_P;
+      const CB = (C * B) % X25519_P;
+      const sumDC = x25519Mod(DA + CB);
+      const diffDC = x25519Mod(DA - CB);
+      x3 = (sumDC * sumDC) % X25519_P;
+      z3 = (x1 * ((diffDC * diffDC) % X25519_P)) % X25519_P;
+      x2 = (AA * BB) % X25519_P;
+      z2 = (E * x25519Mod(AA + ((X25519_A24 * E) % X25519_P))) % X25519_P;
+    }
+    if (swap) {
+      [x2, x3] = [x3, x2];
+      [z2, z3] = [z3, z2];
+    }
+    const z2Inv = x25519Pow(z2, X25519_P - 2n);
+    return x25519EncodeLE((x2 * z2Inv) % X25519_P);
+  }
+
+  const X25519_BASEPOINT = new Uint8Array(32);
+  X25519_BASEPOINT[0] = 9;
+
   async function generateX25519Pair() {
-    const kp = await subtle().generateKey({ name: 'X25519' }, true, ['deriveBits']);
-    const rawPub = new Uint8Array(await subtle().exportKey('raw', kp.publicKey));
-    return { privateKey: kp.privateKey, publicKeyRaw: rawPub };
+    try {
+      const kp = await subtle().generateKey({ name: 'X25519' }, true, ['deriveBits']);
+      const rawPub = new Uint8Array(await subtle().exportKey('raw', kp.publicKey));
+      return { privateKey: kp.privateKey, publicKeyRaw: rawPub };
+    } catch (_err) {
+      const sk = randomBytes(32);
+      const pk = x25519ScalarMult(sk, X25519_BASEPOINT);
+      return { privateKey: { _rawX25519Secret: sk }, publicKeyRaw: pk };
+    }
   }
 
   async function deriveX25519Shared(privateKey, remotePubRaw) {
+    if (privateKey && privateKey._rawX25519Secret) {
+      return x25519ScalarMult(privateKey._rawX25519Secret, remotePubRaw);
+    }
     const remoteKey = await subtle().importKey('raw', remotePubRaw, { name: 'X25519' }, false, []);
     const bits = await subtle().deriveBits({ name: 'X25519', public: remoteKey }, privateKey, 256);
     return new Uint8Array(bits);

@@ -52,16 +52,18 @@
 
   async function ensurePqc() {
     if (pqc) return pqc;
-    pqc = await MoonlabPqcWasm.loadMoonlabPqcWasm({ url: '/wasm/moonlab_pqc.wasm' });
+    pqc = await MoonlabPqcWasm.loadMoonlabPqcWasm('/wasm/moonlab_pqc.wasm');
     $('crypto-pill').textContent = 'Moonlab PQC WASM Ready (ML-KEM-1024 + ML-DSA-87 + HQC-256)';
     $('crypto-pill').classList.add('ok');
     return pqc;
   }
 
   async function startRoom(roomId, role) {
-    await ensurePqc();
-    if (client) client.stop();
-    client = new QVeilLiveRoom.QVeilRoomClient({
+    try {
+      if ($('wait-status')) $('wait-status').textContent = 'Loading Moonlab PQC WASM & generating keys...';
+      await ensurePqc();
+      if (client) client.stop();
+      client = new QVeilLiveRoom.QVeilRoomClient({
       baseUrl: '',
       roomId,
       role,
@@ -133,6 +135,12 @@
       },
     });
     await client.start({ pollIntervalMs: 300 });
+    } catch (err) {
+      const msg = 'Handshake error: ' + (err && err.message ? err.message : String(err));
+      if ($('wait-status')) $('wait-status').textContent = msg;
+      $('crypto-pill').textContent = msg;
+      console.error('[Q-Veil Drop]', err);
+    }
   }
 
   async function sendChat() {

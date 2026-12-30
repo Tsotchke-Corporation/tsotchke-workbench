@@ -73,12 +73,85 @@
     return out.slice(0, len);
   }
 
+  const X25519_P = (1n << 255n) - 19n;
+  const X25519_A24 = 121665n;
+  const X25519_BASEPOINT = new Uint8Array(32);
+  X25519_BASEPOINT[0] = 9;
+
+  function x25519Mod(a) {
+    const r = a % X25519_P;
+    return r >= 0n ? r : r + X25519_P;
+  }
+
+  function x25519Pow(base, exp) {
+    let result = 1n;
+    let b = x25519Mod(base);
+    let e = exp;
+    while (e > 0n) {
+      if (e & 1n) result = (result * b) % X25519_P;
+      b = (b * b) % X25519_P;
+      e >>= 1n;
+    }
+    return result;
+  }
+
+  function x25519ScalarMult(scalarBytes, uBytes) {
+    const kArr = new Uint8Array(scalarBytes);
+    kArr[0] &= 248;
+    kArr[31] &= 127;
+    kArr[31] |= 64;
+    let k = 0n;
+    for (let i = 31; i >= 0; i--) k = (k << 8n) | BigInt(kArr[i]);
+    const uArr = new Uint8Array(uBytes);
+    uArr[31] &= 127;
+    let u = 0n;
+    for (let i = 31; i >= 0; i--) u = (u << 8n) | BigInt(uArr[i]);
+    u = x25519Mod(u);
+
+    let x1 = u, x2 = 1n, z2 = 0n, x3 = u, z3 = 1n, swap = 0n;
+    for (let t = 254; t >= 0; t--) {
+      const kt = (k >> BigInt(t)) & 1n;
+      swap ^= kt;
+      if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+      swap = kt;
+      const A = x25519Mod(x2 + z2);
+      const AA = (A * A) % X25519_P;
+      const B = x25519Mod(x2 - z2);
+      const BB = (B * B) % X25519_P;
+      const E = x25519Mod(AA - BB);
+      const C = x25519Mod(x3 + z3);
+      const D = x25519Mod(x3 - z3);
+      const DA = (D * A) % X25519_P;
+      const CB = (C * B) % X25519_P;
+      const sumDC = x25519Mod(DA + CB);
+      const diffDC = x25519Mod(DA - CB);
+      x3 = (sumDC * sumDC) % X25519_P;
+      z3 = (x1 * ((diffDC * diffDC) % X25519_P)) % X25519_P;
+      x2 = (AA * BB) % X25519_P;
+      z2 = (E * x25519Mod(AA + ((X25519_A24 * E) % X25519_P))) % X25519_P;
+    }
+    if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+    let res = (x2 * x25519Pow(z2, X25519_P - 2n)) % X25519_P;
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) { out[i] = Number(res & 0xffn); res >>= 8n; }
+    return out;
+  }
+
   async function genX25519() {
-    const kp = await subtle().generateKey({ name: 'X25519' }, true, ['deriveBits']);
-    return { privateKey: kp.privateKey, pubRaw: new Uint8Array(await subtle().exportKey('raw', kp.publicKey)) };
+    try {
+      const kp = await subtle().generateKey({ name: 'X25519' }, true, ['deriveBits']);
+      return { privateKey: kp.privateKey, pubRaw: new Uint8Array(await subtle().exportKey('raw', kp.publicKey)) };
+    } catch (_err) {
+      const sk = new Uint8Array(32);
+      globalThis.crypto.getRandomValues(sk);
+      return { privateKey: { _rawX25519Secret: sk }, pubRaw: x25519ScalarMult(sk, X25519_BASEPOINT) };
+    }
   }
 
   async function x25519Shared(priv, pubRaw) {
+    if (priv && priv._rawX25519Secret) {
+      return x25519ScalarMult(priv._rawX25519Secret, pubRaw);
+    }
     const rk = await subtle().importKey('raw', pubRaw, { name: 'X25519' }, false, []);
     return new Uint8Array(await subtle().deriveBits({ name: 'X25519', public: rk }, priv, 256));
   }
