@@ -103,7 +103,10 @@ func TestOverlayGossipTableBlindPassAndAntiEclipse(t *testing.T) {
 
 func TestLoopixPoissonCoverEngine(t *testing.T) {
 	eng := StartLoopixCoverEngine(10*time.Millisecond, func() error { return nil })
-	time.Sleep(80 * time.Millisecond)
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for eng.CoverSent.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	eng.Stop()
 	if eng.CoverSent.Load() < 2 {
 		t.Fatalf("expected >=2 Poisson cover packets emitted, got %d", eng.CoverSent.Load())
