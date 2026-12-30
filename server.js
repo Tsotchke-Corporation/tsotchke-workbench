@@ -103,11 +103,11 @@ function buildAllGalleryFixtures() {
 
 const GALLERY = buildAllGalleryFixtures();
 
-// Bounded, ephemeral, zero-knowledge Q-Veil opaque-ciphertext relay (60s TTL, max 128 rooms, 32 msgs/room)
+// Bounded, ephemeral, zero-knowledge Q-Veil opaque-ciphertext relay (10m TTL, max 128 rooms, 2048 msgs/room)
 const QVEIL_ROOMS = new Map();
 const QVEIL_MAX_ROOMS = 128;
-const QVEIL_MAX_MSGS_PER_ROOM = 32;
-const QVEIL_TTL_MS = 60 * 1000;
+const QVEIL_MAX_MSGS_PER_ROOM = 2048;
+const QVEIL_TTL_MS = 10 * 60 * 1000;
 
 function pruneQveilRooms(now = Date.now()) {
   for (const [roomId, room] of QVEIL_ROOMS.entries()) {
@@ -248,7 +248,7 @@ function createWorkbenchServer() {
       }
 
       if (req.method === 'POST' && pathname === '/api/qveil/relay') {
-        const body = await readJsonBody(req, 64 * 1024);
+        const body = await readJsonBody(req, 4 * 1024 * 1024);
         const roomId = String(body.roomId || '').trim();
         if (!/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
           return sendJson(res, 400, { error: 'roomId must be 4-64 alphanumeric/_/- characters' });
@@ -314,7 +314,7 @@ function createWorkbenchServer() {
       // Static files
       const safePath = pathname === '/' || pathname === '/gallery' || pathname === '/docs'
         ? '/index.html'
-        : pathname === '/drop'
+        : pathname === '/drop' || pathname === '/filedrop'
           ? '/drop.html'
           : pathname === '/whisper'
             ? '/whisper.html'

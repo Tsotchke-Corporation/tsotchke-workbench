@@ -3,8 +3,11 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const FILE_CHUNK_BYTES = 48 * 1024; // 48 KB chunks stay well under relay per-POST caps
+  const FILE_CHUNK_BYTES = 512 * 1024; // 512 KiB chunks (~700 KB JSON, well under 4 MiB relay POST cap)
+  const MAX_FILE_BYTES = 500 * 1024 * 1024; // 500 MB encrypted file drop limit
+  const ACK_WINDOW_CHUNKS = 16; // Flow-control window (8 MiB in flight)
   const incomingFiles = new Map();
+  const pendingAcks = new Map();
   let pqc = null;
   let client = null;
 
@@ -33,9 +36,11 @@
   }
 
   function bytesToB64(bytes) {
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin);
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
+    }
+    return btoa(parts.join(''));
   }
 
   function b64ToBytes(b64) {
@@ -75,7 +80,15 @@
       async onMessage(msg) {
         if (msg.type === 'chat') {
           appendMsg('peer', esc(msg.text));
+        } else if (msg.type === 'file_ack') {
+          const waiter = pendingAcks.get(msg.transferId + ':' + msg.index);
+          if (waiter) {
+            pendingAcks.delete(msg.transferId + ':' + msg.index);
+            waiter();
+          }
         } else if (msg.type === 'file_start') {
+          const progId = 'rx-' + msg.transferId;
+          appendMsg('sys', `<span id="${esc(progId)}">Receiving encrypted file: ${esc(msg.name)} (0 / ${msg.totalChunks} chunks · ${(msg.size / (1024 * 1024)).toFixed(2)} MB)...</span>`);
           incomingFiles.set(msg.transferId, {
             name: msg.name,
             mime: msg.mime || 'application/octet-stream',
@@ -84,12 +97,21 @@
             totalChunks: msg.totalChunks,
             chunks: new Array(msg.totalChunks),
             received: 0,
+            progId,
           });
         } else if (msg.type === 'file_chunk') {
           const st = incomingFiles.get(msg.transferId);
           if (!st) return;
           st.chunks[msg.index] = b64ToBytes(msg.dataB64);
           st.received += 1;
+          const progEl = $(st.progId);
+          if (progEl) {
+            const pct = Math.round((st.received / st.totalChunks) * 100);
+            progEl.textContent = `Receiving encrypted file: ${st.name} (${st.received} / ${st.totalChunks} chunks · ${pct}%)`;
+          }
+          if (st.received % ACK_WINDOW_CHUNKS === 0 || st.received === st.totalChunks) {
+            client.sendEncrypted({ type: 'file_ack', transferId: msg.transferId, index: msg.index }).catch(() => {});
+          }
           if (st.received === st.totalChunks) {
             incomingFiles.delete(msg.transferId);
             const raw = new Uint8Array(st.size);
@@ -110,7 +132,7 @@
         }
       },
     });
-    await client.start({ pollIntervalMs: 700 });
+    await client.start({ pollIntervalMs: 300 });
   }
 
   async function sendChat() {
@@ -124,14 +146,16 @@
 
   async function sendFile(file) {
     if (!file || !client || client.state !== 'connected') return;
-    if (file.size > 5 * 1024 * 1024) {
-      appendMsg('sys', 'File exceeds 5 MB browser relay limit.');
+    if (file.size > MAX_FILE_BYTES) {
+      appendMsg('sys', 'File exceeds 500 MB browser relay limit.');
       return;
     }
+    const transferId = randomRoomId();
+    const progId = 'tx-' + transferId;
+    appendMsg('sys', `<span id="${esc(progId)}">Encrypting &amp; preparing ${esc(file.name)} (${(file.size / (1024 * 1024)).toFixed(2)} MB)...</span>`);
     const raw = new Uint8Array(await file.arrayBuffer());
     const hash = await sha256Hex(raw);
     const totalChunks = Math.max(1, Math.ceil(raw.length / FILE_CHUNK_BYTES));
-    const transferId = randomRoomId();
     await client.sendEncrypted({
       type: 'file_start',
       transferId,
@@ -149,6 +173,18 @@
         index: i,
         dataB64: bytesToB64(slice),
       });
+      const progEl = $(progId);
+      if (progEl) {
+        const pct = Math.round(((i + 1) / totalChunks) * 100);
+        progEl.textContent = `Sending encrypted file: ${file.name} (${i + 1} / ${totalChunks} chunks · ${pct}%)`;
+      }
+      if ((i + 1) % ACK_WINDOW_CHUNKS === 0 && i + 1 < totalChunks) {
+        await new Promise((resolve) => {
+          const key = transferId + ':' + i;
+          const t = setTimeout(() => { pendingAcks.delete(key); resolve(); }, 15000);
+          pendingAcks.set(key, () => { clearTimeout(t); resolve(); });
+        });
+      }
     }
     appendMsg('me', `<strong>Sent Encrypted File:</strong> ${esc(file.name)} (${raw.length.toLocaleString()} bytes · ${totalChunks} PQ chunks · SHA-256 ${hash.slice(0, 12)}…)`);
   }
