@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"sort"
 	"sync"
@@ -79,9 +80,10 @@ func SignOverlayPeerAnnouncement(id *ScopedIdentity, addr, jurisdiction string, 
 
 // OverlayPeerTable maintains a Sybil-resistant, anti-eclipse P2P overlay middle-relay table.
 type OverlayPeerTable struct {
-	verifier *VoucherVerifier
-	mu       sync.RWMutex
-	peers    map[string]*OverlayPeerAnnouncement // keyed by Identity.IDHex
+	verifier      *VoucherVerifier
+	multiVerifier *MultiEpochVoucherVerifier
+	mu            sync.RWMutex
+	peers         map[string]*OverlayPeerAnnouncement // keyed by Identity.IDHex
 }
 
 func NewOverlayPeerTable(verifier *VoucherVerifier) *OverlayPeerTable {
@@ -89,6 +91,14 @@ func NewOverlayPeerTable(verifier *VoucherVerifier) *OverlayPeerTable {
 		verifier: verifier,
 		peers:    make(map[string]*OverlayPeerAnnouncement),
 	}
+}
+
+// SetMultiEpochVerifier attaches an optional MultiEpochVoucherVerifier so overlay gossip
+// verifies blind passes across monthly epoch rollovers without burning passes.
+func (t *OverlayPeerTable) SetMultiEpochVerifier(mv *MultiEpochVoucherVerifier) {
+	t.mu.Lock()
+	t.multiVerifier = mv
+	t.mu.Unlock()
 }
 
 func ipv4Prefix16(addr string) string {
@@ -115,8 +125,22 @@ func (t *OverlayPeerTable) Admit(ann *OverlayPeerAnnouncement, now time.Time) er
 		return errors.New("overlay announcement outside valid TTL window")
 	}
 	// 2. Blind-pass membership check (zero user identity, never burns pass)
-	if t.verifier != nil {
-		if _, err := t.verifier.VerifySignatureOnly(&ann.Voucher); err != nil {
+	t.mu.RLock()
+	mv := t.multiVerifier
+	sv := t.verifier
+	t.mu.RUnlock()
+	if mv != nil {
+		mv.mu.RLock()
+		vv := mv.verifiers[ann.Voucher.Epoch]
+		mv.mu.RUnlock()
+		if vv == nil {
+			return fmt.Errorf("overlay blind-pass membership rejected: unsupported or expired voucher epoch %q", ann.Voucher.Epoch)
+		}
+		if _, err := vv.VerifySignatureOnly(&ann.Voucher); err != nil {
+			return errors.New("overlay blind-pass membership rejected: " + err.Error())
+		}
+	} else if sv != nil {
+		if _, err := sv.VerifySignatureOnly(&ann.Voucher); err != nil {
 			return errors.New("overlay blind-pass membership rejected: " + err.Error())
 		}
 	}

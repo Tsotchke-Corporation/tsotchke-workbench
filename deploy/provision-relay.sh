@@ -86,6 +86,7 @@ install -m 0755 "${TMPDIR}/qveild" /usr/local/bin/qveild
 
 echo "==> [3/5] Configuring TLS & runtime flags..."
 EXEC_ARGS=""
+ENV_FILE_LINE=""
 if [[ "$ROLE" == "guard" ]]; then
   LISTEN="${LISTEN:-0.0.0.0:443}"
   if [[ "$STEALTH" -eq 1 ]]; then
@@ -93,11 +94,24 @@ if [[ "$ROLE" == "guard" ]]; then
       echo "ERROR: --stealth guard requires --domain and --secret" >&2
       exit 1
     fi
+    if [[ "$SECRET" == *$'\n'* || "$SECRET" == *$'\r'* ]]; then
+      echo "ERROR: --secret must not contain newlines" >&2
+      exit 1
+    fi
     if [[ -n "$EMAIL" ]] && ! [[ -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]]; then
       apt-get update -qq && apt-get install -y -qq certbot >/dev/null
       certbot certonly --standalone --non-interactive --agree-tos -m "$EMAIL" -d "$DOMAIN"
     fi
-    EXEC_ARGS="-mode guard -listen ${LISTEN} -stealth -stealth-sni ${DOMAIN} -stealth-secret ${SECRET}"
+    install -d -m 0700 /etc/qveil
+    ESCAPED_SECRET="${SECRET//\\/\\\\}"
+    ESCAPED_SECRET="${ESCAPED_SECRET//\"/\\\"}"
+    (
+      umask 077
+      printf 'QVEIL_STEALTH_SECRET="%s"\n' "$ESCAPED_SECRET" > /etc/qveil/relay.env
+    )
+    chmod 0600 /etc/qveil/relay.env
+    ENV_FILE_LINE="EnvironmentFile=/etc/qveil/relay.env"
+    EXEC_ARGS="-mode guard -listen ${LISTEN} -stealth -stealth-sni ${DOMAIN}"
     if [[ -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]]; then
       EXEC_ARGS="${EXEC_ARGS} -tls-cert /etc/letsencrypt/live/${DOMAIN}/fullchain.pem -tls-key /etc/letsencrypt/live/${DOMAIN}/privkey.pem"
     fi
@@ -116,7 +130,8 @@ else
 fi
 
 echo "==> [4/5] Installing locked-down RAM-only systemd unit (qveild-${ROLE}.service)..."
-cat >/etc/systemd/system/qveild-${ROLE}.service <<EOF
+{
+  cat <<EOF
 [Unit]
 Description=Q-Veil RAM-Only Post-Quantum ${ROLE} Relay (Zero-Lattice-SPOF)
 After=network-online.target
@@ -124,10 +139,16 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+EOF
+  if [[ -n "$ENV_FILE_LINE" ]]; then
+    printf '%s\n' "$ENV_FILE_LINE"
+  fi
+  cat <<EOF
 ExecStart=/usr/local/bin/qveild ${EXEC_ARGS}
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
+LimitCORE=0
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -141,6 +162,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 [Install]
 WantedBy=multi-user.target
 EOF
+} >/etc/systemd/system/qveild-${ROLE}.service
 
 echo "==> [5/5] Enabling and starting qveild-${ROLE}..."
 systemctl daemon-reload

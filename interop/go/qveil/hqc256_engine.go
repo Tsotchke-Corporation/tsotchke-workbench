@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -43,7 +44,55 @@ var (
 	hqcRuntime  wazero.Runtime
 	hqcCompiled wazero.CompiledModule
 	hqcInitErr  error
+
+	hqcPoolOnce           sync.Once
+	hqcPool               chan *hqcWasmInstance
+	hqcPoolInstantiations atomic.Uint64
+	hqcPoolReuses         atomic.Uint64
 )
+
+const (
+	hqcMaxPooledInstances  = 32
+	hqcMaxRetainedMemBytes = 16 * 1024 * 1024
+)
+
+func initHQCPool() {
+	hqcPoolOnce.Do(func() {
+		hqcPool = make(chan *hqcWasmInstance, hqcMaxPooledInstances)
+	})
+}
+
+func acquireHQCInstance() (*hqcWasmInstance, error) {
+	initHQCPool()
+	select {
+	case inst := <-hqcPool:
+		hqcPoolReuses.Add(1)
+		return inst, nil
+	default:
+		inst, err := newIsolatedHQCInstance()
+		if err != nil {
+			return nil, err
+		}
+		hqcPoolInstantiations.Add(1)
+		return inst, nil
+	}
+}
+
+func releaseHQCInstance(inst *hqcWasmInstance, healthy bool) {
+	if inst == nil {
+		return
+	}
+	mem := inst.mod.Memory()
+	if !healthy || mem == nil || mem.Size() > hqcMaxRetainedMemBytes {
+		_ = inst.mod.Close(context.Background())
+		return
+	}
+	select {
+	case hqcPool <- inst:
+	default:
+		_ = inst.mod.Close(context.Background())
+	}
+}
 
 func initHQCEngine() error {
 	hqcInitOnce.Do(func() {
@@ -126,14 +175,16 @@ func (h *hqcWasmInstance) freeZero(ptr, n uint32) {
 
 // HQC256Keygen generates a NIST IR 8545 HQC-256 (Category 5 Code-Based KEM — ZERO lattice assumptions) keypair.
 func HQC256Keygen() (pk []byte, sk []byte, err error) {
-	inst, err := newIsolatedHQCInstance()
+	inst, err := acquireHQCInstance()
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() { _ = inst.mod.Close(context.Background()) }()
+	healthy := false
+	defer func() { releaseHQCInstance(inst, healthy) }()
 
 	var seed [40]byte
 	if _, err := io.ReadFull(rand.Reader, seed[:]); err != nil {
+		healthy = true
 		return nil, nil, err
 	}
 	defer zeroBytes(seed[:])
@@ -171,6 +222,7 @@ func HQC256Keygen() (pk []byte, sk []byte, err error) {
 	}
 	pk = append([]byte(nil), pkView...)
 	sk = append([]byte(nil), skView...)
+	healthy = true
 	return pk, sk, nil
 }
 
@@ -179,14 +231,16 @@ func HQC256Encaps(pk []byte) (ct []byte, ss []byte, err error) {
 	if len(pk) != HQC256PKBytes {
 		return nil, nil, fmt.Errorf("invalid HQC-256 pk length: %d", len(pk))
 	}
-	inst, err := newIsolatedHQCInstance()
+	inst, err := acquireHQCInstance()
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() { _ = inst.mod.Close(context.Background()) }()
+	healthy := false
+	defer func() { releaseHQCInstance(inst, healthy) }()
 
 	var coins [48]byte
 	if _, err := io.ReadFull(rand.Reader, coins[:]); err != nil {
+		healthy = true
 		return nil, nil, err
 	}
 	defer zeroBytes(coins[:])
@@ -229,6 +283,7 @@ func HQC256Encaps(pk []byte) (ct []byte, ss []byte, err error) {
 	}
 	ct = append([]byte(nil), ctView...)
 	ss = append([]byte(nil), ssView...)
+	healthy = true
 	return ct, ss, nil
 }
 
@@ -237,12 +292,14 @@ func HQC256Decaps(ct, sk []byte) (ss []byte, err error) {
 	if len(ct) != HQC256CTBytes {
 		return nil, fmt.Errorf("invalid HQC-256 ct length: %d", len(ct))
 	}
-	inst, err := newIsolatedHQCInstance()
+	inst, err := acquireHQCInstance()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = inst.mod.Close(context.Background()) }()
+	healthy := false
+	defer func() { releaseHQCInstance(inst, healthy) }()
 	if uint32(len(sk)) != inst.skSize {
+		healthy = true
 		return nil, fmt.Errorf("invalid HQC-256 sk length: %d", len(sk))
 	}
 
@@ -274,5 +331,6 @@ func HQC256Decaps(ct, sk []byte) (ss []byte, err error) {
 		return nil, errors.New("HQC-256 read ss failed")
 	}
 	ss = append([]byte(nil), ssView...)
+	healthy = true
 	return ss, nil
 }

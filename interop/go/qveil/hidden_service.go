@@ -38,7 +38,14 @@ const (
 	MsgRendezvousReady      byte = 0x35 // Rendezvous -> Client & Service Host: pipe spliced, begin E2E PQ!
 	MsgRendezvousErr        byte = 0x36 // Rendezvous -> peer: error message
 	MsgRendezvousRaw        byte = 0x37 // Opaque spliced bytes between Client and Service Host
+
+	maxRegisteredServices = 4096
 )
+
+type pendingRendezvous struct {
+	serviceID string
+	ch        chan *Session
+}
 
 // FormatQVeilAddress returns the canonical self-authenticating `<id>.qveil` address for a service identity.
 func FormatQVeilAddress(idHex string) string {
@@ -68,12 +75,20 @@ type RendezvousServer struct {
 	MaxPendingCookies    int
 
 	mu          sync.Mutex
-	services    map[string]*Session      // serviceIDHex -> control session
-	pending     map[string]chan *Session // cookieHex -> waiting client session
+	maxServices int
+	services    map[string]*Session             // serviceIDHex -> control session
+	pending     map[string]*pendingRendezvous // cookieHex -> waiting client session & expected serviceID
 	spliceSem   chan struct{}
 	rateLimiter *IPRateLimiter
 	closed      atomic.Bool
 	Splices     atomic.Uint64
+}
+
+func (r *RendezvousServer) serviceLimit() int {
+	if r.maxServices > 0 {
+		return r.maxServices
+	}
+	return maxRegisteredServices
 }
 
 func StartRendezvousServer(listenAddr string, padCells bool) (*RendezvousServer, error) {
@@ -93,7 +108,7 @@ func StartRendezvousServer(listenAddr string, padCells bool) (*RendezvousServer,
 		MaxConcurrentSplices: defaultMaxSplices,
 		MaxPendingCookies:    512,
 		services:             make(map[string]*Session),
-		pending:              make(map[string]chan *Session),
+		pending:              make(map[string]*pendingRendezvous),
 		spliceSem:            make(chan struct{}, defaultMaxSplices),
 		rateLimiter:          NewIPRateLimiter(25, 50),
 	}
@@ -140,6 +155,12 @@ func (r *RendezvousServer) handleConn(conn net.Conn) {
 		// Service Host proves ownership of ServiceID via the PQ handshake itself (sess.RemoteID.IDHex)!
 		serviceID := sess.RemoteID.IDHex
 		r.mu.Lock()
+		if _, exists := r.services[serviceID]; !exists && len(r.services) >= r.serviceLimit() {
+			r.mu.Unlock()
+			_ = sess.SendFrame(MsgRendezvousErr, 0, []byte("rendezvous server busy (service registration cap)"))
+			_ = sess.Close()
+			return
+		}
 		r.services[serviceID] = sess
 		r.mu.Unlock()
 		if err := sess.SendFrame(MsgRendezvousRegistered, 0, []byte(FormatQVeilAddress(serviceID))); err != nil {
@@ -179,8 +200,14 @@ func (r *RendezvousServer) handleConn(conn net.Conn) {
 			_ = sess.Close()
 			return
 		}
+		if _, dup := r.pending[cookie]; dup {
+			r.mu.Unlock()
+			_ = sess.SendFrame(MsgRendezvousErr, 0, []byte("duplicate rendezvous cookie"))
+			_ = sess.Close()
+			return
+		}
 		waitCh := make(chan *Session, 1)
-		r.pending[cookie] = waitCh
+		r.pending[cookie] = &pendingRendezvous{serviceID: serviceID, ch: waitCh}
 		r.mu.Unlock()
 
 		// Notify hidden service host to open a fresh data channel for this cookie
@@ -202,7 +229,19 @@ func (r *RendezvousServer) handleConn(conn net.Conn) {
 			return
 		}
 
-		// Both sides ready — splice blindly!
+		// Enforce bounded concurrent splice cap (DoS defense) BEFORE announcing Ready!
+		select {
+		case r.spliceSem <- struct{}{}:
+			defer func() { <-r.spliceSem }()
+		default:
+			_ = sess.SendFrame(MsgRendezvousErr, 0, []byte("rendezvous server busy (splice cap)"))
+			_ = hostSess.SendFrame(MsgRendezvousErr, 0, []byte("rendezvous server busy (splice cap)"))
+			_ = hostSess.Close()
+			_ = sess.Close()
+			return
+		}
+
+		// Both sides ready and splice slot reserved — splice blindly!
 		if err := sess.SendFrame(MsgRendezvousReady, 0, nil); err != nil {
 			_ = hostSess.Close()
 			_ = sess.Close()
@@ -213,30 +252,28 @@ func (r *RendezvousServer) handleConn(conn net.Conn) {
 			_ = sess.Close()
 			return
 		}
-		// Enforce bounded concurrent splice cap (DoS defense)
-		select {
-		case r.spliceSem <- struct{}{}:
-			defer func() { <-r.spliceSem }()
-		default:
-			_ = hostSess.Close()
-			_ = sess.Close()
-			return
-		}
 		r.Splices.Add(1)
 		spliceRendezvousSessions(sess, hostSess)
 
 	case MsgRendezvousJoin:
 		cookie := string(payload)
 		r.mu.Lock()
-		waitCh := r.pending[cookie]
-		delete(r.pending, cookie)
-		r.mu.Unlock()
-		if waitCh == nil {
+		entry := r.pending[cookie]
+		if entry == nil {
+			r.mu.Unlock()
 			_ = sess.SendFrame(MsgRendezvousErr, 0, []byte("unknown or expired rendezvous cookie"))
 			_ = sess.Close()
 			return
 		}
-		waitCh <- sess
+		if sess.RemoteID.IDHex != entry.serviceID {
+			r.mu.Unlock()
+			_ = sess.SendFrame(MsgRendezvousErr, 0, []byte("rendezvous join identity mismatch"))
+			_ = sess.Close()
+			return
+		}
+		delete(r.pending, cookie)
+		r.mu.Unlock()
+		entry.ch <- sess
 
 	default:
 		_ = sess.Close()

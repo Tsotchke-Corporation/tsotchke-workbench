@@ -36,12 +36,19 @@ func IsPrivateOrMetadataIP(ip net.IP) bool {
 		if ip4[0] == 0 {
 			return true
 		}
+		// 240.0.0.0/4 (Class E reserved) & 255.255.255.255 (limited broadcast)
+		if ip4[0] >= 240 || ip4.Equal(net.IPv4bcast) {
+			return true
+		}
 	}
 	return false
 }
 
 // ValidateExitTarget enforces ExitPolicy against both literal IPs and DNS-resolved IPs (anti-DNS-rebinding SSRF).
 func ValidateExitTarget(host string, port int, policy ExitPolicy) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", errors.New("exit policy: invalid port")
+	}
 	if policy.BlockSMTPPort25 && port == 25 {
 		return "", errors.New("exit policy: SMTP port 25 blocked")
 	}

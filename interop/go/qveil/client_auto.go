@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -23,8 +24,9 @@ type memCachedDirEntry struct {
 }
 
 var (
-	memDirCacheMu sync.RWMutex
-	memDirCache   = make(map[string]memCachedDirEntry)
+	memDirCacheMu     sync.RWMutex
+	memDirCache       = make(map[string]memCachedDirEntry)
+	memDirMaxIssuedAt = make(map[string]int64)
 )
 
 const memDirCacheTTL = 5 * time.Minute
@@ -51,6 +53,9 @@ func putMemCachedDirectory(issuerURL, pinnedAuthorityIDHex string, sd *SignedDir
 	}
 	key := issuerURL + "|" + pinnedAuthorityIDHex
 	memDirCacheMu.Lock()
+	if cur, ok := memDirMaxIssuedAt[key]; !ok || sd.Payload.IssuedAtUnix > cur {
+		memDirMaxIssuedAt[key] = sd.Payload.IssuedAtUnix
+	}
 	memDirCache[key] = memCachedDirEntry{
 		dir:       *sd,
 		rsaPub:    rsaPub,
@@ -97,7 +102,7 @@ func FetchVerifiedDirectoryCached(ctx context.Context, hc *http.Client, issuerUR
 		}
 	}
 	if fetchErr != nil {
-		cachedDir, cachedPub, cacheErr := loadCachedSignedDirectory(pinnedAuthorityIDHex)
+		cachedDir, cachedPub, cacheErr := loadCachedSignedDirectoryForIssuer(issuerURL, pinnedAuthorityIDHex)
 		if cacheErr != nil {
 			return nil, nil, fetchErr
 		}
@@ -426,6 +431,10 @@ func saveCachedSignedDirectory(sd *SignedDirectory) {
 }
 
 func loadCachedSignedDirectory(pinnedAuthorityIDHex string) (*SignedDirectory, *rsa.PublicKey, error) {
+	return loadCachedSignedDirectoryForIssuer("", pinnedAuthorityIDHex)
+}
+
+func loadCachedSignedDirectoryForIssuer(issuerURL, pinnedAuthorityIDHex string) (*SignedDirectory, *rsa.PublicKey, error) {
 	p := directoryCachePath()
 	if p == "" {
 		return nil, nil, errors.New("no directory cache path")
@@ -447,5 +456,29 @@ func loadCachedSignedDirectory(pinnedAuthorityIDHex string) (*SignedDirectory, *
 	if time.Now().Unix() > sd.Payload.ExpiresAtUnix+int64((7*24*time.Hour).Seconds()) {
 		return nil, nil, errors.New("cached signed directory exceeded 7-day offline grace window")
 	}
+	// Reject cached directory rollback if a newer IssuedAtUnix was already verified in memory.
+	key := issuerURL + "|" + pinnedAuthorityIDHex
+	suffix := "|" + pinnedAuthorityIDHex
+	memDirCacheMu.Lock()
+	var maxIssued int64
+	var seen bool
+	if issuerURL != "" {
+		maxIssued, seen = memDirMaxIssuedAt[key]
+	} else {
+		for k, ts := range memDirMaxIssuedAt {
+			if strings.HasSuffix(k, suffix) && (!seen || ts > maxIssued) {
+				maxIssued = ts
+				seen = true
+			}
+		}
+	}
+	if seen && sd.Payload.IssuedAtUnix < maxIssued {
+		memDirCacheMu.Unlock()
+		return nil, nil, errors.New("cached signed directory rollback rejected: IssuedAtUnix older than last verified directory")
+	}
+	if cur, ok := memDirMaxIssuedAt[key]; !ok || sd.Payload.IssuedAtUnix > cur {
+		memDirMaxIssuedAt[key] = sd.Payload.IssuedAtUnix
+	}
+	memDirCacheMu.Unlock()
 	return &sd, pub, nil
 }

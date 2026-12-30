@@ -58,6 +58,41 @@ func DecomposeChange(microcredits uint64) (counts map[uint64]int, residual uint6
 	return counts, rem
 }
 
+const (
+	Denom1000Micro uint64 = 1_000 // $0.001
+	Denom100Micro  uint64 = 100   // $0.0001
+	Denom10Micro   uint64 = 10    // $0.00001
+	Denom1Micro    uint64 = 1     // $0.000001
+)
+
+// StandardDenominationsV2 extends StandardDenominations down to 1 microcredit (1 uC)
+// for sub-cent Swarm tensor/KV chunk settlement while keeping StandardDenominations untouched.
+var StandardDenominationsV2 = []uint64{
+	Denom10Dollars,
+	Denom1Dollar,
+	Denom10Cents,
+	Denom1Cent,
+	Denom1000Micro,
+	Denom100Micro,
+	Denom10Micro,
+	Denom1Micro,
+}
+
+// DecomposeChangeV2 splits `amount` into canonical fixed-denomination counts down to 1 uC
+// (residual is always 0).
+func DecomposeChangeV2(amount uint64) (map[uint64]int, uint64) {
+	counts := make(map[uint64]int)
+	rem := amount
+	for _, d := range StandardDenominationsV2 {
+		if rem >= d {
+			c := int(rem / d)
+			counts[d] = c
+			rem -= uint64(c) * d
+		}
+	}
+	return counts, rem
+}
+
 // DenominatedNote is a bearer RFC 9474 blind note bound to a specific denomination signing key.
 type DenominatedNote struct {
 	Denomination uint64         `json:"denomination"` // microcredits; MUST match key in issuer directory

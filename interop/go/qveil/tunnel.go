@@ -439,7 +439,15 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 		}
 		switch mt {
 		case MsgVoucherResume:
-			if g.Resumption == nil || g.Resumption.Verify(string(payload)) != nil {
+			g.VoucherVerifier.mu.Lock()
+			activeEpoch := g.VoucherVerifier.Epoch
+			graceEpoch := g.VoucherVerifier.graceEpoch
+			g.VoucherVerifier.mu.Unlock()
+			if g.Resumption == nil {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
+				return
+			}
+			if _, err := g.Resumption.VerifyForEpochs(string(payload), activeEpoch, graceEpoch); err != nil {
 				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
 				return
 			}

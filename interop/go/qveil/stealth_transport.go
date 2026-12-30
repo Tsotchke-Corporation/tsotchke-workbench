@@ -243,10 +243,18 @@ type StealthGuardServer struct {
 
 	replayCache        *stealthReplayCache
 	rateLimiter        atomic.Pointer[IPRateLimiter]
+	handshakeTimeoutNs atomic.Int64
 	maxConcurrentConns atomic.Int64
 	activeConns        atomic.Int64
 	DecoyServedCount   atomic.Uint64
 	StealthUpgrades    atomic.Uint64
+}
+
+func (s *StealthGuardServer) handshakeReadTimeout() time.Duration {
+	if ns := s.handshakeTimeoutNs.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return 10 * time.Second
 }
 
 func StartStealthGuard(cfg StealthGuardConfig) (*StealthGuardServer, error) {
@@ -313,6 +321,7 @@ func (s *StealthGuardServer) serve() {
 			_ = conn.Close()
 			continue
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(s.handshakeReadTimeout()))
 		go func(c net.Conn) {
 			defer s.activeConns.Add(-1)
 			s.handleTLSConn(c)
@@ -334,7 +343,9 @@ func (s *StealthGuardServer) serveDecoyHTTP(conn net.Conn) {
 
 func (s *StealthGuardServer) handleTLSConn(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	timeout := s.handshakeReadTimeout()
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	br := bufio.NewReaderSize(conn, 8192)
 	req, err := http.ReadRequest(br)
@@ -378,6 +389,7 @@ func (s *StealthGuardServer) handleTLSConn(conn net.Conn) {
 	if err != nil {
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	_ = conn.SetDeadline(time.Time{})
 	defer sess.Close()
 
