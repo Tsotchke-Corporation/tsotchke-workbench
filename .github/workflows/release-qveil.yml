@@ -34,7 +34,7 @@ jobs:
           bash apps/desktop/linux/build-whisper-deb.sh "$VER" amd64 "" interop/go/dist
           bash apps/desktop/linux/build-whisper-deb.sh "$VER" arm64 "" interop/go/dist
       - name: Generate SLSA Build Provenance Attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: interop/go/dist/*
       - name: Publish GitHub Release (on tag push)
