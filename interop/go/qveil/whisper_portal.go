@@ -155,6 +155,15 @@ const whisperPortalHTML = `<!doctype html>
     background:linear-gradient(180deg, var(--card), var(--bg2));
     border:1px solid var(--border); border-radius:16px; padding:1.35rem 1.45rem;
   }
+  .card.recommended {
+    border-color:var(--accent);
+    box-shadow:0 0 0 1px rgba(34,211,238,.35), 0 12px 32px rgba(6,182,212,.14);
+  }
+  .rec-tag {
+    display:none; font-size:.7rem; font-weight:700; text-transform:uppercase; letter-spacing:.04em;
+    padding:.16rem .5rem; border-radius:6px; background:rgba(34,211,238,.18); color:#67e8f9; margin-left:auto;
+  }
+  .card.recommended .rec-tag { display:inline-block; }
   .card h3 { margin:0 0 .5rem; font-size:1.08rem; color:var(--fg); display:flex; align-items:center; gap:.5rem; }
   .card p { margin:0; color:#cbd5e1; font-size:.93rem; }
   .badge {
@@ -205,7 +214,7 @@ const whisperPortalHTML = `<!doctype html>
       <a href="#relay">Live Relay</a>
       <a href="#architecture">Cryptography</a>
       <a href="https://vpn.tsotchke.net">Q-Veil VPN &nearr;</a>
-      <a class="nav-cta" href="#downloads">Get Whisper</a>
+      <a class="nav-cta" id="nav-dl-btn" href="#downloads">Download Whisper</a>
     </nav>
   </div>
 </header>
@@ -219,11 +228,11 @@ const whisperPortalHTML = `<!doctype html>
       post-quantum forward secrecy and routes your dead-drops through Q-Veil's built-in multi-hop VPN across 7 global cities.
     </p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-Whisper-v1.6.4-macos-arm64.app.zip">Download macOS (.app)</a>
-      <a class="btn btn-secondary" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-whisper_1.6.4_amd64.deb">Download Linux (.deb)</a>
-      <a class="btn btn-secondary" href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-v1.6.4-windows-amd64-setup.exe">Download Windows (.exe)</a>
+      <a class="btn btn-primary" id="whisper-primary-dl" href="/download/whisper-macos-arm64">Download Q-Veil Whisper</a>
+      <a class="btn btn-secondary" href="#downloads">All Platforms (macOS · Linux · Windows · Docker)</a>
       <a class="btn btn-secondary" href="https://vpn.tsotchke.net">Explore Q-Veil VPN &nearr;</a>
     </div>
+    <p id="detected-platform-note" style="margin:.1rem 0 .8rem;font-size:.86rem;color:#94a3b8;">Auto-selecting the best installer for your device...</p>
     <div class="meta-strip">
       <span><strong>Zero Accounts</strong> · Local Argon2id Vault</span>
       <span><strong>Triple-Family PQ</strong> · X25519 + ML-KEM-1024 + HQC-256</span>
@@ -262,25 +271,31 @@ const whisperPortalHTML = `<!doctype html>
     <h2 class="sec-title">Install Q-Veil Whisper</h2>
     <p class="sec-sub">Native desktop apps for macOS, Linux, and Windows — plus multi-arch Docker containers.</p>
     <div class="grid-3">
-      <div class="card">
-        <h3>macOS (.app) <span class="badge badge-ok">Apple Silicon</span></h3>
+      <div class="card" id="card-macos">
+        <h3>macOS (.app) <span class="badge badge-ok">Apple Silicon</span><span class="rec-tag">Your Device</span></h3>
         <p>Native macOS app with menu bar status, dark obsidian window, and built-in Q-Veil VPN Shield.</p>
+        <p style="margin-top:.75rem;"><a class="btn btn-secondary" style="padding:.5rem .95rem;font-size:.86rem;" href="/download/whisper-macos-arm64">Download Q-Veil Whisper (.app.zip)</a></p>
         <pre id="cmd-mac">curl -fsSLO https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-Whisper-v1.6.4-macos-arm64.app.zip
 unzip Q-Veil-Whisper-v1.6.4-macos-arm64.app.zip
 open "Q-Veil Whisper.app"</pre>
         <button class="copy-btn" type="button" data-copy="cmd-mac">Copy commands</button>
       </div>
-      <div class="card">
-        <h3>Linux (.deb) <span class="badge badge-ok">amd64 · arm64</span></h3>
+      <div class="card" id="card-linux">
+        <h3>Linux (.deb) <span class="badge badge-ok">amd64 · arm64</span><span class="rec-tag">Your Device</span></h3>
         <p>Native Debian/Ubuntu package with desktop launcher and <code>systemd --user</code> background service.</p>
+        <p style="margin-top:.75rem;display:flex;gap:.5rem;flex-wrap:wrap;">
+          <a class="btn btn-secondary" style="padding:.5rem .85rem;font-size:.84rem;" href="/download/whisper-linux-amd64">Download amd64 .deb</a>
+          <a class="btn btn-secondary" style="padding:.5rem .85rem;font-size:.84rem;" href="/download/whisper-linux-arm64">Download arm64 .deb</a>
+        </p>
         <pre id="cmd-deb">curl -fsSLO https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-whisper_1.6.4_amd64.deb
 sudo dpkg -i qveil-whisper_1.6.4_amd64.deb
 qveil-whisper</pre>
         <button class="copy-btn" type="button" data-copy="cmd-deb">Copy commands</button>
       </div>
-      <div class="card" id="docker">
-        <h3>Windows &amp; Docker <span class="badge">v1.6.4</span></h3>
-        <p>Install on Windows with <code>Q-Veil-v1.6.4-windows-amd64-setup.exe</code> (includes Whisper + VPN), or run via Docker on any Linux host.</p>
+      <div class="card" id="card-windows">
+        <h3>Windows &amp; Docker <span class="badge">v1.6.4</span><span class="rec-tag">Your Device</span></h3>
+        <p>Install on Windows with the native setup wizard (includes Q-Veil Whisper + Q-Veil VPN), or run via Docker on any Linux host.</p>
+        <p style="margin-top:.75rem;"><a class="btn btn-secondary" style="padding:.5rem .95rem;font-size:.86rem;" href="/download/whisper-windows-amd64">Download Windows Installer (.exe)</a></p>
         <pre id="cmd-docker">git clone https://github.com/Tsotchke-Corporation/tsotchke-workbench.git
 cd tsotchke-workbench/deploy/docker
 docker compose --profile whisper up -d</pre>
@@ -327,6 +342,66 @@ docker compose --profile whisper up -d</pre>
 
 <script>
 (function () {
+  function detectPlatform() {
+    var ua = (navigator.userAgent || '').toLowerCase();
+    var plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '').toLowerCase();
+    var isArm = ua.indexOf('arm64') !== -1 || ua.indexOf('aarch64') !== -1;
+    if (plat.indexOf('win') !== -1 || ua.indexOf('windows') !== -1) {
+      return {
+        label: 'Download for Windows (.exe)',
+        navLabel: 'Download for Windows',
+        href: '/download/whisper-windows-amd64',
+        note: 'Detected Windows (64-bit) · Native installer includes Q-Veil Whisper + Q-Veil VPN',
+        cardId: 'card-windows'
+      };
+    }
+    if (plat.indexOf('mac') !== -1 || ua.indexOf('macintosh') !== -1) {
+      return {
+        label: 'Download for macOS (.app)',
+        navLabel: 'Download for macOS',
+        href: '/download/whisper-macos-arm64',
+        note: 'Detected macOS · Native Q-Veil Whisper.app with menu bar & built-in VPN Shield',
+        cardId: 'card-macos'
+      };
+    }
+    if (plat.indexOf('linux') !== -1 && ua.indexOf('android') === -1) {
+      return {
+        label: isArm ? 'Download for Linux arm64 (.deb)' : 'Download for Linux (.deb)',
+        navLabel: 'Download for Linux',
+        href: isArm ? '/download/whisper-linux-arm64' : '/download/whisper-linux-amd64',
+        note: isArm ? 'Detected Linux (ARM64) · Debian/Ubuntu .deb package' : 'Detected Linux (x86_64) · Debian/Ubuntu .deb package',
+        cardId: 'card-linux'
+      };
+    }
+    return {
+      label: 'Download Q-Veil Whisper',
+      navLabel: 'Download Whisper',
+      href: '#downloads',
+      note: 'Choose your desktop platform below (macOS, Linux, Windows, or Docker)',
+      cardId: ''
+    };
+  }
+
+  var det = detectPlatform();
+  var primaryBtn = document.getElementById('whisper-primary-dl');
+  var navBtn = document.getElementById('nav-dl-btn');
+  var noteEl = document.getElementById('detected-platform-note');
+  if (primaryBtn) {
+    primaryBtn.textContent = det.label;
+    primaryBtn.setAttribute('href', det.href);
+  }
+  if (navBtn) {
+    navBtn.textContent = det.navLabel;
+    navBtn.setAttribute('href', det.href);
+  }
+  if (noteEl) {
+    noteEl.textContent = det.note;
+  }
+  if (det.cardId) {
+    var card = document.getElementById(det.cardId);
+    if (card) card.classList.add('recommended');
+  }
+
   document.querySelectorAll('.copy-btn').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var id = btn.getAttribute('data-copy');

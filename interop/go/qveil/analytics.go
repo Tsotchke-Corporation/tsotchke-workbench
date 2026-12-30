@@ -172,13 +172,18 @@ func (a *PrivacyAnalytics) Snapshot() map[string]any {
 }
 
 var downloadReleaseTargets = map[string]string{
-	"macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/Q-Veil-v1.6.2-macos-arm64.app.zip",
-	"darwin-arm64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/Q-Veil-v1.6.2-macos-arm64.app.zip",
-	"darwin-amd64":  "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/qveil-ui-darwin-amd64",
-	"android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/Q-Veil-v1.6.2-android-arm64.apk",
-	"windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/qveil-ui-windows-amd64.exe",
-	"linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/qveil-ui-linux-amd64",
-	"linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/qveil-ui-linux-arm64",
+	"macos-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-v1.6.4-macos-arm64.app.zip",
+	"darwin-arm64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-v1.6.4-macos-arm64.app.zip",
+	"darwin-amd64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-ui-darwin-amd64",
+	"android-arm64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.2/Q-Veil-v1.6.2-android-arm64.apk",
+	"windows-amd64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-v1.6.4-windows-amd64-setup.exe",
+	"linux-amd64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-vpn_1.6.4_amd64.deb",
+	"linux-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-ui-linux-arm64",
+	"whisper-macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-Whisper-v1.6.4-macos-arm64.app.zip",
+	"whisper-macos-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-whisper-darwin-amd64",
+	"whisper-windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/Q-Veil-v1.6.4-windows-amd64-setup.exe",
+	"whisper-linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-whisper_1.6.4_amd64.deb",
+	"whisper-linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.4/qveil-whisper_1.6.4_arm64.deb",
 }
 
 func (s *IssuerHTTPServer) handleDownloadRedirect(w http.ResponseWriter, r *http.Request) {
