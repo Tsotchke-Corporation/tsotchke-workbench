@@ -34,6 +34,14 @@
     .msg.sys { align-self:center; background:transparent; color:var(--muted); font-size:12px; padding:2px; }
     .dropzone { border:2px dashed var(--border); border-radius:12px; padding:16px; text-align:center; color:var(--muted); font-size:13px; cursor:pointer; margin-top:10px; transition:border-color .15s; }
     .dropzone:hover, .dropzone.drag { border-color:var(--accent); color:var(--fg); }
+    .pwrap { min-width:260px; width:100%; display:flex; flex-direction:column; gap:5px; text-align:left; }
+    .pmeta { display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:12px; color:var(--fg); flex-wrap:wrap; }
+    .pbar { width:100%; height:8px; background:#152035; border:1px solid var(--border); border-radius:999px; overflow:hidden; }
+    .pbar-fill { height:100%; background:linear-gradient(90deg,#22d3ee,#34d399); border-radius:999px; transition:width .15s ease-out; }
+    .pstats { font-size:11px; color:var(--muted); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .tbadge { font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px; white-space:nowrap; }
+    .tbadge.p2p { background:rgba(52,211,153,.16); color:var(--ok); border:1px solid rgba(52,211,153,.4); }
+    .tbadge.relay { background:rgba(34,211,238,.14); color:var(--accent); border:1px solid rgba(34,211,238,.35); }
     footer { text-align:center; font-size:12px; color:var(--muted); margin-top:18px; }
     footer a { color:#38bdf8; text-decoration:none; }
   </style>
@@ -123,9 +131,9 @@
     </footer>
   </div>
 
-  <script src="/moonlab_pqc_wasm.js?v=20261230g"></script>
-  <script src="/qip01_browser.js?v=20261230g"></script>
-  <script src="/qveil_room.js?v=20261230g"></script>
-  <script src="/drop.js?v=20261230g"></script>
+  <script src="/moonlab_pqc_wasm.js?v=20261230h"></script>
+  <script src="/qip01_browser.js?v=20261230h"></script>
+  <script src="/qveil_room.js?v=20261230h"></script>
+  <script src="/drop.js?v=20261230h"></script>
 </body>
 </html>

@@ -170,6 +170,7 @@
       expectedInitiatorKeyHash = '',
       onStatus,
       onMessage,
+      onBinaryMessage,
       onPeerJoined,
     }) {
       this.baseUrl = baseUrl;
@@ -182,6 +183,7 @@
         : '';
       this.onStatus = onStatus || (() => {});
       this.onMessage = onMessage || (() => {});
+      this.onBinaryMessage = onBinaryMessage || (() => {});
       this.onPeerJoined = onPeerJoined || (() => {});
       this.identity = null;
       this.senderId = null;
@@ -189,6 +191,9 @@
       this.sinceSeq = 0;
       this._ackSeq = 0;
       this.pollTimer = null;
+      this._es = null;
+      this._seenRelaySeqs = new Set();
+      this._inFlightBinSeqs = new Set();
       this.state = 'idle';
       this.locked = false;
       this.transcriptHashHex = null;
@@ -211,7 +216,22 @@
       this._rtcPendingIce = [];
       this._dcFragBuf = new Map();
       this._dcFragId = 0;
+      this._dcBinFragBuf = new Map();
+      this._dcBinMsgId = 0;
       this.transport = 'relay';
+    }
+
+    get _p2pOpen() {
+      return Boolean(this._p2pReady && this._dc && this._dc.readyState === 'open');
+    }
+
+    _safeAckSeq() {
+      if (this._inFlightBinSeqs.size === 0) return this._ackSeq;
+      let minInFlight = Infinity;
+      for (const s of this._inFlightBinSeqs) {
+        if (s < minInFlight) minInFlight = s;
+      }
+      return Math.max(0, Math.min(this._ackSeq, minInFlight - 1));
     }
 
     getInitiatorKeyHash() {
@@ -261,35 +281,126 @@
       throw lastErr;
     }
 
+    async _postBinary(frameBytes) {
+      const maxRetries = 3;
+      const url = `${this.baseUrl}/api/qveil/relay-bin?roomId=${encodeURIComponent(this.roomId)}&senderId=${encodeURIComponent(this.senderId || '')}&senderRole=${encodeURIComponent(this.role)}`;
+      let lastErr = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: frameBytes,
+          });
+          if (res.ok) return res.json();
+          let detail = '';
+          try {
+            const errBody = await res.json();
+            if (errBody && errBody.error) detail = ` (${errBody.error})`;
+          } catch (_e) {}
+          const err = new Error(`Binary relay POST failed: HTTP ${res.status}${detail}`);
+          err.status = res.status;
+          if (res.status >= 400 && res.status < 500) {
+            throw err;
+          }
+          lastErr = err;
+        } catch (err) {
+          if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
+            throw err;
+          }
+          lastErr = err;
+        }
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 250 * (2 ** attempt)));
+        }
+      }
+      throw lastErr;
+    }
+
+    async _fetchBinaryChunk(seq) {
+      const maxRetries = 3;
+      let lastErr = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const ack = this._safeAckSeq();
+          let url = `${this.baseUrl}/api/qveil/chunk?roomId=${encodeURIComponent(this.roomId)}&seq=${encodeURIComponent(seq)}`;
+          if (ack > 0) url += `&ackSeq=${ack}`;
+          if (this.senderId) url += `&senderId=${encodeURIComponent(this.senderId)}`;
+          const res = await fetch(url);
+          if (res.ok) return new Uint8Array(await res.arrayBuffer());
+          const err = new Error(`Binary chunk GET failed: HTTP ${res.status}`);
+          err.status = res.status;
+          if (res.status >= 400 && res.status < 500) throw err;
+          lastErr = err;
+        } catch (err) {
+          if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500) throw err;
+          lastErr = err;
+        }
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 200 * (2 ** attempt)));
+        }
+      }
+      throw lastErr;
+    }
+
+    async _handleRelayItem(item) {
+      if (!item || typeof item !== 'object') return;
+      if (typeof item.seq === 'number') {
+        if (this._seenRelaySeqs.has(item.seq)) return;
+        this._seenRelaySeqs.add(item.seq);
+        if (this._seenRelaySeqs.size > 4096) {
+          const oldest = this._seenRelaySeqs.values().next().value;
+          this._seenRelaySeqs.delete(oldest);
+        }
+        if (item.seq > this.sinceSeq) this.sinceSeq = item.seq;
+      }
+      if (item.isBinary) {
+        if (item.senderRole === this.role) return;
+        this._inFlightBinSeqs.add(item.seq);
+        try {
+          const frameBytes = await this._fetchBinaryChunk(item.seq);
+          await this._handleBinaryFrame(frameBytes);
+          if (typeof item.seq === 'number' && item.seq > this._ackSeq) {
+            this._ackSeq = item.seq;
+          }
+        } finally {
+          this._inFlightBinSeqs.delete(item.seq);
+        }
+        return;
+      }
+      await this._handleRelayMessage(item.opaqueEnvelope);
+      if (
+        item.opaqueEnvelope &&
+        item.opaqueEnvelope.kind === 'qveil_data' &&
+        item.opaqueEnvelope.fromRole !== this.role &&
+        typeof item.seq === 'number' &&
+        item.seq > this._ackSeq
+      ) {
+        this._ackSeq = item.seq;
+      }
+    }
+
     async _pollOnce() {
       if (this._polling) return;
       this._polling = true;
       try {
+        const ack = this._safeAckSeq();
         let url = `${this.baseUrl}/api/qveil/poll?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}`;
-        if (this._ackSeq > 0) url += `&ackSeq=${this._ackSeq}`;
+        if (ack > 0) url += `&ackSeq=${ack}`;
         if (this.senderId) url += `&senderId=${encodeURIComponent(this.senderId)}`;
         const res = await fetch(url);
         if (!res.ok) return;
         const data = await res.json();
         let batchErr = null;
         for (const item of data.messages || []) {
-          if (item.seq > this.sinceSeq) this.sinceSeq = item.seq;
           try {
-            await this._handleRelayMessage(item.opaqueEnvelope);
+            await this._handleRelayItem(item);
           } catch (msgErr) {
             if (this.state !== 'connected') {
               throw msgErr;
             }
             if (!batchErr) batchErr = msgErr;
             continue;
-          }
-          if (
-            item.opaqueEnvelope &&
-            item.opaqueEnvelope.kind === 'qveil_data' &&
-            item.opaqueEnvelope.fromRole !== this.role &&
-            item.seq > this._ackSeq
-          ) {
-            this._ackSeq = item.seq;
           }
         }
         if (batchErr) throw batchErr;
@@ -399,25 +510,79 @@
       }
 
       if (pollIntervalMs > 0) {
-        this.pollTimer = setInterval(() => {
-          this._pollOnce().catch((err) => {
+        if (typeof EventSource === 'function') {
+          this._startEventSource();
+        } else {
+          this.pollTimer = setInterval(() => {
+            this._pollOnce().catch((err) => {
+              this.onStatus({
+                state: 'error',
+                error: err && err.message ? err.message : String(err),
+                role: this.role,
+                roomId: this.roomId,
+              });
+            });
+          }, pollIntervalMs);
+        }
+      }
+      await this._pollOnce();
+    }
+
+    _startEventSource() {
+      if (this._es || typeof EventSource !== 'function') return;
+      const url = `${this.baseUrl}/api/qveil/stream?roomId=${encodeURIComponent(this.roomId)}&since=${this.sinceSeq}&senderId=${encodeURIComponent(this.senderId || '')}`;
+      const es = new EventSource(url);
+      this._es = es;
+      es.onopen = () => {
+        if (this.pollTimer) {
+          clearInterval(this.pollTimer);
+          this.pollTimer = null;
+        }
+      };
+      es.onmessage = (ev) => {
+        let item = null;
+        try {
+          item = JSON.parse(ev.data);
+        } catch (_e) {
+          return;
+        }
+        this._handleRelayItem(item).catch((err) => {
+          if (this.state !== 'connected') {
             this.onStatus({
               state: 'error',
               error: err && err.message ? err.message : String(err),
               role: this.role,
               roomId: this.roomId,
             });
-          });
-        }, pollIntervalMs);
-      }
-      await this._pollOnce();
+          }
+        });
+      };
+      es.onerror = () => {
+        if (!this.pollTimer && this._es === es) {
+          this.pollTimer = setInterval(() => {
+            this._pollOnce().catch((err) => {
+              this.onStatus({
+                state: 'error',
+                error: err && err.message ? err.message : String(err),
+                role: this.role,
+                roomId: this.roomId,
+              });
+            });
+          }, 2500);
+        }
+      };
     }
 
     stop() {
+      if (this._es) {
+        try { this._es.close(); } catch (_e) {}
+        this._es = null;
+      }
       if (this.pollTimer) {
         clearInterval(this.pollTimer);
         this.pollTimer = null;
       }
+      this._inFlightBinSeqs.clear();
       this._closeP2P();
     }
 
@@ -426,6 +591,7 @@
       this.transport = 'relay';
       this._rtcPendingIce = [];
       this._dcFragBuf.clear();
+      this._dcBinFragBuf.clear();
       if (this._dc) {
         try { this._dc.close(); } catch (_e) {}
         this._dc = null;
@@ -467,6 +633,7 @@
 
     _attachDataChannel(dc) {
       this._dc = dc;
+      try { dc.binaryType = 'arraybuffer'; } catch (_e) {}
       try { dc.bufferedAmountLowThreshold = 1024 * 1024; } catch (_e) {}
       dc.onopen = () => {
         this._p2pReady = true;
@@ -487,8 +654,55 @@
         this._p2pReady = false;
         this.transport = 'relay';
       };
+      const handleDcBinary = (u8) => {
+        if (!u8 || u8.length < 2) return;
+        if (u8[0] === 0x51) {
+          this._handleBinaryFrame(u8).catch(() => {});
+          return;
+        }
+        if (u8[0] === 0x52 && u8.length >= 9) {
+          const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+          const msgId = dv.getUint32(1, false);
+          const sliceIdx = dv.getUint16(5, false);
+          const totalSlices = dv.getUint16(7, false);
+          if (totalSlices <= 0 || totalSlices > 2048 || sliceIdx >= totalSlices) return;
+          const sliceBytes = u8.subarray(9);
+          let entry = this._dcBinFragBuf.get(msgId);
+          if (!entry) {
+            entry = { parts: new Array(totalSlices), count: 0, total: totalSlices, totalLen: 0 };
+            this._dcBinFragBuf.set(msgId, entry);
+          }
+          if (entry.parts[sliceIdx] === undefined) {
+            entry.parts[sliceIdx] = sliceBytes;
+            entry.count += 1;
+            entry.totalLen += sliceBytes.length;
+          }
+          if (entry.count === entry.total) {
+            this._dcBinFragBuf.delete(msgId);
+            const full = new Uint8Array(entry.totalLen);
+            let off = 0;
+            for (let i = 0; i < entry.total; i++) {
+              full.set(entry.parts[i], off);
+              off += entry.parts[i].length;
+            }
+            this._handleBinaryFrame(full).catch(() => {});
+          }
+        }
+      };
       dc.onmessage = (ev) => {
         try {
+          if (ev.data instanceof ArrayBuffer) {
+            handleDcBinary(new Uint8Array(ev.data));
+            return;
+          }
+          if (ArrayBuffer.isView(ev.data)) {
+            handleDcBinary(new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength));
+            return;
+          }
+          if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
+            ev.data.arrayBuffer().then((ab) => handleDcBinary(new Uint8Array(ab))).catch(() => {});
+            return;
+          }
           const text = typeof ev.data === 'string' ? ev.data : decUtf8(new Uint8Array(ev.data));
           if (text.startsWith('QVF:')) {
             const firstColon = text.indexOf(':', 4);
@@ -615,6 +829,115 @@
         const slice = serialized.slice(i * FRAME_BYTES, (i + 1) * FRAME_BYTES);
         this._dc.send(`QVF:${fid}:${i}/${total}:${slice}`);
       }
+    }
+
+    async _sendBinaryViaDataChannel(frameBytes) {
+      if (!this._p2pOpen) {
+        throw new Error('DataChannel not open');
+      }
+      const SLICE_BYTES = 60 * 1024;
+      if (frameBytes.length <= SLICE_BYTES) {
+        await this._waitForDcBackpressure();
+        if (!this._dc || this._dc.readyState !== 'open') throw new Error('DataChannel closed');
+        this._dc.send(frameBytes);
+        return;
+      }
+      const msgId = (++this._dcBinMsgId) >>> 0;
+      const totalSlices = Math.ceil(frameBytes.length / SLICE_BYTES);
+      for (let i = 0; i < totalSlices; i++) {
+        await this._waitForDcBackpressure();
+        if (!this._dc || this._dc.readyState !== 'open') throw new Error('DataChannel closed');
+        const slice = frameBytes.subarray(i * SLICE_BYTES, Math.min(frameBytes.length, (i + 1) * SLICE_BYTES));
+        const pkt = new Uint8Array(9 + slice.length);
+        pkt[0] = 0x52;
+        const dv = new DataView(pkt.buffer);
+        dv.setUint32(1, msgId, false);
+        dv.setUint16(5, i, false);
+        dv.setUint16(7, totalSlices, false);
+        pkt.set(slice, 9);
+        this._dc.send(pkt);
+      }
+    }
+
+    async _encryptBinaryFrame(metaObj, payloadBytes) {
+      if (this.state !== 'connected') throw new Error('Q-Veil session not connected yet');
+      const seq = this.txSeq++;
+      const iv = new Uint8Array(12);
+      iv.set(this.txPrefix, 0);
+      new DataView(iv.buffer).setBigUint64(4, BigInt(seq), false);
+      const metaBytes = encUtf8(JSON.stringify(metaObj || {}));
+      const payload = payloadBytes instanceof Uint8Array
+        ? payloadBytes
+        : (payloadBytes instanceof ArrayBuffer ? new Uint8Array(payloadBytes) : new Uint8Array(payloadBytes || 0));
+      const pt = new Uint8Array(4 + metaBytes.length + payload.length);
+      new DataView(pt.buffer).setUint32(0, metaBytes.length, false);
+      pt.set(metaBytes, 4);
+      pt.set(payload, 4 + metaBytes.length);
+      const aad = encUtf8(JSON.stringify({
+        protocol: PROTOCOL,
+        transcriptHashHex: this.transcriptHashHex,
+        seq,
+        fromRole: this.role,
+        binary: true,
+      }));
+      const ct = new Uint8Array(await subtle().encrypt({ name: 'AES-GCM', iv, additionalData: aad }, this.txKey, pt));
+      // Wire frame: [1B 0x51][1B fromRole (0=initiator,1=responder)][8B BE seq][12B IV][AES-256-GCM ciphertext+tag]
+      const frame = new Uint8Array(22 + ct.length);
+      frame[0] = 0x51;
+      frame[1] = this.role === 'initiator' ? 0 : 1;
+      new DataView(frame.buffer).setBigUint64(2, BigInt(seq), false);
+      frame.set(iv, 10);
+      frame.set(ct, 22);
+      return frame;
+    }
+
+    async _handleBinaryFrame(frameBytes) {
+      if (this.state !== 'connected') return;
+      if (!(frameBytes instanceof Uint8Array) || frameBytes.length <= 22 + 16) return;
+      if (frameBytes[0] !== 0x51) return;
+      const fromRole = frameBytes[1] === 0 ? 'initiator' : (frameBytes[1] === 1 ? 'responder' : null);
+      if (!fromRole || fromRole === this.role) return;
+      const dv = new DataView(frameBytes.buffer, frameBytes.byteOffset, frameBytes.byteLength);
+      const seqBig = dv.getBigUint64(2, false);
+      const seq = Number(seqBig);
+      if (!this._checkReplayWindow(seq)) return;
+      const iv = frameBytes.subarray(10, 22);
+      // Verify IV matches derived rxPrefix || uint64(seq)
+      for (let i = 0; i < 4; i++) {
+        if (iv[i] !== this.rxPrefix[i]) return;
+      }
+      if (new DataView(iv.buffer, iv.byteOffset, iv.byteLength).getBigUint64(4, false) !== seqBig) return;
+      const ct = frameBytes.subarray(22);
+      const aad = encUtf8(JSON.stringify({
+        protocol: PROTOCOL,
+        transcriptHashHex: this.transcriptHashHex,
+        seq,
+        fromRole,
+        binary: true,
+      }));
+      const pt = new Uint8Array(await subtle().decrypt({ name: 'AES-GCM', iv, additionalData: aad }, this.rxKey, ct));
+      this._commitReplayWindow(seq);
+      if (pt.length < 4) throw new Error('Invalid binary Q-Veil payload');
+      const ptDv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+      const metaLen = ptDv.getUint32(0, false);
+      if (4 + metaLen > pt.length) throw new Error('Invalid binary Q-Veil metadata length');
+      const metaObj = JSON.parse(decUtf8(pt.subarray(4, 4 + metaLen)));
+      const payloadBytes = pt.subarray(4 + metaLen);
+      await this.onBinaryMessage(metaObj, payloadBytes);
+    }
+
+    async sendBinaryEncrypted(metaObj, payloadBytes) {
+      const frame = await this._encryptBinaryFrame(metaObj, payloadBytes);
+      if (this._p2pOpen) {
+        try {
+          await this._sendBinaryViaDataChannel(frame);
+          return;
+        } catch (_e) {
+          this._p2pReady = false;
+          this.transport = 'relay';
+        }
+      }
+      await this._postBinary(frame);
     }
 
     _checkReplayWindow(seq) {

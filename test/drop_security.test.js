@@ -426,13 +426,13 @@ test('Drop Security #6: Out-of-order delivery & 10% simulated chunk drop recover
   }
 });
 
-test('Drop UI & Static Assets: /drop serves v=20261230g, Bot Shield, Pairing PIN UI, and 50 GB streaming drop.js', async () => {
+test('Drop UI & Static Assets: /drop serves v=20261230h, Bot Shield, Pairing PIN UI, and 50 GB streaming drop.js', async () => {
   const srv = createWorkbenchServer();
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
   try {
     const html = await (await fetch(`${base}/drop`)).text();
-    assert.ok(html.includes('?v=20261230g'));
+    assert.ok(html.includes('?v=20261230h'));
     assert.ok(html.includes('Encrypted Room Ready — Click to Join'));
     assert.ok(html.includes('Generate 6-Digit PIN'));
     assert.ok(html.includes('50 GB'));

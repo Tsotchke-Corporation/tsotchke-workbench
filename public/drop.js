@@ -3,10 +3,13 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const FILE_CHUNK_BYTES = 512 * 1024; // 512 KiB chunks (~700 KB JSON, well under 4 MiB relay POST cap)
+  const FILE_CHUNK_BYTES = 512 * 1024; // 512 KiB raw binary chunks (zero Base64 overhead)
   const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB streaming encrypted file drop limit
-  const LARGE_FILE_DISK_THRESHOLD = 100 * 1024 * 1024; // > 100 MB streams straight to disk when showSaveFilePicker is available
-  const ACK_WINDOW_CHUNKS = 16; // Flow-control window (8 MiB in flight)
+  const LARGE_FILE_DISK_THRESHOLD = 100 * 1024 * 1024; // > 100 MB offers Chrome Save Directly to Disk
+  const OPFS_THRESHOLD_BYTES = 32 * 1024 * 1024; // > 32 MB auto-streams to OPFS disk on Safari/Firefox/Chrome
+  const CONCURRENCY = 4; // 4-way parallel binary upload pipeline
+  const ACK_WINDOW_CHUNKS = 24; // Flow-control window (12 MiB in flight)
+  const ACK_CADENCE_CHUNKS = 8; // Receiver sends ACK every 8 chunks so 4-way pipeline stays full
   const NACK_BATCH_LIMIT = 32; // Max missing chunk indices requested per file_nack
   const STALL_NACK_MS = 6000; // Auto-NACK if no new chunk arrives for 6 seconds
   const OUTGOING_TTL_MS = 10 * 60 * 1000; // Keep outbound file handle up to 10 min for NACK retransmits
@@ -17,6 +20,86 @@
   let client = null;
   let roomExpiryTimer = null;
   let hs1WarnTimer = null;
+  let wakeLockSentinel = null;
+  let activeWakeTransfers = 0;
+
+  async function acquireWakeLock() {
+    activeWakeTransfers += 1;
+    if (!wakeLockSentinel && typeof navigator !== 'undefined' && navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+      try {
+        wakeLockSentinel = await navigator.wakeLock.request('screen');
+        wakeLockSentinel.addEventListener('release', () => { wakeLockSentinel = null; });
+      } catch (_e) {}
+    }
+  }
+
+  async function releaseWakeLock() {
+    activeWakeTransfers = Math.max(0, activeWakeTransfers - 1);
+    if (activeWakeTransfers === 0 && wakeLockSentinel) {
+      const s = wakeLockSentinel;
+      wakeLockSentinel = null;
+      try { await s.release(); } catch (_e) {}
+    }
+  }
+
+  async function forceReleaseWakeLock() {
+    activeWakeTransfers = 0;
+    if (wakeLockSentinel) {
+      const s = wakeLockSentinel;
+      wakeLockSentinel = null;
+      try { await s.release(); } catch (_e) {}
+    }
+  }
+
+  function transportBadgeHtml() {
+    if (client && client.transport === 'webrtc_p2p') {
+      return '<span class="tbadge p2p">⚡ P2P Binary</span>';
+    }
+    return '<span class="tbadge relay">🚀 Relay Binary</span>';
+  }
+
+  function renderProgressHtml({ direction, name, doneChunks, totalChunks, doneBytes, totalBytes, startedAt, extraNote = '' }) {
+    const pct = totalChunks > 0 ? Math.min(100, Math.round((doneChunks / totalChunks) * 100)) : 0;
+    const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000);
+    const bytesPerSec = doneBytes / elapsedSec;
+    const mbps = bytesPerSec / (1024 * 1024);
+    const speedStr = mbps.toFixed(mbps >= 10 ? 1 : 2) + ' MB/s';
+    const remBytes = Math.max(0, totalBytes - doneBytes);
+    const etaStr = doneChunks >= totalChunks
+      ? '00:00'
+      : (bytesPerSec > 0 ? formatCountdown(Math.ceil(remBytes / bytesPerSec)) : '--:--');
+    return (
+      `<div class="pwrap">` +
+      `<div class="pmeta"><span>${esc(direction)}: <strong>${esc(name)}</strong></span>${transportBadgeHtml()}</div>` +
+      `<div class="pbar"><div class="pbar-fill" style="width:${pct}%"></div></div>` +
+      `<div class="pstats">${doneChunks} / ${totalChunks} chunks &middot; ${pct}% &middot; ${speedStr} &middot; ETA ${etaStr}${extraNote ? ' &middot; ' + esc(extraNote) : ''}</div>` +
+      `</div>`
+    );
+  }
+
+  async function tryOpenOpfs(transferId) {
+    if (typeof navigator === 'undefined' || !navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+      return null;
+    }
+    try {
+      const root = await navigator.storage.getDirectory();
+      const fileName = `qveil-${transferId}.bin`;
+      const handle = await root.getFileHandle(fileName, { create: true });
+      if (typeof handle.createWritable !== 'function') return null;
+      const writable = await handle.createWritable();
+      return { root, fileName, handle, writable };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  async function cleanupOpfsFile(st) {
+    if (st && st.opfsRoot && st.opfsFileName) {
+      try { await st.opfsRoot.removeEntry(st.opfsFileName); } catch (_e) {}
+      st.opfsRoot = null;
+      st.opfsFileName = null;
+    }
+  }
 
   function clearRoomTimers() {
     if (roomExpiryTimer) { clearInterval(roomExpiryTimer); roomExpiryTimer = null; }
@@ -173,8 +256,16 @@
     if (missing.length > 0 && client && client.state === 'connected') {
       const progEl = $(st.progId);
       if (progEl) {
-        const pct = Math.round((st.receivedSet.size / st.totalChunks) * 100);
-        progEl.textContent = `Receiving encrypted file: ${st.name} (${st.receivedSet.size} / ${st.totalChunks} chunks · ${pct}% · recovering ${missing.length} missing chunk${missing.length === 1 ? '' : 's'}...)`;
+        progEl.innerHTML = renderProgressHtml({
+          direction: 'Receiving',
+          name: st.name,
+          doneChunks: st.receivedSet.size,
+          totalChunks: st.totalChunks,
+          doneBytes: st.receivedBytes,
+          totalBytes: st.size,
+          startedAt: st.startedAt,
+          extraNote: `recovering ${missing.length} missing chunk${missing.length === 1 ? '' : 's'}…`,
+        });
       }
       client.sendEncrypted({ type: 'file_nack', transferId: st.transferId, missing }).catch(() => {});
     }
@@ -188,7 +279,7 @@
       st.buffered.delete(st.nextWriteIndex);
       await st.writable.write(chunkBytes);
       st.nextWriteIndex += 1;
-      if (st.nextWriteIndex % ACK_WINDOW_CHUNKS === 0 || st.nextWriteIndex === st.totalChunks) {
+      if (st.nextWriteIndex % ACK_CADENCE_CHUNKS === 0 || st.nextWriteIndex === st.totalChunks) {
         client.sendEncrypted({ type: 'file_ack', transferId: st.transferId, index: st.nextWriteIndex - 1 }).catch(() => {});
       }
     }
@@ -197,20 +288,44 @@
       clearStallTimer(st);
       await st.writable.close();
       incomingFiles.delete(st.transferId);
+      if (st.wakeLockHeld) {
+        st.wakeLockHeld = false;
+        await releaseWakeLock();
+      }
       if (client && client.state === 'connected') {
         client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
       }
-      appendMsg(
-        'peer',
-        `<strong>Encrypted File Saved Directly to Disk:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;5 MB RAM)`
-      );
+      if (st.mode === 'opfs' && st.opfsHandle) {
+        const opfsFile = await st.opfsHandle.getFile();
+        const url = URL.createObjectURL(opfsFile);
+        appendMsg(
+          'peer',
+          `<strong>Encrypted File Ready (OPFS Zero-RAM Disk Stream):</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+        );
+      } else {
+        appendMsg(
+          'peer',
+          `<strong>Encrypted File Saved Directly to Disk:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;5 MB RAM)`
+        );
+      }
     }
   }
 
   async function enableDiskStream(st) {
-    if (st.writable || st.aborted || typeof window.showSaveFilePicker !== 'function') return;
+    if (st.aborted || st.closed || typeof window.showSaveFilePicker !== 'function') return;
+    if (st.mode === 'disk' && st.writable) return;
+    if (st.mode === 'opfs' && st.nextWriteIndex > 0) {
+      appendMsg('sys', 'OPFS zero-RAM disk streaming is already active for this transfer.');
+      return;
+    }
     const handle = await window.showSaveFilePicker({ suggestedName: st.name });
-    st.writable = await handle.createWritable();
+    const newWritable = await handle.createWritable();
+    if (st.mode === 'opfs' && st.writable) {
+      try { await st.writable.abort(); } catch (_e) {}
+      await cleanupOpfsFile(st);
+      st.opfsHandle = null;
+    }
+    st.writable = newWritable;
     st.mode = 'disk';
     // Move any previously stored blob chunks into buffered map and flush straight to disk
     if (st.chunks) {
@@ -224,6 +339,107 @@
     }
     st.writeQueue = st.writeQueue.then(() => flushDiskStream(st));
     await st.writeQueue;
+  }
+
+  async function handleIncomingFileChunk(meta, bytes) {
+    const st = incomingFiles.get(meta.transferId);
+    if (!st || st.aborted || st.closed) return;
+    if (!Number.isInteger(meta.index) || meta.index < 0 || meta.index >= st.totalChunks) return;
+
+    // Incremental per-chunk SHA-256 verification before writing or storing
+    if (meta.chunkSha256) {
+      const gotChunkHash = await sha256Hex(bytes);
+      if (gotChunkHash !== meta.chunkSha256) {
+        st.aborted = true;
+        clearStallTimer(st);
+        incomingFiles.delete(meta.transferId);
+        if (st.writable) {
+          try { await st.writable.abort(); } catch (_e) {}
+        }
+        await cleanupOpfsFile(st);
+        if (st.wakeLockHeld) {
+          st.wakeLockHeld = false;
+          await releaseWakeLock();
+        }
+        appendMsg('sys', `<span style="color:var(--err);">Chunk #${meta.index} SHA-256 mismatch for ${esc(st.name)} — transfer aborted!</span>`);
+        return;
+      }
+    }
+
+    // Deduplicate retransmitted chunks so receivedSet.size is exact
+    if (st.receivedSet.has(meta.index)) {
+      resetStallTimer(st);
+      return;
+    }
+    st.receivedSet.add(meta.index);
+    st.received = st.receivedSet.size;
+    st.receivedBytes += bytes.length;
+    resetStallTimer(st);
+
+    const progEl = $(st.progId);
+    if (progEl) {
+      const modeLabel = st.mode === 'disk'
+        ? 'streaming to disk'
+        : (st.mode === 'opfs' ? 'OPFS zero-RAM disk' : '');
+      progEl.innerHTML = renderProgressHtml({
+        direction: 'Receiving',
+        name: st.name,
+        doneChunks: st.received,
+        totalChunks: st.totalChunks,
+        doneBytes: st.receivedBytes,
+        totalBytes: st.size,
+        startedAt: st.startedAt,
+        extraNote: modeLabel,
+      });
+    }
+
+    if (st.opfsPending) {
+      st.buffered.set(meta.index, bytes);
+      return;
+    }
+
+    if (st.mode === 'disk' || st.mode === 'opfs') {
+      st.buffered.set(meta.index, bytes);
+      st.writeQueue = st.writeQueue.then(() => flushDiskStream(st));
+      await st.writeQueue;
+    } else if (st.mode === 'awaiting_disk') {
+      // Buffer initial flow-control window while waiting for user to click Save Directly to Disk
+      st.buffered.set(meta.index, bytes);
+    } else {
+      st.chunks[meta.index] = bytes;
+      if (st.received % ACK_CADENCE_CHUNKS === 0 || st.received === st.totalChunks) {
+        client.sendEncrypted({ type: 'file_ack', transferId: meta.transferId, index: meta.index }).catch(() => {});
+      }
+      if (st.receivedSet.size === st.totalChunks) {
+        st.closed = true;
+        clearStallTimer(st);
+        incomingFiles.delete(meta.transferId);
+        if (st.wakeLockHeld) {
+          st.wakeLockHeld = false;
+          await releaseWakeLock();
+        }
+        const blob = new Blob(st.chunks, { type: st.mime });
+        let ok = true;
+        if (st.sha256) {
+          const fullBuf = new Uint8Array(await blob.arrayBuffer());
+          ok = (await sha256Hex(fullBuf)) === st.sha256;
+        }
+        if (!ok) {
+          st.chunks = null;
+          appendMsg(
+            'sys',
+            `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted data discarded (no download link created).</span>`
+          );
+          return;
+        }
+        client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
+        const url = URL.createObjectURL(blob);
+        appendMsg(
+          'peer',
+          `<strong>Encrypted File Received:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+        );
+      }
+    }
   }
 
   async function startRoom(roomId, role, { pairingPin = '', expectedInitiatorKeyHash = '' } = {}) {
@@ -306,10 +522,21 @@
         onPeerJoined() {
           // Room is now strictly locked to this authenticated peer
         },
+        async onBinaryMessage(meta, payloadBytes) {
+          if (meta && meta.type === 'file_chunk') {
+            await handleIncomingFileChunk(meta, payloadBytes);
+          }
+        },
         async onMessage(msg) {
           if (msg.type === 'chat') {
             appendMsg('peer', esc(msg.text));
           } else if (msg.type === 'file_ack') {
+            const out = outgoingFiles.get(msg.transferId);
+            if (out && Number.isInteger(msg.index)) {
+              if (msg.index > out.ackedUpTo) out.ackedUpTo = msg.index;
+              const waiters = out.ackWaiters.splice(0);
+              for (const fn of waiters) fn();
+            }
             const waiter = pendingAcks.get(msg.transferId + ':' + msg.index);
             if (waiter) {
               pendingAcks.delete(msg.transferId + ':' + msg.index);
@@ -322,19 +549,21 @@
               .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < out.totalChunks)
               .slice(0, NACK_BATCH_LIMIT);
             if (toResend.length === 0) return;
-            for (const idx of toResend) {
-              const offset = idx * out.chunkBytes;
-              const end = Math.min(out.file.size, offset + out.chunkBytes);
-              const slice = new Uint8Array(await out.file.slice(offset, end).arrayBuffer());
-              const chunkSha256 = await sha256Hex(slice);
-              await client.sendEncrypted({
-                type: 'file_chunk',
-                transferId: out.transferId,
-                index: idx,
-                chunkSha256,
-                dataB64: bytesToB64(slice),
-              });
-            }
+            let cursor = 0;
+            const nackWorker = async () => {
+              while (cursor < toResend.length) {
+                const idx = toResend[cursor++];
+                const offset = idx * out.chunkBytes;
+                const end = Math.min(out.file.size, offset + out.chunkBytes);
+                const slice = new Uint8Array(await out.file.slice(offset, end).arrayBuffer());
+                const chunkSha256 = await sha256Hex(slice);
+                await client.sendBinaryEncrypted(
+                  { type: 'file_chunk', transferId: out.transferId, index: idx, chunkSha256 },
+                  slice
+                );
+              }
+            };
+            await Promise.all(Array.from({ length: Math.min(CONCURRENCY, toResend.length) }, nackWorker));
             await client.sendEncrypted({
               type: 'file_end',
               transferId: out.transferId,
@@ -358,7 +587,11 @@
             const progId = 'rx-' + msg.transferId;
             const diskBtnId = 'disk-' + msg.transferId;
             const canDisk = typeof window.showSaveFilePicker === 'function';
-            const wantsDisk = canDisk && msg.size > LARGE_FILE_DISK_THRESHOLD;
+            const wantsOpfs = msg.size > OPFS_THRESHOLD_BYTES &&
+              typeof navigator !== 'undefined' &&
+              navigator.storage &&
+              typeof navigator.storage.getDirectory === 'function';
+            const wantsDisk = !wantsOpfs && canDisk && msg.size > LARGE_FILE_DISK_THRESHOLD;
             const mode = wantsDisk ? 'awaiting_disk' : 'blob';
             const st = {
               transferId: msg.transferId,
@@ -368,27 +601,44 @@
               sha256: msg.sha256 || null,
               totalChunks: msg.totalChunks,
               mode,
-              chunks: mode === 'blob' ? new Array(msg.totalChunks) : null,
+              chunks: mode === 'blob' && !wantsOpfs ? new Array(msg.totalChunks) : null,
               buffered: new Map(),
               receivedSet: new Set(),
               writable: null,
+              opfsRoot: null,
+              opfsFileName: null,
+              opfsHandle: null,
+              opfsPending: wantsOpfs,
               nextWriteIndex: 0,
               writeQueue: Promise.resolve(),
               received: 0,
+              receivedBytes: 0,
+              startedAt: Date.now(),
+              wakeLockHeld: true,
               stallTimer: null,
               aborted: false,
               closed: false,
               progId,
             };
             incomingFiles.set(msg.transferId, st);
+            acquireWakeLock().catch(() => {});
             resetStallTimer(st);
 
             const diskBtnHtml = canDisk
-              ? ` <button id="${esc(diskBtnId)}" class="primary" style="padding:5px 10px;font-size:12px;margin-left:6px;">Save Directly to Disk</button>`
-              : (msg.size > LARGE_FILE_DISK_THRESHOLD ? ' <em>(Large file: browser lacks showSaveFilePicker, using RAM)</em>' : '');
+              ? ` <button id="${esc(diskBtnId)}" class="primary" style="padding:5px 10px;font-size:12px;margin-top:6px;">Save Directly to Disk</button>`
+              : '';
             appendMsg(
               'sys',
-              `<span id="${esc(progId)}">Receiving encrypted file: ${esc(msg.name)} (0 / ${msg.totalChunks} chunks · ${formatSize(msg.size)})${wantsDisk ? ' — click Save Directly to Disk to stream' : ''}...</span>${diskBtnHtml}`
+              `<span id="${esc(progId)}">${renderProgressHtml({
+                direction: 'Receiving',
+                name: msg.name,
+                doneChunks: 0,
+                totalChunks: msg.totalChunks,
+                doneBytes: 0,
+                totalBytes: msg.size,
+                startedAt: st.startedAt,
+                extraNote: wantsOpfs ? 'initializing OPFS disk stream…' : (wantsDisk ? 'click Save Directly to Disk to stream' : ''),
+              })}</span>${diskBtnHtml}`
             );
             if (canDisk) {
               const btn = $(diskBtnId);
@@ -406,81 +656,49 @@
                 });
               }
             }
+            if (wantsOpfs) {
+              const opfs = await tryOpenOpfs(msg.transferId);
+              st.opfsPending = false;
+              if (opfs && !st.aborted && !st.closed && st.mode !== 'disk') {
+                st.mode = 'opfs';
+                st.opfsRoot = opfs.root;
+                st.opfsFileName = opfs.fileName;
+                st.opfsHandle = opfs.handle;
+                st.writable = opfs.writable;
+                st.writeQueue = st.writeQueue.then(() => flushDiskStream(st));
+                await st.writeQueue;
+              } else if (!st.aborted && !st.closed && st.mode !== 'disk') {
+                // Clean fallback to in-memory blob (or awaiting_disk if Chrome >100MB)
+                if (canDisk && msg.size > LARGE_FILE_DISK_THRESHOLD) {
+                  st.mode = 'awaiting_disk';
+                } else {
+                  st.mode = 'blob';
+                  st.chunks = new Array(st.totalChunks);
+                  for (const [idx, buf] of st.buffered.entries()) {
+                    st.chunks[idx] = buf;
+                  }
+                  st.buffered.clear();
+                  if (st.receivedSet.size === st.totalChunks && !st.closed) {
+                    st.closed = true;
+                    clearStallTimer(st);
+                    incomingFiles.delete(st.transferId);
+                    if (st.wakeLockHeld) {
+                      st.wakeLockHeld = false;
+                      await releaseWakeLock();
+                    }
+                    const blob = new Blob(st.chunks, { type: st.mime });
+                    client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
+                    const url = URL.createObjectURL(blob);
+                    appendMsg(
+                      'peer',
+                      `<strong>Encrypted File Received:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+                    );
+                  }
+                }
+              }
+            }
           } else if (msg.type === 'file_chunk') {
-            const st = incomingFiles.get(msg.transferId);
-            if (!st || st.aborted || st.closed) return;
-            if (!Number.isInteger(msg.index) || msg.index < 0 || msg.index >= st.totalChunks) return;
-            const bytes = b64ToBytes(msg.dataB64);
-
-            // Incremental per-chunk SHA-256 verification before writing or storing
-            if (msg.chunkSha256) {
-              const gotChunkHash = await sha256Hex(bytes);
-              if (gotChunkHash !== msg.chunkSha256) {
-                st.aborted = true;
-                clearStallTimer(st);
-                incomingFiles.delete(msg.transferId);
-                if (st.writable) {
-                  try { await st.writable.abort(); } catch (_e) {}
-                }
-                appendMsg('sys', `<span style="color:var(--err);">Chunk #${msg.index} SHA-256 mismatch for ${esc(st.name)} — transfer aborted!</span>`);
-                return;
-              }
-            }
-
-            // Deduplicate retransmitted chunks so receivedSet.size is exact
-            if (st.receivedSet.has(msg.index)) {
-              resetStallTimer(st);
-              return;
-            }
-            st.receivedSet.add(msg.index);
-            st.received = st.receivedSet.size;
-            resetStallTimer(st);
-
-            const progEl = $(st.progId);
-            if (progEl) {
-              const pct = Math.round((st.received / st.totalChunks) * 100);
-              const modeLabel = st.mode === 'disk' ? ' · streaming to disk' : '';
-              progEl.textContent = `Receiving encrypted file: ${st.name} (${st.received} / ${st.totalChunks} chunks · ${pct}%${modeLabel})`;
-            }
-
-            if (st.mode === 'disk') {
-              st.buffered.set(msg.index, bytes);
-              st.writeQueue = st.writeQueue.then(() => flushDiskStream(st));
-              await st.writeQueue;
-            } else if (st.mode === 'awaiting_disk') {
-              // Buffer initial flow-control window while waiting for user to click Save Directly to Disk
-              st.buffered.set(msg.index, bytes);
-            } else {
-              st.chunks[msg.index] = bytes;
-              if (st.received % ACK_WINDOW_CHUNKS === 0 || st.received === st.totalChunks) {
-                client.sendEncrypted({ type: 'file_ack', transferId: msg.transferId, index: msg.index }).catch(() => {});
-              }
-              if (st.receivedSet.size === st.totalChunks) {
-                st.closed = true;
-                clearStallTimer(st);
-                incomingFiles.delete(msg.transferId);
-                const blob = new Blob(st.chunks, { type: st.mime });
-                let ok = true;
-                if (st.sha256) {
-                  const fullBuf = new Uint8Array(await blob.arrayBuffer());
-                  ok = (await sha256Hex(fullBuf)) === st.sha256;
-                }
-                if (!ok) {
-                  st.chunks = null;
-                  appendMsg(
-                    'sys',
-                    `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted data discarded (no download link created).</span>`
-                  );
-                  return;
-                }
-                client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
-                const url = URL.createObjectURL(blob);
-                appendMsg(
-                  'peer',
-                  `<strong>Encrypted File Received:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
-                );
-              }
-            }
+            await handleIncomingFileChunk(msg, b64ToBytes(msg.dataB64));
           }
         },
       });
@@ -514,63 +732,111 @@
     const transferId = randomRoomId();
     const progId = 'tx-' + transferId;
     const totalChunks = Math.max(1, Math.ceil(file.size / FILE_CHUNK_BYTES));
-    appendMsg('sys', `<span id="${esc(progId)}">Streaming &amp; encrypting ${esc(file.name)} (${formatSize(file.size)} · ${totalChunks} PQ chunks)...</span>`);
+    const startedAt = Date.now();
+    appendMsg(
+      'sys',
+      `<span id="${esc(progId)}">${renderProgressHtml({
+        direction: 'Sending',
+        name: file.name,
+        doneChunks: 0,
+        totalChunks,
+        doneBytes: 0,
+        totalBytes: file.size,
+        startedAt,
+      })}</span>`
+    );
 
     let doneResolve = null;
     const cleanupTimer = setTimeout(() => {
       outgoingFiles.delete(transferId);
     }, OUTGOING_TTL_MS);
-    outgoingFiles.set(transferId, {
+    const out = {
       file,
       transferId,
       totalChunks,
       chunkBytes: FILE_CHUNK_BYTES,
+      ackedUpTo: -1,
+      ackWaiters: [],
       cleanupTimer,
       doneResolve: () => { if (doneResolve) doneResolve(); },
-    });
+    };
+    outgoingFiles.set(transferId, out);
 
-    await client.sendEncrypted({
-      type: 'file_start',
-      transferId,
-      name: file.name,
-      mime: file.type || 'application/octet-stream',
-      size: file.size,
-      totalChunks,
-      chunkBytes: FILE_CHUNK_BYTES,
-      integrity: 'per-chunk-sha256',
-    });
-
-    for (let i = 0; i < totalChunks; i++) {
-      const offset = i * FILE_CHUNK_BYTES;
-      const end = Math.min(file.size, offset + FILE_CHUNK_BYTES);
-      const slice = new Uint8Array(await file.slice(offset, end).arrayBuffer());
-      const chunkSha256 = await sha256Hex(slice);
+    await acquireWakeLock();
+    try {
       await client.sendEncrypted({
-        type: 'file_chunk',
+        type: 'file_start',
         transferId,
-        index: i,
-        chunkSha256,
-        dataB64: bytesToB64(slice),
+        name: file.name,
+        mime: file.type || 'application/octet-stream',
+        size: file.size,
+        totalChunks,
+        chunkBytes: FILE_CHUNK_BYTES,
+        integrity: 'per-chunk-sha256',
       });
-      const progEl = $(progId);
-      if (progEl) {
-        const pct = Math.round(((i + 1) / totalChunks) * 100);
-        progEl.textContent = `Sending encrypted file: ${file.name} (${i + 1} / ${totalChunks} chunks · ${pct}% · ${formatSize(end)} / ${formatSize(file.size)})`;
-      }
-      if ((i + 1) % ACK_WINDOW_CHUNKS === 0 && i + 1 < totalChunks) {
-        await new Promise((resolve) => {
-          const key = transferId + ':' + i;
-          const t = setTimeout(() => { pendingAcks.delete(key); resolve(); }, 30000);
-          pendingAcks.set(key, () => { clearTimeout(t); resolve(); });
-        });
-      }
+
+      let nextIdx = 0;
+      let completedChunks = 0;
+      let sentBytes = 0;
+      let fatalErr = null;
+
+      const worker = async () => {
+        while (!fatalErr) {
+          const i = nextIdx++;
+          if (i >= totalChunks) return;
+          while (!fatalErr && i - out.ackedUpTo > ACK_WINDOW_CHUNKS) {
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, 4000);
+              out.ackWaiters.push(() => { clearTimeout(t); resolve(); });
+            });
+            if (i - out.ackedUpTo > ACK_WINDOW_CHUNKS) break;
+          }
+          if (fatalErr) return;
+          const offset = i * FILE_CHUNK_BYTES;
+          const end = Math.min(file.size, offset + FILE_CHUNK_BYTES);
+          const slice = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+          const chunkSha256 = await sha256Hex(slice);
+          await client.sendBinaryEncrypted(
+            { type: 'file_chunk', transferId, index: i, chunkSha256 },
+            slice
+          );
+          completedChunks += 1;
+          sentBytes += slice.length;
+          const progEl = $(progId);
+          if (progEl) {
+            progEl.innerHTML = renderProgressHtml({
+              direction: 'Sending',
+              name: file.name,
+              doneChunks: completedChunks,
+              totalChunks,
+              doneBytes: sentBytes,
+              totalBytes: file.size,
+              startedAt,
+            });
+          }
+        }
+      };
+
+      const workerCount = Math.min(CONCURRENCY, totalChunks);
+      await Promise.all(
+        Array.from({ length: workerCount }, () => worker().catch((e) => { if (!fatalErr) fatalErr = e; }))
+      );
+      if (fatalErr) throw fatalErr;
+
+      await client.sendEncrypted({
+        type: 'file_end',
+        transferId,
+        totalChunks,
+      });
+      const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000);
+      const avgMbps = (file.size / (1024 * 1024)) / elapsedSec;
+      appendMsg(
+        'me',
+        `<strong>Sent Encrypted File:</strong> ${esc(file.name)} (${formatSize(file.size)} · ${totalChunks} PQ binary chunks · ${avgMbps.toFixed(avgMbps >= 10 ? 1 : 2)} MB/s · Per-Chunk SHA-256 Verified · awaiting peer confirmation)`
+      );
+    } finally {
+      await releaseWakeLock();
     }
-    await client.sendEncrypted({
-      type: 'file_end',
-      transferId,
-      totalChunks,
-    });
-    appendMsg('me', `<strong>Sent Encrypted File:</strong> ${esc(file.name)} (${formatSize(file.size)} · ${totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · awaiting peer confirmation)`);
   }
 
   $('gen-pin-btn').addEventListener('click', () => {
@@ -650,13 +916,18 @@
     if (client) client.stop();
     client = null;
     pendingInvite = null;
-    for (const st of incomingFiles.values()) clearStallTimer(st);
+    for (const st of incomingFiles.values()) {
+      clearStallTimer(st);
+      if (st.writable) { try { st.writable.abort(); } catch (_e) {} }
+      cleanupOpfsFile(st).catch(() => {});
+    }
     for (const out of outgoingFiles.values()) {
       if (out.cleanupTimer) clearTimeout(out.cleanupTimer);
     }
     incomingFiles.clear();
     outgoingFiles.clear();
     pendingAcks.clear();
+    forceReleaseWakeLock().catch(() => {});
     $('chat-log').innerHTML = '';
     $('view-room').classList.add('hidden');
     $('view-start').classList.remove('hidden');
