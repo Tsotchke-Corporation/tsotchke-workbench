@@ -124,6 +124,10 @@ const QVEIL_RATE_BUCKETS = new Map();
 const COMPUTE_RL_BURST = 60;
 const COMPUTE_RL_REFILL_PER_SEC = 10;
 const COMPUTE_RATE_BUCKETS = new Map();
+const QVEIL_PUC_JOB_CLASSES = ['quantum_sim', 'georefine_quant', 'inference_verify', 'merkle_relay'];
+const QVEIL_PUC_MAX_SEEN_NONCES = 16384;
+const QVEIL_PUC_SEEN_NONCES = new Set();
+const QVEIL_PUC_WASM_MODULE = '/wasm/eshkol_qveil_puc_verify.wasm';
 let qveilGlobalBytes = 0;
 
 function trustCfProxy() {
@@ -608,6 +612,84 @@ function createWorkbenchServer(options = {}) {
         return sendJson(res, 200, verifyCardOffline(card));
       }
 
+      if (req.method === 'POST' && pathname === '/api/qveil/puc/verify') {
+        const clientIp = getClientIp(req);
+        const loopback = isRequestLoopback(req);
+        const rl = checkQveilRateLimit(clientIp, Date.now(), loopback);
+        if (!rl.allowed) {
+          return sendJson(res, 429, { ok: false, error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+        }
+        const body = await readJsonBody(req, 64 * 1024);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return sendJson(res, 400, { ok: false, error: 'PUC receipt JSON object required' });
+        }
+        const {
+          jobClass,
+          computeUnits,
+          unitRate,
+          maxReward,
+          verifierCount,
+          minQuorum,
+          completedAt,
+          deadlineAt,
+          nonce,
+          inputMerkleRoot,
+          outputMerkleRoot,
+        } = body;
+
+        if (!Number.isInteger(jobClass) || jobClass < 0 || jobClass > 3) {
+          return sendJson(res, 400, { ok: false, error: 'Invalid PUC jobClass (expected integer 0..3)' });
+        }
+        if (!Number.isSafeInteger(computeUnits) || computeUnits < 1) {
+          return sendJson(res, 400, { ok: false, error: 'computeUnits must be a positive safe integer >= 1' });
+        }
+        if (!Number.isSafeInteger(unitRate) || unitRate < 1) {
+          return sendJson(res, 400, { ok: false, error: 'unitRate must be a positive safe integer >= 1' });
+        }
+        if (!Number.isSafeInteger(maxReward) || maxReward < 1) {
+          return sendJson(res, 400, { ok: false, error: 'maxReward must be a positive safe integer >= 1' });
+        }
+        if (!Number.isSafeInteger(minQuorum) || minQuorum < 1 || !Number.isSafeInteger(verifierCount) || verifierCount < minQuorum) {
+          return sendJson(res, 400, { ok: false, error: 'Insufficient PUC verifier quorum (require verifierCount >= minQuorum >= 1)' });
+        }
+        if (!Number.isSafeInteger(completedAt) || completedAt < 0 || !Number.isSafeInteger(deadlineAt) || deadlineAt < 0) {
+          return sendJson(res, 400, { ok: false, error: 'completedAt and deadlineAt must be non-negative safe integers' });
+        }
+        if (completedAt > deadlineAt) {
+          return sendJson(res, 400, { ok: false, error: 'PUC receipt expired (completedAt > deadlineAt)' });
+        }
+        const normNonce = typeof nonce === 'string' ? nonce.trim() : '';
+        if (!normNonce || normNonce.length > 256) {
+          return sendJson(res, 400, { ok: false, error: 'nonce must be a non-empty string (<= 256 chars)' });
+        }
+        if (typeof inputMerkleRoot !== 'string' || !/^[0-9a-fA-F]{64}$/.test(inputMerkleRoot)) {
+          return sendJson(res, 400, { ok: false, error: 'inputMerkleRoot must be 64 hex characters' });
+        }
+        if (typeof outputMerkleRoot !== 'string' || !/^[0-9a-fA-F]{64}$/.test(outputMerkleRoot)) {
+          return sendJson(res, 400, { ok: false, error: 'outputMerkleRoot must be 64 hex characters' });
+        }
+        // Overflow-safe reward check matching eshkol/qveil_puc_verify.esk
+        if (computeUnits > Math.floor(maxReward / unitRate)) {
+          return sendJson(res, 400, { ok: false, error: 'PUC reward exceeds safe bound (computeUnits > floor(maxReward / unitRate))' });
+        }
+        if (QVEIL_PUC_SEEN_NONCES.has(normNonce)) {
+          return sendJson(res, 409, { ok: false, error: 'PUC receipt nonce replay' });
+        }
+        if (QVEIL_PUC_SEEN_NONCES.size >= QVEIL_PUC_MAX_SEEN_NONCES) {
+          const oldestNonce = QVEIL_PUC_SEEN_NONCES.values().next().value;
+          QVEIL_PUC_SEEN_NONCES.delete(oldestNonce);
+        }
+        QVEIL_PUC_SEEN_NONCES.add(normNonce);
+        const reward = computeUnits * unitRate;
+        const jobClassName = QVEIL_PUC_JOB_CLASSES[jobClass];
+        return sendJson(res, 200, {
+          ok: true,
+          reward,
+          jobClassName,
+          wasmPolicyModule: QVEIL_PUC_WASM_MODULE,
+        });
+      }
+
       if (req.method === 'POST' && pathname === '/api/qveil/relay') {
         const clientIp = getClientIp(req);
         const loopback = isRequestLoopback(req);
@@ -1010,6 +1092,7 @@ module.exports = {
   QVEIL_MAX_SSE_PER_ROOM,
   QVEIL_MAX_BROADCAST_SSE,
   QVEIL_MAX_BYTES_PER_ROOM,
+  QVEIL_PUC_SEEN_NONCES,
   deleteQveilRoom,
   checkQveilRateLimit,
   checkComputeRateLimit,

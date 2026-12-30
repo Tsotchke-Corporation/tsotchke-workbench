@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -31,6 +32,8 @@ func main() {
 		runConnect(os.Args[2:])
 	case "uft-demo", "stream-weights":
 		runUFTDemo(os.Args[2:])
+	case "puc-demo":
+		runPUCDemo(os.Args[2:])
 	default:
 		printUsageAndExit()
 	}
@@ -42,6 +45,7 @@ func printUsageAndExit() {
 	fmt.Fprintln(os.Stderr, "  qveil-mesh connect -rendezvous <addr> -target <idHex>.qveil -listen 127.0.0.1:16667 [-mesh <name>] [-socks <addr>] [-pad-cells=true]")
 	fmt.Fprintln(os.Stderr, "  qveil-mesh uft-demo [-bytes 524288] [-members 5] [-model georefine-puc-shard]")
 	fmt.Fprintln(os.Stderr, "  qveil-mesh stream-weights [-bytes 524288] [-members 5] [-model georefine-puc-shard]")
+	fmt.Fprintln(os.Stderr, "  qveil-mesh puc-demo [-units 120] [-rate 25] [-max-reward 10000]")
 	os.Exit(2)
 }
 
@@ -342,4 +346,114 @@ func runUFTDemo(args []string) {
 
 	fmt.Printf("  Demo Verified  : model=%s shard=%s bytes=%d leaves=%d epoch=%d members=%d/%d root=%s sha256=%s\n",
 		res.ModelID, res.ShardID, res.ByteLength, res.ChunksSent, res.Epoch, verified, *members, res.RootHex[:16]+"...", res.SHA256Hex[:16]+"...")
+}
+
+func runPUCDemo(args []string) {
+	fs := flag.NewFlagSet("puc-demo", flag.ExitOnError)
+	computeUnits := fs.Uint64("units", 120, "Compute units claimed in the PUC job receipt")
+	unitRate := fs.Uint64("rate", 25, "Credit reward per compute unit")
+	maxReward := fs.Uint64("max-reward", 10000, "Maximum safe credit reward bound")
+	_ = fs.Parse(args)
+
+	worker, err := qveil.GenerateScopedIdentity("puc_worker")
+	if err != nil {
+		log.Fatalf("generate worker identity: %v", err)
+	}
+	v1, err := qveil.GenerateScopedIdentity("puc_verifier")
+	if err != nil {
+		log.Fatalf("generate verifier-1 identity: %v", err)
+	}
+	v2, err := qveil.GenerateScopedIdentity("puc_verifier")
+	if err != nil {
+		log.Fatalf("generate verifier-2 identity: %v", err)
+	}
+
+	inputPayload := make([]byte, 32*1024)
+	if _, err := io.ReadFull(rand.Reader, inputPayload); err != nil {
+		log.Fatalf("generate input payload: %v", err)
+	}
+	outputPayload := make([]byte, 48*1024)
+	if _, err := io.ReadFull(rand.Reader, outputPayload); err != nil {
+		log.Fatalf("generate output payload: %v", err)
+	}
+
+	inputDAG, err := qveil.BuildSwarmDAG(inputPayload)
+	if err != nil {
+		log.Fatalf("build input SwarmDAG: %v", err)
+	}
+	outputDAG, err := qveil.BuildSwarmDAG(outputPayload)
+	if err != nil {
+		log.Fatalf("build output SwarmDAG: %v", err)
+	}
+
+	var nonceBytes [16]byte
+	if _, err := io.ReadFull(rand.Reader, nonceBytes[:]); err != nil {
+		log.Fatalf("generate receipt nonce: %v", err)
+	}
+	nowUnix := time.Now().Unix()
+	receipt := &qveil.PUCJobReceipt{
+		JobID:            "puc-demo-georefine-001",
+		WorkerID:         worker.IDHex,
+		JobClass:         qveil.PUCJobClassGeoRefineQuant,
+		InputMerkleRoot:  inputDAG.Root,
+		OutputMerkleRoot: outputDAG.Root,
+		ComputeUnits:     *computeUnits,
+		CompletedAtUnix:  nowUnix,
+		DeadlineUnix:     nowUnix + 600,
+		NonceHex:         hex.EncodeToString(nonceBytes[:]),
+	}
+
+	if err := qveil.SignPUCReceipt(worker, receipt); err != nil {
+		log.Fatalf("sign PUC receipt: %v", err)
+	}
+	if err := qveil.VerifyPUCReceiptWithDAGs(receipt, worker.Public(), inputDAG, outputDAG); err != nil {
+		log.Fatalf("verify PUC receipt with SwarmDAGs: %v", err)
+	}
+
+	att1, err := qveil.SignPUCVerifierAttestation(v1, receipt)
+	if err != nil {
+		log.Fatalf("sign verifier-1 attestation: %v", err)
+	}
+	att2, err := qveil.SignPUCVerifierAttestation(v2, receipt)
+	if err != nil {
+		log.Fatalf("sign verifier-2 attestation: %v", err)
+	}
+
+	ledger, err := qveil.NewPUCReceiptLedger(qveil.PUCLedgerConfig{
+		MinQuorum: 2,
+		UnitRate:  *unitRate,
+		MaxReward: *maxReward,
+		TrustedVerifiers: map[string]qveil.PublicIdentity{
+			v1.IDHex: v1.Public(),
+			v2.IDHex: v2.Public(),
+		},
+	})
+	if err != nil {
+		log.Fatalf("init PUC receipt ledger: %v", err)
+	}
+
+	reward, err := ledger.SubmitReceipt(receipt, worker.Public(), []qveil.PUCVerifierAttestation{att1, att2})
+	if err != nil {
+		log.Fatalf("submit PUC receipt: %v", err)
+	}
+	balance := ledger.CreditBalance(worker.IDHex)
+	if balance != reward {
+		log.Fatalf("credit balance mismatch: got %d, want %d", balance, reward)
+	}
+
+	_, replayErr := ledger.SubmitReceipt(receipt, worker.Public(), []qveil.PUCVerifierAttestation{att1, att2})
+	if !errors.Is(replayErr, qveil.ErrPUCReceiptReplay) {
+		log.Fatalf("expected ErrPUCReceiptReplay on duplicate submission, got: %v", replayErr)
+	}
+
+	fmt.Printf("Q-Veil Proof-of-Useful-Compute (PUC) Demo Verified:\n")
+	fmt.Printf("  Job            : id=%s class=%s units=%d rate=%d reward=%d\n",
+		receipt.JobID, receipt.JobClass.String(), receipt.ComputeUnits, *unitRate, reward)
+	fmt.Printf("  SwarmDAG Roots : input=%s output=%s\n",
+		hex.EncodeToString(inputDAG.Root[:])[:16]+"...", hex.EncodeToString(outputDAG.Root[:])[:16]+"...")
+	fmt.Printf("  PQ Quorum      : 2/2 independent Triple-Family PQ verifiers (%s, %s)\n",
+		v1.IDHex[:12]+"...", v2.IDHex[:12]+"...")
+	fmt.Printf("  Ledger Balance : worker=%s balance=%d accepted=%d\n",
+		worker.IDHex[:12]+"...", balance, ledger.AcceptedCount())
+	fmt.Printf("  Replay Guard   : PASS (%v)\n", replayErr)
 }
