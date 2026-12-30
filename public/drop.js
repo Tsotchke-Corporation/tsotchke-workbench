@@ -1,4 +1,4 @@
-/* global MoonlabPqcWasm, QVeilLiveRoom */
+/* global MoonlabPqcWasm, QVeilLiveRoom, QVeilLivestream */
 (function () {
   'use strict';
 
@@ -18,6 +18,7 @@
   const pendingAcks = new Map();
   let pqc = null;
   let client = null;
+  let livestream = null;
   let roomExpiryTimer = null;
   let hs1WarnTimer = null;
   let wakeLockSentinel = null;
@@ -85,12 +86,70 @@
       const root = await navigator.storage.getDirectory();
       const fileName = `qveil-${transferId}.bin`;
       const handle = await root.getFileHandle(fileName, { create: true });
-      if (typeof handle.createWritable !== 'function') return null;
+      if (typeof handle.createWritable !== 'function') {
+        await root.removeEntry(fileName).catch(() => {});
+        return null;
+      }
       const writable = await handle.createWritable();
       return { root, fileName, handle, writable };
     } catch (_e) {
       return null;
     }
+  }
+
+  async function sweepStaleOpfsFiles() {
+    if (typeof navigator === 'undefined' || !navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+      return;
+    }
+    try {
+      const root = await navigator.storage.getDirectory();
+      if (typeof root.entries === 'function') {
+        for await (const [name] of root.entries()) {
+          if (typeof name === 'string' && name.startsWith('qveil-') && name.endsWith('.bin')) {
+            await root.removeEntry(name).catch(() => {});
+          }
+        }
+      } else if (typeof root.keys === 'function') {
+        for await (const name of root.keys()) {
+          if (typeof name === 'string' && name.startsWith('qveil-') && name.endsWith('.bin')) {
+            await root.removeEntry(name).catch(() => {});
+          }
+        }
+      }
+    } catch (_e) {}
+  }
+
+  async function finalizeBlobTransfer(st) {
+    if (!st || st.closed || st.aborted) return;
+    st.closed = true;
+    clearStallTimer(st);
+    incomingFiles.delete(st.transferId);
+    if (st.wakeLockHeld) {
+      st.wakeLockHeld = false;
+      await releaseWakeLock();
+    }
+    const blob = new Blob(st.chunks, { type: st.mime });
+    let ok = true;
+    if (st.sha256) {
+      const fullBuf = new Uint8Array(await blob.arrayBuffer());
+      ok = (await sha256Hex(fullBuf)) === st.sha256;
+    }
+    if (!ok) {
+      st.chunks = null;
+      appendMsg(
+        'sys',
+        `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted data discarded (no download link created).</span>`
+      );
+      return;
+    }
+    if (client && client.state === 'connected') {
+      client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
+    }
+    const url = URL.createObjectURL(blob);
+    appendMsg(
+      'peer',
+      `<strong>Encrypted File Received:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+    );
   }
 
   async function cleanupOpfsFile(st) {
@@ -407,39 +466,89 @@
       st.buffered.set(meta.index, bytes);
     } else {
       st.chunks[meta.index] = bytes;
-      if (st.received % ACK_CADENCE_CHUNKS === 0 || st.received === st.totalChunks) {
-        client.sendEncrypted({ type: 'file_ack', transferId: meta.transferId, index: meta.index }).catch(() => {});
+      while (st.receivedSet.has(st.contiguousAck + 1)) {
+        st.contiguousAck += 1;
+      }
+      if (st.contiguousAck >= 0 && (st.received % ACK_CADENCE_CHUNKS === 0 || st.received === st.totalChunks)) {
+        client.sendEncrypted({ type: 'file_ack', transferId: meta.transferId, index: st.contiguousAck }).catch(() => {});
       }
       if (st.receivedSet.size === st.totalChunks) {
-        st.closed = true;
-        clearStallTimer(st);
-        incomingFiles.delete(meta.transferId);
-        if (st.wakeLockHeld) {
-          st.wakeLockHeld = false;
-          await releaseWakeLock();
-        }
-        const blob = new Blob(st.chunks, { type: st.mime });
-        let ok = true;
-        if (st.sha256) {
-          const fullBuf = new Uint8Array(await blob.arrayBuffer());
-          ok = (await sha256Hex(fullBuf)) === st.sha256;
-        }
-        if (!ok) {
-          st.chunks = null;
-          appendMsg(
-            'sys',
-            `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted data discarded (no download link created).</span>`
-          );
-          return;
-        }
-        client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
-        const url = URL.createObjectURL(blob);
-        appendMsg(
-          'peer',
-          `<strong>Encrypted File Received:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
-        );
+        await finalizeBlobTransfer(st);
       }
     }
+  }
+
+  function updateLiveUi(stats) {
+    const badge = $('live-badge');
+    const stage = $('live-stage');
+    const localVid = $('local-video');
+    const stopBtn = $('live-stop-btn');
+    const muteBtn = $('live-mute-btn');
+    if (!badge) return;
+
+    const epochNum = (stats && Number.isInteger(stats.epoch) ? stats.epoch : 0) + 1;
+    const kbpsStr = Number((stats && stats.kbps) || 0).toLocaleString();
+    const isLive = stats && (stats.state === 'broadcasting' || stats.state === 'watching');
+
+    if (isLive) {
+      if (stage) stage.classList.remove('hidden');
+      badge.classList.add('active');
+      const roleTag = stats.state === 'broadcasting' ? 'LIVE' : 'WATCHING';
+      badge.textContent = `🔴 ${roleTag} · PQ-E2EE · Epoch #${epochNum} · ${kbpsStr} kbps`;
+      if (stopBtn) stopBtn.classList.remove('hidden');
+      if (muteBtn) {
+        if (stats.state === 'broadcasting') {
+          muteBtn.classList.remove('hidden');
+          muteBtn.textContent = stats.muted ? '🔊 Unmute' : '🔇 Mute';
+        } else {
+          muteBtn.classList.add('hidden');
+        }
+      }
+      if (localVid) {
+        if (stats.state === 'broadcasting' && stats.mode !== 'audio') {
+          localVid.classList.remove('hidden');
+        } else {
+          localVid.classList.add('hidden');
+        }
+      }
+    } else {
+      badge.classList.remove('active');
+      badge.textContent = `⚪ STANDBY · PQ-E2EE · Epoch #${epochNum} · 0 kbps`;
+      if (stopBtn) stopBtn.classList.add('hidden');
+      if (muteBtn) muteBtn.classList.add('hidden');
+      if (localVid) localVid.classList.add('hidden');
+    }
+  }
+
+  function initLivestream(roomClient) {
+    if (livestream) {
+      livestream.stop().catch(() => {});
+      livestream = null;
+    }
+    if (typeof QVeilLivestream === 'undefined') return null;
+    livestream = new QVeilLivestream.QVeilLivestreamController({
+      roomClient,
+      localVideoEl: $('local-video'),
+      remoteVideoEl: $('remote-video'),
+      onStats: updateLiveUi,
+      onEvent(ev) {
+        if (!ev) return;
+        if (ev.type === 'started') {
+          appendMsg('sys', `🔴 Started PQ-E2EE livestream (${esc(ev.mode)} · Epoch #${(ev.epoch || 0) + 1})`);
+        } else if (ev.type === 'watching') {
+          if ($('live-stage')) $('live-stage').classList.remove('hidden');
+          appendMsg('sys', `🔴 Peer started PQ-E2EE livestream (${esc(ev.mode)} · Epoch #${(ev.epoch || 0) + 1})`);
+        } else if (ev.type === 'ratchet' || ev.type === 'rx_ratchet') {
+          appendMsg('sys', `🔄 ${esc(ev.message || 'PQ media key ratcheted')}`);
+        } else if (ev.type === 'remote_stopped') {
+          appendMsg('sys', '⏹️ Peer stopped the PQ-E2EE livestream.');
+        } else if (ev.type === 'error' && ev.message) {
+          appendMsg('sys', `<span style="color:var(--err);">Livestream error: ${esc(ev.message)}</span>`);
+        }
+      },
+    });
+    updateLiveUi({ state: 'idle', epoch: 0, kbps: 0 });
+    return livestream;
   }
 
   async function startRoom(roomId, role, { pairingPin = '', expectedInitiatorKeyHash = '' } = {}) {
@@ -469,6 +578,7 @@
               else $('pin-badge').classList.add('hidden');
             }
             $('crypto-pill').textContent = 'E2E PQ CONNECTED · SAS ' + st.sas;
+            initLivestream(client);
             appendMsg(
               'sys',
               `Quantum-safe mutual handshake complete (X25519 + ML-KEM-1024 + HQC-256 + ML-DSA-87 + Ed25519${st.pinBound ? ' + Pairing PIN' : ''}). Room locked to 2 authorized peers.`
@@ -525,10 +635,21 @@
         async onBinaryMessage(meta, payloadBytes) {
           if (meta && meta.type === 'file_chunk') {
             await handleIncomingFileChunk(meta, payloadBytes);
+          } else if (meta && meta.type === 'live_media') {
+            if (!livestream && client) initLivestream(client);
+            if (livestream) {
+              try {
+                await livestream.handleBinaryMessage(meta, payloadBytes);
+              } catch (err) {
+                appendMsg('sys', `<span style="color:var(--err);">Live PQ frame rejected (fail-closed): ${esc(err && err.message ? err.message : String(err))}</span>`);
+              }
+            }
           }
         },
         async onMessage(msg) {
-          if (msg.type === 'chat') {
+          if (msg.type === 'live_stop' || msg.type === 'live_ratchet') {
+            if (livestream) await livestream.handleControlMessage(msg);
+          } else if (msg.type === 'chat') {
             appendMsg('peer', esc(msg.text));
           } else if (msg.type === 'file_ack') {
             const out = outgoingFiles.get(msg.transferId);
@@ -584,6 +705,18 @@
               requestMissingChunks(st);
             }
           } else if (msg.type === 'file_start') {
+            const chunkBytes = Number.isInteger(msg.chunkBytes) && msg.chunkBytes > 0 ? msg.chunkBytes : FILE_CHUNK_BYTES;
+            if (
+              typeof msg.size !== 'number' ||
+              !Number.isFinite(msg.size) ||
+              msg.size <= 0 ||
+              msg.size > MAX_FILE_BYTES ||
+              !Number.isInteger(msg.totalChunks) ||
+              msg.totalChunks !== Math.ceil(msg.size / chunkBytes)
+            ) {
+              appendMsg('sys', `<span style="color:var(--err);">Rejected invalid file_start metadata for ${esc(msg.name || 'unknown')}.</span>`);
+              return;
+            }
             const progId = 'rx-' + msg.transferId;
             const diskBtnId = 'disk-' + msg.transferId;
             const canDisk = typeof window.showSaveFilePicker === 'function';
@@ -604,6 +737,7 @@
               chunks: mode === 'blob' && !wantsOpfs ? new Array(msg.totalChunks) : null,
               buffered: new Map(),
               receivedSet: new Set(),
+              contiguousAck: -1,
               writable: null,
               opfsRoot: null,
               opfsFileName: null,
@@ -678,21 +812,14 @@
                     st.chunks[idx] = buf;
                   }
                   st.buffered.clear();
+                  while (st.receivedSet.has(st.contiguousAck + 1)) {
+                    st.contiguousAck += 1;
+                  }
+                  if (st.contiguousAck >= 0 && client && client.state === 'connected') {
+                    client.sendEncrypted({ type: 'file_ack', transferId: st.transferId, index: st.contiguousAck }).catch(() => {});
+                  }
                   if (st.receivedSet.size === st.totalChunks && !st.closed) {
-                    st.closed = true;
-                    clearStallTimer(st);
-                    incomingFiles.delete(st.transferId);
-                    if (st.wakeLockHeld) {
-                      st.wakeLockHeld = false;
-                      await releaseWakeLock();
-                    }
-                    const blob = new Blob(st.chunks, { type: st.mime });
-                    client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
-                    const url = URL.createObjectURL(blob);
-                    appendMsg(
-                      'peer',
-                      `<strong>Encrypted File Received:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a href="${url}" download="${esc(st.name)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
-                    );
+                    await finalizeBlobTransfer(st);
                   }
                 }
               }
@@ -786,8 +913,17 @@
           if (i >= totalChunks) return;
           while (!fatalErr && i - out.ackedUpTo > ACK_WINDOW_CHUNKS) {
             await new Promise((resolve) => {
-              const t = setTimeout(resolve, 4000);
-              out.ackWaiters.push(() => { clearTimeout(t); resolve(); });
+              let done = false;
+              const onWake = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(t);
+                const idx = out.ackWaiters.indexOf(onWake);
+                if (idx !== -1) out.ackWaiters.splice(idx, 1);
+                resolve();
+              };
+              const t = setTimeout(onWake, 4000);
+              out.ackWaiters.push(onWake);
             });
             if (i - out.ackedUpTo > ACK_WINDOW_CHUNKS) break;
           }
@@ -901,6 +1037,51 @@
   $('send-btn').addEventListener('click', sendChat);
   $('chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
 
+  if ($('go-live-btn')) {
+    $('go-live-btn').addEventListener('click', () => {
+      if ($('live-stage')) $('live-stage').classList.toggle('hidden');
+    });
+  }
+
+  async function startLiveMode(mode) {
+    if (!client || client.state !== 'connected') return;
+    if (!livestream) initLivestream(client);
+    if (!livestream) return;
+    if ($('live-stage')) $('live-stage').classList.remove('hidden');
+    try {
+      await livestream.startBroadcast(mode);
+    } catch (err) {
+      appendMsg('sys', `<span style="color:var(--err);">Could not start ${esc(mode)} stream: ${esc(err && err.message ? err.message : String(err))}</span>`);
+    }
+  }
+
+  if ($('live-cam-btn')) $('live-cam-btn').addEventListener('click', () => startLiveMode('camera'));
+  if ($('live-screen-btn')) $('live-screen-btn').addEventListener('click', () => startLiveMode('screen'));
+  if ($('live-audio-btn')) $('live-audio-btn').addEventListener('click', () => startLiveMode('audio'));
+  if ($('live-ratchet-btn')) {
+    $('live-ratchet-btn').addEventListener('click', async () => {
+      if (!client || client.state !== 'connected') return;
+      if (!livestream) initLivestream(client);
+      if (livestream) {
+        try {
+          await livestream.ratchetNow();
+        } catch (err) {
+          appendMsg('sys', `<span style="color:var(--err);">Ratchet failed: ${esc(err && err.message ? err.message : String(err))}</span>`);
+        }
+      }
+    });
+  }
+  if ($('live-mute-btn')) {
+    $('live-mute-btn').addEventListener('click', () => {
+      if (livestream) livestream.toggleMute();
+    });
+  }
+  if ($('live-stop-btn')) {
+    $('live-stop-btn').addEventListener('click', () => {
+      if (livestream) livestream.stop().catch(() => {});
+    });
+  }
+
   const dz = $('file-dropzone');
   dz.addEventListener('click', () => $('file-input').click());
   $('file-input').addEventListener('change', (e) => { if (e.target.files[0]) sendFile(e.target.files[0]); });
@@ -913,6 +1094,11 @@
   });
 
   $('burn-btn').addEventListener('click', () => {
+    if (livestream) {
+      livestream.stop().catch(() => {});
+      livestream = null;
+    }
+    if ($('live-stage')) $('live-stage').classList.add('hidden');
     if (client) client.stop();
     client = null;
     pendingInvite = null;
@@ -938,6 +1124,7 @@
 
   // Boot: load Moonlab PQC WASM immediately & show Click-to-Join Bot Shield if #r=... or ?room=... is in URL
   // NEVER auto-start handshake on page load (blocks Discord/Slack/iMessage link-preview crawlers!)
+  sweepStaleOpfsFiles().catch(() => {});
   (async () => {
     try {
       await ensurePqc();

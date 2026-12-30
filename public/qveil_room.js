@@ -9,6 +9,13 @@
   'use strict';
 
   const PROTOCOL = 'QIP-01/QVEIL-LIVE-ROOM-V1';
+  const DC_FRAG_MAX_INFLIGHT = 16;
+  const DC_FRAG_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+  const DC_FRAG_MAX_SLICES = 70;
+  const DC_FRAG_TTL_MS = 30 * 1000;
+  const REPLAY_WINDOW_BITS = 256;
+  const REPLAY_WINDOW_BIG = 256n;
+  const REPLAY_WINDOW_MASK = (1n << 256n) - 1n;
 
   const subtle = () => globalThis.crypto.subtle;
   const encUtf8 = (s) => new TextEncoder().encode(s);
@@ -205,6 +212,8 @@
       this.txSeq = 0;
       this.rxHighest = -1;
       this.rxBitmap = 0n;
+      this._rxInFlight = new Set();
+      this._sseQueue = Promise.resolve();
       this._iEphX = null;
       this._iEphKem = null;
       this._msg1 = null;
@@ -448,6 +457,7 @@
 
       this.transcriptHashHex = toHex(t123Hash);
       this.sas = toHex(sasHash).slice(0, 16);
+      this.mediaSessionKey = hkdfSha3(this.pqc, ikm, sasHash, 'qveil-room/media/master', 32);
       this.txKey = this.role === 'initiator' ? i2rKey : r2iKey;
       this.rxKey = this.role === 'initiator' ? r2iKey : i2rKey;
       this.txPrefix = this.role === 'initiator' ? i2rPrefix : r2iPrefix;
@@ -455,6 +465,7 @@
       this.txSeq = 0;
       this.rxHighest = -1;
       this.rxBitmap = 0n;
+      this._rxInFlight.clear();
       this.state = 'connected';
       this.locked = true;
       this.onStatus({
@@ -477,9 +488,14 @@
     }
 
     async start({ pollIntervalMs = 800 } = {}) {
-      const genId = typeof Qip01Browser !== 'undefined'
-        ? Qip01Browser.generateScopedIdentity
-        : require('./qip01_browser').generateScopedIdentity;
+      let genId;
+      if (typeof Qip01Browser !== 'undefined') {
+        genId = Qip01Browser.generateScopedIdentity;
+      } else if (typeof require === 'function') {
+        genId = require('./qip01_browser').generateScopedIdentity;
+      } else {
+        throw new Error('Qip01Browser script not loaded');
+      }
       this.identity = await genId(this.pqc, 'ephemeral_client');
       this.senderId = this.identity.scopedIdHex.slice(0, 24);
 
@@ -546,16 +562,18 @@
         } catch (_e) {
           return;
         }
-        this._handleRelayItem(item).catch((err) => {
-          if (this.state !== 'connected') {
-            this.onStatus({
-              state: 'error',
-              error: err && err.message ? err.message : String(err),
-              role: this.role,
-              roomId: this.roomId,
-            });
-          }
-        });
+        this._sseQueue = (this._sseQueue || Promise.resolve())
+          .then(() => this._handleRelayItem(item))
+          .catch((err) => {
+            if (this.state !== 'connected') {
+              this.onStatus({
+                state: 'error',
+                error: err && err.message ? err.message : String(err),
+                role: this.role,
+                roomId: this.roomId,
+              });
+            }
+          });
       };
       es.onerror = () => {
         if (!this.pollTimer && this._es === es) {
@@ -583,6 +601,12 @@
         this.pollTimer = null;
       }
       this._inFlightBinSeqs.clear();
+      this._rxInFlight.clear();
+      this._sseQueue = Promise.resolve();
+      if (this.mediaSessionKey) {
+        this.mediaSessionKey.fill(0);
+        this.mediaSessionKey = null;
+      }
       this._closeP2P();
     }
 
@@ -654,6 +678,17 @@
         this._p2pReady = false;
         this.transport = 'relay';
       };
+      const evictStaleFrags = (map, now) => {
+        let totalBytes = 0;
+        for (const [k, v] of map.entries()) {
+          if (now - v.createdAt > DC_FRAG_TTL_MS) {
+            map.delete(k);
+          } else {
+            totalBytes += v.totalLen || 0;
+          }
+        }
+        return totalBytes;
+      };
       const handleDcBinary = (u8) => {
         if (!u8 || u8.length < 2) return;
         if (u8[0] === 0x51) {
@@ -665,14 +700,24 @@
           const msgId = dv.getUint32(1, false);
           const sliceIdx = dv.getUint16(5, false);
           const totalSlices = dv.getUint16(7, false);
-          if (totalSlices <= 0 || totalSlices > 2048 || sliceIdx >= totalSlices) return;
+          if (totalSlices <= 0 || totalSlices > DC_FRAG_MAX_SLICES || sliceIdx >= totalSlices) return;
+          const now = Date.now();
+          const currentBytes = evictStaleFrags(this._dcBinFragBuf, now);
           const sliceBytes = u8.subarray(9);
           let entry = this._dcBinFragBuf.get(msgId);
           if (!entry) {
-            entry = { parts: new Array(totalSlices), count: 0, total: totalSlices, totalLen: 0 };
+            if (this._dcBinFragBuf.size >= DC_FRAG_MAX_INFLIGHT) return;
+            if (currentBytes + sliceBytes.length > DC_FRAG_MAX_TOTAL_BYTES) return;
+            entry = { parts: new Array(totalSlices), count: 0, total: totalSlices, totalLen: 0, createdAt: now };
             this._dcBinFragBuf.set(msgId, entry);
+          } else if (entry.total !== totalSlices) {
+            return;
           }
           if (entry.parts[sliceIdx] === undefined) {
+            if (currentBytes + sliceBytes.length > DC_FRAG_MAX_TOTAL_BYTES) {
+              this._dcBinFragBuf.delete(msgId);
+              return;
+            }
             entry.parts[sliceIdx] = sliceBytes;
             entry.count += 1;
             entry.totalLen += sliceBytes.length;
@@ -713,15 +758,26 @@
             const idx = Number(idxStr);
             const total = Number(totalStr);
             const part = text.slice(secondColon + 1);
-            if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 0 || idx >= total || total > 1024) return;
+            if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 0 || idx >= total || total > DC_FRAG_MAX_SLICES) return;
+            const now = Date.now();
+            const currentBytes = evictStaleFrags(this._dcFragBuf, now);
             let entry = this._dcFragBuf.get(fid);
             if (!entry) {
-              entry = { parts: new Array(total), count: 0, total };
+              if (this._dcFragBuf.size >= DC_FRAG_MAX_INFLIGHT) return;
+              if (currentBytes + part.length > DC_FRAG_MAX_TOTAL_BYTES) return;
+              entry = { parts: new Array(total), count: 0, total, totalLen: 0, createdAt: now };
               this._dcFragBuf.set(fid, entry);
+            } else if (entry.total !== total) {
+              return;
             }
             if (entry.parts[idx] === undefined) {
+              if (currentBytes + part.length > DC_FRAG_MAX_TOTAL_BYTES) {
+                this._dcFragBuf.delete(fid);
+                return;
+              }
               entry.parts[idx] = part;
               entry.count += 1;
+              entry.totalLen += part.length;
             }
             if (entry.count === entry.total) {
               this._dcFragBuf.delete(fid);
@@ -915,8 +971,14 @@
         fromRole,
         binary: true,
       }));
-      const pt = new Uint8Array(await subtle().decrypt({ name: 'AES-GCM', iv, additionalData: aad }, this.rxKey, ct));
-      this._commitReplayWindow(seq);
+      this._rxInFlight.add(seq);
+      let pt;
+      try {
+        pt = new Uint8Array(await subtle().decrypt({ name: 'AES-GCM', iv, additionalData: aad }, this.rxKey, ct));
+        this._commitReplayWindow(seq);
+      } finally {
+        this._rxInFlight.delete(seq);
+      }
       if (pt.length < 4) throw new Error('Invalid binary Q-Veil payload');
       const ptDv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
       const metaLen = ptDv.getUint32(0, false);
@@ -942,15 +1004,15 @@
 
     _checkReplayWindow(seq) {
       if (!Number.isInteger(seq) || seq < 0) return false;
+      if (this._rxInFlight && this._rxInFlight.has(seq)) return false;
       if (this.rxHighest === -1) return true;
       if (seq > this.rxHighest) return true;
       const diff = this.rxHighest - seq;
-      if (diff >= 64) return false;
+      if (diff >= REPLAY_WINDOW_BITS) return false;
       return (this.rxBitmap & (1n << BigInt(diff))) === 0n;
     }
 
     _commitReplayWindow(seq) {
-      const MASK64 = (1n << 64n) - 1n;
       if (this.rxHighest === -1) {
         this.rxHighest = seq;
         this.rxBitmap = 1n;
@@ -958,11 +1020,11 @@
       }
       if (seq > this.rxHighest) {
         const shift = BigInt(seq - this.rxHighest);
-        this.rxBitmap = shift >= 64n ? 1n : (((this.rxBitmap << shift) & MASK64) | 1n);
+        this.rxBitmap = shift >= REPLAY_WINDOW_BIG ? 1n : (((this.rxBitmap << shift) & REPLAY_WINDOW_MASK) | 1n);
         this.rxHighest = seq;
       } else {
         const diff = this.rxHighest - seq;
-        if (diff < 64) {
+        if (diff < REPLAY_WINDOW_BITS) {
           this.rxBitmap |= (1n << BigInt(diff));
         }
       }
@@ -1084,8 +1146,14 @@
         iv.set(this.rxPrefix, 0);
         new DataView(iv.buffer).setBigUint64(4, BigInt(env.seq), false);
         const aad = encUtf8(JSON.stringify({ protocol: PROTOCOL, transcriptHashHex: this.transcriptHashHex, seq: env.seq, fromRole: env.fromRole }));
-        const pt = new Uint8Array(await subtle().decrypt({ name: 'AES-GCM', iv, additionalData: aad }, this.rxKey, fromB64(env.ciphertextB64)));
-        this._commitReplayWindow(env.seq);
+        this._rxInFlight.add(env.seq);
+        let pt;
+        try {
+          pt = new Uint8Array(await subtle().decrypt({ name: 'AES-GCM', iv, additionalData: aad }, this.rxKey, fromB64(env.ciphertextB64)));
+          this._commitReplayWindow(env.seq);
+        } finally {
+          this._rxInFlight.delete(env.seq);
+        }
         const msg = JSON.parse(decUtf8(pt));
         if (msg && (msg.kind === 'qveil_rtc_offer' || msg.kind === 'qveil_rtc_answer' || msg.kind === 'qveil_rtc_ice')) {
           await this._handleRtcSignal(msg);

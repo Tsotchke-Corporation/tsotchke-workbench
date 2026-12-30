@@ -31,6 +31,7 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VER="1.6.3"
           bash apps/desktop/linux/build-deb.sh "$VER" amd64 "" interop/go/dist
+          bash apps/desktop/linux/build-deb.sh "$VER" arm64 "" interop/go/dist
           bash apps/desktop/linux/build-whisper-deb.sh "$VER" amd64 "" interop/go/dist
           bash apps/desktop/linux/build-whisper-deb.sh "$VER" arm64 "" interop/go/dist
       - name: Generate SLSA Build Provenance Attestation

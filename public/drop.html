@@ -42,6 +42,15 @@
     .tbadge { font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px; white-space:nowrap; }
     .tbadge.p2p { background:rgba(52,211,153,.16); color:var(--ok); border:1px solid rgba(52,211,153,.4); }
     .tbadge.relay { background:rgba(34,211,238,.14); color:var(--accent); border:1px solid rgba(34,211,238,.35); }
+    .live-stage { background:#060a12; border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:12px; }
+    .live-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+    .live-badge { font-size:12px; font-weight:700; padding:5px 11px; border-radius:999px; background:#152035; border:1px solid var(--border); color:var(--muted); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .live-badge.active { background:rgba(248,113,113,.16); border-color:rgba(248,113,113,.45); color:#fca5a5; }
+    .live-videos { position:relative; background:#02050a; border:1px solid var(--border); border-radius:12px; overflow:hidden; min-height:220px; display:flex; align-items:center; justify-content:center; margin-bottom:10px; }
+    #remote-video { width:100%; max-height:380px; background:#02050a; display:block; }
+    #local-video { position:absolute; right:10px; bottom:10px; width:160px; max-width:32%; border-radius:10px; border:1px solid rgba(34,211,238,.5); background:#0a101d; box-shadow:0 6px 20px rgba(0,0,0,.6); }
+    .live-controls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    .live-controls button { padding:8px 12px; font-size:13px; }
     footer { text-align:center; font-size:12px; color:var(--muted); margin-top:18px; }
     footer a { color:#38bdf8; text-decoration:none; }
   </style>
@@ -111,8 +120,32 @@
           <strong>E2E Post-Quantum Channel Active</strong> <span id="pin-badge" class="pill ok hidden" style="margin-left:6px;font-size:11px;padding:2px 8px;">PIN Bound</span>
           <div style="font-size:12px;color:var(--muted);">Verify SAS Code with peer: <code id="sas-code" class="mono">...</code></div>
         </div>
-        <button id="burn-btn" class="danger">Burn Room &amp; Erase Keys</button>
+        <div class="row">
+          <button id="go-live-btn" class="ghost" type="button">🔴 Go Live</button>
+          <button id="burn-btn" class="danger">Burn Room &amp; Erase Keys</button>
+        </div>
       </div>
+
+      <!-- Post-Quantum End-to-End Encrypted Live Stream Stage -->
+      <div id="live-stage" class="live-stage hidden">
+        <div class="live-header">
+          <strong style="font-size:14px;">Live PQ Stream</strong>
+          <span id="live-badge" class="live-badge">⚪ STANDBY &middot; PQ-E2EE &middot; Epoch #1 &middot; 0 kbps</span>
+        </div>
+        <div class="live-videos">
+          <video id="remote-video" autoplay playsinline controls></video>
+          <video id="local-video" autoplay muted playsinline class="hidden"></video>
+        </div>
+        <div class="live-controls">
+          <button id="live-cam-btn" class="primary" type="button">📹 Stream Camera</button>
+          <button id="live-screen-btn" class="ghost" type="button">🖥️ Share Screen</button>
+          <button id="live-audio-btn" class="ghost" type="button">🎙️ Audio Live</button>
+          <button id="live-ratchet-btn" class="ghost" type="button">🔄 Ratchet Media Key</button>
+          <button id="live-mute-btn" class="ghost hidden" type="button">🔇 Mute</button>
+          <button id="live-stop-btn" class="danger hidden" type="button">⏹️ Stop Stream</button>
+        </div>
+      </div>
+
       <div id="chat-log"></div>
       <div class="row">
         <input id="chat-input" type="text" placeholder="Type an E2E post-quantum encrypted message..." style="flex:1;" />
@@ -131,9 +164,10 @@
     </footer>
   </div>
 
-  <script src="/moonlab_pqc_wasm.js?v=20261230h"></script>
-  <script src="/qip01_browser.js?v=20261230h"></script>
-  <script src="/qveil_room.js?v=20261230h"></script>
-  <script src="/drop.js?v=20261230h"></script>
+  <script src="/moonlab_pqc_wasm.js?v=20261230j"></script>
+  <script src="/qip01_browser.js?v=20261230j"></script>
+  <script src="/qveil_room.js?v=20261230j"></script>
+  <script src="/qveil_livestream.js?v=20261230j"></script>
+  <script src="/drop.js?v=20261230j"></script>
 </body>
 </html>

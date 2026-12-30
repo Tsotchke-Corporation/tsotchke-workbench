@@ -1,0 +1,146 @@
+;;; Tsotchke Q-Veil Agent Approval Certificate & Listener Isolation Verifier (Eshkol v1.4.0)
+;;;
+;;; Compiled via `eshkol-run --wasm` to LLVM->WASM for browser & verifier execution.
+;;; Formal agent authorization & listener isolation invariants:
+;;;   1. verify-agent-cert(sig-ok, now-unix, not-before, expires-at,
+;;;                        cert-rev-epoch, machine-rev-epoch,
+;;;                        req-scope-bit, cert-scope-mask) -> 1 (ALLOW) | 0 (DENY)
+;;;      - Mandatory cryptographic signature validity (sig-ok == 1)
+;;;      - Strict validity window (not-before <= now-unix < expires-at)
+;;;      - Monotonic revocation epoch (cert-rev-epoch >= machine-rev-epoch >= 0)
+;;;      - Required capability scope bit(s) present in cert-scope-mask
+;;;   2. verify-listener-isolation(role, has-cert, cert-ok, active-humans) -> 1 (ALLOW) | 0 (DENY)
+;;;      - Strict 2-human room cap (0 <= active-humans <= 2)
+;;;      - Role 2 (agent_listener) requires explicit valid cert (has-cert == 1 and cert-ok == 1)
+;;;      - Role 0/1 (initiator/joiner) allows humans (has-cert == 0), and if an agent presents
+;;;        a cert (has-cert == 1) it MUST be explicitly verified (cert-ok == 1); never allows
+;;;        an unverified agent to claim role 0/1 or any invalid role.
+
+;; Scope bit constants (matching Go interop/go/qveil/agent_authority.go)
+(define SCOPE-DROP-LISTEN  1)
+(define SCOPE-WHISPER-READ 2)
+(define SCOPE-WHISPER-SEND 4)
+(define SCOPE-MESH-EXPOSE  8)
+(define SCOPE-SWARM-SEED   16)
+(define SCOPE-STREAM-VIEW  32)
+
+;; Role constants
+(define ROLE-INITIATOR      0)
+(define ROLE-JOINER         1)
+(define ROLE-AGENT-LISTENER 2)
+
+;; Pure integer bitmask containment check: returns #t iff (bitwise-and req mask) == req
+;; Compatible with Eshkol v1.4.0 LLVM->WASM without relying on external bitwise builtins.
+(define (bitmask-subset? req mask)
+  (if (= req 0)
+      #t
+      (if (and (= (remainder req 2) 1) (= (remainder mask 2) 0))
+          #f
+          (bitmask-subset? (quotient req 2) (quotient mask 2)))))
+
+(define (scope-bit-granted? req-scope-bit cert-scope-mask)
+  (and (> req-scope-bit 0)
+       (> cert-scope-mask 0)
+       (bitmask-subset? req-scope-bit cert-scope-mask)))
+
+;; 1. Formal Agent Approval Certificate Policy Verifier
+;; Returns 1 (ALLOW) or 0 (DENY)
+(define (verify-agent-cert sig-ok now-unix not-before expires-at cert-rev-epoch machine-rev-epoch req-scope-bit cert-scope-mask)
+  (let ((sig-valid (= sig-ok 1))
+        (time-valid (and (>= not-before 0)
+                         (>= now-unix not-before)
+                         (< now-unix expires-at)))
+        (epoch-valid (and (>= machine-rev-epoch 0)
+                          (>= cert-rev-epoch machine-rev-epoch)))
+        (scope-valid (scope-bit-granted? req-scope-bit cert-scope-mask)))
+    (if (and sig-valid time-valid epoch-valid scope-valid) 1 0)))
+
+;; 2. Formal Listener Isolation Policy Verifier
+;; Returns 1 (ALLOW) or 0 (DENY)
+(define (verify-listener-isolation role has-cert cert-ok active-humans)
+  (let ((humans-ok (and (>= active-humans 0) (<= active-humans 2)))
+        (role-gate-ok
+          (if (= role ROLE-AGENT-LISTENER)
+              (and (= has-cert 1) (= cert-ok 1))
+              (if (or (= role ROLE-INITIATOR) (= role ROLE-JOINER))
+                  (if (= has-cert 0)
+                      (= cert-ok 0)
+                      (and (= has-cert 1) (= cert-ok 1)))
+                  #f))))
+    (if (and humans-ok role-gate-ok) 1 0)))
+
+;; ============================================================================
+;; Built-in Formal Verification Vector (executed by WASM main() & JIT runner)
+;; ============================================================================
+
+;; Agent cert allow cases
+(define t-cert-allow-single-scope
+  (verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 SCOPE-DROP-LISTEN 5))
+(define t-cert-allow-higher-epoch
+  (verify-agent-cert 1 1700000000 1700000000 1700003600 5 3 SCOPE-WHISPER-READ 63))
+(define t-cert-allow-multi-scope
+  (verify-agent-cert 1 1700001000 1700000000 1700003600 1 1 (+ SCOPE-DROP-LISTEN SCOPE-STREAM-VIEW) (+ SCOPE-DROP-LISTEN SCOPE-STREAM-VIEW SCOPE-WHISPER-READ)))
+
+;; Agent cert deny cases
+(define t-cert-deny-bad-sig
+  (verify-agent-cert 0 1700000500 1700000000 1700003600 2 2 SCOPE-DROP-LISTEN 63))
+(define t-cert-deny-expired-exact
+  (verify-agent-cert 1 1700003600 1700000000 1700003600 2 2 SCOPE-DROP-LISTEN 63))
+(define t-cert-deny-not-yet-valid
+  (verify-agent-cert 1 1699999999 1700000000 1700003600 2 2 SCOPE-DROP-LISTEN 63))
+(define t-cert-deny-revoked-epoch
+  (verify-agent-cert 1 1700000500 1700000000 1700003600 1 2 SCOPE-DROP-LISTEN 63))
+(define t-cert-deny-missing-scope
+  (verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 SCOPE-MESH-EXPOSE (+ SCOPE-DROP-LISTEN SCOPE-WHISPER-READ)))
+(define t-cert-deny-zero-scope
+  (verify-agent-cert 1 1700000500 1700000000 1700003600 2 2 0 63))
+
+;; Listener isolation allow cases
+(define t-iso-allow-human-init     (verify-listener-isolation ROLE-INITIATOR 0 0 1))
+(define t-iso-allow-human-joiner   (verify-listener-isolation ROLE-JOINER 0 0 2))
+(define t-iso-allow-approved-agent (verify-listener-isolation ROLE-AGENT-LISTENER 1 1 2))
+(define t-iso-allow-cert-role0     (verify-listener-isolation ROLE-INITIATOR 1 1 1))
+
+;; Listener isolation deny cases
+(define t-iso-deny-unapproved-agent-nocert (verify-listener-isolation ROLE-AGENT-LISTENER 0 0 2))
+(define t-iso-deny-unapproved-agent-badcert (verify-listener-isolation ROLE-AGENT-LISTENER 1 0 2))
+(define t-iso-deny-agent-role0-badcert     (verify-listener-isolation ROLE-INITIATOR 1 0 1))
+(define t-iso-deny-agent-role1-badcert     (verify-listener-isolation ROLE-JOINER 1 0 2))
+(define t-iso-deny-three-humans            (verify-listener-isolation ROLE-AGENT-LISTENER 1 1 3))
+(define t-iso-deny-unknown-role            (verify-listener-isolation 3 1 1 1))
+
+;; Aggregate pass indicators (1 = pass, 0 = fail)
+(define agent-cert-policy-pass
+  (if (and (= t-cert-allow-single-scope 1)
+           (= t-cert-allow-higher-epoch 1)
+           (= t-cert-allow-multi-scope 1)
+           (= t-cert-deny-bad-sig 0)
+           (= t-cert-deny-expired-exact 0)
+           (= t-cert-deny-not-yet-valid 0)
+           (= t-cert-deny-revoked-epoch 0)
+           (= t-cert-deny-missing-scope 0)
+           (= t-cert-deny-zero-scope 0))
+      1 0))
+
+(define listener-isolation-pass
+  (if (and (= t-iso-allow-human-init 1)
+           (= t-iso-allow-human-joiner 1)
+           (= t-iso-allow-approved-agent 1)
+           (= t-iso-allow-cert-role0 1)
+           (= t-iso-deny-unapproved-agent-nocert 0)
+           (= t-iso-deny-unapproved-agent-badcert 0)
+           (= t-iso-deny-agent-role0-badcert 0)
+           (= t-iso-deny-agent-role1-badcert 0)
+           (= t-iso-deny-three-humans 0)
+           (= t-iso-deny-unknown-role 0))
+      1 0))
+
+(define all-pass
+  (if (and (= agent-cert-policy-pass 1)
+           (= listener-isolation-pass 1))
+      1 0))
+
+;; Emit structured numeric witness lines (matches eshkol_wasm_runner.js convention)
+(display agent-cert-policy-pass) (newline)
+(display listener-isolation-pass) (newline)
+(display all-pass) (newline)

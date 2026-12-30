@@ -231,6 +231,15 @@ test('Drop Security #4: 3rd-party senderId posting to a locked 2-party room gets
     const body3 = await r3.json();
     assert.match(body3.error, /Room is locked to 2 authorized participants/);
 
+    // Anonymous (empty senderId) POST to locked 2-party room must also be rejected with HTTP 403
+    const rAnon = await fetch(`${base}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId, opaqueEnvelope: { kind: 'qveil_hs2' } }),
+    });
+    assert.equal(rAnon.status, 403);
+    assert.match((await rAnon.json()).error, /Room is locked to 2 authorized participants/);
+
     // Original participants can still post
     const r4 = await fetch(`${base}/api/qveil/relay`, {
       method: 'POST',
@@ -264,8 +273,12 @@ test('Drop Security #5: ackSeq prunes already-received chunk messages (seq > 2) 
       assert.equal(r.status, 200);
     }
 
-    // Poll with ackSeq=5 (prunes seq 3, 4, 5; keeps handshake seq 1, 2 and unacked seq 6)
-    const afterAck = await fetch(`${base}/api/qveil/poll?roomId=${roomId}&since=0&ackSeq=5`).then((r) => r.json());
+    // Unauthenticated poll with ackSeq=5 (no senderId / intruder senderId) must NOT prune messages
+    const unauthAck = await fetch(`${base}/api/qveil/poll?roomId=${roomId}&since=0&ackSeq=5`).then((r) => r.json());
+    assert.deepEqual(unauthAck.messages.map((m) => m.seq), [1, 2, 3, 4, 5, 6]);
+
+    // Authorized participant poll with ackSeq=5 (prunes seq 3, 4, 5; keeps handshake seq 1, 2 and unacked seq 6)
+    const afterAck = await fetch(`${base}/api/qveil/poll?roomId=${roomId}&since=0&ackSeq=5&senderId=bob-id`).then((r) => r.json());
     const seqs = afterAck.messages.map((m) => m.seq);
     assert.deepEqual(seqs, [1, 2, 6]);
   } finally {
@@ -412,12 +425,12 @@ test('Drop Security #6: Out-of-order delivery & 10% simulated chunk drop recover
     for (let i = 0; i < totalChunks; i++) ordered.push(rxMap.get(i));
     assert.deepEqual(Buffer.concat(ordered), payload);
 
-    // Verify sliding replay window rejects packets older than rxHighest - 64
+    // Verify sliding replay window rejects packets older than rxHighest - 256
     assert.equal(bob._checkReplayWindow(bob.rxHighest), false);
-    bob.rxHighest = 100;
+    bob.rxHighest = 300;
     bob.rxBitmap = 1n;
-    assert.equal(bob._checkReplayWindow(36), false); // 100 - 36 === 64 (too old)
-    assert.equal(bob._checkReplayWindow(37), true);  // 100 - 37 === 63 (in window)
+    assert.equal(bob._checkReplayWindow(44), false); // 300 - 44 === 256 (too old)
+    assert.equal(bob._checkReplayWindow(45), true);  // 300 - 45 === 255 (in window)
 
     alice.stop();
     bob.stop();
@@ -426,13 +439,18 @@ test('Drop Security #6: Out-of-order delivery & 10% simulated chunk drop recover
   }
 });
 
-test('Drop UI & Static Assets: /drop serves v=20261230h, Bot Shield, Pairing PIN UI, and 50 GB streaming drop.js', async () => {
+test('Drop UI & Static Assets: /drop serves v=20261230j, Bot Shield, Pairing PIN UI, Live PQ Stream, and 50 GB streaming drop.js', async () => {
   const srv = createWorkbenchServer();
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
   try {
-    const html = await (await fetch(`${base}/drop`)).text();
-    assert.ok(html.includes('?v=20261230h'));
+    const htmlRes = await fetch(`${base}/drop`);
+    const csp = htmlRes.headers.get('content-security-policy') || '';
+    assert.ok(csp.includes("media-src 'self' blob:"));
+    assert.ok(csp.includes("connect-src 'self'"));
+    const html = await htmlRes.text();
+    assert.ok(html.includes('?v=20261230j'));
+    assert.ok(html.includes('/qveil_livestream.js?v=20261230j'));
     assert.ok(html.includes('Encrypted Room Ready — Click to Join'));
     assert.ok(html.includes('Generate 6-Digit PIN'));
     assert.ok(html.includes('50 GB'));
