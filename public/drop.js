@@ -11,6 +11,46 @@
   const pendingAcks = new Map();
   let pqc = null;
   let client = null;
+  let roomExpiryTimer = null;
+  let hs1WarnTimer = null;
+
+  function clearRoomTimers() {
+    if (roomExpiryTimer) { clearInterval(roomExpiryTimer); roomExpiryTimer = null; }
+    if (hs1WarnTimer) { clearTimeout(hs1WarnTimer); hs1WarnTimer = null; }
+  }
+
+  function formatCountdown(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+  }
+
+  function humanizeState(state, role) {
+    if (state === 'awaiting_hs2') return 'Waiting for your peer to click Join… (keep this tab open)';
+    if (state === 'awaiting_hs1') return 'Looking for room creator…';
+    if (state === 'processing_hs1' || state === 'processing_hs2' || state === 'processing_hs3' || state === 'awaiting_hs3') {
+      return 'Verifying post-quantum keys (X25519 + ML-KEM-1024 + HQC-256 + ML-DSA-87)…';
+    }
+    return role === 'initiator' ? 'Preparing secure room…' : 'Connecting…';
+  }
+
+  function humanizeError(raw) {
+    const s = String(raw || 'Handshake or decryption failed');
+    if (s.includes('403') || s.toLowerCase().includes('locked to 2')) {
+      return 'This room is already locked to 2 participants. Ask the sender for a fresh link.';
+    }
+    if (s.toLowerCase().includes('mismatch') || s.toLowerCase().includes('mitm')) {
+      return 'Security block: Initiator key fingerprint did not match the link (possible tampering or expired room).';
+    }
+    if (s.includes('OperationError') || s.toLowerCase().includes('decrypt')) {
+      return 'Decryption failed — double-check that both peers entered the exact same 6-digit Pairing PIN.';
+    }
+    if (s.includes('413') || s.toLowerCase().includes('too large')) {
+      return 'Chunk rejected (payload too large). Please refresh the page and retry.';
+    }
+    return s;
+  }
   let pendingInvite = null;
 
   function randomRoomId() {
@@ -143,10 +183,13 @@
 
   async function startRoom(roomId, role, { pairingPin = '', expectedInitiatorKeyHash = '' } = {}) {
     try {
-      if ($('wait-status')) $('wait-status').textContent = 'Loading Moonlab PQC WASM & generating keys...';
-      if ($('bot-shield-status')) $('bot-shield-status').textContent = 'Loading Moonlab PQC WASM & verifying initiator...';
+      clearRoomTimers();
+      if ($('wait-status')) $('wait-status').textContent = 'Loading post-quantum cryptography (Moonlab WASM)…';
+      if ($('bot-shield-status')) $('bot-shield-status').textContent = 'Loading post-quantum cryptography & checking room…';
       await ensurePqc();
       if (client) client.stop();
+      const createdAt = Date.now();
+      const ttlMs = 10 * 60 * 1000;
       client = new QVeilLiveRoom.QVeilRoomClient({
         baseUrl: '',
         roomId,
@@ -156,6 +199,7 @@
         expectedInitiatorKeyHash,
         onStatus(st) {
           if (st.state === 'connected') {
+            clearRoomTimers();
             $('view-start').classList.add('hidden');
             $('view-room').classList.remove('hidden');
             $('sas-code').textContent = st.sas;
@@ -169,7 +213,8 @@
               `Quantum-safe mutual handshake complete (X25519 + ML-KEM-1024 + HQC-256 + ML-DSA-87 + Ed25519${st.pinBound ? ' + Pairing PIN' : ''}). Room locked to 2 authorized peers.`
             );
           } else if (st.state === 'error') {
-            const errMsg = 'Security error: ' + (st.error || 'Handshake or decryption failed');
+            clearRoomTimers();
+            const errMsg = humanizeError(st.error);
             if ($('wait-status')) $('wait-status').textContent = errMsg;
             if ($('bot-shield-status')) $('bot-shield-status').textContent = errMsg;
             $('crypto-pill').textContent = errMsg;
@@ -177,8 +222,37 @@
               appendMsg('sys', `<span style="color:var(--err);">${esc(errMsg)}</span>`);
             }
           } else {
-            if ($('wait-status')) $('wait-status').textContent = 'State: ' + st.state + '...';
-            if ($('bot-shield-status')) $('bot-shield-status').textContent = 'State: ' + st.state + '...';
+            const label = humanizeState(st.state, role);
+            if (st.state === 'awaiting_hs2' && !roomExpiryTimer) {
+              const updateTimer = () => {
+                const remSec = Math.ceil((createdAt + ttlMs - Date.now()) / 1000);
+                if (remSec <= 0) {
+                  clearRoomTimers();
+                  if (client && client.state !== 'connected') client.stop();
+                  const expMsg = 'Room expired (10-minute RAM-only limit). Click Create Quantum-Safe Room for a fresh link.';
+                  if ($('wait-status')) $('wait-status').textContent = expMsg;
+                  $('crypto-pill').textContent = 'Room Expired';
+                  return;
+                }
+                if ($('wait-status')) {
+                  $('wait-status').textContent = `${label} · Expires in ${formatCountdown(remSec)}`;
+                }
+              };
+              updateTimer();
+              roomExpiryTimer = setInterval(updateTimer, 1000);
+            } else {
+              if ($('wait-status')) $('wait-status').textContent = label;
+              if ($('bot-shield-status')) $('bot-shield-status').textContent = label;
+            }
+            if (st.state === 'awaiting_hs1' && !hs1WarnTimer) {
+              hs1WarnTimer = setTimeout(() => {
+                if (client && client.state === 'awaiting_hs1') {
+                  const notFoundMsg = 'Room not found or expired (rooms live in RAM for 10 minutes). Ask the sender for a fresh link and to keep their tab open.';
+                  if ($('bot-shield-status')) $('bot-shield-status').textContent = notFoundMsg;
+                  if ($('wait-status')) $('wait-status').textContent = notFoundMsg;
+                }
+              }, 5000);
+            }
           }
         },
         onPeerJoined() {

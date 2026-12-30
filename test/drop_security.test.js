@@ -279,7 +279,7 @@ test('Drop UI & Static Assets: /drop serves v=20261230d, Bot Shield, Pairing PIN
   const base = `http://127.0.0.1:${srv.address().port}`;
   try {
     const html = await (await fetch(`${base}/drop`)).text();
-    assert.ok(html.includes('?v=20261230e'));
+    assert.ok(html.includes('?v=20261230f'));
     assert.ok(html.includes('Encrypted Room Ready — Click to Join'));
     assert.ok(html.includes('Generate 6-Digit PIN'));
     assert.ok(html.includes('50 GB'));

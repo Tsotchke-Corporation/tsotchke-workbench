@@ -279,17 +279,19 @@
     }
 
     async _dualVerify(pubId, digest, sigs) {
-      if (!pubId || !pubId.ed25519PubB64 || !pubId.mldsa87PubB64 || !sigs) return false;
+      if (!pubId || !pubId.ed25519PubB64 || !pubId.mldsa87PubB64 || !sigs) return { ok: false, reason: 'missing identity or signature fields' };
       const edRaw = fromB64(pubId.ed25519PubB64);
       const dsaRaw = fromB64(pubId.mldsa87PubB64);
       if (pubId.scopedIdHex && pubId.scopeRole) {
         const expectedHex = toHex(this.pqc.sha3_256(concatBytes(encUtf8(`qip01-id:${pubId.scopeRole}:`), edRaw, dsaRaw)));
-        if (pubId.scopedIdHex !== expectedHex) return false;
+        if (pubId.scopedIdHex !== expectedHex) return { ok: false, reason: 'scopedIdHex mismatch' };
       }
       const edPub = await subtle().importKey('raw', edRaw, { name: 'Ed25519' }, false, ['verify']);
       const edOk = await subtle().verify({ name: 'Ed25519' }, edPub, fromB64(sigs.ed25519SigB64), digest);
-      if (!edOk) return false;
-      return this.pqc.mldsa87Verify(dsaRaw, digest, fromB64(sigs.mldsa87SigB64));
+      if (!edOk) return { ok: false, reason: `Ed25519 verify failed (digest=${toHex(digest).slice(0, 12)})` };
+      const dsaOk = this.pqc.mldsa87Verify(dsaRaw, digest, fromB64(sigs.mldsa87SigB64));
+      if (!dsaOk) return { ok: false, reason: `ML-DSA-87 verify failed (digest=${toHex(digest).slice(0, 12)})` };
+      return { ok: true, reason: 'ok' };
     }
 
     async _activateSession(xShared, kemShared, hqcShared, t123Hash) {
@@ -451,8 +453,8 @@
         this.state = 'processing_hs2';
         const { responderSigs, ...msg2Body } = env;
         const t12Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ msg1: this._msg1, msg2Body })));
-        const ok = await this._dualVerify(msg2Body.responderIdentity, t12Hash, responderSigs);
-        if (!ok) throw new Error('Q-Veil handshake rejected: invalid Responder ML-DSA-87/Ed25519 signature');
+        const vResp = await this._dualVerify(msg2Body.responderIdentity, t12Hash, responderSigs);
+        if (!vResp.ok) throw new Error(`Q-Veil handshake rejected: invalid Responder signature (${vResp.reason})`);
 
         const xShared = await x25519Shared(this._iEphX.privateKey, fromB64(msg2Body.responderX25519B64));
         const kemShared = this.pqc.mlkem1024Decaps(fromB64(msg2Body.mlkemCiphertextB64), this._iEphKem.secretKey);
@@ -476,8 +478,8 @@
         this.state = 'processing_hs3';
         const { initiatorSigs, ...msg3Body } = env;
         const t123Hash = this.pqc.sha3_256(encUtf8(JSON.stringify({ t12HashHex: toHex(this._rPending.t12Hash), msg3Body })));
-        const ok = await this._dualVerify(msg3Body.initiatorIdentity, t123Hash, initiatorSigs);
-        if (!ok) throw new Error('Q-Veil handshake rejected: invalid Initiator ML-DSA-87/Ed25519 signature');
+        const vInit = await this._dualVerify(msg3Body.initiatorIdentity, t123Hash, initiatorSigs);
+        if (!vInit.ok) throw new Error(`Q-Veil handshake rejected: invalid Initiator signature (${vInit.reason})`);
 
         const verifiedIdHex = (msg3Body.initiatorIdentity && msg3Body.initiatorIdentity.scopedIdHex) || '';
         if (
