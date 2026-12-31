@@ -115,14 +115,14 @@ function buildAllGalleryFixtures() {
 
 const GALLERY = buildAllGalleryFixtures();
 
-// Bounded, ephemeral, zero-knowledge Q-Veil opaque-ciphertext relay (10m TTL, max 128 rooms, 2048 msgs/room, 16 MiB/room, 192 MiB global RAM cap)
+// Bounded, ephemeral, zero-knowledge Q-Veil opaque-ciphertext relay (10m TTL, max 128 rooms, 2048 msgs/room, 32 MiB/room, 192 MiB global RAM cap)
 const QVEIL_ROOMS = new Map();
 const QVEIL_MAX_ROOMS = 128;
 const QVEIL_MAX_ROOMS_PER_IP = 8;
 const QVEIL_MAX_MSGS_PER_ROOM = 2048;
 const QVEIL_MAX_SSE_PER_ROOM = 4;
 const QVEIL_MAX_BROADCAST_SSE = 64;
-const QVEIL_MAX_BYTES_PER_ROOM = 16 * 1024 * 1024;
+const QVEIL_MAX_BYTES_PER_ROOM = 32 * 1024 * 1024;
 const QVEIL_MAX_GLOBAL_BYTES = 192 * 1024 * 1024;
 const QVEIL_SSE_MAX_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
 const QVEIL_TTL_MS = 10 * 60 * 1000;
@@ -1472,7 +1472,12 @@ function pruneQveilAckedMessages(room, ackSeq, senderId) {
 function enforceQveilRoomCap(room, maxBytesPerRoom = QVEIL_MAX_BYTES_PER_ROOM) {
   if (!room) return;
   while (room.bytes > maxBytesPerRoom && room.messages.length > 1) {
-    const dropIdx = room.messages.findIndex((m) => (room.mode === 'broadcast' ? !m._pinned : m.seq > 2));
+    // Always evict oldest non-pinned binary chunks FIRST before ever touching tiny JSON control frames
+    // (file_start, file_ack, file_nack, file_complete, file_ack_probe, chat).
+    let dropIdx = room.messages.findIndex((m) => m.isBinary && (room.mode === 'broadcast' ? !m._pinned : m.seq > 2));
+    if (dropIdx === -1 || dropIdx === room.messages.length - 1) {
+      dropIdx = room.messages.findIndex((m) => (room.mode === 'broadcast' ? !m._pinned : m.seq > 2));
+    }
     if (dropIdx === -1 || dropIdx === room.messages.length - 1) break;
     const [dropped] = room.messages.splice(dropIdx, 1);
     if (dropped) {
@@ -1543,9 +1548,12 @@ function enforceQveilGlobalCap(protectedRoomId) {
   if (qveilGlobalBytes > QVEIL_MAX_GLOBAL_BYTES && protectedRoomId && QVEIL_ROOMS.has(protectedRoomId)) {
     const room = QVEIL_ROOMS.get(protectedRoomId);
     while (qveilGlobalBytes > QVEIL_MAX_GLOBAL_BYTES && room.messages.length > 1) {
-      const dropIdx = room.mode === 'broadcast'
-        ? room.messages.findIndex((m) => !m._pinned)
-        : 0;
+      let dropIdx = room.messages.findIndex((m) => m.isBinary && (room.mode === 'broadcast' ? !m._pinned : m.seq > 2));
+      if (dropIdx === -1) {
+        dropIdx = room.mode === 'broadcast'
+          ? room.messages.findIndex((m) => !m._pinned)
+          : 0;
+      }
       if (dropIdx === -1) break;
       const [dropped] = room.messages.splice(dropIdx, 1);
       if (dropped) {
@@ -2523,6 +2531,13 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, admitRes.statusCode, { error: admitRes.error });
         }
         const room = admitRes.room;
+        // Opportunistic ackSeq pruning on POST /relay so file_ack/file_complete/chat frees received peer chunks immediately
+        const rawRelayAckSeq = Number(body.ackSeq !== undefined ? body.ackSeq : (urlObj.searchParams.get('ackSeq') || '0'));
+        const relayAckSeq = Number.isFinite(rawRelayAckSeq) && rawRelayAckSeq > 2 ? Math.floor(rawRelayAckSeq) : 0;
+        const relayInstanceId = String(body.instanceId !== undefined ? body.instanceId : (urlObj.searchParams.get('instanceId') || '')).trim().toLowerCase();
+        if (relayAckSeq > 2 && (!relayInstanceId || relayInstanceId === serverInstanceId) && room.participants.has(rawSenderId)) {
+          pruneQveilAckedMessages(room, relayAckSeq, rawSenderId);
+        }
         const approxBytes = Buffer.byteLength(JSON.stringify(body.opaqueEnvelope), 'utf8');
         const seq = room.nextSeq++;
         room.updatedAt = now;
@@ -2617,6 +2632,13 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, admitRes.statusCode, { error: admitRes.error });
         }
         const room = admitRes.room;
+        // Opportunistic ackSeq pruning on POST /relay-bin so bidirectional senders free received peer chunks immediately
+        const rawBinAckSeq = Number(urlObj.searchParams.get('ackSeq') || '0');
+        const binAckSeq = Number.isFinite(rawBinAckSeq) && rawBinAckSeq > 2 ? Math.floor(rawBinAckSeq) : 0;
+        const binInstanceId = String(urlObj.searchParams.get('instanceId') || '').trim().toLowerCase();
+        if (binAckSeq > 2 && (!binInstanceId || binInstanceId === serverInstanceId) && room.participants.has(rawSenderId)) {
+          pruneQveilAckedMessages(room, binAckSeq, rawSenderId);
+        }
         const seq = room.nextSeq++;
         room.updatedAt = now;
         const pinType = parseQveilPin(
@@ -2796,7 +2818,7 @@ function createWorkbenchServer(options = {}) {
             return;
           }
           try {
-            res.write(': keepalive\n\n');
+            res.write(`event: ping\ndata:{"ts":${Date.now()}}\n\n`);
           } catch {
             cleanup();
           }

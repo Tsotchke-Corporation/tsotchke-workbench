@@ -12,15 +12,19 @@
   const OPFS_THRESHOLD_BYTES = 32 * 1024 * 1024; // > 32 MB auto-streams to OPFS disk (createWritable or SyncAccessHandle worker)
   const CONCURRENCY = 4; // 4-way parallel binary upload pipeline
   const ACK_WINDOW_CHUNKS = 24; // Flow-control window (12 MiB in flight)
-  const ACK_CADENCE_CHUNKS = 8; // Receiver sends ACK every 8 chunks so 4-way pipeline stays full
+  const ACK_CADENCE_CHUNKS = 4; // Receiver sends ACK every 4 chunks (2 MiB) so 4-way pipeline never stalls
   const ACK_STALL_TIMEOUT_MS = 60_000; // Fail cleanly if receiver stalls > 60s without ACKs
+  const SENDER_PROBE_INTERVAL_MS = 3000; // Active sender ACK probe & forced relay poll while waiting on window
   const NACK_BATCH_LIMIT = 32; // Max missing chunk indices tracked per file_nack (burst capped to ACK_WINDOW_CHUNKS)
   const STALL_NACK_MS = 6000; // Auto-NACK if no new chunk arrives for 6 seconds
   const OUTGOING_TTL_MS = 10 * 60 * 1000; // Expire genuinely IDLE outbound transfers after 10 min of inactivity
-  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261230t';
-  const SW_URL = '/qveil_drop_sw.js?v=20261230t';
+  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261231a';
+  const SW_URL = '/qveil_drop_sw.js?v=20261231a';
+  const OPFS_MAIN_INIT_TIMEOUT_MS = 8_000;
   const OPFS_WORKER_INIT_TIMEOUT_MS = 15_000;
   const OPFS_WORKER_OP_TIMEOUT_MS = 60_000;
+  const MAX_ORPHAN_TRANSFERS = 4;
+  const ORPHAN_TTL_MS = 60_000;
   const AUTO_DOWNLOAD_STORAGE_KEY = 'qveil_drop_auto_download';
   const VAULT_MANIFEST_NAME = 'qveil-completed-vault.json';
   const VAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours local OPFS vault retention
@@ -36,6 +40,10 @@
   const incomingFiles = new Map();
   const outgoingFiles = new Map();
   const pendingAcks = new Map();
+  const orphanChunksByTransfer = new Map();
+  const completedIncomingIds = new Set();
+  const abortedIncomingIds = new Set();
+  let missingChunkNackTimer = null;
   const burnCleanupUrls = new Set();
   const burnCleanupTimers = new Set();
   const pendingVisibilityDownloads = new Map();
@@ -1043,19 +1051,35 @@
     }
     const fileName = `qveil-${transferId}.bin`;
     activeOpfsFileNames.add(fileName);
+    let timer = null;
     try {
-      const root = await nav.storage.getDirectory();
-      const handle = await root.getFileHandle(fileName, { create: true });
-      if (!handle || typeof handle.createWritable !== 'function') {
-        if (!resume) await root.removeEntry(fileName).catch(() => {});
+      const openPromise = (async () => {
+        const root = await nav.storage.getDirectory();
+        const handle = await root.getFileHandle(fileName, { create: true });
+        if (!handle || typeof handle.createWritable !== 'function') {
+          if (!resume) await root.removeEntry(fileName).catch(() => {});
+          return null;
+        }
+        const writable = await handle.createWritable(resume ? { keepExistingData: true } : undefined);
+        return { mode: 'opfs', root, fileName, handle, writable };
+      })();
+      const res = await Promise.race([
+        openPromise,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), OPFS_MAIN_INIT_TIMEOUT_MS);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+      if (!res) {
         activeOpfsFileNames.delete(fileName);
         return null;
       }
-      const writable = await handle.createWritable(resume ? { keepExistingData: true } : undefined);
-      return { mode: 'opfs', root, fileName, handle, writable };
+      return res;
     } catch (_e) {
       activeOpfsFileNames.delete(fileName);
       return null;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -1314,11 +1338,30 @@
     }
   }
 
+  function rememberBoundedId(set, id, maxSize = 256) {
+    if (!id) return;
+    set.add(id);
+    if (set.size > maxSize) {
+      const oldest = set.values().next().value;
+      set.delete(oldest);
+    }
+  }
+
+  function pruneStaleOrphanChunks(now = Date.now()) {
+    for (const [tid, entry] of orphanChunksByTransfer.entries()) {
+      if (!entry || now - entry.createdAt >= ORPHAN_TTL_MS) {
+        orphanChunksByTransfer.delete(tid);
+      }
+    }
+  }
+
   async function abortIncomingTransfer(st, errorMessage) {
     if (!st || st.aborted) return;
     st.aborted = true;
     clearStallTimer(st);
     incomingFiles.delete(st.transferId);
+    orphanChunksByTransfer.delete(st.transferId);
+    rememberBoundedId(abortedIncomingIds, st.transferId);
     if (st.webLock) { st.webLock.release(); st.webLock = null; }
     if (st.heartbeatHeld) { st.heartbeatHeld = false; releaseTransferHeartbeat(); }
     if (st.writable) {
@@ -1363,6 +1406,7 @@
     if (canSendControlToRoom(client)) {
       client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
     }
+    rememberBoundedId(completedIncomingIds, st.transferId);
     const url = URL.createObjectURL(blob);
     burnCleanupUrls.add(url);
     const dlId = 'dl-' + st.transferId;
@@ -1444,6 +1488,7 @@
       if (canSendControlToRoom(client)) {
         client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
       }
+      rememberBoundedId(completedIncomingIds, st.transferId);
       const safeName = sanitizeDownloadFilename(st.name);
       if (fileName) {
         await addCompletedVaultEntry({
@@ -2506,12 +2551,24 @@
     if (!st || st.aborted || st.closed || st.receivedSet.size >= st.totalChunks) return [];
     if (st.mode === 'awaiting_disk' || st.opfsPending) return [];
     const bufferedCount = st.buffered ? st.buffered.size : 0;
-    const availableWindow = Math.max(0, ackWindowChunks - bufferedCount);
-    if (availableWindow === 0) return [];
-    const limit = Math.min(batchLimit, availableWindow);
     const baseIdx = (st.mode === 'disk' || st.mode === 'opfs')
       ? (st.nextWriteIndex || 0)
       : Math.max(0, (st.contiguousAck !== undefined ? st.contiguousAck : -1) + 1);
+    const availableWindow = Math.max(0, ackWindowChunks - bufferedCount);
+    // If st.buffered is full ONLY because baseIdx is missing (head-of-line gap), still request
+    // up to 4 blocking gap chunks below the highest buffered index so disk writes unblock!
+    if (availableWindow === 0) {
+      if (!st.receivedSet.has(baseIdx) && baseIdx < st.totalChunks) {
+        const blocking = [];
+        const scanEnd = Math.min(st.totalChunks, baseIdx + ackWindowChunks);
+        for (let i = baseIdx; i < scanEnd && blocking.length < 4; i++) {
+          if (!st.receivedSet.has(i)) blocking.push(i);
+        }
+        return blocking;
+      }
+      return [];
+    }
+    const limit = Math.min(batchLimit, availableWindow);
     const windowEnd = Math.min(st.totalChunks, baseIdx + ackWindowChunks);
     const missing = [];
     for (let i = 0; i < windowEnd && missing.length < limit; i++) {
@@ -2583,9 +2640,18 @@
     while (st.buffered.has(st.nextWriteIndex)) {
       const chunkBytes = st.buffered.get(st.nextWriteIndex);
       st.buffered.delete(st.nextWriteIndex);
-      await st.writable.write(chunkBytes);
+      try {
+        await st.writable.write(chunkBytes);
+      } catch (writeErr) {
+        await abortIncomingTransfer(
+          st,
+          `Disk stream write failed for ${st.name}: ${writeErr && writeErr.message ? writeErr.message : String(writeErr)}`
+        );
+        return;
+      }
       st.nextWriteIndex += 1;
       if (canSendControlToRoom(client) && (st.nextWriteIndex % ACK_CADENCE_CHUNKS === 0 || st.nextWriteIndex === st.totalChunks)) {
+        st.lastAckedSent = st.nextWriteIndex - 1;
         client.sendEncrypted({ type: 'file_ack', transferId: st.transferId, index: st.nextWriteIndex - 1 }).catch(() => {});
       }
     }
@@ -2650,6 +2716,7 @@
           if (canSendControlToRoom(client)) {
             client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
           }
+          rememberBoundedId(completedIncomingIds, st.transferId);
           const safeName = sanitizeDownloadFilename(st.name);
           if (st.opfsFileName) {
             await addCompletedVaultEntry({
@@ -2688,6 +2755,7 @@
           if (canSendControlToRoom(client)) {
             client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
           }
+          rememberBoundedId(completedIncomingIds, st.transferId);
           appendMsg(
             'peer',
             `<strong>Encrypted File Saved Directly to Disk:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;5 MB RAM)`
@@ -2783,8 +2851,42 @@
   }
 
   async function handleIncomingFileChunk(meta, bytes) {
+    if (!meta || !meta.transferId || typeof meta.transferId !== 'string') return;
     const st = incomingFiles.get(meta.transferId);
-    if (!st || st.aborted || st.closed) return;
+    if (!st) {
+      if (completedIncomingIds.has(meta.transferId)) {
+        if (canSendControlToRoom(client)) {
+          client.sendEncrypted({ type: 'file_complete', transferId: meta.transferId }).catch(() => {});
+        }
+        return;
+      }
+      if (abortedIncomingIds.has(meta.transferId)) return;
+      if (!Number.isInteger(meta.index) || meta.index < 0 || meta.index >= ACK_WINDOW_CHUNKS * 4) return;
+      if (meta.chunkSha256) {
+        const gotHash = await sha256Hex(bytes);
+        if (gotHash !== meta.chunkSha256) return;
+      }
+      const now = Date.now();
+      pruneStaleOrphanChunks(now);
+      let orphan = orphanChunksByTransfer.get(meta.transferId);
+      if (!orphan) {
+        if (orphanChunksByTransfer.size >= MAX_ORPHAN_TRANSFERS) {
+          const oldestKey = orphanChunksByTransfer.keys().next().value;
+          orphanChunksByTransfer.delete(oldestKey);
+        }
+        orphan = { chunks: new Map(), createdAt: now, lastNeedStartAt: 0 };
+        orphanChunksByTransfer.set(meta.transferId, orphan);
+      }
+      if (orphan.chunks.size < ACK_WINDOW_CHUNKS && !orphan.chunks.has(meta.index)) {
+        orphan.chunks.set(meta.index, { meta, bytes });
+      }
+      if (canSendControlToRoom(client) && now - orphan.lastNeedStartAt >= 2000) {
+        orphan.lastNeedStartAt = now;
+        client.sendEncrypted({ type: 'file_need_start', transferId: meta.transferId }).catch(() => {});
+      }
+      return;
+    }
+    if (st.aborted || st.closed) return;
     if (!Number.isInteger(meta.index) || meta.index < 0 || meta.index >= st.totalChunks) return;
 
     // Incremental per-chunk SHA-256 verification before writing or transferring ownership to worker
@@ -3369,6 +3471,19 @@
             livestreamCtrl: livestream,
           });
         },
+        onBinaryChunkMissing() {
+          // Immediately trigger missing-chunk NACK & ACK sync instead of waiting 6s when a chunk returns 404/fails!
+          if (missingChunkNackTimer) return;
+          missingChunkNackTimer = setTimeout(() => {
+            missingChunkNackTimer = null;
+            for (const st of incomingFiles.values()) {
+              if (!st || st.aborted || st.closed || st.opfsPending || st.mode === 'awaiting_disk') continue;
+              if (st.receivedSet.size < st.totalChunks) {
+                requestMissingChunks(st);
+              }
+            }
+          }, 300);
+        },
         async onBinaryMessage(meta, payloadBytes) {
           if (meta && meta.type === 'file_chunk') {
             await handleIncomingFileChunk(meta, payloadBytes);
@@ -3466,20 +3581,67 @@
               if (out.doneResolve) out.doneResolve();
               appendMsg('sys', `Peer verified &amp; saved 100% of ${esc(out.file.name)}`);
             }
+          } else if (msg.type === 'file_need_start') {
+            const out = outgoingFiles.get(msg.transferId);
+            if (!out || out.expired || out.completed || out.isBroadcast) return;
+            const now = Date.now();
+            if (now - (out.lastStartResendAt || 0) < 1500) return;
+            out.lastStartResendAt = now;
+            touchOutgoingTransfer(out, now);
+            if (out.fileStartPayload && canSendControlToRoom(client)) {
+              client.sendEncrypted(out.fileStartPayload).catch(() => {});
+            }
+          } else if (msg.type === 'file_ack_probe') {
+            if (!msg.transferId || typeof msg.transferId !== 'string') return;
+            if (!canSendControlToRoom(client)) return;
+            if (completedIncomingIds.has(msg.transferId)) {
+              client.sendEncrypted({ type: 'file_complete', transferId: msg.transferId }).catch(() => {});
+              return;
+            }
+            const st = incomingFiles.get(msg.transferId);
+            if (!st) {
+              if (!abortedIncomingIds.has(msg.transferId)) {
+                client.sendEncrypted({ type: 'file_need_start', transferId: msg.transferId }).catch(() => {});
+              }
+              return;
+            }
+            if (st.aborted || st.closed) return;
+            if (st.opfsPending || st.mode === 'awaiting_disk') {
+              st.sentOpfsBackpressure = true;
+              client.sendEncrypted({
+                type: 'file_backpressure',
+                transferId: st.transferId,
+                paused: true,
+                reason: st.opfsPending ? 'initializing_opfs' : 'awaiting_disk',
+              }).catch(() => {});
+              return;
+            }
+            requestMissingChunks(st, { emitAck: true });
           } else if (msg.type === 'file_end') {
             const st = incomingFiles.get(msg.transferId);
             if (!st || st.aborted || st.closed) return;
             st.endReceived = true;
             if (st.receivedSet.size < st.totalChunks && st.mode !== 'awaiting_disk' && !st.opfsPending) {
-              requestMissingChunks(st);
+              const sinceLast = Date.now() - (st.lastChunkAt || 0);
+              if (sinceLast < 1200) {
+                setTimeout(() => {
+                  if (!st.aborted && !st.closed && st.receivedSet.size < st.totalChunks && st.mode !== 'awaiting_disk' && !st.opfsPending) {
+                    requestMissingChunks(st);
+                  }
+                }, 1200 - sinceLast);
+              } else {
+                requestMissingChunks(st);
+              }
             }
           } else if (msg.type === 'file_start') {
             if (!msg.transferId || typeof msg.transferId !== 'string') {
               appendMsg('sys', `<span style="color:var(--err);">Rejected invalid file_start metadata for ${esc(msg.name || 'unknown')}.</span>`);
               return;
             }
-            if (incomingFiles.has(msg.transferId)) {
-              appendMsg('sys', `<span style="color:var(--err);">Ignored duplicate file_start for transfer ${esc(msg.transferId)}.</span>`);
+            if (completedIncomingIds.has(msg.transferId)) {
+              if (canSendControlToRoom(client)) {
+                client.sendEncrypted({ type: 'file_complete', transferId: msg.transferId }).catch(() => {});
+              }
               return;
             }
             const chunkBytes = Number.isInteger(msg.chunkBytes) && msg.chunkBytes > 0 ? msg.chunkBytes : FILE_CHUNK_BYTES;
@@ -3492,6 +3654,23 @@
               msg.totalChunks !== Math.ceil(msg.size / chunkBytes)
             ) {
               appendMsg('sys', `<span style="color:var(--err);">Rejected invalid file_start metadata for ${esc(msg.name || 'unknown')}.</span>`);
+              return;
+            }
+            if (incomingFiles.has(msg.transferId)) {
+              const existing = incomingFiles.get(msg.transferId);
+              if (
+                existing &&
+                existing.size === msg.size &&
+                existing.totalChunks === msg.totalChunks &&
+                existing.chunkBytes === chunkBytes
+              ) {
+                // Idempotent file_start re-sync from sender stall probe: reply with exact ACK/NACK progress!
+                if (!existing.aborted && !existing.closed && !existing.opfsPending && existing.mode !== 'awaiting_disk') {
+                  requestMissingChunks(existing, { emitAck: true });
+                }
+              } else {
+                appendMsg('sys', `<span style="color:var(--err);">Rejected conflicting duplicate file_start for transfer ${esc(msg.transferId)}.</span>`);
+              }
               return;
             }
             const progId = 'rx-' + msg.transferId;
@@ -3685,8 +3864,22 @@
                   }
                 }
               }
+              if (st.sentOpfsBackpressure && canSendControlToRoom(client)) {
+                st.sentOpfsBackpressure = false;
+                client.sendEncrypted({ type: 'file_backpressure', transferId: st.transferId, paused: false }).catch(() => {});
+              }
               if (st.endReceived && !st.closed && !st.aborted && st.receivedSet.size < st.totalChunks) {
                 requestMissingChunks(st);
+              }
+            }
+            // Replay any orphan chunks that arrived before file_start (e.g. out-of-order delivery or eviction recovery)
+            const bufferedOrphans = orphanChunksByTransfer.get(msg.transferId);
+            if (bufferedOrphans) {
+              orphanChunksByTransfer.delete(msg.transferId);
+              const orderedOrphans = Array.from(bufferedOrphans.chunks.entries()).sort((a, b) => a[0] - b[0]);
+              for (const [, entry] of orderedOrphans) {
+                if (st.aborted || st.closed) break;
+                await handleIncomingFileChunk(entry.meta, entry.bytes);
               }
             }
           } else if (msg.type === 'file_chunk') {
@@ -3809,9 +4002,44 @@
                 fatalErr = new Error('File transfer expired after extended inactivity.');
                 return;
               }
-              if (!out.backpressurePaused && Date.now() - stallStartedAt >= ACK_STALL_TIMEOUT_MS) {
+              const waitElapsed = Date.now() - stallStartedAt;
+              if (!out.backpressurePaused && waitElapsed >= ACK_STALL_TIMEOUT_MS) {
                 fatalErr = new Error('File transfer stalled: peer did not acknowledge chunks within 60s.');
                 return;
+              }
+              // Actively self-heal stalls: poll relay directly (bypassing any half-open SSE) and probe peer!
+              const nowMs = Date.now();
+              if (waitElapsed >= SENDER_PROBE_INTERVAL_MS && nowMs - (out.lastProbeAt || 0) >= SENDER_PROBE_INTERVAL_MS) {
+                out.lastProbeAt = nowMs;
+                out.probeCount = (out.probeCount || 0) + 1;
+                if (typeof client.nudgePoll === 'function') {
+                  client.nudgePoll().catch(() => {});
+                }
+                client.sendEncrypted({
+                  type: 'file_ack_probe',
+                  transferId,
+                  highestSent: out.highestSent,
+                  totalChunks,
+                }).catch(() => {});
+                if (out.ackedUpTo === -1 && out.probeCount >= 2 && out.fileStartPayload) {
+                  client.sendEncrypted(out.fileStartPayload).catch(() => {});
+                }
+                const progEl = $(progId);
+                if (progEl) {
+                  const confirmed = Math.max(0, out.ackedUpTo + 1);
+                  progEl.innerHTML = renderProgressHtml({
+                    direction: 'Sending',
+                    name: file.name,
+                    doneChunks: completedChunks,
+                    totalChunks,
+                    doneBytes: sentBytes,
+                    totalBytes: file.size,
+                    startedAt,
+                    extraNote: out.backpressurePaused
+                      ? 'peer preparing disk stream…'
+                      : `waiting for peer ACK (${confirmed}/${totalChunks} confirmed · probing…)`,
+                  });
+                }
               }
               await new Promise((resolve) => {
                 let done = false;
@@ -3824,14 +4052,15 @@
                   resolve();
                 };
                 const remaining = out.backpressurePaused
-                  ? 4000
+                  ? 2500
                   : Math.max(50, ACK_STALL_TIMEOUT_MS - (Date.now() - stallStartedAt));
-                const t = setTimeout(onWake, Math.min(4000, remaining));
+                const t = setTimeout(onWake, Math.min(2500, remaining));
                 out.ackWaiters.push(onWake);
               });
               if (out.ackedUpTo > lastAcked) {
                 lastAcked = out.ackedUpTo;
                 stallStartedAt = Date.now();
+                out.probeCount = 0;
               } else if (out.backpressurePaused) {
                 stallStartedAt = Date.now();
               }
@@ -3898,6 +4127,23 @@
           'me',
           `<strong>Sent Encrypted File:</strong> ${esc(file.name)} (${formatSize(file.size)} · ${totalChunks} PQ binary chunks · ${avgMbps.toFixed(avgMbps >= 10 ? 1 : 2)} MB/s · Per-Chunk SHA-256 Verified · awaiting peer confirmation)`
         );
+        // Post-upload confirmation safety net: if file_complete hasn't arrived within 4s/10s, probe peer & nudge poll
+        for (const delayMs of [4000, 10000]) {
+          const confirmTimer = setTimeout(() => {
+            burnCleanupTimers.delete(confirmTimer);
+            if (!out.completed && !out.expired && client && client.state === 'connected') {
+              if (typeof client.nudgePoll === 'function') client.nudgePoll().catch(() => {});
+              client.sendEncrypted({
+                type: 'file_ack_probe',
+                transferId,
+                highestSent: out.highestSent,
+                totalChunks,
+              }).catch(() => {});
+            }
+          }, delayMs);
+          if (typeof confirmTimer.unref === 'function') confirmTimer.unref();
+          burnCleanupTimers.add(confirmTimer);
+        }
       }
     } catch (err) {
       if (out.cleanupTimer) {
@@ -3951,6 +4197,13 @@
     incomingFiles.clear();
     outgoingFiles.clear();
     pendingAcks.clear();
+    orphanChunksByTransfer.clear();
+    completedIncomingIds.clear();
+    abortedIncomingIds.clear();
+    if (missingChunkNackTimer) {
+      clearTimeout(missingChunkNackTimer);
+      missingChunkNackTimer = null;
+    }
     for (const u of burnCleanupUrls) {
       try { URL.revokeObjectURL(u); } catch (_e) {}
     }

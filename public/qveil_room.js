@@ -213,8 +213,13 @@
       onError,
       onMessage,
       onBinaryMessage,
+      onBinaryChunkMissing,
       onPeerJoined,
       onServerRestart,
+      fetchTimeoutMs = 15000,
+      binaryFetchConcurrency = 4,
+      watchdogIntervalMs = 3000,
+      sseStaleMs = 35000,
     }) {
       this.baseUrl = baseUrl;
       this.roomId = roomId;
@@ -235,8 +240,23 @@
       this.onError = typeof onError === 'function' ? onError : null;
       this.onMessage = onMessage || (() => {});
       this.onBinaryMessage = onBinaryMessage || (() => {});
+      this.onBinaryChunkMissing = typeof onBinaryChunkMissing === 'function' ? onBinaryChunkMissing : null;
       this.onPeerJoined = onPeerJoined || (() => {});
       this.onServerRestart = typeof onServerRestart === 'function' ? onServerRestart : null;
+      this._fetchTimeoutMs = Number.isFinite(fetchTimeoutMs) && fetchTimeoutMs >= 500 ? fetchTimeoutMs : 15000;
+      this._binaryFetchConcurrency = Number.isInteger(binaryFetchConcurrency) && binaryFetchConcurrency >= 1
+        ? Math.min(binaryFetchConcurrency, 8)
+        : 4;
+      this._watchdogIntervalMs = Number.isFinite(watchdogIntervalMs) && watchdogIntervalMs >= 0 ? watchdogIntervalMs : 3000;
+      this._sseStaleMs = Number.isFinite(sseStaleMs) && sseStaleMs >= 100 ? sseStaleMs : 35000;
+      this._watchdogTimer = null;
+      this._lastSseActivityAt = 0;
+      this._evictedSeqFloor = 0;
+      this._activeBinFetches = 0;
+      this._binFetchQueue = [];
+      this._binDeliverQueue = [];
+      this._binDeliverRunning = false;
+      this._binFetchPromises = new Set();
       this.identity = null;
       this.broadcasterPinHex = '';
       this.senderId = null;
@@ -347,8 +367,11 @@
       this._lastDispatchedRelaySeq = 0;
       this._seenRelaySeqs.clear();
       this._dispatchedRelaySeqs.clear();
+      this._evictedSeqFloor = 0;
       this._pendingRelayItems.clear();
       this._inFlightBinSeqs.clear();
+      this._binFetchQueue.length = 0;
+      this._binDeliverQueue.length = 0;
       this._clearReorderTimer();
 
       if (this.onServerRestart) {
@@ -494,6 +517,60 @@
       return { reset: false, pingPromise: null };
     }
 
+    async _fetchWithTimeout(url, options = undefined, timeoutMs = this._fetchTimeoutMs) {
+      const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : this._fetchTimeoutMs;
+      if (typeof AbortController !== 'function' || !ms) {
+        return fetch(url, options);
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => {
+        try { ctrl.abort(); } catch (_e) {}
+      }, ms);
+      if (typeof timer.unref === 'function') timer.unref();
+      try {
+        const opts = options ? { ...options, signal: ctrl.signal } : { signal: ctrl.signal };
+        return await fetch(url, opts);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async _readBodyWithTimeout(res, mode = 'json', timeoutMs = this._fetchTimeoutMs) {
+      const readPromise = mode === 'arrayBuffer' ? res.arrayBuffer() : res.json();
+      const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : this._fetchTimeoutMs;
+      if (!ms) return readPromise;
+      let timer = null;
+      try {
+        return await Promise.race([
+          readPromise,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`HTTP body read timed out after ${ms}ms`)), ms);
+            if (typeof timer.unref === 'function') timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    nudgePoll({ recycleStaleSse = true } = {}) {
+      if (this._stopped) return Promise.resolve();
+      if (
+        recycleStaleSse &&
+        this._es &&
+        this._lastSseActivityAt > 0 &&
+        (Date.now() - this._lastSseActivityAt) > this._sseStaleMs
+      ) {
+        const deadEs = this._es;
+        this._es = null;
+        try { deadEs.close(); } catch (_e) {}
+        if (!this._sseReconnectTimer) {
+          this._startEventSource();
+        }
+      }
+      return this._pollOnce().catch(() => {});
+    }
+
     async _post(opaqueEnvelope, opts = null) {
       const maxRetries = 4;
       const bodyObj = {
@@ -518,13 +595,18 @@
             bodyObj.roomTicket = this._roomTicket;
             reqHeaders['X-QVeil-Room-Ticket'] = this._roomTicket;
           }
-          const res = await fetch(`${this.baseUrl}/api/qveil/relay`, {
+          const ack = this._safeAckSeq();
+          if (ack > 2 && !(this.mode === 'broadcast' && this.role === 'responder')) {
+            bodyObj.ackSeq = ack;
+            if (this._serverInstanceId) bodyObj.instanceId = this._serverInstanceId;
+          }
+          const res = await this._fetchWithTimeout(`${this.baseUrl}/api/qveil/relay`, {
             method: 'POST',
             headers: reqHeaders,
             body: JSON.stringify(bodyObj),
-          });
+          }, this._fetchTimeoutMs);
           if (res.ok) {
-            const data = await res.json();
+            const data = await this._readBodyWithTimeout(res, 'json', this._fetchTimeoutMs);
             if (data && typeof data === 'object' && typeof data.roomTicket === 'string' && data.roomTicket.trim()) {
               this._roomTicket = data.roomTicket.trim();
             }
@@ -548,7 +630,7 @@
           }
           let detail = '';
           try {
-            const errBody = await res.json();
+            const errBody = await this._readBodyWithTimeout(res, 'json', 5000);
             if (errBody && errBody.error) detail = ` (${errBody.error})`;
           } catch (_e) {}
           const err = new Error(`Relay POST failed: HTTP ${res.status}${detail}`);
@@ -577,29 +659,32 @@
 
     async _postBinary(frameBytes, opts = null) {
       const maxRetries = 4;
-      let url = `${this.baseUrl}/api/qveil/relay-bin?roomId=${encodeURIComponent(this.roomId)}&senderId=${encodeURIComponent(this.senderId || '')}&senderRole=${encodeURIComponent(this.role)}`;
-      if (this.mode === 'broadcast' && this.role === 'initiator') {
-        url += '&mode=broadcast';
-      }
-      if (opts && typeof opts.pin === 'string' && opts.pin.trim()) {
-        url += `&pin=${encodeURIComponent(opts.pin.trim().toLowerCase())}`;
-      }
+      const baseBinUrl = `${this.baseUrl}/api/qveil/relay-bin?roomId=${encodeURIComponent(this.roomId)}&senderId=${encodeURIComponent(this.senderId || '')}&senderRole=${encodeURIComponent(this.role)}` +
+        (this.mode === 'broadcast' && this.role === 'initiator' ? '&mode=broadcast' : '') +
+        (opts && typeof opts.pin === 'string' && opts.pin.trim() ? `&pin=${encodeURIComponent(opts.pin.trim().toLowerCase())}` : '');
       const prePostSince = this.sinceSeq;
       let lastErr = null;
+      const binTimeoutMs = Math.max(this._fetchTimeoutMs, 25000);
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         let retryDelayMs = 250 * (2 ** attempt);
         try {
+          let url = baseBinUrl;
+          const ack = this._safeAckSeq();
+          if (ack > 2 && !(this.mode === 'broadcast' && this.role === 'responder')) {
+            url += `&ackSeq=${ack}`;
+            if (this._serverInstanceId) url += `&instanceId=${encodeURIComponent(this._serverInstanceId)}`;
+          }
           const reqHeaders = { 'Content-Type': 'application/octet-stream' };
           if (this._roomTicket) {
             reqHeaders['X-QVeil-Room-Ticket'] = this._roomTicket;
           }
-          const res = await fetch(url, {
+          const res = await this._fetchWithTimeout(url, {
             method: 'POST',
             headers: reqHeaders,
             body: frameBytes,
-          });
+          }, binTimeoutMs);
           if (res.ok) {
-            const data = await res.json();
+            const data = await this._readBodyWithTimeout(res, 'json', this._fetchTimeoutMs);
             if (data && typeof data === 'object' && typeof data.roomTicket === 'string' && data.roomTicket.trim()) {
               this._roomTicket = data.roomTicket.trim();
             }
@@ -623,7 +708,7 @@
           }
           let detail = '';
           try {
-            const errBody = await res.json();
+            const errBody = await this._readBodyWithTimeout(res, 'json', 5000);
             if (errBody && errBody.error) detail = ` (${errBody.error})`;
           } catch (_e) {}
           const err = new Error(`Binary relay POST failed: HTTP ${res.status}${detail}`);
@@ -662,11 +747,11 @@
             if (this._serverInstanceId) url += `&instanceId=${encodeURIComponent(this._serverInstanceId)}`;
           }
           if (this.senderId) url += `&senderId=${encodeURIComponent(this.senderId)}`;
-          const res = await fetch(url);
-          if (res.ok) return new Uint8Array(await res.arrayBuffer());
+          const res = await this._fetchWithTimeout(url, undefined, this._fetchTimeoutMs);
+          if (res.ok) return new Uint8Array(await this._readBodyWithTimeout(res, 'arrayBuffer', this._fetchTimeoutMs));
           if (res.status === 404) {
             try {
-              const errBody = await res.json();
+              const errBody = await this._readBodyWithTimeout(res, 'json', 5000);
               if (errBody && typeof errBody.serverInstanceId === 'string') {
                 this._handleServerInstanceChange(errBody.serverInstanceId, null, { checkSeqRegression: false });
               }
@@ -713,12 +798,116 @@
       if (this._dispatchedRelaySeqs.size > 4096) {
         const oldestD = this._dispatchedRelaySeqs.values().next().value;
         this._dispatchedRelaySeqs.delete(oldestD);
+        if (typeof oldestD === 'number' && oldestD > this._evictedSeqFloor) {
+          this._evictedSeqFloor = oldestD;
+        }
       }
       if (seq > this._lastDispatchedRelaySeq) {
         this._lastDispatchedRelaySeq = seq;
       }
       if (seq > this.sinceSeq) {
         this.sinceSeq = seq;
+      }
+    }
+
+    _pumpBinaryFetchQueue() {
+      while (!this._stopped && this._activeBinFetches < this._binaryFetchConcurrency && this._binFetchQueue.length > 0) {
+        const task = this._binFetchQueue.shift();
+        if (!task) continue;
+        if (task.startEpoch !== this._relayResetEpoch) {
+          task.done = true;
+          task.aborted = true;
+          this._pumpBinaryDeliverQueue();
+          continue;
+        }
+        this._activeBinFetches += 1;
+        const p = (async () => {
+          try {
+            const frameBytes = await this._fetchBinaryChunk(task.item.seq);
+            task.frameBytes = frameBytes;
+          } catch (err) {
+            task.err = err;
+          } finally {
+            task.done = true;
+            this._activeBinFetches = Math.max(0, this._activeBinFetches - 1);
+            this._binFetchPromises.delete(p);
+            this._pumpBinaryFetchQueue();
+            this._pumpBinaryDeliverQueue();
+          }
+        })();
+        this._binFetchPromises.add(p);
+      }
+    }
+
+    _pumpBinaryDeliverQueue() {
+      if (this._binDeliverRunning) return;
+      this._binDeliverRunning = true;
+      (async () => {
+        try {
+          while (this._binDeliverQueue.length > 0) {
+            const head = this._binDeliverQueue[0];
+            if (!head || !head.done) break;
+            this._binDeliverQueue.shift();
+            try {
+              if (!head.aborted && head.startEpoch === this._relayResetEpoch && !this._stopped) {
+                if (head.err) {
+                  if (this.onBinaryChunkMissing) {
+                    try {
+                      this.onBinaryChunkMissing({
+                        seq: head.item.seq,
+                        status: head.err && typeof head.err.status === 'number' ? head.err.status : 0,
+                        error: head.err && head.err.message ? head.err.message : String(head.err),
+                      });
+                    } catch (_cbErr) {}
+                  }
+                } else if (head.frameBytes) {
+                  await this._handleBinaryFrame(head.frameBytes);
+                  if (head.startEpoch === this._relayResetEpoch && typeof head.item.seq === 'number' && head.item.seq > this._ackSeq) {
+                    this._ackSeq = head.item.seq;
+                  }
+                }
+              }
+            } catch (_deliverErr) {
+              // Fail-closed per frame; never deadlock subsequent frames
+            } finally {
+              this._inFlightBinSeqs.delete(head.item.seq);
+              head.resolve();
+            }
+          }
+        } finally {
+          this._binDeliverRunning = false;
+          if (this._binDeliverQueue.length > 0 && this._binDeliverQueue[0] && this._binDeliverQueue[0].done) {
+            this._pumpBinaryDeliverQueue();
+          }
+        }
+      })();
+    }
+
+    _enqueueBinaryRelayItem(item) {
+      if (!item || typeof item !== 'object' || item.senderRole === this.role) {
+        return Promise.resolve();
+      }
+      const startEpoch = this._relayResetEpoch;
+      this._inFlightBinSeqs.add(item.seq);
+      return new Promise((resolve) => {
+        const task = { item, startEpoch, resolve, done: false, aborted: false, frameBytes: null, err: null };
+        this._binDeliverQueue.push(task);
+        this._binFetchQueue.push(task);
+        this._pumpBinaryFetchQueue();
+      });
+    }
+
+    async _awaitInFlightBinaries() {
+      while (this._binFetchPromises.size > 0 || this._binFetchQueue.length > 0 || this._binDeliverQueue.length > 0 || this._binDeliverRunning) {
+        const snapshot = Array.from(this._binFetchPromises);
+        if (snapshot.length > 0) {
+          await Promise.allSettled(snapshot);
+        }
+        if (this._binDeliverQueue.length > 0 || this._binDeliverRunning) {
+          await new Promise((r) => setTimeout(r, 5));
+        } else if (this._binFetchPromises.size === 0 && this._binFetchQueue.length === 0) {
+          break;
+        }
       }
     }
 
@@ -735,6 +924,17 @@
           if (startEpoch === this._relayResetEpoch && typeof item.seq === 'number' && item.seq > this._ackSeq) {
             this._ackSeq = item.seq;
           }
+        } catch (err) {
+          if (this.onBinaryChunkMissing && startEpoch === this._relayResetEpoch && !this._stopped) {
+            try {
+              this.onBinaryChunkMissing({
+                seq: item.seq,
+                status: err && typeof err.status === 'number' ? err.status : 0,
+                error: err && err.message ? err.message : String(err),
+              });
+            } catch (_cbErr) {}
+          }
+          throw err;
         } finally {
           this._inFlightBinSeqs.delete(item.seq);
         }
@@ -774,33 +974,43 @@
       }
     }
 
-    _drainPendingRelayItems({ flushGaps = false, authoritativeSeqs = null } = {}) {
+    _drainPendingRelayItems({ flushGaps = false, authoritativeSeqs = null, waitForBinaries = false } = {}) {
       const run = async () => {
         let batchErr = null;
+        const batchBinPromises = [];
         while (!this._stopped && this._pendingRelayItems.size > 0) {
           const nextExpected = this._lastDispatchedRelaySeq + 1;
           let targetSeq = null;
-          if (this._pendingRelayItems.has(nextExpected)) {
+          let minSeq = Infinity;
+          for (const seq of this._pendingRelayItems.keys()) {
+            if (seq < minSeq) minSeq = seq;
+          }
+          if (minSeq === Infinity) break;
+          if (minSeq <= this._lastDispatchedRelaySeq) {
+            // Late-arriving gap seq that was never dispatched — dispatch immediately!
+            targetSeq = minSeq;
+          } else if (this._pendingRelayItems.has(nextExpected)) {
             targetSeq = nextExpected;
+          } else if (flushGaps || (authoritativeSeqs && authoritativeSeqs.has(minSeq))) {
+            targetSeq = minSeq;
           } else {
-            let minSeq = Infinity;
-            for (const seq of this._pendingRelayItems.keys()) {
-              if (seq < minSeq) minSeq = seq;
-            }
-            if (minSeq === Infinity) break;
-            if (flushGaps || (authoritativeSeqs && authoritativeSeqs.has(minSeq))) {
-              targetSeq = minSeq;
-            } else {
-              this._scheduleReorderFlush();
-              break;
-            }
+            this._scheduleReorderFlush();
+            break;
           }
           const item = this._pendingRelayItems.get(targetSeq);
           this._pendingRelayItems.delete(targetSeq);
-          if (this._dispatchedRelaySeqs.has(targetSeq) || targetSeq <= this._lastDispatchedRelaySeq) {
+          if (this._dispatchedRelaySeqs.has(targetSeq)) {
             continue;
           }
           this._markRelaySeqDispatched(targetSeq);
+          if (this.state === 'connected' && item && item.isBinary) {
+            // Dispatch binary chunks onto bounded 4-way parallel fetch pool so control frames
+            // (file_start, file_ack, file_nack, file_complete, chat) are NEVER head-of-line blocked!
+            if (item.senderRole !== this.role) {
+              batchBinPromises.push(this._enqueueBinaryRelayItem(item));
+            }
+            continue;
+          }
           try {
             await this._dispatchSingleRelayItem(item);
           } catch (msgErr) {
@@ -813,6 +1023,9 @@
         if (this._pendingRelayItems.size === 0) {
           this._clearReorderTimer();
         }
+        if (waitForBinaries && batchBinPromises.length > 0) {
+          await Promise.allSettled(batchBinPromises);
+        }
         if (batchErr) throw batchErr;
       };
       const p = this._dispatchChain.then(run);
@@ -820,7 +1033,7 @@
       return p;
     }
 
-    _ingestRelayItems(items, { authoritative = false } = {}) {
+    _ingestRelayItems(items, { authoritative = false, waitForBinaries = false } = {}) {
       const list = Array.isArray(items) ? items : [items];
       const unsequenced = [];
       const authoritativeSeqs = authoritative && !this._es ? new Set() : null;
@@ -833,8 +1046,8 @@
         const seq = item.seq;
         if (
           this._dispatchedRelaySeqs.has(seq) ||
-          seq <= this._lastDispatchedRelaySeq ||
-          this._pendingRelayItems.has(seq)
+          this._pendingRelayItems.has(seq) ||
+          (this._evictedSeqFloor > 0 && seq <= this._evictedSeqFloor)
         ) {
           continue;
         }
@@ -852,12 +1065,13 @@
         this._dispatchChain = pUnseq.catch(() => {});
         if (this._pendingRelayItems.size === 0) return pUnseq;
       }
-      return this._drainPendingRelayItems({ flushGaps: false, authoritativeSeqs });
+      return this._drainPendingRelayItems({ flushGaps: false, authoritativeSeqs, waitForBinaries });
     }
 
     async flushPendingRelayItems() {
       this._clearReorderTimer();
-      return this._drainPendingRelayItems({ flushGaps: true });
+      await this._drainPendingRelayItems({ flushGaps: true, waitForBinaries: true });
+      await this._awaitInFlightBinaries();
     }
 
     async _handleRelayItem(item) {
@@ -888,7 +1102,7 @@
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
           let retryDelayMs = 200 * (2 ** attempt);
           try {
-            res = await fetch(url);
+            res = await this._fetchWithTimeout(url, undefined, this._fetchTimeoutMs);
           } catch (_netErr) {
             res = null;
           }
@@ -903,7 +1117,7 @@
           }
         }
         if (!res || !res.ok) return;
-        const data = await res.json();
+        const data = await this._readBodyWithTimeout(res, 'json', this._fetchTimeoutMs);
         const instanceCheck = this._handleServerInstanceChange(
           data.serverInstanceId,
           data.roomMaxSeq,
@@ -917,8 +1131,9 @@
           const items = Array.isArray(data.messages) ? data.messages.slice() : [];
           items.sort((a, b) => ((a && typeof a.seq === 'number' ? a.seq : 0) - (b && typeof b.seq === 'number' ? b.seq : 0)));
           if (items.length > 0) {
-            await this._ingestRelayItems(items, { authoritative: true });
+            await this._ingestRelayItems(items, { authoritative: true, waitForBinaries: true });
           }
+          await this._awaitInFlightBinaries();
         }
       } finally {
         this._polling = false;
@@ -1157,6 +1372,7 @@
       if (pollIntervalMs > 0) {
         if (typeof EventSource === 'function') {
           this._startEventSource();
+          this._startWatchdog();
         } else {
           this.pollTimer = setInterval(() => {
             this._pollOnce().catch((err) => {
@@ -1175,6 +1391,19 @@
       await this._pollOnce();
     }
 
+    _startWatchdog() {
+      if (this._stopped || this._watchdogTimer || this._watchdogIntervalMs <= 0) return;
+      this._watchdogTimer = setInterval(() => {
+        if (this._stopped) return;
+        // Background safety-net poll + half-open SSE detector: guarantees messages and ACKs
+        // arrive within <= 3s even if Cloudflare/NAT/VPN/Safari silently stalls the SSE socket!
+        this.nudgePoll({ recycleStaleSse: true });
+      }, this._watchdogIntervalMs);
+      if (typeof this._watchdogTimer.unref === 'function') {
+        this._watchdogTimer.unref();
+      }
+    }
+
     _startEventSource() {
       if (this._stopped || this._es || typeof EventSource !== 'function') return;
       const sseSince = this.sinceSeq;
@@ -1184,9 +1413,15 @@
       }
       const es = new EventSource(url);
       this._es = es;
+      this._lastSseActivityAt = Date.now();
       if (typeof es.addEventListener === 'function') {
+        es.addEventListener('ping', () => {
+          if (this._stopped || this._es !== es) return;
+          this._lastSseActivityAt = Date.now();
+        });
         es.addEventListener('connected', (ev) => {
           if (this._stopped || this._es !== es) return;
+          this._lastSseActivityAt = Date.now();
           let meta = null;
           try {
             meta = JSON.parse(ev.data);
@@ -1202,6 +1437,7 @@
         });
       }
       es.onopen = () => {
+        this._lastSseActivityAt = Date.now();
         this._sseBackoffMs = 2000;
         if (this._sseReconnectTimer) {
           clearTimeout(this._sseReconnectTimer);
@@ -1213,6 +1449,7 @@
         }
       };
       es.onmessage = (ev) => {
+        this._lastSseActivityAt = Date.now();
         let item = null;
         try {
           item = JSON.parse(ev.data);
@@ -1287,6 +1524,10 @@
     stop() {
       this._stopped = true;
       this._clearReorderTimer();
+      if (this._watchdogTimer) {
+        clearInterval(this._watchdogTimer);
+        this._watchdogTimer = null;
+      }
       if (this._sseReconnectTimer) {
         clearTimeout(this._sseReconnectTimer);
         this._sseReconnectTimer = null;
@@ -1303,6 +1544,16 @@
       this._dispatchedRelaySeqs.clear();
       this._seenRelaySeqs.clear();
       this._seenServerInstanceIds.clear();
+      this._evictedSeqFloor = 0;
+      this._binFetchQueue.length = 0;
+      for (const task of this._binDeliverQueue) {
+        task.aborted = true;
+        task.done = true;
+        try { task.resolve(); } catch (_e) {}
+      }
+      this._binDeliverQueue.length = 0;
+      this._binFetchPromises.clear();
+      this._activeBinFetches = 0;
       this._roomTicket = null;
       this._lastRoomSeqResetMaxSeq = null;
       this._pendingRepollAfterReset = false;
