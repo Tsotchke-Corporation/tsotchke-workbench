@@ -783,7 +783,8 @@ func (s *Session) sendFrameLocked(msgType byte, streamID uint32, payload []byte)
 
 const (
 	dgramWireVersion byte   = 0xD1
-	dgramReplaySize  uint64 = 2048 // 32 * 64 bits (~42ms reordering tolerance at 500 Mbps)
+	dgramReplaySize  uint64 = 2048    // 32 * 64 bits (~42ms reordering tolerance at 500 Mbps)
+	dgramMaxTxSeq    uint64 = 1 << 62 // Hard ceiling before uint64 wraparound; requires rekey
 )
 
 func (s *Session) loadDgramTx() *dgramKeyState {
@@ -821,6 +822,22 @@ func (s *Session) loadDgramRx() (*dgramKeyState, *dgramKeyState) {
 	return cur, nil
 }
 
+func (s *Session) nextDgramTxSeq() (uint64, error) {
+	for {
+		cur := s.dgramTxSeq.Load()
+		if cur >= dgramMaxTxSeq {
+			return 0, errors.New("PQ datagram sequence limit reached: rekey required")
+		}
+		next := cur + 1
+		if next >= dgramMaxTxSeq {
+			return 0, errors.New("PQ datagram sequence limit reached: rekey required")
+		}
+		if s.dgramTxSeq.CompareAndSwap(cur, next) {
+			return next, nil
+		}
+	}
+}
+
 // SealDatagram encrypts one L3 IP packet (or a 0-byte AEAD keepalive/roaming probe) with this
 // session's Post-Quantum AEAD key via lock-free atomic key snapshot + atomic sequence counter.
 func (s *Session) SealDatagram(pkt []byte) ([]byte, error) {
@@ -828,7 +845,10 @@ func (s *Session) SealDatagram(pkt []byte) ([]byte, error) {
 	if ks == nil {
 		return nil, errors.New("uninitialized session")
 	}
-	seq := s.dgramTxSeq.Add(1)
+	seq, err := s.nextDgramTxSeq()
+	if err != nil {
+		return nil, err
+	}
 	var nonce [12]byte
 	nonce[0] = ks.prefix[0] ^ 0x80
 	copy(nonce[1:4], ks.prefix[1:4])

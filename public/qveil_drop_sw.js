@@ -22,7 +22,7 @@
     const str = String(raw || '').replace(/\\/g, '/');
     const base = str.split('/').pop() || '';
     const cleaned = base
-      .replace(/[\u0000-\u001f\u007f"<>|:*?]/g, '_')
+      .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069"<>|:*?]/g, '_')
       .replace(/^\.+/, '')
       .trim();
     if (!cleaned || cleaned === '.' || cleaned === '..') {

@@ -77,17 +77,23 @@ free secret_payload : bitstring [private].
 table honest_clients(bitstring).
 event ResponderStarts(bitstring, bitstring, bitstring).
 event InitiatorAccepts(bitstring, bitstring, bitstring).
-event ClientSendsRoam(bitstring, bitstring, bitstring, bitstring).
-event GuardAcceptsRoam(bitstring, bitstring, bitstring, bitstring).
+event ClientSendsRoam(bitstring, bitstring, nat, bitstring, bitstring).
+event GuardAcceptsRoam(bitstring, bitstring, nat, bitstring, bitstring).
 event GuardAcceptsVoucherEpoch(bitstring, bitstring).
 
 query attacker(secret_payload).
 (* Injective server authentication & HQC-256 key agreement under pinned IDHex (even with total ECC+Lattice compromise) *)
 query idR: bitstring, t12: bitstring, ss_hqc: bitstring;
   inj-event(InitiatorAccepts(idR, t12, ss_hqc)) ==> inj-event(ResponderStarts(idR, t12, ss_hqc)).
-(* Wave 91 + Wave 126A: Guard-Client UDP Roaming MAC Unforgeability for honest clients (even when routeID is public and ECC+Lattice are broken) *)
+(* Wave 91 + Wave 126: Replay-resistant Guard-Client UDP Roaming MAC Unforgeability for honest clients
+   across 2 strictly progressing sequence numbers (even when routeID is public and ECC+Lattice are broken).
+   Injectivity holds strictly because Guard tracks lastSeq and enforces r_seq > lastSeq (accepting a replayed
+   datagram violates inj-event). *)
+query idI: bitstring, routeID: bitstring, seq: nat, dgram: bitstring, mac: bitstring;
+  inj-event(GuardAcceptsRoam(idI, routeID, seq, dgram, mac)) ==> inj-event(ClientSendsRoam(idI, routeID, seq, dgram, mac)).
+(* Wave 126: Zero sequence number (seq = 0) is strictly rejected by Guard roaming rebind gate *)
 query idI: bitstring, routeID: bitstring, dgram: bitstring, mac: bitstring;
-  inj-event(GuardAcceptsRoam(idI, routeID, dgram, mac)) ==> inj-event(ClientSendsRoam(idI, routeID, dgram, mac)).
+  event(GuardAcceptsRoam(idI, routeID, 0, dgram, mac)).
 (* Wave 92: Stale epochs (epoch != active && epoch != grace) are strictly rejected by Guards *)
 query nul: bitstring; event(GuardAcceptsVoucherEpoch(nul, epoch_stale)).
 
@@ -127,17 +133,24 @@ let Initiator(pinned_idR: bitstring, pkR_ed: pkey, pkR_dsa: pkey, pkR_slh: pkey)
   let sessKey = kdf_triple(ss_x, ss_kem, ss_hqc, t123) in
   (* Msg3 (matches interop/go/qveil/crypto.go hsMsg3): InitID + triple signature over t123 + encrypted payload *)
   out(net, (pk_of(skI_ed), pk_of(skI_dsa), pk_of(skI_slh), idI, sigI_ed, sigI_dsa, sigI_slh, aead_enc(secret_payload, sessKey)));
-  (* Wave 91 + Wave 126A: Guard-Client UDP Roaming authenticated by HMAC-SHA256(roamingKey, routeID || dgram).
+  (* Wave 91 + Wave 126: Guard-Client UDP Roaming authenticated by HMAC-SHA256(roamingKey, routeID || seq || dgram)
+     with 2 roaming datagrams carrying strictly increasing sequence numbers (seq1 = 1, seq2 = 2; seq1 <> seq2).
      Note: Go's interop/go/qveil/quic_tunnel.go generates a fresh 32-byte random roamingKey and sends it
      over the AEAD-protected outer session (MsgL3UDPReady), which has symbolically equivalent secrecy to
      kdf_roaming(sessKey) in this Dolev-Yao model. *)
   new routeID: bitstring;
-  new roam_dgram: bitstring;
+  new roam_dgram1: bitstring;
+  new roam_dgram2: bitstring;
   out(net, routeID);
   let roamingKey = kdf_roaming(sessKey) in
-  let roam_mac = hmac_sha256(roamingKey, (routeID, roam_dgram)) in
-  event ClientSendsRoam(idI, routeID, roam_dgram, roam_mac);
-  out(net, (routeID, roam_dgram, roam_mac)).
+  let seq1: nat = 1 in
+  let roam_mac1 = hmac_sha256(roamingKey, (routeID, seq1, roam_dgram1)) in
+  event ClientSendsRoam(idI, routeID, seq1, roam_dgram1, roam_mac1);
+  out(net, (routeID, seq1, roam_dgram1, roam_mac1));
+  let seq2: nat = 2 in
+  let roam_mac2 = hmac_sha256(roamingKey, (routeID, seq2, roam_dgram2)) in
+  event ClientSendsRoam(idI, routeID, seq2, roam_dgram2, roam_mac2);
+  out(net, (routeID, seq2, roam_dgram2, roam_mac2)).
 
 let Responder(skR_ed: skey, skR_dsa: skey, skR_slh: skey) =
   let idR = id_hash(pk_of(skR_ed), pk_of(skR_dsa), pk_of(skR_slh)) in
@@ -164,14 +177,24 @@ let Responder(skR_ed: skey, skR_dsa: skey, skR_slh: skey) =
   if verify_slhdsa(sigI_slh, pkI_slh) = t123 then
   let sessKey = kdf_triple(ss_x, ss_kem, ss_hqc, t123) in
   let pt = aead_dec(enc_m, sessKey) in
-  (* Wave 91 + Wave 126A: Guard verifies roaming MAC before updating clientAddr.
+  (* Wave 91 + Wave 126: Guard verifies roaming MAC and strict monotonic sequence progression
+     (lastSeq0 = 0, r_seq1 > lastSeq0, lastSeq1 = r_seq1, r_seq2 > lastSeq1) before updating clientAddr.
+     Rejects seq = 0, duplicate/replayed sequences (r_seq2 = r_seq1), and regressions (r_seq2 < r_seq1).
      Go's interop/go/qveil/quic_tunnel.go sends a fresh 32-byte roamingKey over the AEAD-protected
      outer session (symbolically equivalent secrecy to kdf_roaming(sessKey)). *)
   let roamingKey = kdf_roaming(sessKey) in
-  in(net, (r_routeID: bitstring, r_dgram: bitstring, r_mac: bitstring));
-  if r_mac = hmac_sha256(roamingKey, (r_routeID, r_dgram)) then
+  let lastSeq0: nat = 0 in
+  in(net, (r_routeID1: bitstring, r_seq1: nat, r_dgram1: bitstring, r_mac1: bitstring)) [precise];
+  if r_seq1 > lastSeq0 then
+  if r_mac1 = hmac_sha256(roamingKey, (r_routeID1, r_seq1, r_dgram1)) then
   get honest_clients(=claimed_idI) in
-  event GuardAcceptsRoam(claimed_idI, r_routeID, r_dgram, r_mac);
+  event GuardAcceptsRoam(claimed_idI, r_routeID1, r_seq1, r_dgram1, r_mac1);
+  let lastSeq1: nat = r_seq1 in
+  in(net, (r_routeID2: bitstring, r_seq2: nat, r_dgram2: bitstring, r_mac2: bitstring)) [precise];
+  if r_routeID2 = r_routeID1 then
+  if r_seq2 > lastSeq1 then
+  if r_mac2 = hmac_sha256(roamingKey, (r_routeID2, r_seq2, r_dgram2)) then
+  event GuardAcceptsRoam(claimed_idI, r_routeID2, r_seq2, r_dgram2, r_mac2);
   0.
 
 (* Wave 92: Guard Multi-Epoch Grace-Window Voucher Gate *)

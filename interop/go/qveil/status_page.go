@@ -225,23 +225,63 @@ const statusPageHTML = `<!doctype html>
   <div><a href="/">Home</a><a href="/status">Status</a><a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/refunds">Refunds</a></div>
 </footer>
 <script>
+function buildStatusRow(titleText, subText, ok, badgeText) {
+  const row = document.createElement('div');
+  row.className = 'row';
+
+  const left = document.createElement('div');
+  const strong = document.createElement('strong');
+  strong.textContent = titleText;
+  const br = document.createElement('br');
+  const small = document.createElement('small');
+  small.style.color = '#94a3b8';
+  small.textContent = subText;
+  left.appendChild(strong);
+  left.appendChild(br);
+  left.appendChild(small);
+
+  const right = document.createElement('div');
+  const badge = document.createElement('span');
+  badge.className = 'badge ' + (ok ? 'ok' : 'err');
+  badge.textContent = badgeText;
+  right.appendChild(badge);
+
+  row.appendChild(left);
+  row.appendChild(right);
+  return row;
+}
+
 fetch('/v1/status').then(r => r.json()).then(d => {
   const rWrap = document.getElementById('relays');
   const rList = (d.relays && Array.isArray(d.relays.relays)) ? d.relays.relays : [];
   if (rWrap) {
-    rWrap.innerHTML = rList.length ? rList.map(r =>
-      '<div class="row"><div><strong>' + (r.jurisdiction || r.region || r.addr) + ' (' + r.role + ')</strong><br><small style="color:#94a3b8">' +
-      (r.region || '') + ' · AS' + r.asn + ' · ' + (r.transport || 'quic').toUpperCase() + '</small></div>' +
-      '<div><span class="badge ' + (r.alive ? 'ok' : 'err') + '">' + (r.alive ? 'ONLINE (' + r.latencyMs + 'ms)' : 'OFFLINE') + '</span></div></div>'
-    ).join('') : '<p style="color:#94a3b8;">Probing live relays...</p>';
+    rWrap.replaceChildren();
+    if (rList.length) {
+      for (const r of rList) {
+        const title = String(r.jurisdiction || r.region || r.addr || '') + ' (' + String(r.role || '') + ')';
+        const sub = String(r.region || '') + ' · AS' + String(r.asn ?? '') + ' · ' + String(r.transport || 'quic').toUpperCase();
+        const badgeText = r.alive ? ('ONLINE (' + String(r.latencyMs ?? 0) + 'ms)') : 'OFFLINE';
+        rWrap.appendChild(buildStatusRow(title, sub, Boolean(r.alive), badgeText));
+      }
+    } else {
+      const p = document.createElement('p');
+      p.style.color = '#94a3b8';
+      p.textContent = 'Probing live relays...';
+      rWrap.appendChild(p);
+    }
   }
   const wrap = document.getElementById('services');
-  wrap.innerHTML = d.services.map(s =>
-    '<div class="row"><div><strong>' + s.name + '</strong><br><small style="color:#94a3b8">' + s.url + '</small></div>' +
-    '<div><span class="badge ' + (s.ok ? 'ok' : 'err') + '">' + (s.ok ? 'OPERATIONAL (' + s.latencyMs + 'ms)' : 'DEGRADED') + '</span></div></div>'
-  ).join('');
+  if (wrap) {
+    wrap.replaceChildren();
+    const sList = Array.isArray(d.services) ? d.services : [];
+    for (const s of sList) {
+      const badgeText = s.ok ? ('OPERATIONAL (' + String(s.latencyMs ?? 0) + 'ms)') : 'DEGRADED';
+      wrap.appendChild(buildStatusRow(String(s.name || ''), String(s.url || ''), Boolean(s.ok), badgeText));
+    }
+  }
 }).catch(e => {
-  document.getElementById('services').textContent = 'Status load error: ' + e.message;
+  const wrap = document.getElementById('services');
+  if (wrap) wrap.textContent = 'Status load error: ' + e.message;
 });
 </script>
 </body>

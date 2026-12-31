@@ -246,20 +246,25 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session, clie
 				return
 			}
 			if mType == MsgL3UDPSetup && g.UDPFastPath != nil {
-				if exitUDPPort, exitRID, ok := decodeL3UDPInfo(data); ok && exitUDPPort > 0 {
+				// UDP-1 fail-closed: require udpSetupFlagMAC and a 32-byte Guard-Client roamingKey.
+				if exitUDPPort, exitRID, ok := decodeL3UDPInfo(data); ok && exitUDPPort > 0 && exitRID != 0 && len(data) >= 7 && (data[6]&udpSetupFlagMAC) != 0 {
 					exitUDPEndpoint := net.JoinHostPort(resolvedExitIP, strconv.Itoa(int(exitUDPPort)))
-					var roamingKey []byte
-					if len(data) >= 7 && (data[6]&udpSetupFlagMAC) != 0 {
-						roamingKey = make([]byte, 32)
-						_, _ = rand.Read(roamingKey)
-					}
-					if cid, rErr := g.UDPFastPath.RegisterRouteWithKey(exitUDPEndpoint, exitRID, roamingKey); rErr == nil {
+					roamingKey := make([]byte, 32)
+					if _, randErr := rand.Read(roamingKey); randErr == nil && len(roamingKey) == 32 {
+						// UDP-2: unregister any prior route in this session BEFORE registering the new one
+						// so same-session re-registration never collides on byExitID.LoadOrStore.
 						if registeredClientRID != 0 {
 							g.UDPFastPath.UnregisterRoute(registeredClientRID)
+							registeredClientRID = 0
 						}
-						registeredClientRID = cid
-						_ = sess.SendFrame(MsgL3UDPReady, 0, encodeL3UDPInfoWithKey(g.UDPFastPath.UDPPort(), cid, roamingKey))
+						if cid, rErr := g.UDPFastPath.RegisterRouteWithKey(exitUDPEndpoint, exitRID, roamingKey); rErr == nil {
+							registeredClientRID = cid
+							readyBuf := encodeL3UDPInfoWithKey(g.UDPFastPath.UDPPort(), cid, roamingKey)
+							_ = sess.SendFrame(MsgL3UDPReady, 0, readyBuf)
+							clear(readyBuf)
+						}
 					}
+					clear(roamingKey)
 				}
 				continue
 			}

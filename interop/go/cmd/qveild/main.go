@@ -23,6 +23,20 @@ import (
 	"github.com/Tsotchke-Corporation/tsotchke-workbench/interop/go/qveil"
 )
 
+const defaultUFTDescriptorRefreshInterval = 60 * time.Second
+
+func resolveUFTDescriptorRefreshInterval(flagVal time.Duration, envVal string) time.Duration {
+	if s := strings.TrimSpace(envVal); s != "" && flagVal == defaultUFTDescriptorRefreshInterval {
+		if parsed, err := time.ParseDuration(s); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	if flagVal > 0 {
+		return flagVal
+	}
+	return defaultUFTDescriptorRefreshInterval
+}
+
 func deriveUDPFastPathAddr(listenAddr string) string {
 	host, portStr, err := net.SplitHostPort(listenAddr)
 	if err != nil {
@@ -360,6 +374,7 @@ func main() {
 	uftWebTransportHost := flag.String("uft-webtransport-host", "", "Comma-separated DNS hostname SAN(s) for auto-rotating WebTransport TLS cert (or set QVEIL_UFT_WEBTRANSPORT_HOST env)")
 	uftWebTransportIP := flag.String("uft-webtransport-ip", "", "Comma-separated public/bind IP SAN(s) for auto-rotating WebTransport TLS cert (or set QVEIL_UFT_WEBTRANSPORT_IP env)")
 	uftWebTransportCertHTTP := flag.String("uft-webtransport-cert-http", "", "Optional HTTP status/cert-hash bind address (e.g. 127.0.0.1:4444) serving cert hashes & healthz (or set QVEIL_UFT_WEBTRANSPORT_CERT_HTTP env)")
+	uftDescriptorRefresh := flag.Duration("uft-descriptor-refresh", defaultUFTDescriptorRefreshInterval, "Periodic PQ-signed UFT descriptor refresh interval to -issuer (default 60s; or set QVEIL_UFT_DESCRIPTOR_REFRESH env)")
 	flag.Parse()
 	if *stealthSecret == "" {
 		*stealthSecret = os.Getenv("QVEIL_STEALTH_SECRET")
@@ -487,8 +502,9 @@ func main() {
 				}
 			})
 			if strings.TrimSpace(*issuerURL) != "" {
+				refreshEvery := resolveUFTDescriptorRefreshInterval(*uftDescriptorRefresh, os.Getenv("QVEIL_UFT_DESCRIPTOR_REFRESH"))
 				go func() {
-					ticker := time.NewTicker(10 * time.Minute)
+					ticker := time.NewTicker(refreshEvery)
 					defer ticker.Stop()
 					for range ticker.C {
 						descMu.Lock()

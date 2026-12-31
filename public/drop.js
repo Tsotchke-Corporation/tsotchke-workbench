@@ -17,8 +17,8 @@
   const NACK_BATCH_LIMIT = 32; // Max missing chunk indices tracked per file_nack (burst capped to ACK_WINDOW_CHUNKS)
   const STALL_NACK_MS = 6000; // Auto-NACK if no new chunk arrives for 6 seconds
   const OUTGOING_TTL_MS = 10 * 60 * 1000; // Expire genuinely IDLE outbound transfers after 10 min of inactivity
-  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261230s';
-  const SW_URL = '/qveil_drop_sw.js?v=20261230s';
+  const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20261230t';
+  const SW_URL = '/qveil_drop_sw.js?v=20261230t';
   const OPFS_WORKER_INIT_TIMEOUT_MS = 15_000;
   const OPFS_WORKER_OP_TIMEOUT_MS = 60_000;
   const AUTO_DOWNLOAD_STORAGE_KEY = 'qveil_drop_auto_download';
@@ -263,7 +263,9 @@
     if (!doc || typeof doc.createElement !== 'function') return false;
     const a = doc.createElement('a');
     a.href = downloadUrl;
-    a.download = sanitizeDownloadFilename(filename);
+    if (!String(downloadUrl || '').startsWith('/qveil-sw-download/')) {
+      a.download = sanitizeDownloadFilename(filename);
+    }
     if (a.style) a.style.display = 'none';
     const host = doc.body || doc.documentElement;
     if (host && typeof host.appendChild === 'function') {
@@ -481,7 +483,8 @@
         return true;
       }
       // Fallback for environments where main-thread createWritable is unavailable (e.g., Safari):
-      // mirror manifest safely in localStorage under a dedicated key so vault survives reloads!
+      // remove the empty OPFS placeholder and mirror manifest safely in localStorage so vault survives reloads!
+      await root.removeEntry(fileName).catch(() => {});
       if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
         localStorage.setItem('qveil_opfs_meta:' + fileName, text);
         return true;
@@ -505,8 +508,10 @@
         const root = await nav.storage.getDirectory();
         const handle = await root.getFileHandle(fileName, { create: false });
         const file = await handle.getFile();
-        const text = await file.text();
-        if (text) return JSON.parse(text);
+        if (file && file.size > 0) {
+          const text = await file.text();
+          if (text) return JSON.parse(text);
+        }
       } catch (_e) {}
     }
     try {
@@ -574,7 +579,7 @@
       downloaded: Boolean(entry.downloaded),
     });
     await writeCompletedVaultManifest(filtered, navOverride);
-    renderCompletedVaultBanner(navOverride).catch(() => {});
+    await renderCompletedVaultBanner(navOverride).catch(() => {});
     return filtered;
   }
 
@@ -590,7 +595,7 @@
     }
     if (updated) {
       await writeCompletedVaultManifest(entries, navOverride);
-      renderCompletedVaultBanner(navOverride).catch(() => {});
+      await renderCompletedVaultBanner(navOverride).catch(() => {});
     }
     return updated;
   }
@@ -603,7 +608,7 @@
       await removeOpfsEntryByName(target.opfsFileName, null, navOverride);
     }
     await writeCompletedVaultManifest(remaining, navOverride);
-    renderCompletedVaultBanner(navOverride).catch(() => {});
+    await renderCompletedVaultBanner(navOverride).catch(() => {});
     return remaining;
   }
 
@@ -673,10 +678,10 @@
       return { ok: false, triggered: false, reason: 'no_url' };
     }
 
-    const triggered = clickDownloadAnchor(downloadUrl, safeName, doc);
-    if (entry && entry.transferId) {
+    if (entry && entry.transferId && doc && typeof doc.createElement === 'function') {
       await markCompletedVaultDownloaded(entry.transferId, nav);
     }
+    const triggered = clickDownloadAnchor(downloadUrl, safeName, doc);
     return { ok: triggered, triggered, usedServiceWorker, downloadUrl };
   }
 
@@ -1387,78 +1392,97 @@
       st.wakeLockHeld = false;
       await releaseWakeLock();
     }
-    let finalized;
+    const initialOpfsFileName = st.opfsFileName;
+    let fileName = initialOpfsFileName;
     try {
-      await worker.flush();
-      finalized = await worker.finalize(st.size);
-    } catch (err) {
-      await removeOpfsEntryByName(st.opfsFileName);
-      await deletePartialCheckpoint(st.transferId);
-      st.opfsFileName = null;
-      appendMsg(
-        'sys',
-        `<span style="color:var(--err);">Failed to finalize OPFS disk stream for ${esc(st.name)}: ${esc(err && err.message ? err.message : String(err))}</span>`
-      );
-      return;
-    }
-    const opfsFile = finalized.file;
-    const fileName = finalized.fileName || st.opfsFileName;
-    st.opfsFileName = fileName;
-
-    let verifiedSha = st.sha256 || null;
-    if (st.sha256 && opfsFile) {
-      const gotSha = await sha256FileStream(opfsFile);
-      if (gotSha !== st.sha256) {
-        await removeOpfsEntryByName(fileName);
+      let finalized;
+      try {
+        await worker.flush();
+        finalized = await worker.finalize(st.size);
+      } catch (err) {
+        await removeOpfsEntryByName(st.opfsFileName);
         await deletePartialCheckpoint(st.transferId);
         st.opfsFileName = null;
         appendMsg(
           'sys',
-          `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted OPFS temp file discarded.</span>`
+          `<span style="color:var(--err);">Failed to finalize OPFS disk stream for ${esc(st.name)}: ${esc(err && err.message ? err.message : String(err))}</span>`
         );
         return;
       }
-      verifiedSha = gotSha;
-    }
-    await deletePartialCheckpoint(st.transferId);
+      const opfsFile = finalized.file;
+      fileName = finalized.fileName || st.opfsFileName;
+      st.opfsFileName = fileName;
 
-    if (canSendControlToRoom(client)) {
-      client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
-    }
-    const safeName = sanitizeDownloadFilename(st.name);
-    if (fileName) {
-      await addCompletedVaultEntry({
-        transferId: st.transferId,
+      let verifiedSha = st.sha256 || null;
+      if (st.sha256 && opfsFile) {
+        try {
+          const gotSha = await sha256FileStream(opfsFile);
+          if (gotSha !== st.sha256) {
+            await removeOpfsEntryByName(fileName);
+            await deletePartialCheckpoint(st.transferId);
+            st.opfsFileName = null;
+            appendMsg(
+              'sys',
+              `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted OPFS temp file discarded.</span>`
+            );
+            return;
+          }
+          verifiedSha = gotSha;
+        } catch (shaErr) {
+          await removeOpfsEntryByName(fileName);
+          await deletePartialCheckpoint(st.transferId);
+          st.opfsFileName = null;
+          appendMsg(
+            'sys',
+            `<span style="color:var(--err);">Failed verifying OPFS file for ${esc(st.name)}: ${esc(shaErr && shaErr.message ? shaErr.message : String(shaErr))}</span>`
+          );
+          return;
+        }
+      }
+      await deletePartialCheckpoint(st.transferId);
+
+      if (canSendControlToRoom(client)) {
+        client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
+      }
+      const safeName = sanitizeDownloadFilename(st.name);
+      if (fileName) {
+        await addCompletedVaultEntry({
+          transferId: st.transferId,
+          opfsFileName: fileName,
+          name: safeName,
+          size: st.size,
+          mime: 'application/octet-stream',
+          sha256: verifiedSha,
+          completedAt: Date.now(),
+          downloaded: false,
+        });
+      }
+      const url = URL.createObjectURL(toSafeDownloadBlob(opfsFile));
+      burnCleanupUrls.add(url);
+      const dlId = 'dl-' + st.transferId;
+      appendMsg(
+        'peer',
+        `<strong>Encrypted File Ready (OPFS Worker Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+      );
+      const dlAnchor = $(dlId);
+      if (dlAnchor) {
+        dlAnchor.addEventListener('click', () => {
+          markCompletedVaultDownloaded(st.transferId).catch(() => {});
+        });
+      }
+      await triggerAutoDownload({
+        url,
+        filename: safeName,
         opfsFileName: fileName,
-        name: safeName,
-        size: st.size,
         mime: 'application/octet-stream',
-        sha256: verifiedSha,
-        completedAt: Date.now(),
-        downloaded: false,
+        size: st.size,
+        transferId: st.transferId,
       });
+    } finally {
+      if (initialOpfsFileName) activeOpfsFileNames.delete(initialOpfsFileName);
+      if (fileName) activeOpfsFileNames.delete(fileName);
+      if (st.opfsFileName) activeOpfsFileNames.delete(st.opfsFileName);
     }
-    const url = URL.createObjectURL(toSafeDownloadBlob(opfsFile));
-    burnCleanupUrls.add(url);
-    const dlId = 'dl-' + st.transferId;
-    appendMsg(
-      'peer',
-      `<strong>Encrypted File Ready (OPFS Worker Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
-    );
-    const dlAnchor = $(dlId);
-    if (dlAnchor) {
-      dlAnchor.addEventListener('click', () => {
-        markCompletedVaultDownloaded(st.transferId).catch(() => {});
-      });
-    }
-    await triggerAutoDownload({
-      url,
-      filename: safeName,
-      opfsFileName: fileName,
-      mime: 'application/octet-stream',
-      size: st.size,
-      transferId: st.transferId,
-    });
   }
 
   function clearRoomTimers() {
@@ -2199,11 +2223,11 @@
           if (opfs.fileName) await removeOpfsEntryByName(opfs.fileName, opfs.root, navOverride);
         }
       }
+      throw err;
+    } finally {
       activeOpfsFileNames.delete(candidateMainOpfsName);
       activeOpfsFileNames.delete(candidateWorkerOpfsName);
       if (opfsFileName) activeOpfsFileNames.delete(opfsFileName);
-      throw err;
-    } finally {
       webLock.release();
       releaseTransferHeartbeat();
       await releaseWakeLock();
@@ -2341,6 +2365,21 @@
       return { sent: [], deferred: [], paused: false };
     }
     touchOutgoingTransfer(out, nowFn());
+
+    if (
+      msg &&
+      Number.isInteger(msg.contiguousAck) &&
+      msg.contiguousAck > out.ackedUpTo &&
+      msg.contiguousAck < out.totalChunks
+    ) {
+      out.ackedUpTo = msg.contiguousAck;
+      out.backpressurePaused = false;
+      for (const idx of Array.from(out.pendingNackSet)) {
+        if (idx <= out.ackedUpTo) out.pendingNackSet.delete(idx);
+      }
+      const waiters = out.ackWaiters.splice(0);
+      for (const fn of waiters) fn();
+    }
 
     if (msg && (msg.awaitingDisk === true || msg.backpressure === true || msg.paused === true)) {
       out.backpressurePaused = true;
@@ -2496,15 +2535,28 @@
     }, STALL_NACK_MS);
   }
 
-  function requestMissingChunks(st) {
+  function getReceiverContiguousAck(st) {
+    if (!st) return -1;
+    if (st.mode === 'disk' || st.mode === 'opfs') {
+      return Number.isInteger(st.nextWriteIndex) ? (st.nextWriteIndex - 1) : -1;
+    }
+    return Number.isInteger(st.contiguousAck) ? st.contiguousAck : -1;
+  }
+
+  function requestMissingChunks(st, opts = {}) {
     if (!st || st.aborted || st.closed || st.receivedSet.size >= st.totalChunks) return;
     if (st.mode === 'awaiting_disk' || st.opfsPending) {
       resetStallTimer(st);
       return;
     }
-    if (!canSendControlToRoom(client)) {
+    const activeClient = (opts && opts.roomClient) || client;
+    if (!canSendControlToRoom(activeClient)) {
       resetStallTimer(st);
       return;
+    }
+    const contiguousAck = getReceiverContiguousAck(st);
+    if (opts.emitAck !== false && contiguousAck >= 0) {
+      activeClient.sendEncrypted({ type: 'file_ack', transferId: st.transferId, index: contiguousAck }).catch(() => {});
     }
     const missing = computeReceiverNackMissing(st, ACK_WINDOW_CHUNKS, NACK_BATCH_LIMIT);
     if (missing.length > 0) {
@@ -2521,7 +2573,7 @@
           extraNote: `recovering ${missing.length} missing chunk${missing.length === 1 ? '' : 's'}…`,
         });
       }
-      client.sendEncrypted({ type: 'file_nack', transferId: st.transferId, missing }).catch(() => {});
+      activeClient.sendEncrypted({ type: 'file_nack', transferId: st.transferId, missing, contiguousAck }).catch(() => {});
     }
     resetStallTimer(st);
   }
@@ -2540,7 +2592,6 @@
     if (st.nextWriteIndex === st.totalChunks && !st.closed) {
       st.closed = true;
       clearStallTimer(st);
-      await st.writable.close();
       incomingFiles.delete(st.transferId);
       if (st.webLock) { st.webLock.release(); st.webLock = null; }
       if (st.heartbeatHeld) { st.heartbeatHeld = false; releaseTransferHeartbeat(); }
@@ -2548,65 +2599,103 @@
         st.wakeLockHeld = false;
         await releaseWakeLock();
       }
-      await deletePartialCheckpoint(st.transferId);
-      if (canSendControlToRoom(client)) {
-        client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
-      }
-      if (st.mode === 'opfs' && st.opfsHandle) {
-        const opfsFile = await st.opfsHandle.getFile();
-        let verifiedSha = st.sha256 || null;
-        if (st.sha256 && opfsFile) {
-          const gotSha = await sha256FileStream(opfsFile);
-          if (gotSha !== st.sha256) {
+      const initialOpfsFileName = st.opfsFileName;
+      try {
+        try {
+          await st.writable.close();
+          st.writable = null;
+        } catch (closeErr) {
+          st.writable = null;
+          if (st.mode === 'opfs' && st.opfsFileName) {
             await removeOpfsEntryByName(st.opfsFileName, st.opfsRoot);
             st.opfsFileName = null;
+          }
+          await deletePartialCheckpoint(st.transferId);
+          appendMsg(
+            'sys',
+            `<span style="color:var(--err);">Failed to finalize disk stream for ${esc(st.name)}: ${esc(closeErr && closeErr.message ? closeErr.message : String(closeErr))}</span>`
+          );
+          return;
+        }
+        await deletePartialCheckpoint(st.transferId);
+        if (st.mode === 'opfs' && st.opfsHandle) {
+          let opfsFile;
+          let verifiedSha = st.sha256 || null;
+          try {
+            opfsFile = await st.opfsHandle.getFile();
+            if (st.sha256 && opfsFile) {
+              const gotSha = await sha256FileStream(opfsFile);
+              if (gotSha !== st.sha256) {
+                await removeOpfsEntryByName(st.opfsFileName, st.opfsRoot);
+                st.opfsFileName = null;
+                appendMsg(
+                  'sys',
+                  `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted OPFS file discarded.</span>`
+                );
+                return;
+              }
+              verifiedSha = gotSha;
+            }
+          } catch (verifyErr) {
+            if (st.opfsFileName) {
+              await removeOpfsEntryByName(st.opfsFileName, st.opfsRoot);
+              st.opfsFileName = null;
+            }
             appendMsg(
               'sys',
-              `<span style="color:var(--err);">SHA-256 hash mismatch for ${esc(st.name)} — corrupted OPFS file discarded.</span>`
+              `<span style="color:var(--err);">Failed to read or verify OPFS file for ${esc(st.name)}: ${esc(verifyErr && verifyErr.message ? verifyErr.message : String(verifyErr))}</span>`
             );
             return;
           }
-          verifiedSha = gotSha;
-        }
-        const safeName = sanitizeDownloadFilename(st.name);
-        if (st.opfsFileName) {
-          await addCompletedVaultEntry({
-            transferId: st.transferId,
-            opfsFileName: st.opfsFileName,
-            name: safeName,
-            size: st.size,
+          if (canSendControlToRoom(client)) {
+            client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
+          }
+          const safeName = sanitizeDownloadFilename(st.name);
+          if (st.opfsFileName) {
+            await addCompletedVaultEntry({
+              transferId: st.transferId,
+              opfsFileName: st.opfsFileName,
+              name: safeName,
+              size: st.size,
+              mime: 'application/octet-stream',
+              sha256: verifiedSha,
+              completedAt: Date.now(),
+              downloaded: false,
+            });
+          }
+          const url = URL.createObjectURL(toSafeDownloadBlob(opfsFile));
+          burnCleanupUrls.add(url);
+          const dlId = 'dl-' + st.transferId;
+          appendMsg(
+            'peer',
+            `<strong>Encrypted File Ready (OPFS Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
+          );
+          const dlAnchor = $(dlId);
+          if (dlAnchor) {
+            dlAnchor.addEventListener('click', () => {
+              markCompletedVaultDownloaded(st.transferId).catch(() => {});
+            });
+          }
+          await triggerAutoDownload({
+            url,
+            filename: safeName,
+            opfsFileName: st.opfsFileName || '',
             mime: 'application/octet-stream',
-            sha256: verifiedSha,
-            completedAt: Date.now(),
-            downloaded: false,
+            size: st.size,
+            transferId: st.transferId,
           });
+        } else {
+          if (canSendControlToRoom(client)) {
+            client.sendEncrypted({ type: 'file_complete', transferId: st.transferId }).catch(() => {});
+          }
+          appendMsg(
+            'peer',
+            `<strong>Encrypted File Saved Directly to Disk:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;5 MB RAM)`
+          );
         }
-        const url = URL.createObjectURL(toSafeDownloadBlob(opfsFile));
-        burnCleanupUrls.add(url);
-        const dlId = 'dl-' + st.transferId;
-        appendMsg(
-          'peer',
-          `<strong>Encrypted File Ready (OPFS Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
-        );
-        const dlAnchor = $(dlId);
-        if (dlAnchor) {
-          dlAnchor.addEventListener('click', () => {
-            markCompletedVaultDownloaded(st.transferId).catch(() => {});
-          });
-        }
-        await triggerAutoDownload({
-          url,
-          filename: safeName,
-          opfsFileName: st.opfsFileName || '',
-          mime: 'application/octet-stream',
-          size: st.size,
-          transferId: st.transferId,
-        });
-      } else {
-        appendMsg(
-          'peer',
-          `<strong>Encrypted File Saved Directly to Disk:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;5 MB RAM)`
-        );
+      } finally {
+        if (initialOpfsFileName) activeOpfsFileNames.delete(initialOpfsFileName);
+        if (st.opfsFileName) activeOpfsFileNames.delete(st.opfsFileName);
       }
     }
   }
@@ -3062,6 +3151,70 @@
     );
   }
 
+  function handleRoomServerRestart({
+    roomClient = client,
+    incomingMap = incomingFiles,
+    outgoingMap = outgoingFiles,
+    livestreamCtrl = livestream,
+    requestMissingFn = requestMissingChunks,
+  } = {}) {
+    if (!roomClient || roomClient.state !== 'connected') return;
+    if (incomingMap && typeof incomingMap.values === 'function') {
+      for (const st of incomingMap.values()) {
+        if (!st || st.aborted || st.closed || st.receivedSet.size >= st.totalChunks) continue;
+        const contiguousAck = getReceiverContiguousAck(st);
+        if (contiguousAck >= 0 && canSendControlToRoom(roomClient)) {
+          roomClient.sendEncrypted({ type: 'file_ack', transferId: st.transferId, index: contiguousAck }).catch(() => {});
+        }
+        if (typeof requestMissingFn === 'function') {
+          requestMissingFn(st, { emitAck: false, roomClient });
+        }
+      }
+    }
+    if (outgoingMap && typeof outgoingMap.values === 'function') {
+      for (const out of outgoingMap.values()) {
+        if (!out || out.expired || out.completed) continue;
+        if (out.ackedUpTo === -1 && canSendControlToRoom(roomClient)) {
+          const startPayload = out.fileStartPayload || {
+            type: 'file_start',
+            transferId: out.transferId,
+            name: out.file && out.file.name ? out.file.name : 'file.bin',
+            mime: (out.file && out.file.type) || 'application/octet-stream',
+            size: out.file ? out.file.size : 0,
+            totalChunks: out.totalChunks,
+            chunkBytes: out.chunkBytes || FILE_CHUNK_BYTES,
+            integrity: 'per-chunk-sha256',
+          };
+          roomClient.sendEncrypted(startPayload).catch(() => {});
+        }
+      }
+    }
+    if (roomClient.mode === 'broadcast' && roomClient.role === 'initiator' && livestreamCtrl && livestreamCtrl._broadcasting) {
+      const republish = async () => {
+        if (typeof livestreamCtrl.publishBroadcastAnnounce === 'function') {
+          await livestreamCtrl.publishBroadcastAnnounce();
+        }
+        if (
+          livestreamCtrl._txInitSegment &&
+          livestreamCtrl._txInitSegment.length > 0 &&
+          typeof livestreamCtrl.sendLiveChunk === 'function'
+        ) {
+          await livestreamCtrl.sendLiveChunk(livestreamCtrl._txInitSegment, {
+            isInit: true,
+            isInitRepin: true,
+            mimeType: livestreamCtrl.mimeType,
+            mode: livestreamCtrl.mode,
+          });
+        }
+      };
+      if (livestreamCtrl._sendQueue && typeof livestreamCtrl._sendQueue.then === 'function') {
+        livestreamCtrl._sendQueue = livestreamCtrl._sendQueue.then(republish).catch(() => {});
+      } else {
+        republish().catch(() => {});
+      }
+    }
+  }
+
   async function startRoom(roomId, role, { pairingPin = '', expectedInitiatorKeyHash = '', mode = 'p2p', broadcastKeyHex = '' } = {}) {
     try {
       clearRoomTimers();
@@ -3208,6 +3361,14 @@
         onPeerJoined() {
           // Room is now strictly locked to this authenticated peer
         },
+        onServerRestart() {
+          handleRoomServerRestart({
+            roomClient: client,
+            incomingMap: incomingFiles,
+            outgoingMap: outgoingFiles,
+            livestreamCtrl: livestream,
+          });
+        },
         async onBinaryMessage(meta, payloadBytes) {
           if (meta && meta.type === 'file_chunk') {
             await handleIncomingFileChunk(meta, payloadBytes);
@@ -3264,7 +3425,10 @@
             }
           } else if (msg.type === 'file_nack') {
             const out = outgoingFiles.get(msg.transferId);
-            if (!out || out.expired || out.completed || !Array.isArray(msg.missing) || msg.missing.length === 0) return;
+            if (!out || out.expired || out.completed) return;
+            const hasMissing = Array.isArray(msg.missing) && msg.missing.length > 0;
+            const hasContiguousAck = Number.isInteger(msg.contiguousAck) && msg.contiguousAck > out.ackedUpTo;
+            if (!hasMissing && !hasContiguousAck) return;
             await drainOutgoingNacks(out, msg);
           } else if (msg.type === 'file_resume') {
             const out = outgoingFiles.get(msg.transferId);
@@ -3611,7 +3775,7 @@
     await acquireWakeLock();
     acquireTransferHeartbeat();
     try {
-      await client.sendEncrypted({
+      out.fileStartPayload = {
         type: 'file_start',
         transferId,
         name: file.name,
@@ -3620,7 +3784,8 @@
         totalChunks,
         chunkBytes: FILE_CHUNK_BYTES,
         integrity: 'per-chunk-sha256',
-      });
+      };
+      await client.sendEncrypted(out.fileStartPayload);
       touchOutgoingTransfer(out);
 
       let nextIdx = 0;
@@ -4471,6 +4636,12 @@
       sweepExpiredOutgoingTransfers,
       enqueueAndDrainFileNack,
       computeReceiverNackMissing,
+      getReceiverContiguousAck,
+      requestMissingChunks,
+      flushDiskStream,
+      finalizeOpfsWorkerTransfer,
+      handleRoomServerRestart,
+      clickDownloadAnchor,
       // Auto-download, OPFS Vault, Anti-Throttle, Partial Resume & Async Drop exports
       isAutoDownloadEnabled,
       setAutoDownloadEnabled,

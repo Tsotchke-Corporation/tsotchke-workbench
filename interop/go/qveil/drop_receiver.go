@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/hkdf"
@@ -85,6 +86,7 @@ type AsyncDropReceiveOptions struct {
 	HTTPClient        *http.Client
 	Concurrency       int  // defaults to 4 (clamped 1..8)
 	AllowLoopbackHTTP bool // permits http://127.0.0.1 or http://localhost for local testing
+	SkipLocalDNSCheck bool // when true (e.g. routed via VPN SOCKS5 proxy), skips local clearnet DNS lookup
 	NoConsume         bool // when false (default), calls /consume if burnAfterDownload is set
 	OnProgress        func(AsyncDropProgress)
 }
@@ -451,6 +453,106 @@ func UniqueOutputPath(dir, rawFilename string) (string, error) {
 	return filepath.Join(cleanDir, fmt.Sprintf("%s-%s%s", stem, hex.EncodeToString(suffix[:]), ext)), nil
 }
 
+func isHardLinkUnsupportedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EPERM) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not supported") ||
+		strings.Contains(msg, "cross-device") ||
+		strings.Contains(msg, "operation not permitted")
+}
+
+func commitTempFileRenameFallback(tmpPath, cleanDir, safeName string) (string, error) {
+	finalPath, err := UniqueOutputPath(cleanDir, safeName)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return "", fmt.Errorf("commit downloaded file to %s: %w", finalPath, err)
+	}
+	return finalPath, nil
+}
+
+// commitTempFileUnique atomically commits tmpPath into outputDir under a collision-free filename
+// using os.Link(tmpPath, candidate) + os.Remove(tmpPath). Because link(2) fails atomically with
+// EEXIST on any existing file or symlink (including dangling symlinks), concurrent downloads of
+// the same filename never clobber each other or follow symlinks. Falls back to UniqueOutputPath +
+// os.Rename only if the filesystem does not support hard links (e.g. EXDEV / ENOSYS / ENOTSUP).
+func commitTempFileUnique(tmpPath, outputDir, rawFilename string) (string, error) {
+	cleanDir, err := filepath.Abs(filepath.Clean(outputDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve output dir: %w", err)
+	}
+	safeName := SanitizeDropFilename(rawFilename)
+	ext := filepath.Ext(safeName)
+	stem := strings.TrimSuffix(safeName, ext)
+
+	tryCommit := func(candidate string) (committed bool, fallback bool, err error) {
+		if filepath.Dir(candidate) != cleanDir {
+			return false, false, errors.New("refused path outside output directory")
+		}
+		linkErr := os.Link(tmpPath, candidate)
+		if linkErr == nil {
+			_ = os.Remove(tmpPath)
+			return true, false, nil
+		}
+		if errors.Is(linkErr, os.ErrExist) {
+			return false, false, nil
+		}
+		if isHardLinkUnsupportedErr(linkErr) {
+			return false, true, nil
+		}
+		return false, false, fmt.Errorf("commit downloaded file to %s: %w", candidate, linkErr)
+	}
+
+	first := filepath.Join(cleanDir, safeName)
+	if ok, fb, err := tryCommit(first); err != nil {
+		return "", err
+	} else if ok {
+		return first, nil
+	} else if fb {
+		return commitTempFileRenameFallback(tmpPath, cleanDir, safeName)
+	}
+
+	for n := 1; n <= 9999; n++ {
+		alt := filepath.Join(cleanDir, fmt.Sprintf("%s (%d)%s", stem, n, ext))
+		ok, fb, err := tryCommit(alt)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return alt, nil
+		}
+		if fb {
+			return commitTempFileRenameFallback(tmpPath, cleanDir, safeName)
+		}
+	}
+
+	for attempt := 0; attempt < 32; attempt++ {
+		var suffix [4]byte
+		_, _ = rand.Read(suffix[:])
+		alt := filepath.Join(cleanDir, fmt.Sprintf("%s-%s%s", stem, hex.EncodeToString(suffix[:]), ext))
+		ok, fb, err := tryCommit(alt)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return alt, nil
+		}
+		if fb {
+			return commitTempFileRenameFallback(tmpPath, cleanDir, safeName)
+		}
+	}
+	return "", errors.New("exhausted collision-free output filenames")
+}
+
 func validateDropDialIP(ip net.IP, allowLoopbackHTTP bool) error {
 	if ip == nil {
 		return errors.New("nil IP blocked (anti-SSRF)")
@@ -569,7 +671,7 @@ func ReceiveAsyncDrop(ctx context.Context, opts AsyncDropReceiveOptions) (*Async
 	if parsed.Mode != "async" {
 		return nil, fmt.Errorf("URL is a live %q room link (not an #async=... offline drop)", parsed.Mode)
 	}
-	if err := validateSafeRemoteURL(parsed.BaseURL, opts.AllowLoopbackHTTP); err != nil {
+	if err := validateSafeRemoteURLWithOptions(parsed.BaseURL, opts.AllowLoopbackHTTP, opts.SkipLocalDNSCheck); err != nil {
 		return nil, fmt.Errorf("unsafe drop server URL: %w", err)
 	}
 	trimmedPin := strings.TrimSpace(opts.PIN)
@@ -783,13 +885,10 @@ func ReceiveAsyncDrop(ctx context.Context, opts AsyncDropReceiveOptions) (*Async
 	}
 	_ = os.Chmod(tmpPath, 0o644)
 
-	// 6. Atomically move verified file to collision-free destination inside OutputDir
-	finalPath, err := UniqueOutputPath(outDir, safeName)
+	// 6. Atomically commit verified file to collision-free destination inside OutputDir
+	finalPath, err := commitTempFileUnique(tmpPath, outDir, safeName)
 	if err != nil {
 		return nil, err
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		return nil, fmt.Errorf("commit downloaded file to %s: %w", finalPath, err)
 	}
 	keepTmp = true
 

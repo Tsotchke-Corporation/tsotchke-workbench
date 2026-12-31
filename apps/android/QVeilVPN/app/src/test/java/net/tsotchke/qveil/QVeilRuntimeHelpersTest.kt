@@ -136,14 +136,14 @@ class QVeilRuntimeHelpersTest {
 
     @Test
     fun whisperAudioPermissionOriginIsStrictlyLocalhost() {
-        assertTrue(WhisperWebSecurity.isAllowedPermissionOrigin("http", "127.0.0.1", 9098))
-        assertTrue(WhisperWebSecurity.isAllowedPermissionOrigin("http", "localhost", 9098))
+        assertTrue(WhisperWebSecurity.isAllowedPermissionOrigin("http", "127.0.0.1", QVeilEngineClient.WHISPER_PORT))
+        assertTrue(WhisperWebSecurity.isAllowedPermissionOrigin("http", "localhost", QVeilEngineClient.WHISPER_PORT))
         assertTrue(WhisperWebSecurity.isAllowedPermissionOrigin("http", "LOCALHOST", -1))
 
         assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("https", "evil.example", 443))
         assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("http", "127.0.0.1", 8080))
-        assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("http", "127.0.0.1.evil.com", 9098))
-        assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("https", "127.0.0.1", 9098))
+        assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("http", "127.0.0.1.evil.com", QVeilEngineClient.WHISPER_PORT))
+        assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("https", "127.0.0.1", QVeilEngineClient.WHISPER_PORT))
         assertFalse(WhisperWebSecurity.isAllowedPermissionOrigin("file", "", -1))
     }
 
@@ -151,11 +151,11 @@ class QVeilRuntimeHelpersTest {
     fun whisperNavigationClassifiesLoopbackExternalHttpsAndBlocksUnsafeSchemes() {
         assertEquals(
             WhisperWebSecurity.NavigationAction.ALLOW_IN_WEBVIEW,
-            WhisperWebSecurity.classifyNavigation("http", "127.0.0.1", 9098, isForMainFrame = true)
+            WhisperWebSecurity.classifyNavigation("http", "127.0.0.1", QVeilEngineClient.WHISPER_PORT, isForMainFrame = true)
         )
         assertEquals(
             WhisperWebSecurity.NavigationAction.ALLOW_IN_WEBVIEW,
-            WhisperWebSecurity.classifyNavigation("http", "localhost", 9098, isForMainFrame = true)
+            WhisperWebSecurity.classifyNavigation("http", "localhost", QVeilEngineClient.WHISPER_PORT, isForMainFrame = true)
         )
         assertEquals(
             WhisperWebSecurity.NavigationAction.OPEN_EXTERNAL_BROWSER,
@@ -185,14 +185,15 @@ class QVeilRuntimeHelpersTest {
 
     @Test
     fun whisperSubresourceAndBlobChecksRestrictToLocalOrigin() {
-        assertTrue(WhisperWebSecurity.isAllowedBlobUrl("blob:http://127.0.0.1:9098/550e8400-e29b"))
-        assertTrue(WhisperWebSecurity.isAllowedBlobUrl("blob:http://localhost:9098/abc"))
+        val wp = QVeilEngineClient.WHISPER_PORT
+        assertTrue(WhisperWebSecurity.isAllowedBlobUrl("blob:http://127.0.0.1:$wp/550e8400-e29b"))
+        assertTrue(WhisperWebSecurity.isAllowedBlobUrl("blob:http://localhost:$wp/abc"))
         assertFalse(WhisperWebSecurity.isAllowedBlobUrl("blob:https://evil.com/abc"))
         assertFalse(WhisperWebSecurity.isAllowedBlobUrl("blob:http://127.0.0.1:8080/abc"))
 
         assertTrue(
             WhisperWebSecurity.isAllowedWhisperSubresource(
-                "blob", null, -1, "http://127.0.0.1:9098/uuid"
+                "blob", null, -1, "http://127.0.0.1:$wp/uuid"
             )
         )
         assertTrue(
@@ -256,7 +257,7 @@ class QVeilRuntimeHelpersTest {
         assertNotEquals(tok1, tok2)
         assertNotEquals(tok2, QVeilStateBus.authToken)
         assertEquals(
-            "http://127.0.0.1:9098/?token=$tok2",
+            "http://127.0.0.1:${QVeilEngineClient.WHISPER_PORT}/?token=$tok2",
             QVeilEngineClient.whisperBootstrapUrl(tok2)
         )
     }
@@ -269,6 +270,7 @@ class QVeilRuntimeHelpersTest {
         )
         assertTrue(incomingMsg != null)
         assertEquals("msg:m1", incomingMsg!!.dedupeKey)
+        assertEquals("abcd1234", incomingMsg.peerIdHex)
         assertFalse(incomingMsg.isCall)
         assertFalse("Notification must not leak plaintext body", incomingMsg.text.contains("secret plaintext"))
         assertEquals("New encrypted Whisper message", incomingMsg.text)

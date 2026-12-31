@@ -45,7 +45,8 @@ internal object WhisperSseNotificationParser {
         val dedupeKey: String,
         val title: String,
         val text: String,
-        val isCall: Boolean
+        val isCall: Boolean,
+        val peerIdHex: String = ""
     )
 
     private class MiniJsonParser(private val src: String) {
@@ -179,11 +180,15 @@ internal object WhisperSseNotificationParser {
                 }
                 val msgId = (msg["id"] as? String)?.takeIf { it.isNotBlank() }
                     ?: "${obj["peerIdHex"] ?: ""}:${obj["timestampUnix"] ?: "0"}"
+                val threadPeer = (obj["groupId"] as? String)?.takeIf { it.isNotBlank() }
+                    ?: (obj["peerIdHex"] as? String)?.takeIf { it.isNotBlank() }
+                    ?: (msg["peerIdHex"] as? String).orEmpty()
                 ParsedNotification(
                     dedupeKey = "msg:$msgId",
                     title = "Q-Veil Whisper",
                     text = "New encrypted Whisper message",
-                    isCall = false
+                    isCall = false,
+                    peerIdHex = threadPeer.trim().lowercase()
                 )
             }
             "call_signal" -> {
@@ -195,11 +200,14 @@ internal object WhisperSseNotificationParser {
                 val callId = (sig["callId"] as? String)?.takeIf { it.isNotBlank() }
                     ?: "${obj["peerIdHex"] ?: ""}:${obj["timestampUnix"] ?: "0"}"
                 val isVideo = (sig["mediaMode"] as? String).equals("video", ignoreCase = true)
+                val callerPeer = (obj["peerIdHex"] as? String)?.takeIf { it.isNotBlank() }
+                    ?: (sig["peerIdHex"] as? String).orEmpty()
                 ParsedNotification(
                     dedupeKey = "call:$callId",
                     title = "Incoming Encrypted Whisper Call",
                     text = if (isVideo) "Tap to answer post-quantum video call" else "Tap to answer post-quantum voice call",
-                    isCall = true
+                    isCall = true,
+                    peerIdHex = callerPeer.trim().lowercase()
                 )
             }
             else -> null
@@ -593,7 +601,7 @@ class QVeilVpnService : VpnService() {
                 if (prev != null && prev != nid && lastConnected) {
                     Thread {
                         try {
-                            val conn = URL("http://127.0.0.1:9099/api/network/migrate").openConnection() as HttpURLConnection
+                            val conn = URL("http://127.0.0.1:${QVeilEngineClient.ENGINE_PORT}/api/network/migrate").openConnection() as HttpURLConnection
                             conn.requestMethod = "POST"
                             conn.connectTimeout = 2000
                             conn.readTimeout = 4000
@@ -935,12 +943,12 @@ class QVeilVpnService : VpnService() {
         Thread {
             var sock: Socket? = null
             try {
-                sock = Socket("127.0.0.1", 9099)
+                sock = Socket("127.0.0.1", QVeilEngineClient.ENGINE_PORT)
                 sock.tcpNoDelay = true
                 tunSocket = sock
                 val rawOut = sock.getOutputStream()
                 val req = "GET /api/tun/stream HTTP/1.1\r\n" +
-                    "Host: 127.0.0.1:9099\r\n" +
+                    "Host: 127.0.0.1:${QVeilEngineClient.ENGINE_PORT}\r\n" +
                     "X-QVeil-Tun-Secret: ${QVeilStateBus.tunSecret}\r\n" +
                     "Connection: Upgrade\r\n" +
                     "Upgrade: qveil-l3-tun\r\n\r\n"
@@ -1108,7 +1116,7 @@ class QVeilVpnService : VpnService() {
         val bin = File(applicationInfo.nativeLibraryDir, "libqveil_engine.so")
         if (!bin.exists()) return
         try {
-            val pb = ProcessBuilder(bin.absolutePath, "-no-open", "-listen", "127.0.0.1:9099")
+            val pb = ProcessBuilder(bin.absolutePath, "-no-open", "-listen", "127.0.0.1:${QVeilEngineClient.ENGINE_PORT}")
             pb.environment()["QVEIL_TUN_SECRET"] = QVeilStateBus.tunSecret
             pb.environment()["QVEIL_AUTH_TOKEN"] = QVeilStateBus.authToken
             pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
@@ -1390,11 +1398,15 @@ class QVeilVpnService : VpnService() {
         val nm = ensureWhisperMessageChannel() ?: return
         val openIntent = Intent(this, MainActivity::class.java).apply {
             putExtra(MainActivity.EXTRA_OPEN_TAB, MainActivity.TAB_WHISPER)
+            if (parsed.peerIdHex.isNotBlank()) {
+                putExtra(MainActivity.EXTRA_PEER_ID, parsed.peerIdHex)
+            }
+            putExtra(MainActivity.EXTRA_IS_CALL, parsed.isCall)
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         val pi = PendingIntent.getActivity(
             this,
-            if (parsed.isCall) 2201 else 2200,
+            if (parsed.isCall) 2201 else (2200 + (parsed.peerIdHex.hashCode() and 0x7fff)),
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )

@@ -205,14 +205,15 @@ class QrPayloadParserTest {
 
     @Test
     fun bridgeOriginGateAllowsOnlyLoopback127001WhisperPort() {
-        assertTrue(QrPayloadParser.isAllowedQrBridgeOrigin("http://127.0.0.1:9098/"))
-        assertTrue(QrPayloadParser.isAllowedQrBridgeOrigin("http://127.0.0.1:9098/chat?tab=contacts"))
+        val wp = QVeilEngineClient.WHISPER_PORT
+        assertTrue(QrPayloadParser.isAllowedQrBridgeOrigin("http://127.0.0.1:$wp/"))
+        assertTrue(QrPayloadParser.isAllowedQrBridgeOrigin("http://127.0.0.1:$wp/chat?tab=contacts"))
         assertTrue(QrPayloadParser.isAllowedQrBridgeOrigin("http://127.0.0.1:19999/test", expectedPort = 0))
 
-        assertFalse(QrPayloadParser.isAllowedQrBridgeOrigin("https://127.0.0.1:9098/"))
+        assertFalse(QrPayloadParser.isAllowedQrBridgeOrigin("https://127.0.0.1:$wp/"))
         assertFalse(QrPayloadParser.isAllowedQrBridgeOrigin("http://127.0.0.1:8080/"))
         assertFalse(QrPayloadParser.isAllowedQrBridgeOrigin("http://127.0.0.1/"))
-        assertFalse(QrPayloadParser.isAllowedQrBridgeOrigin("http://127.0.0.1.evil.com:9098/"))
+        assertFalse(QrPayloadParser.isAllowedQrBridgeOrigin("http://127.0.0.1.evil.com:$wp/"))
         assertFalse(QrPayloadParser.isAllowedQrBridgeOrigin("https://workbench.tsotchke.net/whisper"))
         assertFalse(QrPayloadParser.isAllowedQrBridgeOrigin("file:///android_asset/index.html"))
         assertFalse(QrPayloadParser.isAllowedQrBridgeOrigin(null))

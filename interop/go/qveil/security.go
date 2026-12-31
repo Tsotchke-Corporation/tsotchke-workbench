@@ -7,37 +7,71 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
 )
 
-// IsPrivateOrMetadataIP returns true if ip is loopback, RFC 1918 private LAN, link-local
-// (including cloud metadata 169.254.169.254), CGNAT (100.64.0.0/10), multicast, or unspecified.
-// Commercial Exit nodes MUST block these by default to prevent SSRF against relay infrastructure.
+var (
+	ssrfBlockedPrefixes = []netip.Prefix{
+		// IPv4 special-use / metadata / CGNAT / benchmarking / TEST-NET / Class E
+		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / Tailscale
+		netip.MustParsePrefix("169.254.0.0/16"),  // RFC 3927 link-local / cloud metadata
+		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking / VPN fake-IP
+		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 Class E reserved + 255.255.255.255
+		// IPv6 transition, NAT64, deprecated site-local & IPv4-embedded prefixes
+		netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 Well-Known Prefix
+		netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 Local-Use
+		netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 IPv4-translated
+		netip.MustParsePrefix("::/96"),           // RFC 4291 deprecated IPv4-compatible
+		netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only
+		netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+		netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo
+		netip.MustParsePrefix("fec0::/10"),       // RFC 3879 deprecated IPv6 site-local
+	}
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+)
+
+// isTrustedProxyIP returns true only for local/private reverse-proxy sources
+// (loopback, RFC 1918/ULA private, link-local unicast, and CGNAT/Tailscale).
+func isTrustedProxyIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || cgnatPrefix.Contains(addr)
+}
+
+// IsPrivateOrMetadataIP returns true if ip is loopback, RFC 1918/ULA private LAN, link-local
+// (including cloud metadata 169.254.169.254), CGNAT (100.64.0.0/10), IPv6 transition/NAT64/
+// 6to4/Teredo/IPv4-compatible/IPv4-translated prefixes, benchmarking/TEST-NET, multicast, or unspecified.
+// Commercial Exit nodes and Drop receivers MUST block these by default to prevent SSRF.
 func IsPrivateOrMetadataIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() || ip.IsUnspecified() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok || !addr.IsValid() {
 		return true
 	}
-	if ip4 := ip.To4(); ip4 != nil {
-		// 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale)
-		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-			return true
-		}
-		// 169.254.0.0/16 (AWS/GCP/Azure metadata endpoint 169.254.169.254)
-		if ip4[0] == 169 && ip4[1] == 254 {
-			return true
-		}
-		// 0.0.0.0/8
-		if ip4[0] == 0 {
-			return true
-		}
-		// 240.0.0.0/4 (Class E reserved) & 255.255.255.255 (limited broadcast)
-		if ip4[0] >= 240 || ip4.Equal(net.IPv4bcast) {
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	for _, p := range ssrfBlockedPrefixes {
+		if p.Contains(addr) {
 			return true
 		}
 	}

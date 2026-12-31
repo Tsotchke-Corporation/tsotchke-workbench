@@ -27,12 +27,15 @@ import (
 // alone as a 0-payload NAT keepalive / roaming register packet).
 
 const (
-	udpFastPathBufSize      = 8 * 1024 * 1024 // 8 MiB kernel socket buffers
-	udpFastPathScratchSize  = 2048            // Pooled wire/read scratch buffer size
-	udpRoamingMACLen        = 8               // 64-bit truncated HMAC-SHA256 Guard-Client roaming MAC
-	udpSetupFlagMAC    byte = 0x01            // Client advertises Guard-Client roaming MAC support
-	MsgL3UDPSetup      byte = 0x22            // Client -> Guard (outerSess): [2B exitUDPPort | 4B exitRouteID | optional 1B flags]
-	MsgL3UDPReady      byte = 0x23            // Exit -> Client (innerSess) / Guard -> Client (outerSess): [2B udpPort | 4B routeID | optional 32B roamingKey]
+	udpFastPathBufSize        = 8 * 1024 * 1024 // 8 MiB kernel socket buffers
+	udpFastPathScratchSize    = 2048            // Pooled wire/read scratch buffer size
+	udpRoamingMACLen          = 8               // 64-bit truncated HMAC-SHA256 Guard-Client roaming MAC
+	udpSetupFlagMAC      byte = 0x01            // Client advertises Guard-Client roaming MAC support
+	MsgL3UDPSetup        byte = 0x22            // Client -> Guard (outerSess): [2B exitUDPPort | 4B exitRouteID | optional 1B flags]
+	MsgL3UDPReady        byte = 0x23            // Exit -> Client (innerSess) / Guard -> Client (outerSess): [2B udpPort | 4B routeID | optional 32B roamingKey]
+	defaultGuardMaxUDPRoutes  = 65536           // Hard cap on concurrent GuardUDPFastPath routes (anti-OOM)
+	defaultGuardIdleRouteTTL  = 15 * time.Minute
+	defaultGuardSweepInterval = 1 * time.Minute
 )
 
 type udpWireBuf struct {
@@ -125,6 +128,9 @@ func computeUDPRoamingMAC(key, payload []byte) [udpRoamingMACLen]byte {
 		innerSum := sha256.Sum256(ms.inner[:sha256.BlockSize+len(payload)])
 		copy(ms.outer[sha256.BlockSize:], innerSum[:])
 		outerSum := sha256.Sum256(ms.outer[:])
+		clear(ms.inner[:sha256.BlockSize])
+		clear(ms.outer[:sha256.BlockSize])
+		clear(ms.outer[sha256.BlockSize:])
 		udpMACScratchPool.Put(ms)
 		var out [udpRoamingMACLen]byte
 		copy(out[:], outerSum[:udpRoamingMACLen])
@@ -149,6 +155,28 @@ func randomRouteID() uint32 {
 	}
 }
 
+// advanceMaxSeq atomically raises *dst to seq iff seq > *dst, returning true when updated.
+func advanceMaxSeq(dst *atomic.Uint64, seq uint64) bool {
+	for {
+		cur := dst.Load()
+		if seq <= cur {
+			return false
+		}
+		if dst.CompareAndSwap(cur, seq) {
+			return true
+		}
+	}
+}
+
+func isAllZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 type exitRouteKey struct {
 	exitAddr    netip.AddrPort
 	exitRouteID uint32
@@ -159,21 +187,38 @@ type guardUDPRoute struct {
 	exitRouteID    uint32
 	exitAddr       *net.UDPAddr
 	exitAddrPort   netip.AddrPort
+	hasKey         bool // immutable: true iff route enforces 32-byte Guard-Client roamingKey HMAC
+	keyMu          sync.RWMutex
 	roamingKey     []byte // Optional 32-byte Guard-Client HMAC-SHA256 roaming auth key
+	keyCleared     bool
 	clientAddr     atomic.Pointer[netip.AddrPort]
 	lastClientNano atomic.Int64
 	lastSeq        atomic.Uint64
 }
 
+func (rt *guardUDPRoute) clearRoamingKey() {
+	rt.keyMu.Lock()
+	clear(rt.roamingKey)
+	rt.keyCleared = true
+	rt.keyMu.Unlock()
+}
+
 // GuardUDPFastPath is a zero-decrypt, lock-free 2-hop UDP L3 forwarder on the Guard relay.
 type GuardUDPFastPath struct {
-	conn         *net.UDPConn
-	Addr         string
-	byClientID   sync.Map // uint32 -> *guardUDPRoute
-	byExitID     sync.Map // exitRouteKey -> *guardUDPRoute
-	closed       atomic.Bool
-	FwdUpPkts    atomic.Uint64
-	FwdDownPkts  atomic.Uint64
+	conn            *net.UDPConn
+	Addr            string
+	byClientID      sync.Map // uint32 -> *guardUDPRoute
+	byExitID        sync.Map // exitRouteKey -> *guardUDPRoute
+	routeCount      atomic.Int64
+	maxRoutes       atomic.Int64
+	idleTimeoutNano atomic.Int64
+	sweepInterval   time.Duration
+	stopCh          chan struct{}
+	sweepDone       chan struct{}
+	closeOnce       sync.Once
+	closed          atomic.Bool
+	FwdUpPkts       atomic.Uint64
+	FwdDownPkts     atomic.Uint64
 }
 
 func StartGuardUDPFastPath(listenAddr string) (*GuardUDPFastPath, error) {
@@ -189,11 +234,67 @@ func StartGuardUDPFastPath(listenAddr string) (*GuardUDPFastPath, error) {
 	_ = conn.SetWriteBuffer(udpFastPathBufSize)
 
 	g := &GuardUDPFastPath{
-		conn: conn,
-		Addr: conn.LocalAddr().String(),
+		conn:          conn,
+		Addr:          conn.LocalAddr().String(),
+		sweepInterval: defaultGuardSweepInterval,
+		stopCh:        make(chan struct{}),
+		sweepDone:     make(chan struct{}),
 	}
+	g.maxRoutes.Store(defaultGuardMaxUDPRoutes)
+	g.idleTimeoutNano.Store(int64(defaultGuardIdleRouteTTL))
 	go g.serveLoop()
+	go g.sweepLoop()
 	return g, nil
+}
+
+// RouteCount returns the number of currently active Guard UDP fast-path routes.
+func (g *GuardUDPFastPath) RouteCount() int64 {
+	return g.routeCount.Load()
+}
+
+// sweepIdleRoutes evicts routes whose lastClientNano is older than the configured idle TTL.
+func (g *GuardUDPFastPath) sweepIdleRoutes(nowNano int64) int {
+	ttlNano := g.idleTimeoutNano.Load()
+	if ttlNano <= 0 {
+		ttlNano = int64(defaultGuardIdleRouteTTL)
+	}
+	cutoff := nowNano - ttlNano
+	evicted := 0
+	g.byClientID.Range(func(k, v any) bool {
+		rt := v.(*guardUDPRoute)
+		last := rt.lastClientNano.Load()
+		if last > 0 && last < cutoff {
+			if g.byClientID.CompareAndDelete(k, rt) {
+				g.byExitID.CompareAndDelete(exitRouteKey{exitAddr: rt.exitAddrPort, exitRouteID: rt.exitRouteID}, rt)
+				g.routeCount.Add(-1)
+				rt.clearRoamingKey()
+				evicted++
+			}
+		}
+		return true
+	})
+	return evicted
+}
+
+func (g *GuardUDPFastPath) sweepLoop() {
+	defer close(g.sweepDone)
+	interval := g.sweepInterval
+	if interval <= 0 {
+		interval = defaultGuardSweepInterval
+	}
+	tk := time.NewTicker(interval)
+	defer tk.Stop()
+	for {
+		select {
+		case <-g.stopCh:
+			return
+		case now := <-tk.C:
+			if g.closed.Load() {
+				return
+			}
+			g.sweepIdleRoutes(now.UnixNano())
+		}
+	}
 }
 
 // RegisterRoute binds a new ephemeral clientRouteID to an Exit UDP endpoint + exitRouteID.
@@ -204,6 +305,12 @@ func (g *GuardUDPFastPath) RegisterRoute(exitUDPAddr string, exitRouteID uint32)
 // RegisterRouteWithKey binds a new ephemeral clientRouteID with an optional 32-byte Guard-Client
 // HMAC-SHA256 roamingKey that cryptographically authenticates every uplink packet & NAT rebind.
 func (g *GuardUDPFastPath) RegisterRouteWithKey(exitUDPAddr string, exitRouteID uint32, roamingKey []byte) (uint32, error) {
+	if g.closed.Load() {
+		return 0, errors.New("guard UDP fast-path closed")
+	}
+	if len(roamingKey) != 0 && len(roamingKey) != 32 {
+		return 0, errors.New("guard UDP fast-path: roamingKey must be 32 bytes")
+	}
 	eAddr, err := net.ResolveUDPAddr("udp", exitUDPAddr)
 	if err != nil {
 		return 0, err
@@ -216,6 +323,28 @@ func (g *GuardUDPFastPath) RegisterRouteWithKey(exitUDPAddr string, exitRouteID 
 	if !exitAP.IsValid() {
 		return 0, errors.New("guard UDP fast-path: invalid exit UDP address")
 	}
+
+	maxR := g.maxRoutes.Load()
+	if maxR <= 0 {
+		maxR = defaultGuardMaxUDPRoutes
+	}
+	for {
+		cur := g.routeCount.Load()
+		if cur >= maxR {
+			return 0, errors.New("guard UDP fast-path: max routes limit reached")
+		}
+		if g.routeCount.CompareAndSwap(cur, cur+1) {
+			break
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			g.routeCount.Add(-1)
+		}
+	}()
+
+	nowNano := time.Now().UnixNano()
 	var cid uint32
 	var rt *guardUDPRoute
 	for attempt := 0; attempt < 64; attempt++ {
@@ -225,8 +354,10 @@ func (g *GuardUDPFastPath) RegisterRouteWithKey(exitUDPAddr string, exitRouteID 
 			exitRouteID:   exitRouteID,
 			exitAddr:      eAddr,
 			exitAddrPort:  exitAP,
+			hasKey:        len(rk) == 32,
 			roamingKey:    rk,
 		}
+		candRT.lastClientNano.Store(nowNano)
 		if _, loaded := g.byClientID.LoadOrStore(cand, candRT); !loaded {
 			cid = cand
 			rt = candRT
@@ -241,6 +372,7 @@ func (g *GuardUDPFastPath) RegisterRouteWithKey(exitUDPAddr string, exitRouteID 
 		g.byClientID.CompareAndDelete(cid, rt)
 		return 0, errors.New("guard UDP fast-path: exit route ID already registered for exit endpoint")
 	}
+	committed = true
 	return cid, nil
 }
 
@@ -248,6 +380,8 @@ func (g *GuardUDPFastPath) UnregisterRoute(clientRouteID uint32) {
 	if v, ok := g.byClientID.LoadAndDelete(clientRouteID); ok {
 		rt := v.(*guardUDPRoute)
 		g.byExitID.CompareAndDelete(exitRouteKey{exitAddr: rt.exitAddrPort, exitRouteID: rt.exitRouteID}, rt)
+		g.routeCount.Add(-1)
+		rt.clearRoamingKey()
 	}
 }
 
@@ -260,7 +394,22 @@ func (g *GuardUDPFastPath) UDPPort() uint16 {
 
 func (g *GuardUDPFastPath) Close() error {
 	g.closed.Store(true)
-	return g.conn.Close()
+	g.closeOnce.Do(func() {
+		if g.stopCh != nil {
+			close(g.stopCh)
+		}
+	})
+	err := g.conn.Close()
+	g.byClientID.Range(func(k, v any) bool {
+		if g.byClientID.CompareAndDelete(k, v) {
+			rt := v.(*guardUDPRoute)
+			g.byExitID.CompareAndDelete(exitRouteKey{exitAddr: rt.exitAddrPort, exitRouteID: rt.exitRouteID}, rt)
+			g.routeCount.Add(-1)
+			rt.clearRoamingKey()
+		}
+		return true
+	})
+	return err
 }
 
 func (g *GuardUDPFastPath) serveLoop() {
@@ -286,14 +435,20 @@ func (g *GuardUDPFastPath) serveLoop() {
 		if v, ok := g.byClientID.Load(rid); ok {
 			rt := v.(*guardUDPRoute)
 			fwdLen := n
-			if len(rt.roamingKey) == 32 {
+			if rt.hasKey {
 				// Wave 91: Strict cryptographic Guard-Client HMAC-SHA256 authentication.
 				// Defeats clientAddr hijacking and UDP reflection even against sequence-guessing attackers.
 				if n < 4+9+16+udpRoamingMACLen || buf[4] != dgramWireVersion {
 					continue
 				}
 				payloadLen := n - udpRoamingMACLen
+				rt.keyMu.RLock()
+				if rt.keyCleared || len(rt.roamingKey) != 32 {
+					rt.keyMu.RUnlock()
+					continue
+				}
 				wantMAC := computeUDPRoamingMAC(rt.roamingKey, buf[:payloadLen])
+				rt.keyMu.RUnlock()
 				if !hmac.Equal(buf[payloadLen:n], wantMAC[:]) {
 					continue
 				}
@@ -305,42 +460,37 @@ func (g *GuardUDPFastPath) serveLoop() {
 			nowNano := time.Now().UnixNano()
 			cur := rt.clientAddr.Load()
 			if cur == nil {
+				if seq == 0 {
+					continue
+				}
+				if !rt.hasKey && isAllZeroBytes(buf[fwdLen-16:fwdLen]) {
+					continue
+				}
 				cpAddr := src
 				rt.clientAddr.Store(&cpAddr)
 				rt.lastClientNano.Store(nowNano)
-				rt.lastSeq.Store(seq)
+				advanceMaxSeq(&rt.lastSeq, seq)
 			} else if addrPortEqual(*cur, src) {
 				rt.lastClientNano.Store(nowNano)
-				if seq > rt.lastSeq.Load() {
-					rt.lastSeq.Store(seq)
-				}
-			} else if len(rt.roamingKey) == 32 {
+				advanceMaxSeq(&rt.lastSeq, seq)
+			} else if rt.hasKey {
 				// Cryptographically authenticated roaming via HMAC-SHA256 roamingKey -> instant 0ms Rebind!
 				// Enforce strict monotonic seq > lastSeq on IP:port change to block replay-triggered
 				// clientAddr hijack / downlink UDP reflection (matches Z3 Theorem 11).
-				if seq == 0 || seq <= rt.lastSeq.Load() {
+				if seq == 0 || !advanceMaxSeq(&rt.lastSeq, seq) {
 					continue
 				}
 				cpAddr := src
 				rt.clientAddr.Store(&cpAddr)
 				rt.lastClientNano.Store(nowNano)
-				rt.lastSeq.Store(seq)
 			} else {
 				// Legacy client fallback (no roamingKey): reject zero/stale seq or zero AEAD tag.
-				tagZero := true
-				for _, b := range buf[fwdLen-16 : fwdLen] {
-					if b != 0 {
-						tagZero = false
-						break
-					}
-				}
-				if seq == 0 || seq <= rt.lastSeq.Load() || tagZero {
+				if seq == 0 || isAllZeroBytes(buf[fwdLen-16:fwdLen]) || !advanceMaxSeq(&rt.lastSeq, seq) {
 					continue
 				}
 				cpAddr := src
 				rt.clientAddr.Store(&cpAddr)
 				rt.lastClientNano.Store(nowNano)
-				rt.lastSeq.Store(seq)
 			}
 			binary.BigEndian.PutUint32(buf[:4], rt.exitRouteID)
 			if rt.exitAddrPort.IsValid() {
@@ -533,15 +683,18 @@ func (e *ExitUDPFastPath) serveLoop() {
 
 // ClientUDPFastPath is the client-side raw-UDP L3 dataplane talking to GuardUDPFastPath.
 type ClientUDPFastPath struct {
-	conn       atomic.Pointer[net.UDPConn]
-	remote     *net.UDPAddr
-	routeID    uint32
-	roamingKey []byte // Optional 32-byte Guard-Client HMAC-SHA256 roaming auth key
-	sess       *Session
-	onPacket   func(ipPkt []byte)
-	closed     atomic.Bool
-	TxPkts     atomic.Uint64
-	RxPkts     atomic.Uint64
+	conn          atomic.Pointer[net.UDPConn]
+	remote        *net.UDPAddr
+	routeID       uint32
+	roamingKey    []byte // Optional 32-byte Guard-Client HMAC-SHA256 roaming auth key
+	sess          *Session
+	onPacket      func(ipPkt []byte)
+	stopCh        chan struct{}
+	keepaliveDone chan struct{}
+	closeOnce     sync.Once
+	closed        atomic.Bool
+	TxPkts        atomic.Uint64
+	RxPkts        atomic.Uint64
 }
 
 func DialClientUDPFastPath(guardUDPAddr string, clientRouteID uint32, innerSess *Session, onPacket func(ipPkt []byte)) (*ClientUDPFastPath, error) {
@@ -565,11 +718,13 @@ func DialClientUDPFastPathWithKey(guardUDPAddr string, clientRouteID uint32, roa
 		rk = append([]byte(nil), roamingKey...)
 	}
 	c := &ClientUDPFastPath{
-		remote:     rAddr,
-		routeID:    clientRouteID,
-		roamingKey: rk,
-		sess:       innerSess,
-		onPacket:   onPacket,
+		remote:        rAddr,
+		routeID:       clientRouteID,
+		roamingKey:    rk,
+		sess:          innerSess,
+		onPacket:      onPacket,
+		stopCh:        make(chan struct{}),
+		keepaliveDone: make(chan struct{}),
 	}
 	c.conn.Store(conn)
 	// Send AEAD-authenticated 0-byte registration probe + 20s periodic NAT-pinhole keepalive!
@@ -582,13 +737,19 @@ func DialClientUDPFastPathWithKey(guardUDPAddr string, clientRouteID uint32, roa
 // keepaliveLoop sends a 29-byte AEAD-authenticated 0-byte probe every 20 seconds so home
 // Wi-Fi routers and 5G carrier NATs NEVER expire the :8444/udp pinhole while the phone is idle.
 func (c *ClientUDPFastPath) keepaliveLoop() {
+	defer close(c.keepaliveDone)
 	tk := time.NewTicker(20 * time.Second)
 	defer tk.Stop()
-	for range tk.C {
-		if c.closed.Load() {
+	for {
+		select {
+		case <-c.stopCh:
 			return
+		case <-tk.C:
+			if c.closed.Load() {
+				return
+			}
+			_ = c.SendKeepalive()
 		}
-		_ = c.SendKeepalive()
 	}
 }
 
@@ -650,6 +811,13 @@ func (c *ClientUDPFastPath) Rebind() error {
 	if oldConn != nil {
 		_ = oldConn.Close()
 	}
+	if c.closed.Load() {
+		if swapped := c.conn.Swap(nil); swapped != nil {
+			_ = swapped.Close()
+		}
+		_ = newConn.Close()
+		return errors.New("client UDP fast-path closed")
+	}
 	go c.rxLoopConn(newConn)
 	return c.SendKeepalive()
 }
@@ -675,6 +843,11 @@ func (c *ClientUDPFastPath) SendIPPacket(ipPkt []byte) error {
 
 func (c *ClientUDPFastPath) Close() error {
 	c.closed.Store(true)
+	c.closeOnce.Do(func() {
+		if c.stopCh != nil {
+			close(c.stopCh)
+		}
+	})
 	if conn := c.conn.Swap(nil); conn != nil {
 		return conn.Close()
 	}

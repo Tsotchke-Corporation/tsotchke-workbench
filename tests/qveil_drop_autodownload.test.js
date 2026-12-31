@@ -640,7 +640,7 @@ test('5. Zero awaiting_disk stall, Auto-Download trigger, Service Worker streami
   assert.equal(swRes.usedServiceWorker, true);
   assert.equal(visClicks.length, 1);
   assert.equal(visClicks[0].href, '/qveil-sw-download/tok12345678');
-  assert.equal(visClicks[0].download, 'ColorCross.zip');
+  assert.equal(visClicks[0].download, '', 'MUST NOT set a.download on /qveil-sw-download/* URLs (prevents Chromium/WebKit SW bypass)');
 
   // 5d. Tab hidden -> Notification + document.title update + deferred -> visibilitychange flush triggers download!
   drop.pendingVisibilityDownloads.clear();
@@ -816,7 +816,7 @@ test('6. OPFS Completed Vault survives sweep/reload, explicit Burn deletes file,
   assert.deepEqual(resent.sort((a, b) => a - b), [3, 6, 7, 8, 9]);
 });
 
-test('7. Background-Tab Anti-Throttle (Web Lock + Worker Heartbeat), cache-bust ?v=20261230s, CSP & zero internal names', async () => {
+test('7. Background-Tab Anti-Throttle (Web Lock + Worker Heartbeat), cache-bust ?v=20261230t, CSP & zero internal names', async () => {
   // 7a. Web Lock acquires qveil-drop-active-<id> and holds until release()
   let heldLockName = null;
   let lockResolved = false;
@@ -852,8 +852,10 @@ test('7. Background-Tab Anti-Throttle (Web Lock + Worker Heartbeat), cache-bust 
   await new Promise((r) => setTimeout(r, 220));
   assert.equal(ticks.length, countAtStop, 'Heartbeat must stop immediately after stop_heartbeat');
 
-  // 7c. Cache-bust ?v=20261230s, strict CSP (zero inline scripts or on*= handlers), zero internal names
+  // 7c. Cache-bust ?v=20261230t, Z3 16/16 text, strict CSP (zero inline scripts or on*= handlers), zero internal names
   const dropHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'drop.html'), 'utf8');
+  const whisperHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'whisper.html'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
   const dropJs = fs.readFileSync(path.join(PUBLIC_DIR, 'drop.js'), 'utf8');
   const workerJs = fs.readFileSync(path.join(PUBLIC_DIR, 'qveil_opfs_worker.js'), 'utf8');
   const swJs = fs.readFileSync(path.join(PUBLIC_DIR, 'qveil_drop_sw.js'), 'utf8');
@@ -861,11 +863,16 @@ test('7. Background-Tab Anti-Throttle (Web Lock + Worker Heartbeat), cache-bust 
   const scriptTags = [...dropHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
   assert.ok(scriptTags.length >= 7);
   for (const [, attrs, body] of scriptTags) {
-    assert.match(attrs, /\bsrc="\/[^"]+\?v=20261230s"/, `Expected ?v=20261230s in ${attrs}`);
+    assert.match(attrs, /\bsrc="\/[^"]+\?v=20261230t"/, `Expected ?v=20261230t in ${attrs}`);
     assert.equal(body.trim(), '', 'ZERO inline <script> bodies allowed');
   }
-  assert.equal(drop.OPFS_WORKER_URL, '/qveil_opfs_worker.js?v=20261230s');
-  assert.equal(drop.SW_URL, '/qveil_drop_sw.js?v=20261230s');
+  assert.equal(drop.OPFS_WORKER_URL, '/qveil_opfs_worker.js?v=20261230t');
+  assert.equal(drop.SW_URL, '/qveil_drop_sw.js?v=20261230t');
+  assert.ok(dropHtml.includes('og-drop.jpg?v=20261230t'));
+  assert.ok(whisperHtml.includes('og-whisper.jpg?v=20261230t'));
+  assert.ok(indexHtml.includes('og-workbench.jpg?v=20261230t'));
+  assert.ok(indexHtml.includes('Z3 16/16 unsat'), 'index.html must report updated Z3 16/16 unsat count');
+  assert.equal(indexHtml.includes('Z3 5/5'), false, 'index.html must not contain stale Z3 5/5 text');
   assert.equal(/\bon[a-z]+\s*=/i.test(dropHtml), false, 'ZERO inline on*= handlers allowed in drop.html');
   assert.equal(/\bonclick\s*=/i.test(dropJs), false, 'ZERO inline onclick= handlers allowed in drop.js');
 
@@ -1413,6 +1420,207 @@ test('13. Regression H-3 + M-3 + M-4: Safe octet-stream Blobs, SW & /drop CSP, b
     assert.ok(dropJs.includes("const isBroadcast = Boolean(roomClient && roomClient.mode === 'broadcast');"));
     assert.ok(dropJs.includes('enableWebTransportUpgrade: isBroadcast,'));
     assert.ok(dropJs.includes('enableWebTransportDualDelivery: isBroadcast,'));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('14. Regression Bug C-1 + DROP-4 + OG-2: SW anchor omits download attr, BiDi/C1 parity, OPFS active set cleanup in finally, & static handler 405/404/realpath containment', async () => {
+  // Bug C-1a: clickDownloadAnchor omits a.download for /qveil-sw-download/* and sets it ONLY for blob:/non-SW URLs
+  const { doc, clickedAnchors } = makeMockDocument('visible');
+  assert.equal(drop.clickDownloadAnchor('/qveil-sw-download/abcdef1234567890', 'report.pdf', doc), true);
+  assert.equal(drop.clickDownloadAnchor('blob:https://workbench.tsotchke.net/1234', 'report.pdf', doc), true);
+  assert.equal(clickedAnchors.length, 2);
+  assert.equal(clickedAnchors[0].href, '/qveil-sw-download/abcdef1234567890');
+  assert.equal(clickedAnchors[0].download, '', 'SW download URL must NOT set a.download');
+  assert.equal(clickedAnchors[1].href, 'blob:https://workbench.tsotchke.net/1234');
+  assert.equal(clickedAnchors[1].download, 'report.pdf', 'blob: URL must retain a.download');
+
+  // Bug C-1b: qveil_drop_sw.js sanitizeDownloadFilename matches drop.js BiDi + C1 stripping
+  const trickyNames = [
+    'invoice\u202egpj.exe',
+    'doc\u202a\u202b\u202c\u202d\u2066\u2067\u2068\u2069name.txt',
+    'ctrl\u0080\u0085\u009f.bin',
+    '../../\u0000\u001f\u007f"<>|:*?.zip',
+  ];
+  for (const raw of trickyNames) {
+    const swClean = dropSw.sanitizeDownloadFilename(raw);
+    const dropClean = drop.sanitizeDownloadFilename(raw);
+    assert.equal(swClean, dropClean, `SW & drop.js sanitizeDownloadFilename must match for ${JSON.stringify(raw)}`);
+    assert.equal(/[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/.test(swClean), false);
+  }
+
+  // DROP-4a: downloadAsyncDrop cleans activeOpfsFileNames in finally on BOTH success (main-thread + Safari Worker) and error
+  const srv = await startTestServer();
+  try {
+    drop.activeOpfsFileNames.clear();
+    const payload = crypto.randomBytes(64 * 1024 + 55);
+    const uploaded = await drop.uploadAsyncDropFile(createFakeFile('cleanup-check.bin', payload), {
+      baseUrl: srv.baseUrl,
+      chunkSize: 32 * 1024,
+      burnAfterDownload: false,
+    });
+    const parsed = drop.parseAsyncDropUrl(uploaded.shareUrl);
+
+    const chromeOpfs = createMockOpfsEnv({ allowCreateWritable: true });
+    await drop.downloadAsyncDrop({
+      dropId: parsed.dropId,
+      dropKeyBytes: parsed.dropKeyBytes,
+      baseUrl: srv.baseUrl,
+      navOverride: chromeOpfs.navigator,
+      autoDownloadDeps: { autoEnabled: false },
+    });
+    assert.equal(drop.activeOpfsFileNames.size, 0, 'Main-thread OPFS downloadAsyncDrop MUST delete activeOpfsFileNames in finally');
+
+    const safariOpfs = createMockOpfsEnv({ allowCreateWritable: false });
+    class SafariWorkerCtor {
+      constructor() { return spawnMockOpfsWorker(safariOpfs); }
+    }
+    await drop.downloadAsyncDrop({
+      dropId: parsed.dropId,
+      dropKeyBytes: parsed.dropKeyBytes,
+      baseUrl: srv.baseUrl,
+      navOverride: safariOpfs.navigator,
+      WorkerCtor: SafariWorkerCtor,
+      autoDownloadDeps: { autoEnabled: false },
+    });
+    assert.equal(drop.activeOpfsFileNames.size, 0, 'Worker OPFS downloadAsyncDrop MUST delete activeOpfsFileNames in finally');
+
+    // DROP-4b: flushDiskStream cleans activeOpfsFileNames in finally on success AND cleans OPFS + active set on close()/getFile() error
+    const errOpfs = createMockOpfsEnv({ allowCreateWritable: true });
+    const badName = 'qveil-flush-close-err.bin';
+    const hErr = await errOpfs.root.getFileHandle(badName, { create: true });
+    const wErr = await hErr.createWritable();
+    await wErr.write(new Uint8Array([1, 2, 3, 4]));
+    drop.activeOpfsFileNames.add(badName);
+    const stCloseErr = {
+      transferId: 'flush-close-err',
+      name: 'bad.bin',
+      size: 4,
+      totalChunks: 1,
+      mode: 'opfs',
+      opfsRoot: errOpfs.root,
+      opfsFileName: badName,
+      opfsHandle: hErr,
+      writable: {
+        async write() {},
+        async close() { throw new Error('disk quota I/O failure'); },
+      },
+      buffered: new Map([[0, new Uint8Array([1, 2, 3, 4])]]),
+      nextWriteIndex: 0,
+      closed: false,
+      aborted: false,
+      sha256: null,
+    };
+    await drop.flushDiskStream(stCloseErr);
+    assert.equal(drop.activeOpfsFileNames.has(badName), false, 'flushDiskStream close() error must clean activeOpfsFileNames');
+    assert.equal(errOpfs.files.has(badName), false, 'flushDiskStream close() error must remove partial OPFS file');
+
+    const badGetFileName = 'qveil-flush-read-err.bin';
+    const hReadErr = await errOpfs.root.getFileHandle(badGetFileName, { create: true });
+    const wReadErr = await hReadErr.createWritable();
+    await wReadErr.write(new Uint8Array([5, 6, 7, 8]));
+    drop.activeOpfsFileNames.add(badGetFileName);
+    const stReadErr = {
+      transferId: 'flush-read-err',
+      name: 'read-err.bin',
+      size: 4,
+      totalChunks: 1,
+      mode: 'opfs',
+      opfsRoot: errOpfs.root,
+      opfsFileName: badGetFileName,
+      opfsHandle: {
+        async getFile() { throw new Error('OPFS handle evicted'); },
+      },
+      writable: {
+        async write() {},
+        async close() {},
+      },
+      buffered: new Map([[0, new Uint8Array([5, 6, 7, 8])]]),
+      nextWriteIndex: 0,
+      closed: false,
+      aborted: false,
+      sha256: 'a'.repeat(64),
+    };
+    await drop.flushDiskStream(stReadErr);
+    assert.equal(drop.activeOpfsFileNames.has(badGetFileName), false, 'flushDiskStream getFile() error must clean activeOpfsFileNames');
+    assert.equal(errOpfs.files.has(badGetFileName), false, 'flushDiskStream getFile() error must remove OPFS file');
+
+    // DROP-4c: finalizeOpfsWorkerTransfer cleans activeOpfsFileNames in finally on success AND error
+    const wkName = 'qveil-drop-wk-fin-err.part';
+    drop.activeOpfsFileNames.add(wkName);
+    await drop.finalizeOpfsWorkerTransfer({
+      transferId: 'wk-fin-err',
+      name: 'wk.bin',
+      size: 4,
+      totalChunks: 1,
+      opfsFileName: wkName,
+      opfsWorker: {
+        async flush() {},
+        async finalize() { throw new Error('worker finalize failed'); },
+      },
+      closed: false,
+      aborted: false,
+    });
+    assert.equal(drop.activeOpfsFileNames.has(wkName), false, 'finalizeOpfsWorkerTransfer error must clean activeOpfsFileNames');
+
+    const wkOkName = 'qveil-drop-wk-fin-ok.part';
+    drop.activeOpfsFileNames.add(wkOkName);
+    await drop.finalizeOpfsWorkerTransfer({
+      transferId: 'wk-fin-ok',
+      name: 'wk-ok.bin',
+      size: 4,
+      totalChunks: 1,
+      opfsFileName: wkOkName,
+      opfsWorker: {
+        async flush() {},
+        async finalize() {
+          return { file: new File([new Uint8Array([1, 2, 3, 4])], wkOkName), fileName: wkOkName, size: 4 };
+        },
+      },
+      closed: false,
+      aborted: false,
+      sha256: null,
+    });
+    assert.equal(drop.activeOpfsFileNames.has(wkOkName), false, 'finalizeOpfsWorkerTransfer success must clean activeOpfsFileNames');
+
+    // OG-2a: Static file handler returns 405 (Allow: GET, HEAD) for non-GET/HEAD methods
+    for (const [method, urlPath] of [
+      ['POST', '/drop.html'],
+      ['PUT', '/index.html'],
+      ['DELETE', '/style.css'],
+      ['PATCH', '/whisper.html'],
+    ]) {
+      const r = await fetch(`${srv.baseUrl}${urlPath}`, { method });
+      assert.equal(r.status, 405, `Expected 405 for ${method} ${urlPath}, got ${r.status}`);
+      assert.equal(r.headers.get('allow'), 'GET, HEAD');
+    }
+
+    // OG-2b: HEAD on static file returns 200 with empty body
+    const headRes = await fetch(`${srv.baseUrl}/drop`, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal((await headRes.text()).length, 0);
+
+    // OG-2c: Missing static file & null-byte path return plain 404 Not found without leaking filesystem paths
+    for (const badStatic of ['/does-not-exist-wave129.js', '/%00bad', '/..%2fpackage.json', '/%E0%A4%A']) {
+      const r = await fetch(`${srv.baseUrl}${badStatic}`);
+      assert.equal(r.status, 404, `Expected 404 for ${badStatic}, got ${r.status}`);
+      const txt = await r.text();
+      assert.equal(txt, 'Not found');
+      assert.equal(txt.includes(ROOT_DIR), false, '404 body must never leak server filesystem paths');
+    }
+
+    // OG-2d: Symlink inside public/ pointing outside PUBLIC_REAL_DIR is blocked by realpathSync containment -> plain 404
+    const symlinkName = `.tmp-og2-escape-${process.pid}-${Date.now()}.txt`;
+    const symlinkPath = path.join(PUBLIC_DIR, symlinkName);
+    fs.symlinkSync(path.join(ROOT_DIR, 'package.json'), symlinkPath);
+    try {
+      const symRes = await fetch(`${srv.baseUrl}/${symlinkName}`);
+      assert.equal(symRes.status, 404, 'Symlink escaping PUBLIC_REAL_DIR must be blocked with 404');
+      assert.equal(await symRes.text(), 'Not found');
+    } finally {
+      try { fs.unlinkSync(symlinkPath); } catch {}
+    }
   } finally {
     await srv.close();
   }

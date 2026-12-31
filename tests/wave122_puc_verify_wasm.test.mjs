@@ -551,3 +551,170 @@ test('Wave 122C #6: Verifier quorum enforces non-self, unique, trusted PQ attest
   }
 });
 
+test('Wave 122C #7 (PUC-1 + PUC-2): Fail-closed production mode (503), strict parseTrustedVerifierSet, mandatory attestations, server-enforced quorum/reward bounds, & WAL expired skip + atomic compaction', async (t) => {
+  const { parseTrustedVerifierSet, createPucNonceWAL } = require('../server.js');
+  const worker = await generateJsPqIdentity('puc_worker', false);
+  const v1 = await generateJsPqIdentity('puc_verifier', false);
+  const v2 = await generateJsPqIdentity('puc_verifier', false);
+
+  const makeAttestDigest = (receiptDigestBuf, verifierId) => {
+    const idUtf8 = Buffer.from(verifierId, 'utf8');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(idUtf8.length, 0);
+    return blake2b256(Buffer.concat([
+      Buffer.from('qveil-puc-verifier-attest-v1:', 'utf8'),
+      receiptDigestBuf,
+      lenBuf,
+      idUtf8,
+    ]));
+  };
+  const signAtt = async (verifier, digestBuf) => ({
+    verifierId: verifier.idHex,
+    verifierPub: verifier.publicIdentity(),
+    signature: await verifier.sign(makeAttestDigest(digestBuf, verifier.idHex)),
+  });
+
+  // 1. parseTrustedVerifierSet MUST throw on malformed env/options tokens (never silently ignore!)
+  assert.throws(() => parseTrustedVerifierSet(['not-a-valid-hex-id']), /Malformed trusted PUC verifier ID/i);
+  assert.throws(() => parseTrustedVerifierSet([v1.idHex, 'deadbeef']), /Malformed trusted PUC verifier ID/i);
+  const prevEnvTrusted = process.env.QVEIL_PUC_TRUSTED_VERIFIERS;
+  try {
+    process.env.QVEIL_PUC_TRUSTED_VERIFIERS = 'malformed-token-123';
+    assert.throws(() => parseTrustedVerifierSet(undefined), /Malformed trusted PUC verifier ID/i);
+    process.env.QVEIL_PUC_TRUSTED_VERIFIERS = `${v1.idHex},`;
+    assert.throws(() => parseTrustedVerifierSet(undefined), /empty comma-separated/i);
+    process.env.QVEIL_PUC_TRUSTED_VERIFIERS = `${v1.idHex},${v2.idHex}`;
+    const parsed = parseTrustedVerifierSet(undefined);
+    assert.equal(parsed.size, 2);
+  } finally {
+    if (prevEnvTrusted === undefined) delete process.env.QVEIL_PUC_TRUSTED_VERIFIERS;
+    else process.env.QVEIL_PUC_TRUSTED_VERIFIERS = prevEnvTrusted;
+  }
+
+  // 2. Production mode with empty pucTrustedVerifiers MUST fail closed with HTTP 503!
+  const walProdEmpty = makeTempWalPath(t);
+  const prevNodeEnv = process.env.NODE_ENV;
+  const sProdEmpty = await startServer({ pucNonceWalPath: walProdEmpty, pucTrustedVerifiers: [] });
+  try {
+    process.env.NODE_ENV = 'production';
+    const { receipt } = await buildSignedJsReceipt(worker);
+    const r503 = await postVerify(sProdEmpty.base, receipt);
+    assert.equal(r503.status, 503, `Expected HTTP 503 in production without trusted verifiers, got ${r503.status}`);
+    assert.equal(r503.json.ok, false);
+    assert.match(r503.json.error, /fail-closed/i);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    await sProdEmpty.close();
+  }
+
+  // 3. Configured trusted verifiers: ALWAYS require attestations (no unattested verifierCount bypass),
+  //    enforce quorum floor (>= Math.min(2, trusted.size)), and enforce server unitRate/maxReward caps!
+  const walBounded = makeTempWalPath(t);
+  const sBounded = await startServer({
+    pucNonceWalPath: walBounded,
+    pucTrustedVerifiers: [v1.idHex, v2.idHex],
+    pucMaxUnitRate: 100,
+    pucMaxReward: 50_000,
+  });
+  try {
+    // 3a. Missing attestations array (spoofing verifierCount=5) -> HTTP 403!
+    const { receipt: rNoAtt } = await buildSignedJsReceipt(worker, { verifierCount: 5, minQuorum: 2 });
+    const resNoAtt = await postVerify(sBounded.base, rNoAtt);
+    assert.equal(resNoAtt.status, 403);
+    assert.match(resNoAtt.json.error, /attestations/i);
+
+    // 3b. Explicit attestations: null -> HTTP 403!
+    const resNullAtt = await postVerify(sBounded.base, { ...rNoAtt, attestations: null });
+    assert.equal(resNullAtt.status, 403);
+
+    // 3c. Quorum downgrade (minQuorum: 1 < server floor 2) -> HTTP 400!
+    const { receipt: rDowngrade, digest: dDowngrade } = await buildSignedJsReceipt(worker, { minQuorum: 1, verifierCount: 1 });
+    const attDowngrade = await signAtt(v1, dDowngrade);
+    const resDowngrade = await postVerify(sBounded.base, { ...rDowngrade, attestations: [attDowngrade] });
+    assert.equal(resDowngrade.status, 400);
+    assert.match(resDowngrade.json.error, /floor/i);
+
+    // 3d. Reward inflation (unitRate = MAX_SAFE_INTEGER or > cap; maxReward = MAX_SAFE_INTEGER or > cap) -> HTTP 400!
+    const { receipt: rInflateRate, digest: dInflateRate } = await buildSignedJsReceipt(worker, {
+      computeUnits: 1,
+      unitRate: 9007199254740991,
+      maxReward: 9007199254740991,
+      minQuorum: 2,
+    });
+    const resInflateRate = await postVerify(sBounded.base, {
+      ...rInflateRate,
+      attestations: [await signAtt(v1, dInflateRate), await signAtt(v2, dInflateRate)],
+    });
+    assert.equal(resInflateRate.status, 400);
+    assert.match(resInflateRate.json.error, /unitRate exceeds/i);
+
+    const { receipt: rInflateCap, digest: dInflateCap } = await buildSignedJsReceipt(worker, {
+      computeUnits: 10,
+      unitRate: 100,
+      maxReward: 9007199254740991,
+      minQuorum: 2,
+    });
+    const resInflateCap = await postVerify(sBounded.base, {
+      ...rInflateCap,
+      attestations: [await signAtt(v1, dInflateCap), await signAtt(v2, dInflateCap)],
+    });
+    assert.equal(resInflateCap.status, 400);
+    assert.match(resInflateCap.json.error, /maxReward exceeds/i);
+
+    // 3e. Valid bounded receipt with 2 trusted attestations still passes -> HTTP 200!
+    const { receipt: rOk, digest: dOk } = await buildSignedJsReceipt(worker, {
+      computeUnits: 100,
+      unitRate: 100,
+      maxReward: 50_000,
+      minQuorum: 2,
+    });
+    const resOk = await postVerify(sBounded.base, {
+      ...rOk,
+      attestations: [await signAtt(v1, dOk), await signAtt(v2, dOk)],
+    });
+    assert.equal(resOk.status, 200);
+    assert.equal(resOk.json.reward, 10_000);
+  } finally {
+    await sBounded.close();
+  }
+
+  // 4. PUC-2: createPucNonceWAL skips expired entries on startup replay & compacts atomically (temp + rename)
+  const walCompactPath = makeTempWalPath(t);
+  const walDir = path.dirname(walCompactPath);
+  const baseNow = 1_750_000_000;
+  const windowSec = 3600;
+  // Seed WAL with 3 expired entries and 1 live entry
+  const seededLines = [
+    JSON.stringify({ nonce: 'aa'.repeat(16), completedAt: baseNow - 7200, jobId: 'old-1', recordedAt: baseNow - 7200 }),
+    JSON.stringify({ nonce: 'bb'.repeat(16), completedAt: baseNow - 5000, jobId: 'old-2', recordedAt: baseNow - 5000 }),
+    JSON.stringify({ nonce: 'cc'.repeat(16), completedAt: baseNow - 3601, jobId: 'old-3', recordedAt: baseNow - 3601 }),
+    JSON.stringify({ nonce: 'dd'.repeat(16), completedAt: baseNow - 100, jobId: 'live-1', recordedAt: baseNow - 100 }),
+  ];
+  fs.writeFileSync(walCompactPath, seededLines.join('\n') + '\n', 'utf8');
+
+  const wal1 = createPucNonceWAL(walCompactPath, windowSec, null, () => baseNow, 2);
+  assert.equal(wal1.size(), 1, 'Startup replay MUST skip all 3 expired entries and retain only 1 live entry');
+  assert.equal(wal1.has('aa'.repeat(16)), false);
+  assert.equal(wal1.has('dd'.repeat(16)), true);
+
+  // Verify startup compacted the WAL file on disk atomically with zero lingering .tmp files
+  const diskLinesAfterStartup = fs.readFileSync(walCompactPath, 'utf8').trim().split('\n').filter(Boolean);
+  assert.equal(diskLinesAfterStartup.length, 1, 'WAL file must be compacted to 1 live entry on startup');
+  assert.ok(diskLinesAfterStartup[0].includes('dd'.repeat(16)));
+  assert.equal(fs.readdirSync(walDir).some((f) => f.includes('.tmp')), false, 'No temp compaction files may remain');
+
+  // Commit 2 more entries, then advance clock past windowSec -> pruneExpired atomically compacts WAL on disk!
+  wal1.commit('ee'.repeat(16), baseNow + 10, 'live-2', baseNow + 10);
+  wal1.commit('ff'.repeat(16), baseNow + 4000, 'future-live', baseNow + 4000);
+  assert.equal(wal1.size(), 3);
+  const prunedCount = wal1.pruneExpired(baseNow + 4000); // cutoff = baseNow + 400 -> prunes dd and ee (2 >= compactThreshold)
+  assert.equal(prunedCount, 2);
+  assert.equal(wal1.size(), 1);
+  assert.equal(wal1.has('ff'.repeat(16)), true);
+  const diskLinesAfterPrune = fs.readFileSync(walCompactPath, 'utf8').trim().split('\n').filter(Boolean);
+  assert.equal(diskLinesAfterPrune.length, 1, 'WAL file must be atomically compacted after expired entries accumulate');
+  assert.ok(diskLinesAfterPrune[0].includes('ff'.repeat(16)));
+  assert.equal(fs.readdirSync(walDir).some((f) => f.includes('.tmp')), false);
+});
+

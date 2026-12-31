@@ -96,7 +96,8 @@ jobs:
           proverif formal/qip01_qveil.pv | tee /tmp/pv.out
           grep -qE '^RESULT not attacker\(secret_payload\[\]\) is true\.$' /tmp/pv.out
           grep -qE '^RESULT inj-event\(InitiatorAccepts\(.* is true\.$' /tmp/pv.out
-          grep -qE '^RESULT (inj-)?event\(GuardAcceptsRoam\(.* is true\.$' /tmp/pv.out
+          grep -qE '^RESULT inj-event\(GuardAcceptsRoam\(.* is true\.$' /tmp/pv.out
+          grep -qE '^RESULT not event\(GuardAcceptsRoam\(.*,0,.* is true\.$' /tmp/pv.out
           grep -qE '^RESULT not event\(GuardAcceptsVoucherEpoch\(.* is true\.$' /tmp/pv.out
           ! grep -qE 'is false\.|cannot be proved\.' /tmp/pv.out
 
@@ -161,6 +162,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           gradle-version: '8.11.1'
-      - name: Verify Android AAR metadata, Kotlin compilation & JUnit unit tests
+      - name: Verify Android AAR metadata, Kotlin compilation & JUnit unit tests (unified + whisper flavors)
         working-directory: apps/android/QVeilVPN
-        run: gradle --no-daemon checkDebugAarMetadata compileDebugKotlin testDebugUnitTest
+        run: gradle --no-daemon checkUnifiedDebugAarMetadata compileUnifiedDebugKotlin testUnifiedDebugUnitTest checkWhisperDebugAarMetadata compileWhisperDebugKotlin testWhisperDebugUnitTest

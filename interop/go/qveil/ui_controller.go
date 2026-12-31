@@ -2115,11 +2115,20 @@ func (d *DesktopController) Handler() http.Handler {
 // on DesktopController proxy and Whisper endpoints. When allowLoopbackHTTP is true, explicit loopback
 // hosts (127.0.0.1 / localhost / ::1) are permitted for local daemon testing/zk-proxy bridges.
 func validateSafeRemoteURL(rawURL string, allowLoopbackHTTP bool) error {
+	return validateSafeRemoteURLWithOptions(rawURL, allowLoopbackHTTP, false)
+}
+
+// validateSafeRemoteURLWithOptions validates scheme, port, loopback, and literal IP safety.
+// When skipLocalDNS is true (e.g. outbound traffic routed via VPN/SOCKS5 proxy), it validates
+// scheme, port, loopback, literal IPs, and hostname syntax locally WITHOUT calling clearnet
+// net.LookupIP(host) — avoiding DNS leaks while letting the Exit relay resolve & filter inside the tunnel.
+func validateSafeRemoteURLWithOptions(rawURL string, allowLoopbackHTTP, skipLocalDNS bool) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Hostname() == "" {
 		return fmt.Errorf("malformed URL")
 	}
-	hostLower := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	host := u.Hostname()
+	hostLower := strings.TrimSuffix(strings.ToLower(host), ".")
 	parsedIP := net.ParseIP(hostLower)
 	isLoopback := hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "::1" || (parsedIP != nil && parsedIP.IsLoopback())
 	if isLoopback && !allowLoopbackHTTP {
@@ -2139,8 +2148,23 @@ func validateSafeRemoteURL(rawURL string, allowLoopbackHTTP bool) error {
 		}
 		port = n
 	}
+	if port == 25 {
+		return fmt.Errorf("blocked target: exit policy: SMTP port 25 blocked")
+	}
 	if !isLoopback {
-		if _, err := ValidateExitTarget(u.Hostname(), port, ExitPolicy{AllowLoopback: false}); err != nil {
+		if parsedIP != nil {
+			if IsPrivateOrMetadataIP(parsedIP) {
+				return fmt.Errorf("blocked target: exit policy: private/loopback/cloud-metadata IP blocked (anti-SSRF)")
+			}
+			return nil
+		}
+		if skipLocalDNS {
+			if hostLower == "" || strings.HasSuffix(hostLower, ".localhost") || strings.ContainsAny(hostLower, " \t\r\n/@\\") {
+				return fmt.Errorf("blocked target: invalid hostname")
+			}
+			return nil
+		}
+		if _, err := ValidateExitTarget(host, port, ExitPolicy{AllowLoopback: false}); err != nil {
 			return fmt.Errorf("blocked target: %w", err)
 		}
 	}

@@ -643,7 +643,7 @@ const issuerPortalHTML = `<!doctype html>
         <strong>Public Artifacts:</strong>
         <a href="/v1/directory" target="_blank">Signed Directory JSON</a> ·
         <a href="/v1/health/relays" target="_blank">Relay Health JSON</a> ·
-        <a href="/status" target="_blank">Formal Proofs (ProVerif &amp; Z3 5/5 UNSAT)</a> ·
+        <a href="/status" target="_blank">Formal Proofs (ProVerif &amp; Z3 16/16 UNSAT)</a> ·
         <a href="https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/SHA256SUMS.txt" target="_blank" rel="noopener">v1.6.9 SHA256SUMS.txt</a>
       </p>
     </details>

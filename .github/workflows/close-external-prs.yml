@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: enforce-pr-policy
+  cancel-in-progress: false
+
 jobs:
   enforce-pr-policy:
     name: Enforce PR Policy (Zero Checkout)
@@ -76,23 +80,53 @@ jobs:
               'Dependabot advisory radar: per Tsotchke Corporation policy, bot PRs are reviewed for signal only and never merged directly.';
             const noticeBody =
               'Thank you for your interest in Tsotchke Corporation. This repository is published for transparency, security auditing, and reproducible builds, and does not accept external pull requests. For vulnerability disclosures, please see SECURITY.md.';
+            const allowedAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+            let failures = 0;
 
             for (const pr of openPrs) {
               const pullNumber = pr.number;
-              const login = (pr.user && pr.user.login) ? pr.user.login : '';
-              const association = pr.author_association || 'NONE';
+              try {
+                const login = (pr.user && pr.user.login) ? pr.user.login : '';
+                const association = pr.author_association || 'NONE';
 
-              core.info(`PR #${pullNumber}: author=${login}, author_association=${association}`);
+                core.info(`PR #${pullNumber}: author=${login}, author_association=${association}`);
 
-              if (login === 'dependabot[bot]') {
-                await ensureAdvisoryLabels();
+                if (login === 'dependabot[bot]') {
+                  const existingNames = new Set((pr.labels || []).map((l) => l.name));
+                  const labelsToAdd = requiredLabels
+                    .map((l) => l.name)
+                    .filter((name) => !existingNames.has(name));
 
-                const existingNames = new Set((pr.labels || []).map((l) => l.name));
-                const labelsToAdd = requiredLabels
-                  .map((l) => l.name)
-                  .filter((name) => !existingNames.has(name));
+                  if (labelsToAdd.length === 0) {
+                    core.info(`Dependabot PR #${pullNumber} already has advisory-only and do-not-merge labels; skipping comment poll.`);
+                    continue;
+                  }
 
-                if (labelsToAdd.length > 0) {
+                  const comments = await github.paginate(github.rest.issues.listComments, {
+                    owner,
+                    repo,
+                    issue_number: pullNumber,
+                    per_page: 100,
+                  });
+                  const alreadyCommented = comments.some(
+                    (c) =>
+                      c.user?.login === 'github-actions[bot]' &&
+                      typeof c.body === 'string' &&
+                      c.body.includes(advisoryBody)
+                  );
+
+                  if (!alreadyCommented) {
+                    await github.rest.issues.createComment({
+                      owner,
+                      repo,
+                      issue_number: pullNumber,
+                      body: advisoryBody,
+                    });
+                    core.info(`Posted one-time advisory comment on PR #${pullNumber}.`);
+                  }
+
+                  await ensureAdvisoryLabels();
                   await github.rest.issues.addLabels({
                     owner,
                     repo,
@@ -100,69 +134,59 @@ jobs:
                     labels: labelsToAdd,
                   });
                   core.info(`Applied labels to PR #${pullNumber}: ${labelsToAdd.join(', ')}`);
+                  continue;
                 }
 
-                const comments = await github.paginate(github.rest.issues.listComments, {
-                  owner,
-                  repo,
-                  issue_number: pullNumber,
-                  per_page: 100,
-                });
-                const alreadyCommented = comments.some(
-                  (c) => typeof c.body === 'string' && c.body.includes(advisoryBody)
-                );
-
-                if (!alreadyCommented) {
-                  await github.rest.issues.createComment({
+                if (!allowedAssociations.has(association)) {
+                  const comments = await github.paginate(github.rest.issues.listComments, {
                     owner,
                     repo,
                     issue_number: pullNumber,
-                    body: advisoryBody,
+                    per_page: 100,
                   });
-                  core.info(`Posted one-time advisory comment on PR #${pullNumber}.`);
+                  const alreadyNoticed = comments.some(
+                    (c) =>
+                      c.user?.login === 'github-actions[bot]' &&
+                      typeof c.body === 'string' &&
+                      c.body.includes(noticeBody)
+                  );
+
+                  if (!alreadyNoticed) {
+                    await github.rest.issues.createComment({
+                      owner,
+                      repo,
+                      issue_number: pullNumber,
+                      body: noticeBody,
+                    });
+                  }
+
+                  await github.rest.pulls.update({
+                    owner,
+                    repo,
+                    pull_number: pullNumber,
+                    state: 'closed',
+                  });
+
+                  if (!pr.locked) {
+                    await github.rest.issues.lock({
+                      owner,
+                      repo,
+                      issue_number: pullNumber,
+                      lock_reason: 'resolved',
+                    });
+                  }
+
+                  core.info(`Closed and locked external PR #${pullNumber} from ${login} (${association}).`);
+                  continue;
                 }
-                continue;
+
+                core.info(`Allowing authorized ${association} PR #${pullNumber} from ${login}.`);
+              } catch (err) {
+                failures += 1;
+                core.error(`Failed to enforce PR policy on PR #${pullNumber}: ${err && err.message ? err.message : String(err)}`);
               }
+            }
 
-              if (association !== 'OWNER' && association !== 'MEMBER') {
-                const comments = await github.paginate(github.rest.issues.listComments, {
-                  owner,
-                  repo,
-                  issue_number: pullNumber,
-                  per_page: 100,
-                });
-                const alreadyNoticed = comments.some(
-                  (c) => typeof c.body === 'string' && c.body.includes(noticeBody)
-                );
-
-                if (!alreadyNoticed) {
-                  await github.rest.issues.createComment({
-                    owner,
-                    repo,
-                    issue_number: pullNumber,
-                    body: noticeBody,
-                  });
-                }
-
-                await github.rest.pulls.update({
-                  owner,
-                  repo,
-                  pull_number: pullNumber,
-                  state: 'closed',
-                });
-
-                if (!pr.locked) {
-                  await github.rest.issues.lock({
-                    owner,
-                    repo,
-                    issue_number: pullNumber,
-                    lock_reason: 'resolved',
-                  });
-                }
-
-                core.info(`Closed and locked external PR #${pullNumber} from ${login} (${association}).`);
-                continue;
-              }
-
-              core.info(`Allowing authorized ${association} PR #${pullNumber} from ${login}.`);
+            if (failures > 0) {
+              core.setFailed(`PR policy enforcement failed on ${failures} pull request(s).`);
             }

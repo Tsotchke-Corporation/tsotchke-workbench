@@ -23,6 +23,31 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+
+    flavorDimensions += "product"
+    productFlavors {
+        create("unified") {
+            dimension = "product"
+            applicationId = "net.tsotchke.qveil"
+            manifestPlaceholders["appLabel"] = "Q-Veil"
+            manifestPlaceholders["tileLabel"] = "Q-Veil VPN"
+            buildConfigField("boolean", "STANDALONE_WHISPER", "false")
+            buildConfigField("int", "ENGINE_PORT", "9099")
+            buildConfigField("int", "WHISPER_PORT", "9098")
+            buildConfigField("int", "SOCKS5_PORT", "1080")
+        }
+        create("whisper") {
+            dimension = "product"
+            applicationId = "net.tsotchke.whisper"
+            manifestPlaceholders["appLabel"] = "Q-Veil Whisper"
+            manifestPlaceholders["tileLabel"] = "Whisper Shield"
+            buildConfigField("boolean", "STANDALONE_WHISPER", "true")
+            buildConfigField("int", "ENGINE_PORT", "9199")
+            buildConfigField("int", "WHISPER_PORT", "9198")
+            buildConfigField("int", "SOCKS5_PORT", "1180")
+        }
     }
 
     signingConfigs {

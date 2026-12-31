@@ -408,11 +408,158 @@ class TestWorkbenchPlaywrightE2E(unittest.TestCase):
                             pass
                 browser.close()
 
+    def _run_sw_download_e2e_for_engine(self, engine_name: str) -> None:
+        """Bug C-1 regression: verify real OPFS + Service Worker /qveil-sw-download/* file download
+        with exact byte length & SHA-256 in BOTH Chromium and Persistent WebKit (zero 404 bypass)."""
+        assert self.temp_dir is not None
+        user_data_dir = os.path.join(self.temp_dir.name, f"persistent-{engine_name}-{int(time.time() * 1000)}")
+        os.makedirs(user_data_dir, exist_ok=True)
+        # Use localhost so both Chromium and WebKit treat the origin as a secure context for SW + OPFS
+        port = self.base_url.rsplit(":", 1)[1]
+        sw_base_url = f"http://localhost:{port}"
+
+        with sync_playwright() as pw:
+            browser_type = getattr(pw, engine_name)
+            ctx = browser_type.launch_persistent_context(
+                user_data_dir,
+                headless=True,
+                accept_downloads=True,
+            )
+            try:
+                ctx.add_init_script(CSP_CAPTURE_INIT_SCRIPT)
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                console_errs, page_errs = _attach_error_collectors(page)
+
+                sw_404_urls: list[str] = []
+
+                def on_response(resp) -> None:
+                    if "/qveil-sw-download/" in resp.url and resp.status >= 400:
+                        sw_404_urls.append(f"{resp.status}:{resp.url}")
+
+                page.on("response", on_response)
+
+                resp = page.goto(f"{sw_base_url}/drop", wait_until="networkidle")
+                self.assertIsNotNone(resp)
+                self.assertEqual(resp.status, 200)
+                page.wait_for_selector("#crypto-pill.ok", timeout=20_000)
+
+                # Wait for qveil_drop_sw.js to register & claim this client (reload once if needed)
+                has_controller = page.evaluate(
+                    """async () => {
+                        if (!('serviceWorker' in navigator)) return false;
+                        try {
+                            await navigator.serviceWorker.ready;
+                        } catch (_) {
+                            return false;
+                        }
+                        if (navigator.serviceWorker.controller) return true;
+                        await new Promise((resolve) => {
+                            const t = setTimeout(resolve, 2500);
+                            navigator.serviceWorker.addEventListener('controllerchange', () => {
+                                clearTimeout(t);
+                                resolve();
+                            }, { once: true });
+                        });
+                        return Boolean(navigator.serviceWorker.controller);
+                    }"""
+                )
+                if not has_controller:
+                    page.reload(wait_until="networkidle")
+                    page.wait_for_selector("#crypto-pill.ok", timeout=20_000)
+                    has_controller = page.evaluate(
+                        """async () => {
+                            if (!('serviceWorker' in navigator)) return false;
+                            await navigator.serviceWorker.ready;
+                            return Boolean(navigator.serviceWorker.controller);
+                        }"""
+                    )
+                self.assertTrue(
+                    has_controller,
+                    f"[{engine_name}] Expected qveil_drop_sw.js to control page in persistent context",
+                )
+
+                # Upload a multi-chunk binary file via Async Drop (burn disabled so we test full flow cleanly)
+                payload_bytes = os.urandom((2 * 512 * 1024) + 91)  # ~1 MiB + 91 B
+                expected_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+                file_name = f"sw-opfs-c1-{engine_name}.bin"
+                src_path = Path(self.temp_dir.name) / file_name
+                src_path.write_bytes(payload_bytes)
+
+                burn_cb = page.locator("#async-burn-toggle")
+                if burn_cb.is_checked():
+                    burn_cb.uncheck()
+
+                page.locator("#async-file-input").set_input_files(str(src_path))
+                page.wait_for_selector("#async-invite-box:not(.hidden)", timeout=30_000)
+                async_link = (page.locator("#async-invite-link").text_content() or "").strip()
+                self.assertIn("#async=qd-", async_link)
+
+                # Open the async link in a second controlled page; auto-download triggers via /qveil-sw-download/*!
+                rx_page = ctx.new_page()
+                rx_console_errs, rx_page_errs = _attach_error_collectors(rx_page)
+                rx_page.on("response", on_response)
+
+                with rx_page.expect_download(timeout=30_000) as auto_dl_info:
+                    rx_page.goto(async_link, wait_until="domcontentloaded")
+                auto_dl = auto_dl_info.value
+                self.assertIn(
+                    "/qveil-sw-download/",
+                    auto_dl.url,
+                    f"[{engine_name}] Expected Service Worker streaming URL (/qveil-sw-download/), got {auto_dl.url!r}",
+                )
+                self.assertEqual(auto_dl.suggested_filename, file_name)
+                auto_saved = Path(self.temp_dir.name) / f"sw-auto-{file_name}"
+                auto_dl.save_as(str(auto_saved))
+                auto_bytes = auto_saved.read_bytes()
+                self.assertEqual(
+                    len(auto_bytes),
+                    len(payload_bytes),
+                    f"[{engine_name}] SW auto-download byte length mismatch (got {len(auto_bytes)}, expected {len(payload_bytes)})",
+                )
+                self.assertEqual(
+                    hashlib.sha256(auto_bytes).hexdigest(),
+                    expected_sha256,
+                    f"[{engine_name}] SW auto-download SHA-256 mismatch",
+                )
+
+                # Also verify explicit Completed OPFS Vault "Download Now" button streams bit-exact via SW!
+                rx_page.wait_for_selector("#vault-banner:not(.hidden)", timeout=15_000)
+                vault_dl_btn = rx_page.locator("#vault-list .vault-item-actions button.primary").first
+                with rx_page.expect_download(timeout=20_000) as vault_dl_info:
+                    vault_dl_btn.click()
+                vault_dl = vault_dl_info.value
+                self.assertIn("/qveil-sw-download/", vault_dl.url)
+                self.assertEqual(vault_dl.suggested_filename, file_name)
+                vault_saved = Path(self.temp_dir.name) / f"sw-vault-{file_name}"
+                vault_dl.save_as(str(vault_saved))
+                vault_bytes = vault_saved.read_bytes()
+                self.assertEqual(len(vault_bytes), len(payload_bytes))
+                self.assertEqual(hashlib.sha256(vault_bytes).hexdigest(), expected_sha256)
+
+                # Assert ZERO 404s on /qveil-sw-download/* and zero CSP/console/page errors!
+                self.assertEqual(sw_404_urls, [], f"[{engine_name}] SW download bypassed to server 404: {sw_404_urls}")
+                for label, p, c_errs, p_errs in (
+                    ("tx", page, console_errs, page_errs),
+                    ("rx", rx_page, rx_console_errs, rx_page_errs),
+                ):
+                    csp = p.evaluate("() => window.__cspViolations")
+                    self.assertEqual(csp, [], f"[{engine_name}:{label}] CSP violations: {csp}")
+                    self.assertEqual(c_errs, [], f"[{engine_name}:{label}] console errors: {c_errs}")
+                    self.assertEqual(p_errs, [], f"[{engine_name}:{label}] page errors: {p_errs}")
+            finally:
+                ctx.close()
+
     def test_chromium_full_pq_e2e(self) -> None:
         self._run_full_e2e_for_engine("chromium")
 
     def test_webkit_full_pq_e2e(self) -> None:
         self._run_full_e2e_for_engine("webkit")
+
+    def test_chromium_sw_opfs_download_c1(self) -> None:
+        self._run_sw_download_e2e_for_engine("chromium")
+
+    def test_webkit_persistent_sw_opfs_download_c1(self) -> None:
+        self._run_sw_download_e2e_for_engine("webkit")
 
 
 if __name__ == "__main__":

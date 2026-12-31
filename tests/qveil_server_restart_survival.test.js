@@ -988,6 +988,401 @@ test('Restart Survival #5: SSE event: connected metadata, EventSource auto-reset
   }
 });
 
+// ============================================================================
+// TEST 6: RST-1 (file_ack loss deadlock recovery + onServerRestart),
+//         RST-2 (_ackSeq pollution across restart), & RST-3 (stale sseSince)
+// ============================================================================
+test('Restart Survival #6 (RST-1, RST-2, RST-3): file_ack loss recovery via file_nack contiguousAck & onServerRestart, _ackSeq epoch guard, and EventSource Math.max(sseSince, sinceSeq)', async () => {
+  const drop = require(path.join(ROOT_DIR, 'public', 'drop.js'));
+  const pqc = await getPqc();
+
+  // --- RST-1a: getReceiverContiguousAck + requestMissingChunks includes contiguousAck & re-emits file_ack ---
+  assert.equal(drop.getReceiverContiguousAck({ mode: 'disk', nextWriteIndex: 24, contiguousAck: -1 }), 23);
+  assert.equal(drop.getReceiverContiguousAck({ mode: 'opfs', nextWriteIndex: 16, contiguousAck: -1 }), 15);
+  assert.equal(drop.getReceiverContiguousAck({ mode: 'opfs_worker', nextWriteIndex: 0, contiguousAck: 11 }), 11);
+  assert.equal(drop.getReceiverContiguousAck({ mode: 'blob', nextWriteIndex: 0, contiguousAck: 7 }), 7);
+
+  const rxSentControl = [];
+  const fakeRxClient = {
+    state: 'connected',
+    mode: 'p2p',
+    role: 'responder',
+    async sendEncrypted(msg) { rxSentControl.push(msg); },
+  };
+  const stalledRx = {
+    transferId: 'tx-ack-loss-1',
+    name: 'archive.bin',
+    size: 40 * 512 * 1024,
+    totalChunks: 40,
+    mode: 'opfs',
+    nextWriteIndex: 24,
+    contiguousAck: -1,
+    receivedSet: new Set(Array.from({ length: 24 }, (_, i) => i)),
+    buffered: new Map(),
+    receivedBytes: 24 * 512 * 1024,
+    startedAt: Date.now(),
+    aborted: false,
+    closed: false,
+    opfsPending: false,
+    stallTimer: null,
+  };
+  drop.requestMissingChunks(stalledRx, { roomClient: fakeRxClient });
+  if (stalledRx.stallTimer) clearTimeout(stalledRx.stallTimer);
+  assert.equal(rxSentControl.length, 2, 'requestMissingChunks must emit both file_ack and file_nack');
+  assert.deepEqual(rxSentControl[0], { type: 'file_ack', transferId: 'tx-ack-loss-1', index: 23 });
+  assert.equal(rxSentControl[1].type, 'file_nack');
+  assert.equal(rxSentControl[1].contiguousAck, 23);
+  assert.equal(rxSentControl[1].missing[0], 24);
+
+  // --- RST-1b: enqueueAndDrainFileNack advances out.ackedUpTo, prunes pendingNackSet, wakes ackWaiters BEFORE maxAllowedIdx ---
+  const out = drop.createOutgoingTransfer({
+    file: { size: 40 * 512 * 1024, name: 'archive.bin', type: 'application/octet-stream' },
+    transferId: 'tx-ack-loss-1',
+    totalChunks: 40,
+  });
+  out.ackedUpTo = -1; // Sender lost file_ack during server restart!
+  out.pendingNackSet.add(10);
+  out.pendingNackSet.add(23);
+  let ackWaiterWoken = false;
+  out.ackWaiters.push(() => { ackWaiterWoken = true; });
+  const resentChunks = [];
+  const nackRes = await drop.enqueueAndDrainFileNack(
+    out,
+    { type: 'file_nack', transferId: 'tx-ack-loss-1', missing: [24, 25, 26], contiguousAck: 23 },
+    async (idx) => { resentChunks.push(idx); }
+  );
+  assert.equal(out.ackedUpTo, 23, 'contiguousAck in file_nack MUST advance out.ackedUpTo');
+  assert.equal(ackWaiterWoken, true, 'ackWaiters MUST wake when contiguousAck advances window');
+  assert.equal(out.pendingNackSet.has(10), false, 'Indices <= contiguousAck must be pruned from pendingNackSet');
+  assert.equal(out.pendingNackSet.has(23), false);
+  assert.deepEqual(resentChunks.sort((a, b) => a - b), [24, 25, 26], 'Chunks > 23 must now be within updated maxAllowedIdx window');
+  assert.equal(nackRes.sent.length, 3);
+
+  // --- RST-1c: handleRoomServerRestart recovers incoming transfers, unacked outgoing file_start, and active broadcast ---
+  const restartSent = [];
+  const restartClient = {
+    state: 'connected',
+    mode: 'p2p',
+    role: 'initiator',
+    async sendEncrypted(m) { restartSent.push(m); },
+  };
+  const inMap = new Map([['tx-in-1', { ...stalledRx, transferId: 'tx-in-1', stallTimer: null }]]);
+  const outUnacked = drop.createOutgoingTransfer({
+    file: { size: 1024, name: 'unacked.bin', type: 'application/octet-stream' },
+    transferId: 'tx-out-unacked',
+    totalChunks: 1,
+  });
+  outUnacked.ackedUpTo = -1;
+  const outAcked = drop.createOutgoingTransfer({
+    file: { size: 2048, name: 'acked.bin', type: 'application/octet-stream' },
+    transferId: 'tx-out-acked',
+    totalChunks: 2,
+  });
+  outAcked.ackedUpTo = 0;
+  const outMap = new Map([
+    [outUnacked.transferId, outUnacked],
+    [outAcked.transferId, outAcked],
+  ]);
+  drop.handleRoomServerRestart({
+    roomClient: restartClient,
+    incomingMap: inMap,
+    outgoingMap: outMap,
+  });
+  if (inMap.get('tx-in-1').stallTimer) clearTimeout(inMap.get('tx-in-1').stallTimer);
+  assert.ok(restartSent.some((m) => m.type === 'file_ack' && m.transferId === 'tx-in-1' && m.index === 23));
+  assert.ok(restartSent.some((m) => m.type === 'file_nack' && m.transferId === 'tx-in-1' && m.contiguousAck === 23));
+  assert.ok(restartSent.some((m) => m.type === 'file_start' && m.transferId === 'tx-out-unacked'));
+  assert.equal(restartSent.some((m) => m.type === 'file_start' && m.transferId === 'tx-out-acked'), false);
+
+  // Active broadcast initiator re-publishes broadcast_announce + re-pins _txInitSegment
+  const bcastActions = [];
+  const fakeLivestream = {
+    _broadcasting: true,
+    _txInitSegment: new Uint8Array([1, 2, 3, 4]),
+    mimeType: 'video/mp4',
+    mode: 'camera',
+    _sendQueue: Promise.resolve(),
+    async publishBroadcastAnnounce() { bcastActions.push('announce'); },
+    async sendLiveChunk(bytes, opts) { bcastActions.push({ init: opts.isInit, repin: opts.isInitRepin, len: bytes.length }); },
+  };
+  drop.handleRoomServerRestart({
+    roomClient: { state: 'connected', mode: 'broadcast', role: 'initiator', sendEncrypted: async () => {} },
+    incomingMap: new Map(),
+    outgoingMap: new Map(),
+    livestreamCtrl: fakeLivestream,
+  });
+  await fakeLivestream._sendQueue;
+  assert.deepEqual(bcastActions, ['announce', { init: true, repin: true, len: 4 }]);
+
+  // --- RST-2: _dispatchSingleRelayItem MUST NOT pollute _ackSeq when _relayResetEpoch changes during await ---
+  const clientRst2 = new QVeilRoomClient({ baseUrl: 'http://127.0.0.1:1', roomId: 'qv_rst2_check', role: 'responder', pqc });
+  clientRst2.state = 'connected';
+  clientRst2._ackSeq = 10;
+  clientRst2._handleRelayMessage = async () => {
+    // Simulate server restart occurring mid-dispatch!
+    clientRst2._resetRelayTransportState({ reason: 'server_restart', deferPoll: true, sendKeepalive: false });
+  };
+  await clientRst2._dispatchSingleRelayItem({
+    seq: 99,
+    isBinary: false,
+    opaqueEnvelope: { kind: 'qveil_data', fromRole: 'initiator' },
+  });
+  assert.equal(clientRst2._ackSeq, 0, 'Pre-restart JSON item.seq MUST NOT overwrite reset _ackSeq=0');
+
+  // Same check for binary item crossing restart during _fetchBinaryChunk / _handleBinaryFrame
+  clientRst2._ackSeq = 5;
+  clientRst2._fetchBinaryChunk = async () => {
+    clientRst2._resetRelayTransportState({ reason: 'server_restart', deferPoll: true, sendKeepalive: false });
+    return new Uint8Array(32);
+  };
+  let binHandledAfterReset = false;
+  clientRst2._handleBinaryFrame = async () => { binHandledAfterReset = true; };
+  await clientRst2._dispatchSingleRelayItem({ seq: 150, isBinary: true, senderRole: 'initiator' });
+  assert.equal(clientRst2._ackSeq, 0, 'Pre-restart binary item.seq MUST NOT pollute reset _ackSeq=0');
+  assert.equal(binHandledAfterReset, false, 'Stale binary item fetched across restart epoch should be skipped');
+  clientRst2.stop();
+
+  // --- RST-3: _startEventSource connected handler uses Math.max(sseSince, this.sinceSeq) ---
+  const origES = globalThis.EventSource;
+  const esListeners = [];
+  try {
+    globalThis.EventSource = class MockES {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this._l = new Map();
+        esListeners.push(this._l);
+      }
+      addEventListener(type, fn) {
+        if (!this._l.has(type)) this._l.set(type, []);
+        this._l.get(type).push(fn);
+      }
+      close() { this.readyState = 2; }
+    };
+    globalThis.EventSource.CLOSED = 2;
+
+    const clientRst3 = new QVeilRoomClient({ baseUrl: 'http://127.0.0.1:1', roomId: 'qv_rst3_check', role: 'responder', pqc });
+    clientRst3.state = 'connected';
+    clientRst3._serverInstanceId = 'aaaa1111bbbb2222';
+    clientRst3.sinceSeq = 0; // Initial EventSource opened with sseSince = 0
+    const resets = [];
+    clientRst3.onServerRestart = (ev) => resets.push(ev);
+    clientRst3._sendKeepalivePing = async () => {};
+    clientRst3._pollOnce = async () => {};
+    clientRst3._startEventSource();
+
+    // Advance sinceSeq to 50 while the same EventSource stayed open, then native reconnect fires `connected`
+    // from the SAME server instance with roomMaxSeq = 1 (room expired & recreated!)
+    clientRst3.sinceSeq = 50;
+    const connectedCb = esListeners[0].get('connected')[0];
+    connectedCb({
+      data: JSON.stringify({ serverInstanceId: 'aaaa1111bbbb2222', roomId: 'qv_rst3_check', roomMaxSeq: 1 }),
+    });
+    assert.equal(resets.length, 1, 'Stale sseSince=0 MUST NOT hide room_seq_regression when this.sinceSeq=50');
+    assert.equal(resets[0].reason, 'room_seq_regression');
+    assert.equal(clientRst3.sinceSeq, 0);
+    clientRst3.stop();
+  } finally {
+    if (origES !== undefined) globalThis.EventSource = origES;
+    else delete globalThis.EventSource;
+  }
+});
+
+// ============================================================================
+// TEST 7: RST-4 / Bug A-1 — Stateless HMAC Room-Slot Tickets & Post-Restart
+//         Slot-Hijack Eviction (P2P Double-Squatter DoS & Broadcast Hijack)
+// ============================================================================
+test('Restart Survival #7 (RST-4 / Bug A-1): Stateless HMAC room tickets evict unticketed squatters post-restart for both P2P and Broadcast while never evicting ticketed peers', async () => {
+  const { deriveRelayMacKey, signRoomTicket, verifyRoomTicket } = require(path.join(ROOT_DIR, 'server.js'));
+  const pqc = await getPqc();
+  const port = await pickFreePort();
+  const sharedSecret = 'wave129-cluster-relay-mac-secret-0123456789';
+  const roomId = `qv_ticket_evict_${crypto.randomBytes(5).toString('hex')}`;
+
+  // Unit check: signRoomTicket / verifyRoomTicket reject wrong room, wrong sender, wrong key, expired ticket
+  const macKey = deriveRelayMacKey({ relayMacSecret: sharedSecret });
+  const otherKey = deriveRelayMacKey({ relayMacSecret: 'wrong-secret' });
+  const goodTicket = signRoomTicket(macKey, {
+    roomId,
+    mode: 'p2p',
+    senderId: 'alice-01',
+    slotRole: 'p2p',
+    ttlSec: 3600,
+    nowSec: 1_700_000_000,
+  });
+  assert.ok(goodTicket);
+  assert.ok(verifyRoomTicket(macKey, goodTicket, { roomId, senderId: 'alice-01', nowSec: 1_700_000_100 }));
+  assert.equal(verifyRoomTicket(otherKey, goodTicket, { roomId, senderId: 'alice-01', nowSec: 1_700_000_100 }), null);
+  assert.equal(verifyRoomTicket(macKey, goodTicket, { roomId: 'other-room', senderId: 'alice-01', nowSec: 1_700_000_100 }), null);
+  assert.equal(verifyRoomTicket(macKey, goodTicket, { roomId, senderId: 'mallory', nowSec: 1_700_000_100 }), null);
+  assert.equal(verifyRoomTicket(macKey, goodTicket, { roomId, senderId: 'alice-01', nowSec: 1_700_004_000 }), null);
+
+  let srv1 = await startServerOnPort(port, { relayMacSecret: sharedSecret });
+  let srv2 = null;
+  let srv3 = null;
+  let alice = null;
+  let bob = null;
+  let broadcaster = null;
+
+  try {
+    const aliceMsgs = [];
+    const bobMsgs = [];
+    alice = new QVeilRoomClient({
+      baseUrl: srv1.baseUrl,
+      roomId,
+      role: 'initiator',
+      pqc,
+      onMessage: (m) => aliceMsgs.push(m),
+    });
+    await alice.start({ pollIntervalMs: 0 });
+    bob = new QVeilRoomClient({
+      baseUrl: srv1.baseUrl,
+      roomId,
+      role: 'responder',
+      pqc,
+      expectedInitiatorKeyHash: alice.getInitiatorKeyHash(),
+      onMessage: (m) => bobMsgs.push(m),
+    });
+    await bob.start({ pollIntervalMs: 0 });
+    await alice._pollOnce();
+    await bob._pollOnce();
+
+    assert.equal(alice.state, 'connected');
+    assert.equal(bob.state, 'connected');
+    assert.ok(alice._roomTicket && alice._roomTicket.includes('.'), 'Alice must store issued roomTicket');
+    assert.ok(bob._roomTicket && bob._roomTicket.includes('.'), 'Bob must store issued roomTicket');
+
+    // === RESTART INTO SERVER #2 (SAME relayMacSecret, EMPTY ROOMS) ===
+    await srv1.close();
+    srv1 = null;
+    clearAllQveilRooms();
+    srv2 = await startServerOnPort(port, { relayMacSecret: sharedSecret });
+
+    // TWO unticketed squatters immediately flood the fresh post-restart room and grab BOTH P2P slots!
+    const sq1Res = await fetchWithRetry(`${srv2.baseUrl}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId, senderId: 'squatter-1', senderRole: 'initiator', opaqueEnvelope: { kind: 'spam1' } }),
+    });
+    assert.equal(sq1Res.status, 200);
+    const sq1Json = await sq1Res.json();
+    assert.ok(sq1Json.roomTicket, 'Squatter 1 receives a fresh ticket on Server #2');
+
+    // Even if squatter-1 echoes its fresh Server #2 ticket back, it MUST stay evictable by pre-restart ticket holders!
+    const sq1Echo = await fetchWithRetry(`${srv2.baseUrl}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-QVeil-Room-Ticket': sq1Json.roomTicket },
+      body: JSON.stringify({ roomId, senderId: 'squatter-1', senderRole: 'initiator', opaqueEnvelope: { kind: 'spam1b' } }),
+    });
+    assert.equal(sq1Echo.status, 200);
+
+    const sq2Res = await fetchWithRetry(`${srv2.baseUrl}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId, senderId: 'squatter-2', senderRole: 'responder', opaqueEnvelope: { kind: 'spam2' } }),
+    });
+    assert.equal(sq2Res.status, 200);
+    assert.equal(QVEIL_ROOMS.get(roomId).participants.size, 2);
+
+    // Genuine Alice posts with her pre-restart roomTicket -> EVICTS squatter-1 and succeeds (HTTP 200)!
+    await alice.sendEncrypted({ type: 'chat', text: 'alice-reclaimed-slot!' });
+    assert.equal(QVEIL_ROOMS.get(roomId).participants.has(alice.senderId), true);
+    assert.equal(QVEIL_ROOMS.get(roomId).ticketedParticipants.has(alice.senderId), true);
+
+    // Genuine Bob posts with his pre-restart roomTicket -> EVICTS squatter-2 and succeeds (HTTP 200)!
+    await bob.sendEncrypted({ type: 'chat', text: 'bob-reclaimed-slot!' });
+    const roomAfterReclaim = QVEIL_ROOMS.get(roomId);
+    assert.equal(roomAfterReclaim.participants.size, 2);
+    assert.equal(roomAfterReclaim.participants.has(alice.senderId), true);
+    assert.equal(roomAfterReclaim.participants.has(bob.senderId), true);
+    assert.equal(roomAfterReclaim.ticketedParticipants.size, 2);
+
+    // Neither squatter-1 (even with its Server #2 ticket!), nor squatter-2, nor a 3rd forged ticket can evict Alice or Bob!
+    const sq1Retry = await fetch(`${srv2.baseUrl}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-QVeil-Room-Ticket': sq1Json.roomTicket },
+      body: JSON.stringify({ roomId, senderId: 'squatter-1', senderRole: 'initiator', opaqueEnvelope: { kind: 'retry' } }),
+    });
+    assert.equal(sq1Retry.status, 403, 'Evicted squatter MUST be rejected with HTTP 403 once genuine peers reclaim');
+
+    const forgedTicket = signRoomTicket(otherKey, { roomId, mode: 'p2p', senderId: 'mallory-forged', slotRole: 'p2p' });
+    const forgedRes = await fetch(`${srv2.baseUrl}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-QVeil-Room-Ticket': forgedTicket },
+      body: JSON.stringify({ roomId, senderId: 'mallory-forged', senderRole: 'responder', opaqueEnvelope: { kind: 'forged' } }),
+    });
+    assert.equal(forgedRes.status, 403);
+
+    // Alice & Bob both receive each other's post-eviction messages cleanly!
+    await alice._pollOnce();
+    await bob._pollOnce();
+    assert.ok(aliceMsgs.some((m) => m.text === 'bob-reclaimed-slot!'));
+    assert.ok(bobMsgs.some((m) => m.text === 'alice-reclaimed-slot!'));
+
+    // === BROADCAST MODE: Broadcaster ticket evicts unticketed squatter (whether p2p or broadcast!) ===
+    const bcastRoomId = `qv_bcast_ticket_${crypto.randomBytes(5).toString('hex')}`;
+    broadcaster = new QVeilRoomClient({
+      baseUrl: srv2.baseUrl,
+      roomId: bcastRoomId,
+      role: 'initiator',
+      mode: 'broadcast',
+      pqc,
+    });
+    await broadcaster.start({ pollIntervalMs: 0 });
+    await broadcaster.sendEncrypted({ type: 'broadcast_announce', streamId: 's-1' }, { pin: 'announce' });
+    assert.ok(broadcaster._roomTicket, 'Broadcaster must receive broadcaster roomTicket');
+
+    await srv2.close();
+    srv2 = null;
+    clearAllQveilRooms();
+    srv3 = await startServerOnPort(port, { relayMacSecret: sharedSecret });
+
+    // Unticketed squatter grabs bcastRoomId as a rival broadcast room BEFORE genuine broadcaster posts!
+    const bcastSquat = await fetchWithRetry(`${srv3.baseUrl}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomId: bcastRoomId,
+        senderId: 'evil-broadcaster',
+        senderRole: 'initiator',
+        mode: 'broadcast',
+        opaqueEnvelope: { kind: 'fake_announce' },
+      }),
+    });
+    assert.equal(bcastSquat.status, 200);
+    assert.equal(QVEIL_ROOMS.get(bcastRoomId).broadcasterId, 'evil-broadcaster');
+
+    // Genuine broadcaster posts with valid broadcaster ticket -> EVICTS unticketed squatter & reclaims broadcasterId!
+    await broadcaster.sendBinaryEncrypted({ type: 'live_media', isInit: true, epoch: 0, seq: 0 }, Buffer.from('INIT_BYTES'), { pin: 'init' });
+    const reclaimedBcast = QVEIL_ROOMS.get(bcastRoomId);
+    assert.equal(reclaimedBcast.mode, 'broadcast');
+    assert.equal(reclaimedBcast.broadcasterId, broadcaster.senderId);
+    assert.equal(reclaimedBcast.ticketedParticipants.has(broadcaster.senderId), true);
+
+    // Squatter is now permanently locked out with HTTP 403!
+    const bcastSquatRetry = await fetch(`${srv3.baseUrl}/api/qveil/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomId: bcastRoomId,
+        senderId: 'evil-broadcaster',
+        senderRole: 'initiator',
+        mode: 'broadcast',
+        opaqueEnvelope: { kind: 'fake_2' },
+      }),
+    });
+    assert.equal(bcastSquatRetry.status, 403);
+  } finally {
+    if (alice) alice.stop();
+    if (bob) bob.stop();
+    if (broadcaster) broadcaster.stop();
+    clearAllQveilRooms();
+    if (srv1) await srv1.close();
+    if (srv2) await srv2.close();
+    if (srv3) await srv3.close();
+  }
+});
+
 function oldIdOrFallback(id, fallback) {
   return typeof id === 'string' && /^[0-9a-f]{8,64}$/i.test(id) ? id : fallback;
 }

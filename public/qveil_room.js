@@ -244,6 +244,7 @@
       this.sinceSeq = 0;
       this._ackSeq = 0;
       this._serverInstanceId = null;
+      this._roomTicket = null;
       this._instanceResetCount = 0;
       this._seenServerInstanceIds = new Map();
       this._lastRoomSeqResetMaxSeq = null;
@@ -324,6 +325,10 @@
       return Math.round(sec * 1000);
     }
 
+    _sendKeepalivePing() {
+      return this._sendEncryptedViaRelay({ type: 'qveil_ping' });
+    }
+
     _resetRelayTransportState({
       reason = 'server_restart',
       previousInstanceId = null,
@@ -368,7 +373,7 @@
       let pingPromise = null;
       if (sendKeepalive && this.state === 'connected' && this.mode === 'p2p') {
         // Re-claim participant slot on the restarted server immediately so the 2-party room re-locks.
-        pingPromise = this._sendEncryptedViaRelay({ type: 'qveil_ping' }).catch(() => {});
+        pingPromise = this._sendKeepalivePing().catch(() => {});
       } else if (sendKeepalive && this.state === 'awaiting_hs2' && this.role === 'initiator' && this._msg1) {
         // Re-post pending handshake initiation if server restarted while waiting for peer to join.
         pingPromise = this._post(this._msg1).catch(() => {});
@@ -503,19 +508,26 @@
       if (opts && typeof opts.pin === 'string' && opts.pin.trim()) {
         bodyObj.pin = opts.pin.trim().toLowerCase();
       }
-      const bodyStr = JSON.stringify(bodyObj);
       const prePostSince = this.sinceSeq;
       let lastErr = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         let retryDelayMs = 250 * (2 ** attempt);
         try {
+          const reqHeaders = { 'Content-Type': 'application/json' };
+          if (this._roomTicket) {
+            bodyObj.roomTicket = this._roomTicket;
+            reqHeaders['X-QVeil-Room-Ticket'] = this._roomTicket;
+          }
           const res = await fetch(`${this.baseUrl}/api/qveil/relay`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: bodyStr,
+            headers: reqHeaders,
+            body: JSON.stringify(bodyObj),
           });
           if (res.ok) {
             const data = await res.json();
+            if (data && typeof data === 'object' && typeof data.roomTicket === 'string' && data.roomTicket.trim()) {
+              this._roomTicket = data.roomTicket.trim();
+            }
             if (data && typeof data === 'object' && typeof data.serverInstanceId === 'string') {
               const roomRecreatedOnSameServer = (
                 this.state === 'connected' &&
@@ -577,13 +589,20 @@
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         let retryDelayMs = 250 * (2 ** attempt);
         try {
+          const reqHeaders = { 'Content-Type': 'application/octet-stream' };
+          if (this._roomTicket) {
+            reqHeaders['X-QVeil-Room-Ticket'] = this._roomTicket;
+          }
           const res = await fetch(url, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream' },
+            headers: reqHeaders,
             body: frameBytes,
           });
           if (res.ok) {
             const data = await res.json();
+            if (data && typeof data === 'object' && typeof data.roomTicket === 'string' && data.roomTicket.trim()) {
+              this._roomTicket = data.roomTicket.trim();
+            }
             if (data && typeof data === 'object' && typeof data.serverInstanceId === 'string') {
               const roomRecreatedOnSameServer = (
                 this.state === 'connected' &&
@@ -705,13 +724,15 @@
 
     async _dispatchSingleRelayItem(item) {
       if (!item || typeof item !== 'object') return;
+      const startEpoch = this._relayResetEpoch;
       if (item.isBinary) {
         if (item.senderRole === this.role) return;
         this._inFlightBinSeqs.add(item.seq);
         try {
           const frameBytes = await this._fetchBinaryChunk(item.seq);
+          if (startEpoch !== this._relayResetEpoch) return;
           await this._handleBinaryFrame(frameBytes);
-          if (typeof item.seq === 'number' && item.seq > this._ackSeq) {
+          if (startEpoch === this._relayResetEpoch && typeof item.seq === 'number' && item.seq > this._ackSeq) {
             this._ackSeq = item.seq;
           }
         } finally {
@@ -721,6 +742,7 @@
       }
       await this._handleRelayMessage(item.opaqueEnvelope);
       if (
+        startEpoch === this._relayResetEpoch &&
         item.opaqueEnvelope &&
         item.opaqueEnvelope.kind === 'qveil_data' &&
         item.opaqueEnvelope.fromRole !== this.role &&
@@ -1174,7 +1196,7 @@
           if (meta && typeof meta === 'object') {
             this._handleServerInstanceChange(meta.serverInstanceId, meta.roomMaxSeq, {
               fromSse: true,
-              requestedSince: sseSince,
+              requestedSince: Math.max(sseSince, this.sinceSeq),
             });
           }
         });
@@ -1281,6 +1303,7 @@
       this._dispatchedRelaySeqs.clear();
       this._seenRelaySeqs.clear();
       this._seenServerInstanceIds.clear();
+      this._roomTicket = null;
       this._lastRoomSeqResetMaxSeq = null;
       this._pendingRepollAfterReset = false;
       this._lastDispatchedRelaySeq = 0;

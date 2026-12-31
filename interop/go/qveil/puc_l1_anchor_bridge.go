@@ -1259,6 +1259,38 @@ func ValidateSolanaPQAnchorInstruction(ix *SolanaPQAnchorInstruction) error {
 	if !ix.Accounts[0].IsSigner || !ix.Accounts[0].IsWritable {
 		return fmt.Errorf("%w: submitter must be signer and writable", ErrInvalidAnchorInstructionData)
 	}
+	// PUC-3: validate 32-byte base58 pubkeys on required accounts [0, 2, 3] and any non-empty [1, 4, 5, 6].
+	for _, idx := range []int{0, 2, 3} {
+		if err := validateSolanaPubkeyBase58(ix.Accounts[idx].Name, ix.Accounts[idx].Pubkey); err != nil {
+			return err
+		}
+	}
+	for _, idx := range []int{1, 4, 5, 6} {
+		if strings.TrimSpace(ix.Accounts[idx].Pubkey) != "" {
+			if err := validateSolanaPubkeyBase58(ix.Accounts[idx].Name, ix.Accounts[idx].Pubkey); err != nil {
+				return err
+			}
+		}
+	}
+	// Enforce IsWritable == true (and !IsSigner) on config, anchor, tsotchke_mint, and token ATAs.
+	for _, idx := range []int{1, 2, 3, 4, 5} {
+		if !ix.Accounts[idx].IsWritable || ix.Accounts[idx].IsSigner {
+			return fmt.Errorf("%w: %s must be writable and non-signer", ErrInvalidAnchorInstructionData, ix.Accounts[idx].Name)
+		}
+	}
+	// Accounts[6] (referrer_token_account): Anchor 0.31 Option<Account> uses programID as a read-only
+	// placeholder when omitted; any distinct non-empty referrer token ATA must be writable and non-signer.
+	refKey := strings.TrimSpace(ix.Accounts[6].Pubkey)
+	if ix.Accounts[6].IsSigner {
+		return fmt.Errorf("%w: referrer_token_account must not be signer", ErrInvalidAnchorInstructionData)
+	}
+	if refKey == strings.TrimSpace(ix.ProgramID) {
+		if ix.Accounts[6].IsWritable {
+			return fmt.Errorf("%w: omitted referrer_token_account placeholder must be read-only", ErrInvalidAnchorInstructionData)
+		}
+	} else if refKey != "" && !ix.Accounts[6].IsWritable {
+		return fmt.Errorf("%w: referrer_token_account must be writable when provided", ErrInvalidAnchorInstructionData)
+	}
 	if ix.Accounts[7].Pubkey != SolanaSPLTokenProgramID || ix.Accounts[7].IsWritable || ix.Accounts[7].IsSigner {
 		return fmt.Errorf("%w: invalid token_program account meta", ErrInvalidAnchorInstructionData)
 	}

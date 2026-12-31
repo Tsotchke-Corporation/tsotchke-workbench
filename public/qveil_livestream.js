@@ -14,6 +14,8 @@
   const STEALTH_BUCKET_BYTES = 4096;
   const PADDED_FLAG_BUCKET = 0x01;
   const PADDED_FLAG_COVER = 0x02;
+  const PADDED_FLAG_INIT = 0x04;
+  const PADDED_FLAG_INIT_REPIN = 0x08;
   const PADDED_ENVELOPE_BYTES = 5; // [1B flags][4B BE origLen]
   const DAITA_COVER_INTERVAL_MS = 500;
   const DAITA_IDLE_THRESHOLD_MS = 450;
@@ -172,6 +174,12 @@
       off += a.length;
     }
     return out;
+  }
+
+  function compareEpochSeq(epA, seqA, epB, seqB) {
+    if (epA !== epB) return epA < epB ? -1 : 1;
+    if (seqA !== seqB) return seqA < seqB ? -1 : 1;
+    return 0;
   }
 
   function bytesEqual(a, b) {
@@ -583,10 +591,13 @@
     }
     const options = (resolvedOpts && typeof resolvedOpts === 'object') ? resolvedOpts : {};
     const isCover = Boolean(options.isCover);
+    const isInit = !isCover && Boolean(options.isInit);
+    const isInitRepin = !isCover && Boolean(options.isInitRepin);
     const tier = typeof options.privacyTier === 'string'
       ? options.privacyTier.trim().toLowerCase()
       : 'standard';
-    const usePadded = isCover || tier === 'stealth' || tier === 'paranoid';
+    const useBucketPadding = isCover || tier === 'stealth' || tier === 'paranoid';
+    const useEnvelope = useBucketPadding || isInit || isInitRepin;
 
     const rawPt = isCover
       ? new Uint8Array(0)
@@ -594,15 +605,23 @@
 
     let magic = FRAME_MAGIC;
     let ptToEncrypt = rawPt;
-    if (usePadded) {
+    if (useEnvelope) {
       magic = MEDIA_FRAME_MAGIC_PADDED;
-      const flags = PADDED_FLAG_BUCKET | (isCover ? PADDED_FLAG_COVER : 0);
-      const minWireLen = HEADER_BYTES + GCM_TAG_BYTES + PADDED_ENVELOPE_BYTES + rawPt.length;
-      const targetWireLen = Math.max(
-        STEALTH_BUCKET_BYTES,
-        Math.ceil(minWireLen / STEALTH_BUCKET_BYTES) * STEALTH_BUCKET_BYTES
-      );
-      const targetPtLen = targetWireLen - HEADER_BYTES - GCM_TAG_BYTES;
+      const flags =
+        (useBucketPadding ? PADDED_FLAG_BUCKET : 0) |
+        (isCover ? PADDED_FLAG_COVER : 0) |
+        (isInit ? PADDED_FLAG_INIT : 0) |
+        (isInitRepin ? PADDED_FLAG_INIT_REPIN : 0);
+      const minPtLen = PADDED_ENVELOPE_BYTES + rawPt.length;
+      let targetPtLen = minPtLen;
+      if (useBucketPadding) {
+        const minWireLen = HEADER_BYTES + GCM_TAG_BYTES + minPtLen;
+        const targetWireLen = Math.max(
+          STEALTH_BUCKET_BYTES,
+          Math.ceil(minWireLen / STEALTH_BUCKET_BYTES) * STEALTH_BUCKET_BYTES
+        );
+        targetPtLen = targetWireLen - HEADER_BYTES - GCM_TAG_BYTES;
+      }
       const envelope = new Uint8Array(targetPtLen);
       envelope[0] = flags;
       const envDv = new DataView(envelope.buffer);
@@ -716,13 +735,15 @@
       }
       const isCover = (flags & PADDED_FLAG_COVER) !== 0;
       const padded = (flags & PADDED_FLAG_BUCKET) !== 0;
+      const isInit = !isCover && (flags & PADDED_FLAG_INIT) !== 0;
+      const isInitRepin = !isCover && (flags & PADDED_FLAG_INIT_REPIN) !== 0;
       const plainBytes = isCover
         ? new Uint8Array(0)
         : pt.slice(PADDED_ENVELOPE_BYTES, PADDED_ENVELOPE_BYTES + origLen);
-      return { epoch, frameSeq, plainBytes, isCover, padded };
+      return { epoch, frameSeq, plainBytes, isCover, padded, isInit, isInitRepin };
     }
 
-    return { epoch, frameSeq, plainBytes: pt, isCover: false, padded: false };
+    return { epoch, frameSeq, plainBytes: pt, isCover: false, padded: false, isInit: false, isInitRepin: false };
   }
 
   const CODEC_LADDER = Object.freeze({
@@ -1186,6 +1207,7 @@
       this._appendQueue = [];
       this._initSegment = null;
       this._initAppended = false;
+      this._rxHighestEpoch = -1;
       this._rxHighestSeq = -1;
       this._quotaRetries = 0;
       this._awaitingRecoveryKeyframe = false;
@@ -2039,47 +2061,52 @@
      * zeroizes the previous chain key, updates the pinned dual-signed `broadcast_announce`,
      * and re-pins the MSE init segment under the new epoch key so late joiners can decrypt cleanly.
      */
-    async ratchetNow({ publishAnnounce = true } = {}) {
-      const effectiveStreamId = this.streamId || 'default';
-      this.txEpoch += 1;
-      this._nextChunkIsKeyframe = true;
-      if (this._useForwardSecretRatchet) {
-        await this._ensureTxEpochKey(this.txEpoch);
-      } else {
-        this._txKeyEntry = await deriveMediaEpochKey(this._getSessionRawKey(), this.txEpoch, effectiveStreamId);
-      }
-      if (!this._broadcasting) {
+    ratchetNow({ publishAnnounce = true } = {}) {
+      const runRatchet = async () => {
+        const effectiveStreamId = this.streamId || 'default';
+        this.txEpoch += 1;
+        this._nextChunkIsKeyframe = true;
+        if (this._useForwardSecretRatchet) {
+          await this._ensureTxEpochKey(this.txEpoch);
+        } else {
+          this._txKeyEntry = await deriveMediaEpochKey(this._getSessionRawKey(), this.txEpoch, effectiveStreamId);
+        }
+        if (!this._broadcasting) {
+          this._emitStats();
+          return this.txEpoch;
+        }
+        if (this.roomClient && this.roomClient.state === 'connected') {
+          if (this.roomClient.mode === 'broadcast' && publishAnnounce) {
+            try {
+              await this.publishBroadcastAnnounce();
+            } catch (_e) {}
+            // Re-encrypt and re-pin MSE init segment under the new forward-secret epoch key
+            // so late joiners arriving at this epoch never need zeroized past epoch keys.
+            if (this._txInitSegment && this._txInitSegment.length > 0) {
+              try {
+                await this.sendLiveChunk(this._txInitSegment, {
+                  isInit: true,
+                  isInitRepin: true,
+                  mimeType: this.mimeType,
+                  mode: this.mode,
+                });
+              } catch (_e) {}
+            }
+          } else if (typeof this.roomClient.sendEncrypted === 'function') {
+            this.roomClient.sendEncrypted({
+              type: 'live_ratchet',
+              streamId: this.streamId,
+              epoch: this.txEpoch,
+            }).catch(() => {});
+          }
+        }
+        this.onEvent({ type: 'ratchet', epoch: this.txEpoch, message: `PQ media key ratcheted to Epoch #${this.txEpoch + 1}` });
         this._emitStats();
         return this.txEpoch;
-      }
-      if (this.roomClient && this.roomClient.state === 'connected') {
-        if (this.roomClient.mode === 'broadcast' && publishAnnounce) {
-          try {
-            await this.publishBroadcastAnnounce();
-          } catch (_e) {}
-          // Re-encrypt and re-pin MSE init segment under the new forward-secret epoch key
-          // so late joiners arriving at this epoch never need zeroized past epoch keys.
-          if (this._txInitSegment && this._txInitSegment.length > 0) {
-            try {
-              await this.sendLiveChunk(this._txInitSegment, {
-                isInit: true,
-                isInitRepin: true,
-                mimeType: this.mimeType,
-                mode: this.mode,
-              });
-            } catch (_e) {}
-          }
-        } else if (typeof this.roomClient.sendEncrypted === 'function') {
-          this.roomClient.sendEncrypted({
-            type: 'live_ratchet',
-            streamId: this.streamId,
-            epoch: this.txEpoch,
-          }).catch(() => {});
-        }
-      }
-      this.onEvent({ type: 'ratchet', epoch: this.txEpoch, message: `PQ media key ratcheted to Epoch #${this.txEpoch + 1}` });
-      this._emitStats();
-      return this.txEpoch;
+      };
+      const p = this._sendQueue.then(runRatchet);
+      this._sendQueue = p.catch(() => {});
+      return p;
     }
 
     /**
@@ -2153,7 +2180,7 @@
           seq,
           chunk,
           this.streamId,
-          { privacyTier: effectiveTier, isCover: Boolean(isCover) }
+          { privacyTier: effectiveTier, isCover: Boolean(isCover), isInit: isInitFlag, isInitRepin: Boolean(isInitRepin) }
         );
         const meta = {
           type: 'live_media',
@@ -2263,7 +2290,7 @@
             seq,
             pkt,
             this.streamId,
-            { privacyTier: effectiveTier, isCover: false }
+            { privacyTier: effectiveTier, isCover: false, isInit: isInitFlag, isInitRepin: Boolean(isInitRepin) }
           );
           const meta = {
             type: 'live_media',
@@ -2313,7 +2340,7 @@
         seq,
         chunk,
         this.streamId,
-        { privacyTier: effectiveTier, isCover: Boolean(isCover) }
+        { privacyTier: effectiveTier, isCover: Boolean(isCover), isInit: isInitFlag, isInitRepin: Boolean(isInitRepin) }
       );
       const meta = {
         type: 'live_media',
@@ -3034,9 +3061,7 @@
         }
       }
 
-      const senderKID = (rxOpts && rxOpts.uftHeader && Number.isInteger(rxOpts.uftHeader.senderKID))
-        ? rxOpts.uftHeader.senderKID
-        : computeStreamSenderKID(effectiveStreamId);
+      const senderKID = computeStreamSenderKID(effectiveStreamId);
 
       // Perform AEAD decryption (+ optional SFrame 1024-bit sliding anti-replay window) with
       // in-flight coordination so concurrent WT + HTTP/SSE arrivals never trigger duplicate decrypt!
@@ -3091,15 +3116,23 @@
           if (postStreamChanged) {
             this.rxStreamId = meta.streamId;
             this.rxEpoch = epoch;
+            this._rxHighestEpoch = -1;
             this._rxHighestSeq = -1;
           }
-          if (!this.enableWebTransportDualDelivery && decrypted.frameSeq <= this._rxHighestSeq) {
+          const hasCoverCursor = this._rxHighestEpoch >= 0 && this._rxHighestSeq >= 0;
+          const cmpCover = hasCoverCursor
+            ? compareEpochSeq(epoch, decrypted.frameSeq, this._rxHighestEpoch, this._rxHighestSeq)
+            : 1;
+          if (!this.enableWebTransportDualDelivery && cmpCover <= 0) {
             this.droppedRxFrames += 1;
             returnEarly = { value: null };
           } else {
             this._markFrameSeqSeen(dedupKey);
             this.rxEpoch = Math.max(this.rxEpoch, epoch);
-            this._rxHighestSeq = Math.max(this._rxHighestSeq, decrypted.frameSeq);
+            if (cmpCover > 0) {
+              this._rxHighestEpoch = epoch;
+              this._rxHighestSeq = decrypted.frameSeq;
+            }
             this.rxCoverFrames += 1;
             this._recordTraffic(encryptedFrameBytes.length);
             this._emitStats();
@@ -3128,6 +3161,7 @@
             if (!this._broadcasting) {
               this.mode = this.rxMode;
             }
+            this._rxHighestEpoch = -1;
             this._rxHighestSeq = -1;
             this._rxStreamInitialized = true;
             this._framesReceived = 0;
@@ -3142,12 +3176,21 @@
             this.onEvent({ type: 'watching', streamId: this.rxStreamId, mode: this.rxMode, epoch });
           }
 
-          isInit = Boolean(meta.isInit) || decrypted.frameSeq === 0;
+          isInit = Boolean(decrypted.isInit) || (transportSource !== 'webtransport' && Boolean(meta.isInit)) || decrypted.frameSeq === 0;
           isKeyframe = Boolean(meta.isKeyframe);
           const isFecShard = Boolean(meta.fec);
+          const hasPrevCursor = this._rxHighestEpoch >= 0 && this._rxHighestSeq >= 0;
+          const cmpToHighest = hasPrevCursor
+            ? compareEpochSeq(epoch, decrypted.frameSeq, this._rxHighestEpoch, this._rxHighestSeq)
+            : 1;
           const tooOldForDualReorder = this.enableWebTransportDualDelivery
-            ? (this._rxHighestSeq - decrypted.frameSeq > DUAL_DELIVERY_REORDER_WINDOW)
-            : (decrypted.frameSeq <= this._rxHighestSeq);
+            ? (
+                hasPrevCursor && (
+                  epoch < this._rxHighestEpoch - 1 ||
+                  (epoch === this._rxHighestEpoch && (this._rxHighestSeq - decrypted.frameSeq > DUAL_DELIVERY_REORDER_WINDOW))
+                )
+              )
+            : (hasPrevCursor && cmpToHighest <= 0);
           if (!isInit && !isFecShard && tooOldForDualReorder) {
             this.droppedRxFrames += 1;
             returnEarly = { value: null };
@@ -3181,28 +3224,32 @@
         }
 
         if (!returnEarly) {
-          // M-4: For WebTransport frames, NEVER trust unauthenticated outer UFT_V2_FLAG_INIT_REPIN!
-          // Only skip re-appending an init segment when already appended AND either authenticated
-          // HTTP/SSE metadata marked isInitRepin or the AEAD-authenticated plaintext matches _initSegment.
+          // Only recognize init repin from AEAD-authenticated plaintext flags, authenticated
+          // HTTP/SSE metadata, or exact byte match against the cached init segment.
           isVerifiedInitRepin = Boolean(
             this._initAppended &&
             this._initSegment &&
             (
+              decrypted.isInitRepin ||
               (transportSource !== 'webtransport' && meta.isInitRepin) ||
               bytesEqual(framePlainBytes, this._initSegment)
             )
           );
 
-          // M-4: Enforce strict monotonic sequence ordering before MSE SourceBuffer (mode = 'sequence')
-          // so out-of-order WT vs HTTP/SSE frames NEVER append backward and glitch playback.
-          const prevHighestSeq = this._rxHighestSeq;
-          isOutOfOrderForMse = !isInit && !isVerifiedInitRepin && prevHighestSeq >= 0 && decrypted.frameSeq < prevHighestSeq;
+          // Enforce strict lexicographic (epoch, frameSeq) monotonic ordering before MSE SourceBuffer
+          // (mode = 'sequence') so out-of-order WT vs HTTP/SSE frames never append backward.
+          const hasMseCursor = this._rxHighestEpoch >= 0 && this._rxHighestSeq >= 0;
+          const cmpMse = hasMseCursor
+            ? compareEpochSeq(epoch, decrypted.frameSeq, this._rxHighestEpoch, this._rxHighestSeq)
+            : 1;
+          isOutOfOrderForMse = !isInit && !isVerifiedInitRepin && hasMseCursor && cmpMse < 0;
 
           if (epoch > this.rxEpoch) {
             this.onEvent({ type: 'rx_ratchet', epoch, message: `Peer ratcheted PQ media key to Epoch #${epoch + 1}` });
           }
           this.rxEpoch = Math.max(this.rxEpoch, epoch);
-          if (decrypted.frameSeq > this._rxHighestSeq) {
+          if (!hasMseCursor || cmpMse > 0) {
+            this._rxHighestEpoch = epoch;
             this._rxHighestSeq = decrypted.frameSeq;
           }
           this._recordTraffic(encryptedFrameBytes.length);
@@ -3263,7 +3310,8 @@
           mode: meta.mode,
           epoch: decrypted.epoch,
           seq: decrypted.frameSeq,
-          isInit: Boolean(meta.isInit),
+          isInit,
+          isInitRepin: Boolean(decrypted.isInitRepin || isVerifiedInitRepin),
           isKeyframe,
           plainBytes: framePlainBytes,
           fecRecovered,
@@ -3275,6 +3323,8 @@
       this._emitStats();
       return {
         ...decrypted,
+        isInit,
+        isInitRepin: Boolean(decrypted.isInitRepin || isVerifiedInitRepin),
         plainBytes: framePlainBytes,
         fecRecovered,
         mseSkippedOutOfOrder: isOutOfOrderForMse,
@@ -3338,6 +3388,7 @@
           if (this._rxFecPacketizer) this._rxFecPacketizer.clear();
           if (this._wtRxFecPacketizer) this._wtRxFecPacketizer.clear();
           this.fecRecoveredFrames = 0;
+          this._rxHighestEpoch = -1;
           this._rxHighestSeq = -1;
           this._rxStreamInitialized = false;
         }
@@ -3414,6 +3465,7 @@
           if (this._rxFecPacketizer) this._rxFecPacketizer.clear();
           if (this._wtRxFecPacketizer) this._wtRxFecPacketizer.clear();
           this.fecRecoveredFrames = 0;
+          this._rxHighestEpoch = -1;
           this._rxHighestSeq = -1;
           this._rxStreamInitialized = false;
           this.rxStreamId = msg.streamId;
@@ -3450,6 +3502,7 @@
           this.rxEpoch = 0;
           this.rxMimeType = null;
           this.rxMode = null;
+          this._rxHighestEpoch = -1;
           this._rxHighestSeq = -1;
           this._rxStreamInitialized = false;
           this._clearRxEpochKeys();
@@ -3562,6 +3615,7 @@
       }
       this._txFecPacketizer = null;
       this.fecRecoveredFrames = 0;
+      this._rxHighestEpoch = -1;
       this._rxHighestSeq = -1;
       this._rxStreamInitialized = false;
       this._awaitingRecoveryKeyframe = false;
@@ -3607,6 +3661,10 @@
   return {
     FRAME_MAGIC,
     MEDIA_FRAME_MAGIC_PADDED,
+    PADDED_FLAG_BUCKET,
+    PADDED_FLAG_COVER,
+    PADDED_FLAG_INIT,
+    PADDED_FLAG_INIT_REPIN,
     HEADER_BYTES,
     STEALTH_BUCKET_BYTES,
     PRIVACY_TIERS,

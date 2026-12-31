@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -257,6 +259,52 @@ func (s *IssuerHTTPServer) handlePQVoucherVerify(w http.ResponseWriter, r *http.
 	})
 }
 
+func validateRelayMetaField(field, val string, required bool, maxLen int) error {
+	if val == "" {
+		if required {
+			return fmt.Errorf("missing required relay %s", field)
+		}
+		return nil
+	}
+	if len(val) > maxLen {
+		return fmt.Errorf("relay %s exceeds max length %d", field, maxLen)
+	}
+	if strings.TrimSpace(val) == "" {
+		return fmt.Errorf("relay %s cannot be blank whitespace", field)
+	}
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		isAllowedPunct := c == '-' || c == ' ' || c == '.' || c == '/'
+		if !isAlpha && !isDigit && !isAllowedPunct {
+			return fmt.Errorf("relay %s contains disallowed character", field)
+		}
+	}
+	return nil
+}
+
+func validateRelayHostPortField(field, addr string, required bool) error {
+	if addr == "" {
+		if required {
+			return fmt.Errorf("missing required relay %s", field)
+		}
+		return nil
+	}
+	if len(addr) > 128 || strings.TrimSpace(addr) != addr || strings.ContainsAny(addr, "<>\"'` \t\r\n/\\") {
+		return fmt.Errorf("invalid relay %s", field)
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return fmt.Errorf("invalid relay %s host:port", field)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid relay %s port", field)
+	}
+	return nil
+}
+
 func (s *IssuerHTTPServer) handleRelayRegister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -267,8 +315,12 @@ func (s *IssuerHTTPServer) handleRelayRegister(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		BondReceipt string          `json:"bondReceipt"`
-		Relay       RelayDescriptor `json:"relay"`
+		BondReceipt string `json:"bondReceipt"`
+		Transport   string `json:"transport,omitempty"`
+		Relay       struct {
+			RelayDescriptor
+			Transport string `json:"transport,omitempty"`
+		} `json:"relay"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 128*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
@@ -278,6 +330,49 @@ func (s *IssuerHTTPServer) handleRelayRegister(w http.ResponseWriter, r *http.Re
 		http.Error(w, "relay must specify addr, jurisdiction, role, and identity.idHex", http.StatusBadRequest)
 		return
 	}
+	if err := validateRelayMetaField("jurisdiction", req.Relay.Jurisdiction, true, 32); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateRelayMetaField("region", req.Relay.Region, false, 64); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateRelayMetaField("role", req.Relay.Role, true, 16); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	switch req.Relay.Role {
+	case "guard", "exit", "middle":
+	default:
+		http.Error(w, "relay role must be one of guard, exit, middle", http.StatusBadRequest)
+		return
+	}
+	if err := validateRelayMetaField("transport", req.Relay.Transport, false, 24); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateRelayMetaField("transport", req.Transport, false, 24); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateRelayHostPortField("addr", req.Relay.Addr, true); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateRelayHostPortField("quicAddr", req.Relay.QuicAddr, false); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateRelayHostPortField("realityAddr", req.Relay.RealityAddr, false); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := req.Relay.Identity.Validate(); err != nil {
+		http.Error(w, "invalid relay identity: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	relayDesc := req.Relay.RelayDescriptor
 	bondedUnits, operatorHex, err := s.RelayBondVerifier.VerifyRelayBond(r.Context(), req.BondReceipt)
 	if err != nil {
 		http.Error(w, "relay bond verification failed: "+err.Error(), http.StatusForbidden)
@@ -297,7 +392,7 @@ func (s *IssuerHTTPServer) handleRelayRegister(w http.ResponseWriter, r *http.Re
 		opSet = make(map[string]struct{})
 		s.operatorRelays[operatorHex] = opSet
 	}
-	if _, alreadyOwned := opSet[req.Relay.Identity.IDHex]; !alreadyOwned && len(opSet) >= maxRelaysPerOperator {
+	if _, alreadyOwned := opSet[relayDesc.Identity.IDHex]; !alreadyOwned && len(opSet) >= maxRelaysPerOperator {
 		s.mu.Unlock()
 		http.Error(w, fmt.Sprintf("operator relay limit reached (%d max per bond)", maxRelaysPerOperator), http.StatusTooManyRequests)
 		return
@@ -306,16 +401,16 @@ func (s *IssuerHTTPServer) handleRelayRegister(w http.ResponseWriter, r *http.Re
 	next := make([]RelayDescriptor, len(s.relays))
 	copy(next, s.relays)
 	for i := range next {
-		if next[i].Identity.IDHex == req.Relay.Identity.IDHex {
-			next[i] = req.Relay
+		if next[i].Identity.IDHex == relayDesc.Identity.IDHex {
+			next[i] = relayDesc
 			updated = true
 			break
 		}
 	}
 	if !updated {
-		next = append(next, req.Relay)
+		next = append(next, relayDesc)
 	}
-	opSet[req.Relay.Identity.IDHex] = struct{}{}
+	opSet[relayDesc.Identity.IDHex] = struct{}{}
 	s.mu.Unlock()
 
 	if err := s.UpdateLiveRelays(next); err != nil {
@@ -328,7 +423,7 @@ func (s *IssuerHTTPServer) handleRelayRegister(w http.ResponseWriter, r *http.Re
 		"operator":     operatorHex,
 		"bondedUnits":  bondedUnits,
 		"totalRelays":  len(next),
-		"relayIdHex":   req.Relay.Identity.IDHex,
-		"jurisdiction": req.Relay.Jurisdiction,
+		"relayIdHex":   relayDesc.Identity.IDHex,
+		"jurisdiction": relayDesc.Jurisdiction,
 	})
 }

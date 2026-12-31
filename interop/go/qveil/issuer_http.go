@@ -1106,7 +1106,7 @@ func clientIPFromRequest(r *http.Request) string {
 		remoteHost = host
 	}
 	remoteIP := net.ParseIP(remoteHost)
-	if remoteIP != nil && !IsPrivateOrMetadataIP(remoteIP) {
+	if remoteIP != nil && !isTrustedProxyIP(remoteIP) {
 		return r.RemoteAddr
 	}
 	if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
@@ -1126,7 +1126,7 @@ func clientIPFromRequest(r *http.Request) string {
 			if fallbackValid == "" {
 				fallbackValid = ip.String()
 			}
-			if !IsPrivateOrMetadataIP(ip) {
+			if !isTrustedProxyIP(ip) {
 				return ip.String()
 			}
 		}

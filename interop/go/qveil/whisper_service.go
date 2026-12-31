@@ -5704,7 +5704,9 @@ func (s *WhisperAppService) handleDropReceive(w http.ResponseWriter, r *http.Req
 		http.Error(w, "only #async=... offline drop URLs are supported for background download", http.StatusBadRequest)
 		return
 	}
-	if err := validateSafeRemoteURL(parsed.BaseURL, s.allowLoopbackDropHTTP); err != nil {
+	// Validate scheme, port, loopback, and literal IPs locally WITHOUT leaking DNS on clearnet.
+	// When outbound HTTP is direct (not proxied via VPN/SOCKS5), full local DNS validation runs below.
+	if err := validateSafeRemoteURLWithOptions(parsed.BaseURL, s.allowLoopbackDropHTTP, true); err != nil {
 		http.Error(w, "unsafe drop server URL: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -5743,6 +5745,13 @@ func (s *WhisperAppService) handleDropReceive(w http.ResponseWriter, r *http.Req
 	if cliErr != nil {
 		http.Error(w, cliErr.Error(), http.StatusServiceUnavailable)
 		return
+	}
+	if !usingProxy {
+		// Direct mode: enforce full local DNS resolution + SSRF IP checks before spawning download.
+		if err := validateSafeRemoteURLWithOptions(parsed.BaseURL, s.allowLoopbackDropHTTP, false); err != nil {
+			http.Error(w, "unsafe drop server URL: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 	var dropTransport http.RoundTripper
 	if usingProxy {
@@ -5804,7 +5813,7 @@ func (s *WhisperAppService) handleDropReceive(w http.ResponseWriter, r *http.Req
 	s.dropJobsMu.Unlock()
 
 	s.wg.Add(1)
-	go func(rawURL, pin, targetDir string, allowLoopbackDrop bool) {
+	go func(rawURL, pin, targetDir string, allowLoopbackDrop, skipLocalDNS bool) {
 		defer s.wg.Done()
 		dlCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -5823,6 +5832,7 @@ func (s *WhisperAppService) handleDropReceive(w http.ResponseWriter, r *http.Req
 			HTTPClient:        dlClient,
 			Concurrency:       4,
 			AllowLoopbackHTTP: allowLoopbackDrop,
+			SkipLocalDNSCheck: skipLocalDNS,
 			OnProgress: func(p AsyncDropProgress) {
 				s.dropJobsMu.Lock()
 				if cur, ok := s.dropJobs[jobID]; ok {
@@ -5876,7 +5886,7 @@ func (s *WhisperAppService) handleDropReceive(w http.ResponseWriter, r *http.Req
 			Timestamp:     doneAt,
 			TimestampUnix: doneAt,
 		})
-	}(req.URL, req.PIN, outDir, s.allowLoopbackDropHTTP)
+	}(req.URL, req.PIN, outDir, s.allowLoopbackDropHTTP, usingProxy)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)

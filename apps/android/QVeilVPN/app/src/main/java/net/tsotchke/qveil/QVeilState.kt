@@ -299,10 +299,12 @@ object SplitTunnelStore {
 }
 
 object QVeilEngineClient {
-    private const val BASE = "http://127.0.0.1:9099"
-    const val DEFAULT_ENGINE_SOCKS5 = "127.0.0.1:1080"
-    const val WHISPER_PORT = 9098
-    const val WHISPER_URL = "http://127.0.0.1:9098/"
+    const val ENGINE_PORT = BuildConfig.ENGINE_PORT
+    const val WHISPER_PORT = BuildConfig.WHISPER_PORT
+    const val SOCKS5_PORT = BuildConfig.SOCKS5_PORT
+    private val BASE = "http://127.0.0.1:$ENGINE_PORT"
+    val DEFAULT_ENGINE_SOCKS5 = "127.0.0.1:$SOCKS5_PORT"
+    val WHISPER_URL = "http://127.0.0.1:$WHISPER_PORT/"
     const val MAINNET_AUTHORITY_ID = "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
 
     fun whisperBootstrapUrl(token: String = QVeilStateBus.whisperToken): String =

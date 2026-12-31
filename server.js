@@ -23,7 +23,13 @@ const { createInitialGoldenState, stepGoldenTrainer } = require('./src/model_han
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const PUBLIC_REAL_DIR = fs.realpathSync(PUBLIC_DIR);
 const EXAMPLES_DIR = path.join(__dirname, 'examples');
+const PROCESS_RELAY_MAC_SECRET = crypto.randomBytes(32);
+const QVEIL_ROOM_TICKET_DEFAULT_TTL_SEC = 24 * 60 * 60;
+const QVEIL_PUC_DEFAULT_MAX_UNIT_RATE = 10_000;
+const QVEIL_PUC_DEFAULT_MAX_REWARD = 10_000_000;
+const QVEIL_PUC_DEFAULT_WAL_COMPACT_THRESHOLD = 64;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -526,17 +532,67 @@ async function getMoonlabPqcVerifier(pqcWasmPath) {
   return pqcPromise;
 }
 
-// Durable append-only JSONL Nonce WAL with ZERO FIFO eviction of valid unexpired nonces.
-function createPucNonceWAL(walPath, windowSec, mirrorSet = null) {
-  const seen = new Map(); // normNonce -> completedAtUnix
+// Durable append-only JSONL Nonce WAL with ZERO FIFO eviction of valid unexpired nonces,
+// startup skipping of expired entries, and atomic temp+fsync+rename compaction.
+function createPucNonceWAL(
+  walPath,
+  windowSec,
+  mirrorSet = null,
+  nowFn = () => Math.floor(Date.now() / 1000),
+  compactThreshold = QVEIL_PUC_DEFAULT_WAL_COMPACT_THRESHOLD
+) {
+  const seen = new Map(); // normNonce -> { completedAt, jobId, recordedAt }
   const resolvedPath = typeof walPath === 'string' && walPath.trim() ? walPath.trim() : '';
   const dir = resolvedPath ? path.dirname(resolvedPath) : '';
+  const effectiveCompactThreshold = Number.isSafeInteger(compactThreshold) && compactThreshold > 0
+    ? compactThreshold
+    : QVEIL_PUC_DEFAULT_WAL_COMPACT_THRESHOLD;
+  let expiredSinceCompact = 0;
+
+  function compact() {
+    if (!resolvedPath) {
+      expiredSinceCompact = 0;
+      return false;
+    }
+    const lines = [];
+    for (const [nonce, meta] of seen.entries()) {
+      lines.push(JSON.stringify({
+        nonce,
+        completedAt: meta.completedAt,
+        jobId: meta.jobId || '',
+        recordedAt: meta.recordedAt || meta.completedAt,
+      }));
+    }
+    const payload = lines.length > 0 ? (lines.join('\n') + '\n') : '';
+    const tmpPath = `${resolvedPath}.compact.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+      const fd = fs.openSync(tmpPath, 'w', 0o600);
+      try {
+        if (payload.length > 0) {
+          fs.writeSync(fd, payload, null, 'utf8');
+        }
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmpPath, resolvedPath);
+      expiredSinceCompact = 0;
+      return true;
+    } catch (err) {
+      try { fs.rmSync(tmpPath, { force: true }); } catch {}
+      throw err;
+    }
+  }
+
   if (dir) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   if (resolvedPath && fs.existsSync(resolvedPath)) {
     const raw = fs.readFileSync(resolvedPath, 'utf8');
     const lines = raw.split(/\r?\n/);
+    const startupNowSec = nowFn();
+    const startupCutoff = windowSec > 0 ? startupNowSec - windowSec : -Infinity;
+    let skippedExpiredOnStartup = 0;
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -548,24 +604,45 @@ function createPucNonceWAL(walPath, windowSec, mirrorSet = null) {
       }
       if (rec && typeof rec.nonce === 'string' && rec.nonce.length > 0) {
         const ts = Number.isSafeInteger(rec.completedAt) ? rec.completedAt : 0;
-        seen.set(rec.nonce, ts);
+        if (windowSec > 0 && ts > 0 && ts < startupCutoff) {
+          skippedExpiredOnStartup += 1;
+          continue;
+        }
+        seen.set(rec.nonce, {
+          completedAt: ts,
+          jobId: typeof rec.jobId === 'string' ? rec.jobId : '',
+          recordedAt: Number.isSafeInteger(rec.recordedAt) ? rec.recordedAt : ts,
+        });
         if (mirrorSet) mirrorSet.add(rec.nonce);
       }
+    }
+    if (skippedExpiredOnStartup > 0) {
+      compact();
     }
   }
 
   function pruneExpired(nowSec) {
-    if (!(windowSec > 0)) return;
+    if (!(windowSec > 0)) return 0;
     // ONLY prune nonces whose completedAt is strictly older than the freshness window;
     // any replay of such a receipt is guaranteed rejected by the timestamp window check first!
     // ZERO FIFO eviction of valid unexpired nonces!
     const cutoff = nowSec - windowSec;
-    for (const [nonceKey, completedAt] of seen.entries()) {
+    let pruned = 0;
+    for (const [nonceKey, meta] of seen.entries()) {
+      const completedAt = meta && Number.isSafeInteger(meta.completedAt) ? meta.completedAt : 0;
       if (completedAt > 0 && completedAt < cutoff) {
         seen.delete(nonceKey);
         if (mirrorSet) mirrorSet.delete(nonceKey);
+        pruned += 1;
       }
     }
+    if (pruned > 0) {
+      expiredSinceCompact += pruned;
+      if (expiredSinceCompact >= effectiveCompactThreshold || expiredSinceCompact >= seen.size) {
+        try { compact(); } catch {}
+      }
+    }
+    return pruned;
   }
 
   return {
@@ -576,6 +653,7 @@ function createPucNonceWAL(walPath, windowSec, mirrorSet = null) {
     size() {
       return seen.size;
     },
+    compact,
     pruneExpired,
     commit(normNonce, completedAt, jobId, nowSec) {
       if (seen.has(normNonce)) return false;
@@ -594,7 +672,7 @@ function createPucNonceWAL(walPath, windowSec, mirrorSet = null) {
           fs.closeSync(fd);
         }
       }
-      seen.set(normNonce, completedAt);
+      seen.set(normNonce, { completedAt, jobId: jobId || '', recordedAt: nowSec });
       if (mirrorSet) mirrorSet.add(normNonce);
       return true;
     },
@@ -794,27 +872,270 @@ function verifyPucDualSignature(pub, digestBuf, sigObj, pqcWasm) {
 
 function parseTrustedVerifierSet(optTrusted) {
   const set = new Set();
+  const addChecked = (raw, source) => {
+    if (typeof raw !== 'string') {
+      throw new Error(`Invalid trusted PUC verifier entry in ${source}: expected 64-hex string`);
+    }
+    const id = raw.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(id)) {
+      throw new Error(`Malformed trusted PUC verifier ID in ${source}: "${raw.trim()}" (expected 64-char hex)`);
+    }
+    set.add(id);
+  };
   if (optTrusted instanceof Set) {
-    for (const id of optTrusted) {
-      if (typeof id === 'string' && /^[0-9a-fA-F]{64}$/.test(id.trim())) set.add(id.trim().toLowerCase());
-    }
+    for (const id of optTrusted) addChecked(id, 'options.pucTrustedVerifiers');
   } else if (Array.isArray(optTrusted)) {
-    for (const id of optTrusted) {
-      if (typeof id === 'string' && /^[0-9a-fA-F]{64}$/.test(id.trim())) set.add(id.trim().toLowerCase());
-    }
+    for (const id of optTrusted) addChecked(id, 'options.pucTrustedVerifiers');
   } else if (optTrusted && typeof optTrusted === 'object') {
-    for (const key of Object.keys(optTrusted)) {
-      if (/^[0-9a-fA-F]{64}$/.test(key.trim())) set.add(key.trim().toLowerCase());
-    }
+    for (const key of Object.keys(optTrusted)) addChecked(key, 'options.pucTrustedVerifiers');
+  } else if (optTrusted !== undefined && optTrusted !== null) {
+    throw new Error('options.pucTrustedVerifiers must be a Set, Array, or Object');
   }
-  const envVal = String(process.env.QVEIL_PUC_TRUSTED_VERIFIERS || '').trim();
-  if (envVal && !optTrusted) {
-    for (const part of envVal.split(',')) {
-      const id = part.trim().toLowerCase();
-      if (/^[0-9a-f]{64}$/.test(id)) set.add(id);
+  const rawEnv = process.env.QVEIL_PUC_TRUSTED_VERIFIERS;
+  if (optTrusted === undefined && rawEnv !== undefined) {
+    const envVal = String(rawEnv).trim();
+    if (envVal.length > 0) {
+      for (const part of envVal.split(',')) {
+        const trimmed = part.trim();
+        if (!trimmed) {
+          throw new Error('Malformed QVEIL_PUC_TRUSTED_VERIFIERS: empty comma-separated verifier token');
+        }
+        addChecked(trimmed, 'QVEIL_PUC_TRUSTED_VERIFIERS');
+      }
     }
   }
   return set;
+}
+
+function parseStrictPositiveIntConfig(optVal, envName, fallback) {
+  if (optVal !== undefined && optVal !== null) {
+    if (!Number.isSafeInteger(optVal) || optVal < 1) {
+      throw new Error(`Invalid ${envName} option: expected positive safe integer`);
+    }
+    return optVal;
+  }
+  const rawEnv = process.env[envName];
+  if (rawEnv !== undefined && String(rawEnv).trim() !== '') {
+    const n = Number(String(rawEnv).trim());
+    if (!Number.isSafeInteger(n) || n < 1) {
+      throw new Error(`Invalid ${envName} env value: "${rawEnv}" (expected positive safe integer)`);
+    }
+    return n;
+  }
+  return fallback;
+}
+
+function deriveRelayMacKey(options = {}) {
+  const rawSecret = options.relayMacSecret !== undefined && options.relayMacSecret !== null && options.relayMacSecret !== ''
+    ? options.relayMacSecret
+    : (String(process.env.QVEIL_RELAY_MAC_SECRET || '').trim() || PROCESS_RELAY_MAC_SECRET);
+  const secretBuf = Buffer.isBuffer(rawSecret)
+    ? rawSecret
+    : (rawSecret instanceof Uint8Array ? Buffer.from(rawSecret) : Buffer.from(String(rawSecret), 'utf8'));
+  return crypto.createHash('sha256')
+    .update('qveil-room-ticket-key-v1:')
+    .update(secretBuf)
+    .digest();
+}
+
+function signRoomTicket(macKey, { roomId, mode, senderId, slotRole, ttlSec = QVEIL_ROOM_TICKET_DEFAULT_TTL_SEC, nowSec = Math.floor(Date.now() / 1000) }) {
+  if (!roomId || !senderId || /[\|\r\n]/.test(senderId)) return null;
+  const normMode = mode === 'broadcast' ? 'broadcast' : 'p2p';
+  const normRole = slotRole === 'broadcaster' ? 'broadcaster' : 'p2p';
+  if ((normMode === 'broadcast') !== (normRole === 'broadcaster')) return null;
+  const exp = nowSec + Math.max(60, Math.floor(ttlSec));
+  const payload = `v1|${roomId}|${normMode}|${senderId}|${normRole}|${exp}`;
+  const macB64 = crypto.createHmac('sha256', macKey).update(payload, 'utf8').digest('base64url');
+  const payloadB64 = Buffer.from(payload, 'utf8').toString('base64url');
+  return `${payloadB64}.${macB64}`;
+}
+
+function verifyRoomTicket(macKey, ticketStr, { roomId, senderId, nowSec = Math.floor(Date.now() / 1000) }) {
+  if (typeof ticketStr !== 'string') return null;
+  const trimmed = ticketStr.trim();
+  if (!trimmed || trimmed.length > 1024) return null;
+  const dotIdx = trimmed.indexOf('.');
+  if (dotIdx <= 0 || dotIdx !== trimmed.lastIndexOf('.')) return null;
+  const payloadB64 = trimmed.slice(0, dotIdx);
+  const sigB64 = trimmed.slice(dotIdx + 1);
+  if (!/^[A-Za-z0-9_-]+$/.test(payloadB64) || !/^[A-Za-z0-9_-]+$/.test(sigB64)) return null;
+  let payload;
+  try {
+    payload = Buffer.from(payloadB64, 'base64url').toString('utf8');
+  } catch {
+    return null;
+  }
+  const expectedSigB64 = crypto.createHmac('sha256', macKey).update(payload, 'utf8').digest('base64url');
+  const a = Buffer.from(sigB64, 'utf8');
+  const b = Buffer.from(expectedSigB64, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  const parts = payload.split('|');
+  if (parts.length !== 6) return null;
+  const [ver, tRoomId, tMode, tSenderId, tSlotRole, tExpStr] = parts;
+  if (ver !== 'v1') return null;
+  if (tRoomId !== roomId || tSenderId !== senderId) return null;
+  if (tMode !== 'p2p' && tMode !== 'broadcast') return null;
+  const expectedRole = tMode === 'broadcast' ? 'broadcaster' : 'p2p';
+  if (tSlotRole !== expectedRole) return null;
+  if (!/^\d+$/.test(tExpStr)) return null;
+  const exp = Number(tExpStr);
+  if (!Number.isSafeInteger(exp) || exp <= nowSec) return null;
+  return { roomId: tRoomId, mode: tMode, senderId: tSenderId, slotRole: tSlotRole, exp };
+}
+
+function extractRoomTicket(req, bodyObj = null, urlObj = null) {
+  const hdr = req && req.headers ? req.headers['x-qveil-room-ticket'] : '';
+  if (typeof hdr === 'string' && hdr.trim()) return hdr.trim();
+  if (bodyObj && typeof bodyObj.roomTicket === 'string' && bodyObj.roomTicket.trim()) {
+    return bodyObj.roomTicket.trim();
+  }
+  if (urlObj && urlObj.searchParams) {
+    const q = String(urlObj.searchParams.get('roomTicket') || '').trim();
+    if (q) return q;
+  }
+  return '';
+}
+
+function admitQveilRelayParticipant({
+  roomId,
+  rawSenderId,
+  requestedMode,
+  incomingTicket,
+  now,
+  clientIp,
+  loopback,
+  maxQveilRooms,
+  relayMacKey,
+  roomTicketTtlSec,
+}) {
+  const nowSec = Math.floor(now / 1000);
+  const validTicket = incomingTicket
+    ? verifyRoomTicket(relayMacKey, incomingTicket, { roomId, senderId: rawSenderId, nowSec })
+    : null;
+  const existingRoom = QVEIL_ROOMS.get(roomId);
+  const isPreexistingTicketHolder = Boolean(
+    validTicket && (!existingRoom || !existingRoom.unverifiedAdmitted.has(rawSenderId))
+  );
+
+  if (existingRoom) {
+    if (isPreexistingTicketHolder && validTicket.slotRole === 'broadcaster') {
+      if (existingRoom.mode === 'broadcast' && existingRoom.broadcasterId === rawSenderId) {
+        existingRoom.ticketedParticipants.add(rawSenderId);
+      } else if (
+        existingRoom.mode === 'broadcast' &&
+        existingRoom.broadcasterId &&
+        existingRoom.ticketedParticipants.has(existingRoom.broadcasterId)
+      ) {
+        return { statusCode: 403, error: 'Broadcast room is locked to its single authorized broadcaster' };
+      } else if (
+        existingRoom.ticketedParticipants.size > 0 &&
+        !existingRoom.ticketedParticipants.has(rawSenderId)
+      ) {
+        return { statusCode: 403, error: 'Room is locked to authorized participants' };
+      } else {
+        // Valid broadcaster ticket reclaims room from any unticketed squatter(s).
+        for (const pid of Array.from(existingRoom.participants)) {
+          if (!existingRoom.ticketedParticipants.has(pid)) {
+            if (existingRoom.unverifiedAdmitted.size < 64) existingRoom.unverifiedAdmitted.add(pid);
+            existingRoom.participants.delete(pid);
+          }
+        }
+        existingRoom.mode = 'broadcast';
+        existingRoom.broadcasterId = rawSenderId;
+        existingRoom.participants.add(rawSenderId);
+        existingRoom.ticketedParticipants.add(rawSenderId);
+      }
+    } else if (isPreexistingTicketHolder && validTicket.slotRole === 'p2p') {
+      if (existingRoom.mode === 'broadcast') {
+        if (existingRoom.broadcasterId && existingRoom.ticketedParticipants.has(existingRoom.broadcasterId)) {
+          return { statusCode: 403, error: 'Broadcast room is locked to its single authorized broadcaster' };
+        }
+        // Evict unticketed squatter who created the restarted p2p room as broadcast.
+        if (existingRoom.broadcasterId && existingRoom.unverifiedAdmitted.size < 64) {
+          existingRoom.unverifiedAdmitted.add(existingRoom.broadcasterId);
+        }
+        existingRoom.participants.clear();
+        existingRoom.pinned.clear();
+        existingRoom.mode = 'p2p';
+        existingRoom.broadcasterId = '';
+      }
+      if (existingRoom.participants.has(rawSenderId)) {
+        existingRoom.ticketedParticipants.add(rawSenderId);
+      } else if (existingRoom.participants.size < 2) {
+        existingRoom.participants.add(rawSenderId);
+        existingRoom.ticketedParticipants.add(rawSenderId);
+      } else {
+        // Evict an unticketed squatter slot so the genuine ticket-holding peer cannot be DoS-locked out!
+        // NEVER evict another ticketed participant!
+        let victim = null;
+        for (const pid of existingRoom.participants) {
+          if (!existingRoom.ticketedParticipants.has(pid)) {
+            victim = pid;
+            break;
+          }
+        }
+        if (!victim) {
+          return { statusCode: 403, error: 'Room is locked to 2 authorized participants' };
+        }
+        existingRoom.participants.delete(victim);
+        if (existingRoom.unverifiedAdmitted.size < 64) existingRoom.unverifiedAdmitted.add(victim);
+        existingRoom.participants.add(rawSenderId);
+        existingRoom.ticketedParticipants.add(rawSenderId);
+      }
+    } else if (existingRoom.mode === 'broadcast') {
+      if (!rawSenderId || rawSenderId !== existingRoom.broadcasterId) {
+        return { statusCode: 403, error: 'Broadcast room is locked to its single authorized broadcaster' };
+      }
+    } else if (existingRoom.participants.size >= 2 && (!rawSenderId || !existingRoom.participants.has(rawSenderId))) {
+      return { statusCode: 403, error: 'Room is locked to 2 authorized participants' };
+    }
+  }
+
+  if (!rawSenderId) {
+    return { statusCode: 400, error: 'senderId is required' };
+  }
+
+  const effectiveMode = isPreexistingTicketHolder ? validTicket.mode : requestedMode;
+  const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback, {
+    mode: effectiveMode,
+    broadcasterId: effectiveMode === 'broadcast' ? rawSenderId : '',
+  });
+  if (roomRes.error) {
+    return { statusCode: roomRes.statusCode, error: roomRes.error };
+  }
+  const room = roomRes.room;
+  if (
+    room.mode === 'pending' ||
+    (effectiveMode === 'broadcast' && room.mode !== 'broadcast' && room.participants.size === 0 && room.messages.length === 0 && !room.broadcasterId)
+  ) {
+    room.mode = effectiveMode;
+    if (effectiveMode === 'broadcast') {
+      room.broadcasterId = rawSenderId;
+    }
+  }
+  const wasParticipant = room.participants.has(rawSenderId);
+  room.participants.add(rawSenderId);
+  if (isPreexistingTicketHolder) {
+    room.ticketedParticipants.add(rawSenderId);
+  } else if (!wasParticipant && !room.ticketedParticipants.has(rawSenderId)) {
+    if (room.unverifiedAdmitted.size < 64) {
+      room.unverifiedAdmitted.add(rawSenderId);
+    }
+  }
+
+  let roomTicket = null;
+  if (!validTicket) {
+    const ticketMode = room.mode === 'broadcast' ? 'broadcast' : 'p2p';
+    roomTicket = signRoomTicket(relayMacKey, {
+      roomId,
+      mode: ticketMode,
+      senderId: rawSenderId,
+      slotRole: ticketMode === 'broadcast' ? 'broadcaster' : 'p2p',
+      ttlSec: roomTicketTtlSec,
+      nowSec,
+    });
+  }
+  return { room, roomTicket };
 }
 
 function trustCfProxy() {
@@ -1072,6 +1393,8 @@ function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROO
       mode,
       broadcasterId,
       participants: new Set(),
+      ticketedParticipants: new Set(),
+      unverifiedAdmitted: new Set(),
       sseClients: new Set(),
       pinned: new Map(),
       messages: [],
@@ -1771,6 +2094,30 @@ function createWorkbenchServer(options = {}) {
     ? options.pucNowSec
     : () => Math.floor(Date.now() / 1000);
   const pucTrustedVerifiers = parseTrustedVerifierSet(options.pucTrustedVerifiers);
+  const pucMinQuorumFloor = parseStrictPositiveIntConfig(
+    options.pucMinQuorum,
+    'QVEIL_PUC_MIN_QUORUM',
+    pucTrustedVerifiers.size > 0 ? Math.min(2, pucTrustedVerifiers.size) : 1
+  );
+  const pucMaxUnitRate = parseStrictPositiveIntConfig(
+    options.pucMaxUnitRate,
+    'QVEIL_PUC_MAX_UNIT_RATE',
+    QVEIL_PUC_DEFAULT_MAX_UNIT_RATE
+  );
+  const pucMaxRewardCap = parseStrictPositiveIntConfig(
+    options.pucMaxReward,
+    'QVEIL_PUC_MAX_REWARD',
+    QVEIL_PUC_DEFAULT_MAX_REWARD
+  );
+  const pucWalCompactThreshold = parseStrictPositiveIntConfig(
+    options.pucWalCompactThreshold,
+    'QVEIL_PUC_WAL_COMPACT_THRESHOLD',
+    QVEIL_PUC_DEFAULT_WAL_COMPACT_THRESHOLD
+  );
+  const relayMacKey = deriveRelayMacKey(options);
+  const roomTicketTtlSec = Number.isSafeInteger(options.roomTicketTtlSec) && options.roomTicketTtlSec > 0
+    ? options.roomTicketTtlSec
+    : QVEIL_ROOM_TICKET_DEFAULT_TTL_SEC;
   const hasExplicitWalPath = (typeof options.pucNonceWalPath === 'string' && options.pucNonceWalPath.trim().length > 0)
     || Boolean(String(process.env.QVEIL_PUC_NONCE_WAL || '').trim());
   const pucNonceWalPath = typeof options.pucNonceWalPath === 'string' && options.pucNonceWalPath.trim()
@@ -1779,7 +2126,9 @@ function createWorkbenchServer(options = {}) {
   const pucNonceWAL = createPucNonceWAL(
     pucNonceWalPath,
     pucTimestampWindowSec,
-    hasExplicitWalPath ? null : QVEIL_PUC_SEEN_NONCES
+    hasExplicitWalPath ? null : QVEIL_PUC_SEEN_NONCES,
+    pucNowSec,
+    pucWalCompactThreshold
   );
   const asyncDropStore = createAsyncDropStore(options);
   const server = http.createServer(async (req, res) => {
@@ -1883,6 +2232,13 @@ function createWorkbenchServer(options = {}) {
         if (!rl.allowed) {
           return sendJson(res, 429, { ok: false, error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
         }
+        const isProdEnv = Boolean(options.isProduction || process.env.RAILWAY_ENVIRONMENT || process.env.NODE_ENV === 'production');
+        if (isProdEnv && pucTrustedVerifiers.size === 0) {
+          return sendJson(res, 503, {
+            ok: false,
+            error: 'PUC trusted verifier set (QVEIL_PUC_TRUSTED_VERIFIERS) is not configured in production (fail-closed)',
+          });
+        }
         const body = await readJsonBody(req, QVEIL_PUC_MAX_BODY_BYTES);
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           return sendJson(res, 400, { ok: false, error: 'PUC receipt JSON object required' });
@@ -1900,10 +2256,19 @@ function createWorkbenchServer(options = {}) {
         const unitRate = src.unitRate;
         const maxReward = src.maxReward;
         const minQuorum = src.minQuorum;
+        const requireAttestations = isProdEnv || pucTrustedVerifiers.size > 0;
+        if (src.attestations !== undefined && src.attestations !== null && !Array.isArray(src.attestations)) {
+          return sendJson(res, 400, { ok: false, error: 'attestations must be an array when supplied' });
+        }
         const attestations = Array.isArray(src.attestations) ? src.attestations : null;
-        const verifierCount = Number.isSafeInteger(src.verifierCount)
-          ? src.verifierCount
-          : (attestations ? attestations.length : NaN);
+        if (requireAttestations && attestations === null) {
+          return sendJson(res, 403, { ok: false, error: 'Missing required independent verifier PQ attestations' });
+        }
+        const verifierCount = requireAttestations
+          ? attestations.length
+          : (Number.isSafeInteger(src.verifierCount)
+            ? src.verifierCount
+            : (attestations ? attestations.length : NaN));
         const completedAt = Number.isSafeInteger(src.completedAtUnix) ? src.completedAtUnix : src.completedAt;
         const deadlineAt = Number.isSafeInteger(src.deadlineUnix) ? src.deadlineUnix : src.deadlineAt;
         const rawNonce = typeof src.nonceHex === 'string' ? src.nonceHex : src.nonce;
@@ -1924,11 +2289,32 @@ function createWorkbenchServer(options = {}) {
         if (!Number.isSafeInteger(unitRate) || unitRate < 1) {
           return sendJson(res, 400, { ok: false, error: 'unitRate must be a positive safe integer >= 1' });
         }
+        if (unitRate > pucMaxUnitRate) {
+          return sendJson(res, 400, { ok: false, error: `unitRate exceeds server-enforced maximum (${pucMaxUnitRate})` });
+        }
         if (!Number.isSafeInteger(maxReward) || maxReward < 1) {
           return sendJson(res, 400, { ok: false, error: 'maxReward must be a positive safe integer >= 1' });
         }
-        if (!Number.isSafeInteger(minQuorum) || minQuorum < 1 || !Number.isSafeInteger(verifierCount) || verifierCount < minQuorum) {
+        if (maxReward > pucMaxRewardCap) {
+          return sendJson(res, 400, { ok: false, error: `maxReward exceeds server-enforced maximum (${pucMaxRewardCap})` });
+        }
+        if (!Number.isSafeInteger(minQuorum) || minQuorum < 1) {
           return sendJson(res, 400, { ok: false, error: 'Insufficient PUC verifier quorum (require verifierCount >= minQuorum >= 1)' });
+        }
+        if (minQuorum < pucMinQuorumFloor) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `PUC minQuorum (${minQuorum}) below server-enforced floor (${pucMinQuorumFloor})`,
+          });
+        }
+        const effectiveMinQuorum = Math.max(minQuorum, pucMinQuorumFloor);
+        if (!Number.isSafeInteger(verifierCount) || verifierCount < effectiveMinQuorum) {
+          return sendJson(res, requireAttestations ? 403 : 400, {
+            ok: false,
+            error: requireAttestations
+              ? 'Missing required independent verifier PQ attestations'
+              : 'Insufficient PUC verifier quorum (require verifierCount >= minQuorum >= 1)',
+          });
         }
         if (!Number.isSafeInteger(completedAt) || completedAt < 0 || !Number.isSafeInteger(deadlineAt) || deadlineAt < 0) {
           return sendJson(res, 400, { ok: false, error: 'completedAt and deadlineAt must be non-negative safe integers' });
@@ -1959,8 +2345,9 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, 400, { ok: false, error: 'outputMerkleRoot must be a non-zero 32-byte digest (64 hex or 32-byte array)' });
         }
 
-        // Overflow-safe reward check matching eshkol/qveil_puc_verify.esk
-        if (computeUnits > Math.floor(maxReward / unitRate)) {
+        // Overflow-safe reward check matching eshkol/qveil_puc_verify.esk (capped by server maxReward)
+        const effectiveMaxReward = Math.min(maxReward, pucMaxRewardCap);
+        if (computeUnits > Math.floor(effectiveMaxReward / unitRate)) {
           return sendJson(res, 400, { ok: false, error: 'PUC reward exceeds safe bound (computeUnits > floor(maxReward / unitRate))' });
         }
 
@@ -2029,11 +2416,11 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, 403, { ok: false, error: `Worker PQ signature rejected: ${workerSigResult.error}` });
         }
 
-        // 7. If independent verifier attestations are provided (or trustedVerifiers is configured),
-        //    verify every attestation's PQ signature & enforce quorum without self-attestation.
+        // 7. Always verify independent PQ verifier attestations in production or whenever trusted verifiers
+        //    are configured (or attestations are supplied) — never allow unattested verifierCount in production!
         let verifiedAttestationCount = 0;
-        if (attestations !== null || pucTrustedVerifiers.size > 0) {
-          if (!attestations || attestations.length < minQuorum) {
+        if (requireAttestations || attestations !== null) {
+          if (!attestations || attestations.length < effectiveMinQuorum) {
             return sendJson(res, 403, { ok: false, error: 'Missing required independent verifier PQ attestations' });
           }
           const seenVerifierIds = new Set();
@@ -2052,10 +2439,10 @@ function createWorkbenchServer(options = {}) {
             seenVerifierIds.add(vId);
             verifiedAttestationCount++;
           }
-          if (verifiedAttestationCount < minQuorum) {
+          if (verifiedAttestationCount < effectiveMinQuorum) {
             return sendJson(res, 403, {
               ok: false,
-              error: `Insufficient verified independent PQ verifier quorum (${verifiedAttestationCount}/${minQuorum})`,
+              error: `Insufficient verified independent PQ verifier quorum (${verifiedAttestationCount}/${effectiveMinQuorum})`,
             });
           }
         }
@@ -2119,33 +2506,23 @@ function createWorkbenchServer(options = {}) {
           : 'p2p';
         const now = Date.now();
         pruneQveilRooms(now);
-        const existingRoom = QVEIL_ROOMS.get(roomId);
-        if (existingRoom && existingRoom.mode === 'broadcast') {
-          if (!rawSenderId || rawSenderId !== existingRoom.broadcasterId) {
-            return sendJson(res, 403, { error: 'Broadcast room is locked to its single authorized broadcaster' });
-          }
-        } else if (existingRoom && existingRoom.participants.size >= 2 && (!rawSenderId || !existingRoom.participants.has(rawSenderId))) {
-          // Strict 2-party room lock: reject any 3rd distinct or anonymous participant
-          return sendJson(res, 403, { error: 'Room is locked to 2 authorized participants' });
-        }
-        if (!rawSenderId) {
-          return sendJson(res, 400, { error: 'senderId is required' });
-        }
-        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback, {
-          mode: requestedMode,
-          broadcasterId: requestedMode === 'broadcast' ? rawSenderId : '',
+        const incomingTicket = extractRoomTicket(req, body, urlObj);
+        const admitRes = admitQveilRelayParticipant({
+          roomId,
+          rawSenderId,
+          requestedMode,
+          incomingTicket,
+          now,
+          clientIp,
+          loopback,
+          maxQveilRooms,
+          relayMacKey,
+          roomTicketTtlSec,
         });
-        if (roomRes.error) {
-          return sendJson(res, roomRes.statusCode, { error: roomRes.error });
+        if (admitRes.error) {
+          return sendJson(res, admitRes.statusCode, { error: admitRes.error });
         }
-        const room = roomRes.room;
-        if (room.mode === 'pending' || (requestedMode === 'broadcast' && room.mode !== 'broadcast' && room.participants.size === 0 && room.messages.length === 0 && !room.broadcasterId)) {
-          room.mode = requestedMode;
-          if (requestedMode === 'broadcast') {
-            room.broadcasterId = rawSenderId;
-          }
-        }
-        room.participants.add(rawSenderId);
+        const room = admitRes.room;
         const approxBytes = Buffer.byteLength(JSON.stringify(body.opaqueEnvelope), 'utf8');
         const seq = room.nextSeq++;
         room.updatedAt = now;
@@ -2185,6 +2562,7 @@ function createWorkbenchServer(options = {}) {
           roomId,
           seq,
           serverInstanceId,
+          ...(admitRes.roomTicket ? { roomTicket: admitRes.roomTicket } : {}),
           ...(msg.pin ? { pin: msg.pin } : {}),
           ttlSeconds: QVEIL_TTL_MS / 1000,
           honestScope: 'Zero-knowledge opaque relay: server stores ciphertext in bounded RAM and never holds E2E keys.',
@@ -2222,33 +2600,23 @@ function createWorkbenchServer(options = {}) {
         }
         const now = Date.now();
         pruneQveilRooms(now);
-        const existingRoom = QVEIL_ROOMS.get(roomId);
-        if (existingRoom && existingRoom.mode === 'broadcast') {
-          if (!rawSenderId || rawSenderId !== existingRoom.broadcasterId) {
-            return sendJson(res, 403, { error: 'Broadcast room is locked to its single authorized broadcaster' });
-          }
-        } else if (existingRoom && existingRoom.participants.size >= 2 && (!rawSenderId || !existingRoom.participants.has(rawSenderId))) {
-          // Strict 2-party room lock: reject any 3rd distinct or anonymous participant
-          return sendJson(res, 403, { error: 'Room is locked to 2 authorized participants' });
-        }
-        if (!rawSenderId) {
-          return sendJson(res, 400, { error: 'senderId is required' });
-        }
-        const roomRes = getOrCreateQveilRoom(roomId, now, maxQveilRooms, clientIp, loopback, {
-          mode: requestedMode,
-          broadcasterId: requestedMode === 'broadcast' ? rawSenderId : '',
+        const incomingTicket = extractRoomTicket(req, null, urlObj);
+        const admitRes = admitQveilRelayParticipant({
+          roomId,
+          rawSenderId,
+          requestedMode,
+          incomingTicket,
+          now,
+          clientIp,
+          loopback,
+          maxQveilRooms,
+          relayMacKey,
+          roomTicketTtlSec,
         });
-        if (roomRes.error) {
-          return sendJson(res, roomRes.statusCode, { error: roomRes.error });
+        if (admitRes.error) {
+          return sendJson(res, admitRes.statusCode, { error: admitRes.error });
         }
-        const room = roomRes.room;
-        if (room.mode === 'pending' || (requestedMode === 'broadcast' && room.mode !== 'broadcast' && room.participants.size === 0 && room.messages.length === 0 && !room.broadcasterId)) {
-          room.mode = requestedMode;
-          if (requestedMode === 'broadcast') {
-            room.broadcasterId = rawSenderId;
-          }
-        }
-        room.participants.add(rawSenderId);
+        const room = admitRes.room;
         const seq = room.nextSeq++;
         room.updatedAt = now;
         const pinType = parseQveilPin(
@@ -2290,6 +2658,7 @@ function createWorkbenchServer(options = {}) {
           seq,
           serverInstanceId,
           byteSize: buf.length,
+          ...(admitRes.roomTicket ? { roomTicket: admitRes.roomTicket } : {}),
           ...(msg.pin ? { pin: msg.pin } : {}),
         });
       }
@@ -2767,6 +3136,14 @@ function createWorkbenchServer(options = {}) {
       }
 
       // Static files
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Allow': 'GET, HEAD',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        return res.end('Method not allowed');
+      }
       const safePath = pathname === '/' || pathname === '/gallery' || pathname === '/docs'
         ? '/index.html'
         : pathname === '/drop' || pathname === '/filedrop'
@@ -2774,17 +3151,40 @@ function createWorkbenchServer(options = {}) {
           : pathname === '/whisper'
             ? '/whisper.html'
             : pathname;
-      const filePath = path.normalize(path.join(PUBLIC_DIR, safePath));
-      if (!filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(filePath)) {
+      let decodedSafePath = safePath;
+      try {
+        decodedSafePath = decodeURIComponent(safePath);
+      } catch {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         return res.end('Not found');
       }
-      const stat = fs.statSync(filePath);
-      if (stat.isDirectory()) {
+      if (decodedSafePath.includes('\0')) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         return res.end('Not found');
       }
-      const ext = path.extname(filePath);
+      const candidatePath = path.normalize(path.join(PUBLIC_DIR, decodedSafePath));
+      if (!candidatePath.startsWith(PUBLIC_DIR + path.sep)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Not found');
+      }
+      let filePath;
+      let stat;
+      try {
+        filePath = fs.realpathSync(candidatePath);
+        if (!filePath.startsWith(PUBLIC_REAL_DIR + path.sep)) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end('Not found');
+        }
+        stat = fs.statSync(filePath);
+        if (!stat.isFile()) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end('Not found');
+        }
+      } catch {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Not found');
+      }
+      const ext = path.extname(filePath).toLowerCase();
       const isStaticImage = ext === '.jpg' || ext === '.jpeg' || ext === '.png';
       const isWhisperPage = safePath === '/whisper.html';
       const isDropPage = safePath === '/drop.html';
@@ -2859,6 +3259,11 @@ module.exports = {
   computePucReceiptDigest,
   verifySlhDsaSha2_128f,
   executeEshkolPucPolicyWasm,
+  parseTrustedVerifierSet,
+  createPucNonceWAL,
+  deriveRelayMacKey,
+  signRoomTicket,
+  verifyRoomTicket,
   deleteQveilRoom,
   checkQveilRateLimit,
   checkComputeRateLimit,

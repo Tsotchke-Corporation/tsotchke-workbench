@@ -1537,3 +1537,234 @@ test('Test #8 (M-4): Out-of-order WT/SSE frames NEVER append backward into MSE S
     mseEnv.restore();
   }
 });
+
+// ============================================================================
+// TEST 9 (WT-1 & WT-2): Unauthenticated senderKID Replay Bypass Blocked,
+//         Authenticated PADDED_FLAG_INIT / PADDED_FLAG_INIT_REPIN at Epoch>=1,
+//         ratchetNow() _sendQueue Serialization, & Lexicographic (epoch, seq) MSE
+// ============================================================================
+test('Test #9 (WT-1 & WT-2): Spoofed outer uftHeader.senderKID cannot bypass SFrame anti-replay; authenticated PADDED_FLAG_INIT/INIT_REPIN work at epoch>=1 seq>0; ratchetNow chains _sendQueue; lexicographic (epoch,seq) MSE ordering', async () => {
+  const mseEnv = createMockMediaSourceEnv();
+  try {
+    const pqKey = new Uint8Array(crypto.randomBytes(32));
+    const streamId = 'wt1-wt2-hardening-stream';
+    const key0 = await QVeilLivestream.deriveMediaEpochKey(pqKey, 0, streamId);
+    const key1 = await QVeilLivestream.deriveMediaEpochKey(pqKey, 1, streamId);
+    const key2 = await QVeilLivestream.deriveMediaEpochKey(pqKey, 2, streamId);
+
+    // --- WT-1: Spoofed unauthenticated uftHeader.senderKID MUST NOT bypass SFrame anti-replay! ---
+    const sframeCtx = new QVeilSFrame.SFrameContext({ replayProtection: true });
+    const replayCtrl = new QVeilLivestreamController({
+      roomClient: {
+        state: 'connected',
+        mode: 'broadcast',
+        role: 'responder',
+        roomId: 'wt1-replay-room',
+        transport: 'relay',
+        mediaSessionKey: pqKey,
+      },
+      epochRotationMs: 0,
+      enableWebTransportDualDelivery: false,
+      sframeContext: sframeCtx,
+    });
+    const framePayload = crypto.randomBytes(256);
+    const encFrame = await QVeilLivestream.encryptMediaFrame(key0.mediaKey, key0.ivPrefix, 0, 7, framePayload, streamId);
+    const meta7 = { type: 'live_media', streamId, mimeType: 'video/mp4', mode: 'camera', epoch: 0, seq: 7, isInit: false };
+
+    // First delivery with senderKID = 111 succeeds
+    const okFirst = await replayCtrl.handleBinaryMessage(meta7, encFrame, {
+      transportSource: 'webtransport',
+      uftHeader: { senderKID: 111 },
+    });
+    assert.ok(okFirst);
+
+    // Clear seenFrameSeqs to test SFrame anti-replay layer directly with a SPOOFED outer senderKID = 222!
+    replayCtrl.seenFrameSeqs.clear();
+    await assert.rejects(
+      () => replayCtrl.handleBinaryMessage(meta7, encFrame, {
+        transportSource: 'webtransport',
+        uftHeader: { senderKID: 222 },
+      }),
+      /replay/i,
+      'Spoofed outer uftHeader.senderKID MUST NOT bypass SFrame anti-replay window'
+    );
+    await replayCtrl.stop();
+
+    // --- WT-2a: Authenticated PADDED_FLAG_INIT (0x04) & PADDED_FLAG_INIT_REPIN (0x08) in encrypted pt[0] ---
+    assert.equal(QVeilLivestream.PADDED_FLAG_BUCKET, 0x01);
+    assert.equal(QVeilLivestream.PADDED_FLAG_COVER, 0x02);
+    assert.equal(QVeilLivestream.PADDED_FLAG_INIT, 0x04);
+    assert.equal(QVeilLivestream.PADDED_FLAG_INIT_REPIN, 0x08);
+
+    const initSegment = crypto.randomBytes(512);
+    // Standard tier with isInit + isInitRepin authenticates flags without 4096B bucket inflation
+    const encStdRepin = await QVeilLivestream.encryptMediaFrame(
+      key2.mediaKey, key2.ivPrefix, 2, 50, initSegment, streamId,
+      { privacyTier: 'standard', isInit: true, isInitRepin: true }
+    );
+    const decStdRepin = await QVeilLivestream.decryptMediaFrame(key2.mediaKey, key2.ivPrefix, encStdRepin, 2, streamId);
+    assert.equal(decStdRepin.isInit, true);
+    assert.equal(decStdRepin.isInitRepin, true);
+    assert.equal(decStdRepin.padded, false);
+    assert.equal(decStdRepin.isCover, false);
+    assert.deepEqual(Buffer.from(decStdRepin.plainBytes), initSegment);
+
+    // Stealth tier preserves 4096B bucket padding AND encodes authenticated init + repin flags
+    const encStealthRepin = await QVeilLivestream.encryptMediaFrame(
+      key2.mediaKey, key2.ivPrefix, 2, 51, initSegment, streamId,
+      { privacyTier: 'stealth', isInit: true, isInitRepin: true }
+    );
+    assert.equal(encStealthRepin.byteLength, QVeilLivestream.STEALTH_BUCKET_BYTES);
+    const decStealthRepin = await QVeilLivestream.decryptMediaFrame(key2.mediaKey, key2.ivPrefix, encStealthRepin, 2, streamId);
+    assert.equal(decStealthRepin.isInit, true);
+    assert.equal(decStealthRepin.isInitRepin, true);
+    assert.equal(decStealthRepin.padded, true);
+    assert.deepEqual(Buffer.from(decStealthRepin.plainBytes), initSegment);
+
+    // Late-joining WebTransport viewer joins at epoch=2, frameSeq=50 (> 0) with NO prior seq=0 frame!
+    const lateVideo = mseEnv.makeVideoEl();
+    const lateCtrl = new QVeilLivestreamController({
+      roomClient: {
+        state: 'connected',
+        mode: 'broadcast',
+        role: 'responder',
+        roomId: 'wt2-late-room',
+        transport: 'relay',
+        mediaSessionKey: pqKey,
+      },
+      remoteVideoEl: lateVideo,
+      epochRotationMs: 0,
+      enableWebTransportDualDelivery: true,
+    });
+    lateCtrl.rxStreamId = streamId;
+    lateCtrl.rxMimeType = 'video/mp4;codecs="avc1.42E01E,mp4a.40.2"';
+
+    const lateUftInit = UftBinaryFrame.encode({ epoch: 2, senderKID: 1, seq: 50n, flags: 0 }, encStdRepin);
+    const lateRes = await lateCtrl.handleWebTransportFrame(lateUftInit);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(lateRes.isInit, true, 'Late WT viewer MUST cryptographically recognize epoch>=1 init at frameSeq=50 > 0');
+    assert.deepEqual(Buffer.from(lateCtrl._initSegment), initSegment);
+    assert.equal(lateCtrl._initAppended, true);
+    assert.equal(mseEnv.getAppended(lateVideo).length, 1);
+
+    // Already-watching WT viewer receives a second re-pinned init at epoch=2, frameSeq=51 -> skipped as verified repin!
+    const lateUftRepin2 = UftBinaryFrame.encode({ epoch: 2, senderKID: 1, seq: 51n, flags: 0 }, encStealthRepin);
+    await lateCtrl.handleWebTransportFrame(lateUftRepin2);
+    assert.equal(mseEnv.getAppended(lateVideo).length, 1, 'Authenticated PADDED_FLAG_INIT_REPIN must skip duplicate MSE append');
+    await lateCtrl.stop();
+
+    // --- WT-2b: ratchetNow() chains through this._sendQueue so it NEVER races queued MediaRecorder chunks ---
+    const sendOrder = [];
+    let releaseSlowChunk;
+    const slowChunkGate = new Promise((r) => { releaseSlowChunk = r; });
+    let firstSendBlocked = false;
+    const queueCtrl = new QVeilLivestreamController({
+      roomClient: {
+        state: 'connected',
+        mode: 'p2p',
+        role: 'initiator',
+        roomId: 'wt2-queue-room',
+        transport: 'relay',
+        mediaSessionKey: pqKey,
+        async sendEncrypted(msg) {
+          if (msg.type === 'live_ratchet') sendOrder.push(`ratchet:ep=${msg.epoch}`);
+        },
+        async sendBinaryEncrypted(meta) {
+          if (!firstSendBlocked) {
+            firstSendBlocked = true;
+            await slowChunkGate;
+          }
+          sendOrder.push(`chunk:ep=${meta.epoch}:seq=${meta.seq}`);
+        },
+      },
+      epochRotationMs: 0,
+    });
+    queueCtrl._broadcasting = true;
+    queueCtrl.streamId = 'queue-stream-1';
+    queueCtrl.mimeType = 'video/mp4';
+
+    // Queue chunk #0 on _sendQueue (blocks inside sendBinaryEncrypted)
+    const p0 = queueCtrl._sendQueue.then(() => queueCtrl.sendLiveChunk(crypto.randomBytes(128), { isInit: true, privacyTier: 'standard' }));
+    queueCtrl._sendQueue = p0.catch(() => {});
+    // Invoke ratchetNow() while chunk #0 is STILL in-flight on _sendQueue!
+    const pRatchet = queueCtrl.ratchetNow();
+    // Queue chunk #1 right after ratchetNow()
+    const p1 = queueCtrl._sendQueue.then(() => queueCtrl.sendLiveChunk(crypto.randomBytes(128), { isInit: false, privacyTier: 'standard' }));
+    queueCtrl._sendQueue = p1.catch(() => {});
+
+    // Give microtasks a tick — epoch MUST STILL be 0 until chunk #0 finishes!
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(queueCtrl.txEpoch, 0, 'ratchetNow() must wait behind in-flight _sendQueue chunk');
+    releaseSlowChunk();
+    await Promise.all([p0, pRatchet, p1]);
+    assert.deepEqual(sendOrder, ['chunk:ep=0:seq=0', 'ratchet:ep=1', 'chunk:ep=1:seq=1']);
+    await queueCtrl.stop();
+
+    // --- WT-2c: Lexicographic (_rxHighestEpoch, _rxHighestSeq) MSE monotonic ordering across epoch rollover ---
+    const lexVideo = mseEnv.makeVideoEl();
+    const lexCtrl = new QVeilLivestreamController({
+      roomClient: {
+        state: 'connected',
+        mode: 'broadcast',
+        role: 'responder',
+        roomId: 'wt2-lex-room',
+        transport: 'relay',
+        mediaSessionKey: pqKey,
+      },
+      remoteVideoEl: lexVideo,
+      epochRotationMs: 0,
+      enableWebTransportDualDelivery: true,
+    });
+    lexCtrl.rxStreamId = streamId;
+    lexCtrl.rxMimeType = 'video/mp4;codecs="avc1.42E01E,mp4a.40.2"';
+
+    const ep0Init = Buffer.from('ep0-init-' + 'a'.repeat(32));
+    const ep0F10 = Buffer.from('ep0-seq10-' + 'b'.repeat(32));
+    const ep1F0 = Buffer.from('ep1-seq0-reset-' + 'c'.repeat(32));
+    const ep0F11Late = Buffer.from('ep0-seq11-late-' + 'd'.repeat(32));
+    const ep1F1 = Buffer.from('ep1-seq1-' + 'e'.repeat(32));
+
+    const encEp0Init = await QVeilLivestream.encryptMediaFrame(key0.mediaKey, key0.ivPrefix, 0, 0, ep0Init, streamId, { isInit: true });
+    const encEp0F10 = await QVeilLivestream.encryptMediaFrame(key0.mediaKey, key0.ivPrefix, 0, 10, ep0F10, streamId);
+    const encEp1F0 = await QVeilLivestream.encryptMediaFrame(key1.mediaKey, key1.ivPrefix, 1, 0, ep1F0, streamId);
+    const encEp0F11Late = await QVeilLivestream.encryptMediaFrame(key0.mediaKey, key0.ivPrefix, 0, 11, ep0F11Late, streamId);
+    const encEp1F1 = await QVeilLivestream.encryptMediaFrame(key1.mediaKey, key1.ivPrefix, 1, 1, ep1F1, streamId);
+
+    await lexCtrl.handleWebTransportFrame(UftBinaryFrame.encode({ epoch: 0, senderKID: 1, seq: 0n, flags: UFT_V2_FLAG_INIT }, encEp0Init));
+    await new Promise((r) => setTimeout(r, 10));
+    await lexCtrl.handleWebTransportFrame(UftBinaryFrame.encode({ epoch: 0, senderKID: 1, seq: 10n, flags: 0 }, encEp0F10));
+    assert.equal(lexCtrl._rxHighestEpoch, 0);
+    assert.equal(lexCtrl._rxHighestSeq, 10);
+
+    // Epoch rolls over to (epoch=1, seq=0): lexicographically > (0, 10), so accepted & appended!
+    const rEp1F0 = await lexCtrl.handleWebTransportFrame(UftBinaryFrame.encode({ epoch: 1, senderKID: 1, seq: 0n, flags: 0 }, encEp1F0));
+    assert.equal(rEp1F0.mseSkippedOutOfOrder, false);
+    assert.equal(lexCtrl._rxHighestEpoch, 1);
+    assert.equal(lexCtrl._rxHighestSeq, 0);
+
+    // Late (epoch=0, seq=11) arrives AFTER (1, 0): even though 11 > 0, (0, 11) < (1, 0) lexicographically -> skipped for MSE!
+    const rLateOldEp = await lexCtrl.handleBinaryMessage(
+      { type: 'live_media', streamId, mimeType: 'video/mp4', mode: 'camera', epoch: 0, seq: 11, isInit: false },
+      encEp0F11Late
+    );
+    assert.equal(rLateOldEp.mseSkippedOutOfOrder, true, 'Old epoch frame (0,11) after (1,0) must be skipped by lexicographic MSE ordering');
+    assert.equal(lexCtrl.droppedMseOutOfOrderFrames, 1);
+
+    // Forward (epoch=1, seq=1) appends cleanly!
+    const rEp1F1 = await lexCtrl.handleWebTransportFrame(UftBinaryFrame.encode({ epoch: 1, senderKID: 1, seq: 1n, flags: 0 }, encEp1F1));
+    assert.equal(rEp1F1.mseSkippedOutOfOrder, false);
+    assert.equal(lexCtrl._rxHighestEpoch, 1);
+    assert.equal(lexCtrl._rxHighestSeq, 1);
+
+    const lexAppended = mseEnv.getAppended(lexVideo).map((u) => Buffer.from(u).toString('utf8'));
+    assert.deepEqual(lexAppended, [
+      ep0Init.toString('utf8'),
+      ep0F10.toString('utf8'),
+      ep1F0.toString('utf8'),
+      ep1F1.toString('utf8'),
+    ]);
+    await lexCtrl.stop();
+  } finally {
+    mseEnv.restore();
+  }
+});

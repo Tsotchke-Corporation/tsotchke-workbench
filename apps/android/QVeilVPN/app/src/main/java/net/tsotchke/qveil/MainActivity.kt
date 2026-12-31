@@ -8,20 +8,14 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
-import android.webkit.CookieManager
 import android.webkit.PermissionRequest
-import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,29 +44,31 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
@@ -102,8 +98,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -121,15 +116,19 @@ private val SubtleBorder = Color(0xFF1E293B)
 class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_OPEN_TAB = "extra_open_tab"
+        const val EXTRA_PEER_ID = "extra_peer_id"
+        const val EXTRA_IS_CALL = "extra_is_call"
         const val TAB_WHISPER = "whisper"
+        private const val MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
     }
 
     private var pendingConnectPreset: CircuitPreset? = null
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingMediaPermissionRequest: Pair<PermissionRequest, Array<String>>? = null
+    private var pendingMicPermissionAction: (() -> Unit)? = null
     private var activeWhisperWebView: WeakReference<WebView>? = null
     private var pendingQrScanMode: String = QrScanMode.ANY.wireName
-    private val selectedTabState = mutableIntStateOf(0)
+    private val selectedTabState = mutableIntStateOf(if (BuildConfig.STANDALONE_WHISPER) 1 else 0)
 
     private val qrScannerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -145,6 +144,15 @@ class MainActivity : ComponentActivity() {
         val normalized = data.getStringExtra(QrScannerActivity.EXTRA_SCANNED_NORMALIZED)
         val label = data.getStringExtra(QrScannerActivity.EXTRA_SCANNED_LABEL) ?: "QR Code"
 
+        selectedTabState.intValue = 1
+        val feedback = WhisperStateStore.onNativeQrScanned(
+            payload = payload,
+            kind = kind,
+            normalized = normalized,
+            mode = mode
+        )
+        WhisperDownloadManager.showToast(this, feedback.ifBlank { "Scanned $label" })
+
         val wv = activeWhisperWebView?.get()
         if (wv != null && QrPayloadParser.isAllowedQrBridgeOrigin(wv.url)) {
             val js = QrPayloadParser.buildScannedEventJs(
@@ -158,9 +166,27 @@ class MainActivity : ComponentActivity() {
                     wv.evaluateJavascript(js, null)
                 }
             }
-            WhisperDownloadManager.showToast(this, "Scanned $label")
+        }
+    }
+
+    private val whisperAttachmentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val cur = WhisperStateStore.state.value
+        val tid = cur.activeThreadId ?: return@registerForActivityResult
+        uploadUriToWhisperThread(tid, cur.activeThreadIsGroup, uri)
+    }
+
+    private val micPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingMicPermissionAction
+        pendingMicPermissionAction = null
+        if (granted) {
+            action?.invoke()
         } else {
-            WhisperDownloadManager.showToast(this, "Open Whisper tab to apply scanned $label")
+            WhisperDownloadManager.showToast(this, "Microphone permission is required for voice notes")
         }
     }
 
@@ -258,29 +284,55 @@ class MainActivity : ComponentActivity() {
                     onSurface = Color(0xFFF8FAFC)
                 )
             ) {
-                QVeilRootApp(
-                    selectedTab = selectedTabState.intValue,
-                    onSelectTab = { selectedTabState.intValue = it },
-                    onConnect = { preset -> requestConnect(preset) },
-                    onDisconnect = { dispatchServiceAction(QVeilVpnService.ACTION_DISCONNECT) },
-                    onPauseCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_PAUSE_CAPTIVE) },
-                    onResumeCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_RESUME_CAPTIVE) },
-                    onRebuildTun = { dispatchServiceAction(QVeilVpnService.ACTION_REBUILD_TUN) },
-                    onEnsureWhisperRunning = { dispatchServiceAction(QVeilVpnService.ACTION_START) },
-                    onRestartWhisper = { dispatchServiceAction(QVeilVpnService.ACTION_RESTART_WHISPER) },
-                    onShowFileChooser = { cb, params -> handleWebFileChooser(cb, params) },
-                    onRequestMediaPermission = { req, resources -> handleWebMediaPermissionRequest(req, resources) },
-                    onCancelPermissionRequest = { req -> handleWebPermissionCanceled(req) },
-                    onRegisterWhisperWebView = { wv ->
-                        activeWhisperWebView = if (wv != null) WeakReference(wv) else null
-                    },
-                    onLaunchQrScanner = { mode -> launchQrScanner(mode) },
-                    onOpenSystemVpnSettings = {
-                        try {
-                            startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
-                        } catch (_: Exception) {}
-                    }
-                )
+                if (BuildConfig.STANDALONE_WHISPER) {
+                    StandaloneWhisperRootApp(
+                        onConnect = { preset -> requestConnect(preset) },
+                        onDisconnect = { dispatchServiceAction(QVeilVpnService.ACTION_DISCONNECT) },
+                        onRebuildTun = { dispatchServiceAction(QVeilVpnService.ACTION_REBUILD_TUN) },
+                        onEnsureWhisperRunning = { dispatchServiceAction(QVeilVpnService.ACTION_START) },
+                        onRestartWhisper = { dispatchServiceAction(QVeilVpnService.ACTION_RESTART_WHISPER) },
+                        onLaunchQrScanner = { mode -> launchQrScanner(mode) },
+                        onPickAttachment = { whisperAttachmentLauncher.launch(arrayOf("*/*")) },
+                        onRequestMicPermission = { onGranted -> requestMicPermission(onGranted) },
+                        onSendSharedUriToThread = { tid, isGrp, uri -> uploadUriToWhisperThread(tid, isGrp, uri) },
+                        onShowFileChooser = { cb, params -> handleWebFileChooser(cb, params) },
+                        onRequestMediaPermission = { req, resources -> handleWebMediaPermissionRequest(req, resources) },
+                        onCancelPermissionRequest = { req -> handleWebPermissionCanceled(req) },
+                        onRegisterWhisperWebView = { wv ->
+                            activeWhisperWebView = if (wv != null) WeakReference(wv) else null
+                        },
+                        onOpenSystemVpnSettings = {
+                            try { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) } catch (_: Exception) {}
+                        }
+                    )
+                } else {
+                    QVeilRootApp(
+                        selectedTab = selectedTabState.intValue,
+                        onSelectTab = { selectedTabState.intValue = it },
+                        onConnect = { preset -> requestConnect(preset) },
+                        onDisconnect = { dispatchServiceAction(QVeilVpnService.ACTION_DISCONNECT) },
+                        onPauseCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_PAUSE_CAPTIVE) },
+                        onResumeCaptive = { dispatchServiceAction(QVeilVpnService.ACTION_RESUME_CAPTIVE) },
+                        onRebuildTun = { dispatchServiceAction(QVeilVpnService.ACTION_REBUILD_TUN) },
+                        onEnsureWhisperRunning = { dispatchServiceAction(QVeilVpnService.ACTION_START) },
+                        onRestartWhisper = { dispatchServiceAction(QVeilVpnService.ACTION_RESTART_WHISPER) },
+                        onPickAttachment = { whisperAttachmentLauncher.launch(arrayOf("*/*")) },
+                        onRequestMicPermission = { onGranted -> requestMicPermission(onGranted) },
+                        onSendSharedUriToThread = { tid, isGrp, uri -> uploadUriToWhisperThread(tid, isGrp, uri) },
+                        onShowFileChooser = { cb, params -> handleWebFileChooser(cb, params) },
+                        onRequestMediaPermission = { req, resources -> handleWebMediaPermissionRequest(req, resources) },
+                        onCancelPermissionRequest = { req -> handleWebPermissionCanceled(req) },
+                        onRegisterWhisperWebView = { wv ->
+                            activeWhisperWebView = if (wv != null) WeakReference(wv) else null
+                        },
+                        onLaunchQrScanner = { mode -> launchQrScanner(mode) },
+                        onOpenSystemVpnSettings = {
+                            try {
+                                startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                            } catch (_: Exception) {}
+                        }
+                    )
+                }
             }
         }
     }
@@ -292,8 +344,97 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyLaunchIntent(intent: Intent?) {
-        if (intent?.getStringExtra(EXTRA_OPEN_TAB) == TAB_WHISPER) {
+        if (intent == null) return
+        if (intent.action == Intent.ACTION_SEND) {
             selectedTabState.intValue = 1
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            val sharedUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (sharedUri != null) {
+                val label = queryUriDisplayName(sharedUri) ?: "Shared attachment"
+                WhisperStateStore.setPendingShare(PendingSharePayload(text = sharedText, uri = sharedUri, displayLabel = label))
+            } else if (!sharedText.isNullOrBlank()) {
+                WhisperStateStore.setPendingShare(PendingSharePayload(text = sharedText, displayLabel = sharedText.take(60)))
+            }
+            return
+        }
+        if (intent.getStringExtra(EXTRA_OPEN_TAB) == TAB_WHISPER) {
+            selectedTabState.intValue = 1
+            val peerId = intent.getStringExtra(EXTRA_PEER_ID)
+            val isCall = intent.getBooleanExtra(EXTRA_IS_CALL, false)
+            if (!peerId.isNullOrBlank()) {
+                WhisperStateStore.openThreadById(peerId, isCall = isCall)
+            }
+        }
+    }
+
+    private fun requestMicPermission(onGranted: () -> Unit) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            onGranted()
+        } else {
+            pendingMicPermissionAction = onGranted
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun queryUriDisplayName(uri: Uri): String? {
+        return try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun uploadUriToWhisperThread(threadId: String, isGroup: Boolean, uri: Uri) {
+        Thread({
+            try {
+                val name = WhisperWebSecurity.sanitizeDownloadFileName(
+                    queryUriDisplayName(uri) ?: uri.lastPathSegment,
+                    "attachment.bin"
+                )
+                val mime = contentResolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                val out = ByteArrayOutputStream()
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val buf = ByteArray(32768)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_ATTACHMENT_BYTES) {
+                            WhisperStateStore.showError("Attachment exceeds 25 MiB limit (use File Drop for multi-GB files)")
+                            return@Thread
+                        }
+                        out.write(buf, 0, n)
+                    }
+                } ?: run {
+                    WhisperStateStore.showError("Could not read selected file")
+                    return@Thread
+                }
+                val bytes = out.toByteArray()
+                if (bytes.isEmpty()) {
+                    WhisperStateStore.showError("Selected file is empty")
+                    return@Thread
+                }
+                WhisperStateStore.uploadAttachmentToThread(
+                    threadId = threadId,
+                    isGroup = isGroup,
+                    fileName = name,
+                    mimeType = mime,
+                    bytes = bytes
+                )
+            } catch (e: Exception) {
+                WhisperStateStore.showError("Attachment failed: ${e.message ?: "read error"}")
+            }
+        }, "qveil-uri-upload").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -404,6 +545,147 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StandaloneWhisperRootApp(
+    onConnect: (CircuitPreset) -> Unit,
+    onDisconnect: () -> Unit,
+    onRebuildTun: () -> Unit,
+    onEnsureWhisperRunning: () -> Unit,
+    onRestartWhisper: () -> Unit,
+    onLaunchQrScanner: (String) -> Unit,
+    onPickAttachment: () -> Unit,
+    onRequestMicPermission: (onGranted: () -> Unit) -> Unit,
+    onSendSharedUriToThread: (String, Boolean, Uri) -> Unit,
+    onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean,
+    onRequestMediaPermission: (PermissionRequest, Array<String>) -> Unit,
+    onCancelPermissionRequest: (PermissionRequest?) -> Unit,
+    onRegisterWhisperWebView: (WebView?) -> Unit,
+    onOpenSystemVpnSettings: () -> Unit
+) {
+    val state by QVeilStateBus.state.collectAsState()
+    var showShieldDrawer by remember { mutableStateOf(false) }
+
+    Scaffold(containerColor = ObsidianBg) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .background(ObsidianBg)
+        ) {
+            WhisperNativeScreen(
+                vpnState = state,
+                isStandaloneWhisper = true,
+                onShieldPillClick = { showShieldDrawer = true },
+                onEnsureWhisperRunning = onEnsureWhisperRunning,
+                onRestartWhisper = onRestartWhisper,
+                onLaunchQrScanner = onLaunchQrScanner,
+                onPickAttachment = onPickAttachment,
+                onRequestMicPermission = onRequestMicPermission,
+                onSendSharedUriToThread = onSendSharedUriToThread,
+                onShowFileChooser = onShowFileChooser,
+                onRequestMediaPermission = onRequestMediaPermission,
+                onCancelPermissionRequest = onCancelPermissionRequest,
+                onRegisterWhisperWebView = onRegisterWhisperWebView
+            )
+        }
+    }
+
+    if (showShieldDrawer) {
+        val ctx = LocalContext.current
+        ModalBottomSheet(
+            onDismissRequest = { showShieldDrawer = false },
+            containerColor = CardBg,
+            contentColor = Color.White
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 8.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("Built-In Q-Veil VPN Shield", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = if (state.connected) "2-Hop Post-Quantum Tunnel Active" else "Protect Whisper traffic with 2-Hop PQ VPN",
+                            color = if (state.connected) ProtectedEmerald else MutedSlate,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Button(
+                        onClick = { if (state.connected || state.connecting) onDisconnect() else onConnect(state.preset) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (state.connected) Color(0xFFEF4444) else ProtectedEmerald
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            text = if (state.connected) "Disconnect" else if (state.connecting) "Connecting..." else "Shield ON",
+                            color = ObsidianBg,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (state.connected && state.exitIp.isNotBlank()) {
+                    Text(
+                        text = "Exit IP ${state.exitIp} • ${state.guardLabel.ifBlank { state.preset.label }} -> ${state.exitLabel.ifBlank { state.preset.preferExit }}",
+                        color = QuantumCyan,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Text("CIRCUIT ROUTE", color = MutedSlate, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                CircuitPreset.entries.forEach { preset ->
+                    val selected = preset == state.preset
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (selected) QuantumCyan.copy(alpha = 0.12f) else CardAltBg
+                        ),
+                        border = BorderStroke(1.dp, if (selected) QuantumCyan else SubtleBorder),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                SplitTunnelStore.setSelectedPreset(ctx, preset)
+                                if (state.connected || state.connecting) onConnect(preset)
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(preset.label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(preset.subtitle, color = MutedSlate, fontSize = 11.sp)
+                            }
+                            if (selected) Icon(Icons.Default.CheckCircle, null, tint = QuantumCyan)
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        onRebuildTun()
+                        onOpenSystemVpnSettings()
+                    },
+                    border = BorderStroke(1.dp, QuantumCyan.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Android Always-On VPN Settings", color = QuantumCyan, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun QVeilRootApp(
     selectedTab: Int,
@@ -415,6 +697,9 @@ private fun QVeilRootApp(
     onRebuildTun: () -> Unit,
     onEnsureWhisperRunning: () -> Unit,
     onRestartWhisper: () -> Unit,
+    onPickAttachment: () -> Unit,
+    onRequestMicPermission: (onGranted: () -> Unit) -> Unit,
+    onSendSharedUriToThread: (String, Boolean, Uri) -> Unit,
     onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean,
     onRequestMediaPermission: (PermissionRequest, Array<String>) -> Unit,
     onCancelPermissionRequest: (PermissionRequest?) -> Unit,
@@ -423,14 +708,22 @@ private fun QVeilRootApp(
     onOpenSystemVpnSettings: () -> Unit
 ) {
     val state by QVeilStateBus.state.collectAsState()
+    val whisperState by WhisperStateStore.state.collectAsState()
     var updateVersion by remember { mutableStateOf("") }
     var updateReleaseUrl by remember { mutableStateOf("") }
+
+    // Keep Whisper SSE + unread counter synchronized even while user is on the Shield tab.
+    LaunchedEffect(state.whisperReady, state.whisperGeneration) {
+        if (state.whisperReady) {
+            WhisperStateStore.onWhisperReadyGeneration(state.whisperGeneration)
+        }
+    }
 
     LaunchedEffect(Unit) {
         delay(1200)
         val result = withContext(Dispatchers.IO) {
             try {
-                val conn = java.net.URL("http://127.0.0.1:9099/api/update/check").openConnection() as java.net.HttpURLConnection
+                val conn = java.net.URL("http://127.0.0.1:${QVeilEngineClient.ENGINE_PORT}/api/update/check").openConnection() as java.net.HttpURLConnection
                 conn.requestMethod = "GET"
                 conn.connectTimeout = 2500
                 conn.readTimeout = 4000
@@ -467,7 +760,23 @@ private fun QVeilRootApp(
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { onSelectTab(1) },
-                    icon = { Icon(Icons.Default.Chat, contentDescription = "Whisper") },
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (whisperState.totalUnread > 0) {
+                                    Badge(containerColor = QuantumCyan, contentColor = ObsidianBg) {
+                                        Text(
+                                            text = if (whisperState.totalUnread > 99) "99+" else "${whisperState.totalUnread}",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Whisper")
+                        }
+                    },
                     label = { Text("Whisper", fontSize = 11.sp) }
                 )
                 NavigationBarItem(
@@ -500,22 +809,30 @@ private fun QVeilRootApp(
             when (selectedTab) {
                 0 -> ShieldHomeScreen(
                     state = state,
+                    whisperUnread = whisperState.totalUnread,
+                    whisperContactCount = whisperState.contacts.size + whisperState.groups.size,
                     updateVersion = updateVersion,
                     updateReleaseUrl = updateReleaseUrl,
+                    onOpenWhisper = { onSelectTab(1) },
                     onConnect = onConnect,
                     onDisconnect = onDisconnect,
                     onPauseCaptive = onPauseCaptive,
                     onResumeCaptive = onResumeCaptive
                 )
-                1 -> WhisperWebViewScreen(
-                    state = state,
+                1 -> WhisperNativeScreen(
+                    vpnState = state,
+                    isStandaloneWhisper = false,
+                    onShieldPillClick = { onSelectTab(0) },
                     onEnsureWhisperRunning = onEnsureWhisperRunning,
                     onRestartWhisper = onRestartWhisper,
+                    onLaunchQrScanner = onLaunchQrScanner,
+                    onPickAttachment = onPickAttachment,
+                    onRequestMicPermission = onRequestMicPermission,
+                    onSendSharedUriToThread = onSendSharedUriToThread,
                     onShowFileChooser = onShowFileChooser,
                     onRequestMediaPermission = onRequestMediaPermission,
                     onCancelPermissionRequest = onCancelPermissionRequest,
-                    onRegisterWhisperWebView = onRegisterWhisperWebView,
-                    onLaunchQrScanner = onLaunchQrScanner
+                    onRegisterWhisperWebView = onRegisterWhisperWebView
                 )
                 2 -> PrivacyAndDnsScreen(
                     state = state,
@@ -530,355 +847,14 @@ private fun QVeilRootApp(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun WhisperWebViewScreen(
-    state: QVeilUiState,
-    onEnsureWhisperRunning: () -> Unit,
-    onRestartWhisper: () -> Unit,
-    onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean,
-    onRequestMediaPermission: (PermissionRequest, Array<String>) -> Unit,
-    onCancelPermissionRequest: (PermissionRequest?) -> Unit,
-    onRegisterWhisperWebView: (WebView?) -> Unit,
-    onLaunchQrScanner: (String) -> Unit
-) {
-    var ready by remember { mutableStateOf(state.whisperReady) }
-    var probeAttempt by remember { mutableIntStateOf(0) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var downloadBridgeRef by remember { mutableStateOf<WhisperDownloadBridge?>(null) }
-    var qrBridgeRef by remember { mutableStateOf<WhisperQrBridge?>(null) }
-    var lastLoadedGeneration by remember { mutableLongStateOf(-1L) }
-
-    LaunchedEffect(state.whisperReady, probeAttempt) {
-        if (state.whisperReady) {
-            ready = true
-            return@LaunchedEffect
-        }
-        ready = false
-        if (probeAttempt == 0) {
-            onEnsureWhisperRunning()
-        } else {
-            onRestartWhisper()
-        }
-        for (i in 0 until 40) {
-            val ok = withContext(Dispatchers.IO) { QVeilEngineClient.isWhisperReady() }
-            if (ok) {
-                QVeilStateBus.update { it.copy(whisperReady = true) }
-                ready = true
-                return@LaunchedEffect
-            }
-            delay(250)
-        }
-    }
-
-    // Automatically reload the Whisper WebView whenever the watchdog restarts Whisper or VPN
-    // connect/disconnect switches QVEIL_UPSTREAM_SOCKS5 with a rotated session token.
-    LaunchedEffect(state.whisperGeneration, ready, webViewRef) {
-        val wv = webViewRef
-        if (ready && wv != null && lastLoadedGeneration != -1L && state.whisperGeneration != lastLoadedGeneration) {
-            lastLoadedGeneration = state.whisperGeneration
-            val tok = QVeilStateBus.whisperToken
-            wv.loadUrl(
-                QVeilEngineClient.whisperBootstrapUrl(tok),
-                mapOf("X-QVeil-Token" to tok)
-            )
-        }
-    }
-
-    BackHandler(enabled = webViewRef?.canGoBack() == true) {
-        webViewRef?.goBack()
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ObsidianBg)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(CardBg)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column {
-                Text(
-                    text = "WHISPER v3",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 1.2.sp
-                )
-                Text(
-                    text = "Loopback 127.0.0.1:${QVeilEngineClient.WHISPER_PORT} • ${if (state.whisperViaVpn) "via Q-Veil VPN" else "Direct"} • PQ E2EE",
-                    color = MutedSlate,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                OutlinedButton(
-                    onClick = { onLaunchQrScanner(QrScanMode.ANY.wireName) },
-                    border = BorderStroke(1.dp, QuantumCyan.copy(alpha = 0.55f)),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.QrCodeScanner,
-                        contentDescription = "Scan QR",
-                        tint = QuantumCyan,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "Scan QR",
-                        color = QuantumCyan,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                IconButton(
-                    onClick = {
-                        val wv = webViewRef
-                        if (wv != null && ready) {
-                            val tok = QVeilStateBus.whisperToken
-                            wv.loadUrl(
-                                QVeilEngineClient.whisperBootstrapUrl(tok),
-                                mapOf("X-QVeil-Token" to tok)
-                            )
-                        } else {
-                            probeAttempt++
-                        }
-                    }
-                ) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Reload Whisper", tint = QuantumCyan)
-                }
-            }
-        }
-
-        if (!ready) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    CircularProgressIndicator(color = QuantumCyan, modifier = Modifier.size(36.dp))
-                    Text(
-                        text = "Starting local Whisper v3 engine...",
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Binding encrypted Argon2id + XChaCha20-Poly1305 store on loopback 127.0.0.1:${QVeilEngineClient.WHISPER_PORT}",
-                        color = MutedSlate,
-                        fontSize = 12.sp
-                    )
-                    OutlinedButton(
-                        onClick = { probeAttempt++ },
-                        border = BorderStroke(1.dp, QuantumCyan.copy(alpha = 0.5f)),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text("Retry", color = QuantumCyan)
-                    }
-                }
-            }
-        } else {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { context ->
-                    WebView(context).apply {
-                        val cm = CookieManager.getInstance()
-                        cm.setAcceptCookie(true)
-                        cm.setAcceptThirdPartyCookies(this, false)
-
-                        val downloadBridge = WhisperDownloadBridge(context, this)
-                        downloadBridgeRef = downloadBridge
-                        addJavascriptInterface(downloadBridge, WhisperDownloadBridge.JS_INTERFACE_NAME)
-
-                        val qrBridge = WhisperQrBridge(this) { mode ->
-                            onLaunchQrScanner(mode)
-                        }
-                        qrBridgeRef = qrBridge
-                        addJavascriptInterface(qrBridge, WhisperQrBridge.JS_INTERFACE_NAME)
-
-                        setBackgroundColor(android.graphics.Color.parseColor("#070B12"))
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.allowFileAccess = false
-                        settings.allowContentAccess = false
-                        settings.mediaPlaybackRequiresUserGesture = false
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        settings.setSupportMultipleWindows(false)
-
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onShowFileChooser(
-                                webView: WebView?,
-                                filePathCallback: ValueCallback<Array<Uri>>?,
-                                fileChooserParams: FileChooserParams?
-                            ): Boolean {
-                                return onShowFileChooser(filePathCallback, fileChooserParams)
-                            }
-
-                            override fun onPermissionRequest(request: PermissionRequest?) {
-                                if (request == null) return
-                                if (!WhisperWebSecurity.isAllowedPermissionOriginUri(request.origin)) {
-                                    request.deny()
-                                    return
-                                }
-                                val requested = request.resources ?: emptyArray()
-                                val allowed = requested.filter {
-                                    it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
-                                        it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
-                                }.toTypedArray()
-                                if (allowed.isEmpty()) {
-                                    request.deny()
-                                    return
-                                }
-                                onRequestMediaPermission(request, allowed)
-                            }
-
-                            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
-                                onCancelPermissionRequest(request)
-                            }
-                        }
-
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(
-                                view: WebView?,
-                                url: String?,
-                                favicon: android.graphics.Bitmap?
-                            ) {
-                                downloadBridge.updateVerifiedPageUrl(url)
-                                qrBridge.updateVerifiedPageUrl(url)
-                                super.onPageStarted(view, url, favicon)
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                downloadBridge.updateVerifiedPageUrl(url)
-                                qrBridge.updateVerifiedPageUrl(url)
-                                if (WhisperWebSecurity.isAllowedWhisperNavigationUrl(url)) {
-                                    try {
-                                        CookieManager.getInstance().flush()
-                                    } catch (_: Exception) {}
-                                    view?.evaluateJavascript(WhisperDownloadBridge.PAGE_HELPER_JS, null)
-                                }
-                                super.onPageFinished(view, url)
-                            }
-
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                val uri = request?.url
-                                val isMainFrame = request?.isForMainFrame ?: true
-                                return when (WhisperWebSecurity.classifyNavigationUri(uri, isMainFrame)) {
-                                    WhisperWebSecurity.NavigationAction.ALLOW_IN_WEBVIEW -> false
-                                    WhisperWebSecurity.NavigationAction.OPEN_EXTERNAL_BROWSER -> {
-                                        if (uri != null) {
-                                            try {
-                                                val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-                                                    addCategory(Intent.CATEGORY_BROWSABLE)
-                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                }
-                                                context.startActivity(browserIntent)
-                                            } catch (_: Exception) {}
-                                        }
-                                        true
-                                    }
-                                    WhisperWebSecurity.NavigationAction.BLOCK -> true
-                                }
-                            }
-
-                            override fun shouldInterceptRequest(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): WebResourceResponse? {
-                                val uri = request?.url
-                                if (!WhisperWebSecurity.isAllowedWhisperSubresourceUri(uri)) {
-                                    return WebResourceResponse(
-                                        "text/plain",
-                                        "utf-8",
-                                        403,
-                                        "Forbidden",
-                                        emptyMap(),
-                                        ByteArrayInputStream(ByteArray(0))
-                                    )
-                                }
-                                return null
-                            }
-                        }
-
-                        setDownloadListener { url, _, contentDisposition, mimeType, _ ->
-                            if (url.isNullOrBlank()) return@setDownloadListener
-                            if (WhisperWebSecurity.isAllowedBlobUrl(url)) {
-                                val guessed = WhisperWebSecurity.sanitizeDownloadFileName(
-                                    URLUtil.guessFileName(url, contentDisposition, mimeType),
-                                    "whisper-file"
-                                )
-                                evaluateJavascript(
-                                    WhisperDownloadBridge.buildBlobDownloadEvalJs(url, guessed, mimeType),
-                                    null
-                                )
-                            } else if (WhisperWebSecurity.isAllowedWhisperNavigationUrl(url)) {
-                                WhisperDownloadManager.downloadLoopbackUrl(
-                                    context = context,
-                                    rawUrl = url,
-                                    suggestedFilename = null,
-                                    contentDisposition = contentDisposition,
-                                    mimeType = mimeType
-                                )
-                            } else {
-                                WhisperDownloadManager.showToast(context, "Blocked non-local download")
-                            }
-                        }
-
-                        val tok = QVeilStateBus.whisperToken
-                        lastLoadedGeneration = state.whisperGeneration
-                        loadUrl(
-                            QVeilEngineClient.whisperBootstrapUrl(tok),
-                            mapOf("X-QVeil-Token" to tok)
-                        )
-                        webViewRef = this
-                        onRegisterWhisperWebView(this)
-                    }
-                },
-                onRelease = { view ->
-                    if (webViewRef === view) {
-                        webViewRef = null
-                        onRegisterWhisperWebView(null)
-                    }
-                    downloadBridgeRef?.close()
-                    downloadBridgeRef = null
-                    qrBridgeRef?.close()
-                    qrBridgeRef = null
-                    try {
-                        view.removeJavascriptInterface(WhisperDownloadBridge.JS_INTERFACE_NAME)
-                        view.removeJavascriptInterface(WhisperQrBridge.JS_INTERFACE_NAME)
-                    } catch (_: Exception) {}
-                    view.stopLoading()
-                    view.destroy()
-                }
-            )
-        }
-    }
-}
-
 @Composable
 private fun ShieldHomeScreen(
     state: QVeilUiState,
+    whisperUnread: Int,
+    whisperContactCount: Int,
     updateVersion: String,
     updateReleaseUrl: String,
+    onOpenWhisper: () -> Unit,
     onConnect: (CircuitPreset) -> Unit,
     onDisconnect: () -> Unit,
     onPauseCaptive: () -> Unit,
@@ -1122,6 +1098,62 @@ private fun ShieldHomeScreen(
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Text("Resume Q-Veil Now (${pausedSec}s left)", color = ObsidianBg, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        // Integrated Whisper Encrypted Messenger Quick-Access Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardBg),
+            border = BorderStroke(
+                1.dp,
+                if (whisperUnread > 0) QuantumCyan.copy(alpha = 0.65f) else SubtleBorder
+            ),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onOpenWhisper)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = QuantumCyan.copy(alpha = 0.14f),
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, tint = QuantumCyan, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = "Whisper Encrypted Messenger",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = when {
+                                whisperUnread > 0 -> "$whisperUnread unread encrypted message${if (whisperUnread == 1) "" else "s"}"
+                                state.connected -> "PQ E2EE • Shielded via Q-Veil 2-Hop VPN"
+                                whisperContactCount > 0 -> "$whisperContactCount encrypted chat${if (whisperContactCount == 1) "" else "s"} ready"
+                                else -> "Zero-account PQ chats, voice notes & File Drop"
+                            },
+                            color = if (whisperUnread > 0) QuantumCyan else if (state.connected) ProtectedEmerald else MutedSlate,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Open Whisper", tint = QuantumCyan, modifier = Modifier.size(18.dp))
             }
         }
 
