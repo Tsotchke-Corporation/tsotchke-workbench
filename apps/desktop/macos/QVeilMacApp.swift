@@ -11,12 +11,12 @@ struct MacCircuitPreset: Identifiable, Equatable {
 
     static let all: [MacCircuitPreset] = [
         MacCircuitPreset(id: "auto", label: "Fastest Auto", subtitle: "Parallel RTT-probed 2-hop", preferGuard: "", preferExit: ""),
-        MacCircuitPreset(id: "us_ny", label: "New York (US East)", subtitle: "Stockholm Guard -> New York Exit", preferGuard: "SE", preferExit: "US-NY"),
-        MacCircuitPreset(id: "us_west", label: "San Jose (US West)", subtitle: "Stockholm Guard -> San Jose Exit", preferGuard: "SE", preferExit: "US-WEST"),
-        MacCircuitPreset(id: "se_sto", label: "Stockholm (Sweden)", subtitle: "San Jose Guard -> Stockholm Exit", preferGuard: "US-WEST", preferExit: "SE"),
+        MacCircuitPreset(id: "us_ny", label: "New York (US East)", subtitle: "Montreal Guard -> New York Exit", preferGuard: "CA", preferExit: "US-NY"),
+        MacCircuitPreset(id: "us_west", label: "San Jose (US West)", subtitle: "Montreal Guard -> San Jose Exit", preferGuard: "CA", preferExit: "US-WEST"),
+        MacCircuitPreset(id: "se_sto", label: "Stockholm (Sweden)", subtitle: "New York Guard -> Stockholm Exit", preferGuard: "US-NY", preferExit: "SE"),
         MacCircuitPreset(id: "se_ch", label: "Zurich (Switzerland)", subtitle: "Stockholm Guard -> Zurich Exit", preferGuard: "SE", preferExit: "CH"),
-        MacCircuitPreset(id: "nl_ams", label: "Amsterdam (NL)", subtitle: "San Jose Guard -> Amsterdam Exit", preferGuard: "US-WEST", preferExit: "NL"),
-        MacCircuitPreset(id: "ca_ymq", label: "Montreal (Canada)", subtitle: "San Jose Guard -> Montreal Exit", preferGuard: "US-WEST", preferExit: "CA"),
+        MacCircuitPreset(id: "nl_ams", label: "Amsterdam (NL)", subtitle: "New York Guard -> Amsterdam Exit", preferGuard: "US-NY", preferExit: "NL"),
+        MacCircuitPreset(id: "ca_ymq", label: "Montreal (Canada)", subtitle: "New York Guard -> Montreal Exit", preferGuard: "US-NY", preferExit: "CA"),
         MacCircuitPreset(id: "jp_tyo", label: "Tokyo (Japan)", subtitle: "San Jose Guard -> Tokyo Exit", preferGuard: "US-WEST", preferExit: "JP")
     ]
 }

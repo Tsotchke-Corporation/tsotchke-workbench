@@ -26,13 +26,13 @@ enum class CircuitPreset(
     val guardCoord: Pair<Float, Float>,
     val exitCoord: Pair<Float, Float>
 ) {
-    FASTEST_AUTO("auto", "Fastest Auto", "Parallel RTT-probed 2-hop", "", "", 0.15f to 0.38f, 0.28f to 0.36f),
-    US_NY("us_ny", "New York (US East)", "Stockholm Guard -> New York Exit", "SE", "US-NY", 0.53f to 0.23f, 0.28f to 0.36f),
-    US_WEST("us_west", "San Jose (US West)", "Stockholm Guard -> San Jose Exit", "SE", "US-WEST", 0.53f to 0.23f, 0.15f to 0.38f),
-    SWEDEN_STOCKHOLM("se_sto", "Stockholm (Sweden)", "San Jose Guard -> Stockholm Exit", "US-WEST", "SE", 0.15f to 0.38f, 0.53f to 0.23f),
+    FASTEST_AUTO("auto", "Fastest Auto", "Parallel RTT-probed 2-hop", "", "", 0.28f to 0.33f, 0.28f to 0.36f),
+    US_NY("us_ny", "New York (US East)", "Montreal Guard -> New York Exit", "CA", "US-NY", 0.28f to 0.33f, 0.28f to 0.36f),
+    US_WEST("us_west", "San Jose (US West)", "Montreal Guard -> San Jose Exit", "CA", "US-WEST", 0.28f to 0.33f, 0.15f to 0.38f),
+    SWEDEN_STOCKHOLM("se_sto", "Stockholm (Sweden)", "New York Guard -> Stockholm Exit", "US-NY", "SE", 0.28f to 0.36f, 0.53f to 0.23f),
     SWISS_PRIVACY("se_ch", "Zurich (Switzerland)", "Stockholm Guard -> Zurich Exit", "SE", "CH", 0.53f to 0.23f, 0.50f to 0.34f),
-    NETHERLANDS("nl_ams", "Amsterdam (NL)", "San Jose Guard -> Amsterdam Exit", "US-WEST", "NL", 0.15f to 0.38f, 0.49f to 0.30f),
-    CANADA_MONTREAL("ca_ymq", "Montreal (Canada)", "San Jose Guard -> Montreal Exit", "US-WEST", "CA", 0.15f to 0.38f, 0.28f to 0.33f),
+    NETHERLANDS("nl_ams", "Amsterdam (NL)", "New York Guard -> Amsterdam Exit", "US-NY", "NL", 0.28f to 0.36f, 0.49f to 0.30f),
+    CANADA_MONTREAL("ca_ymq", "Montreal (Canada)", "New York Guard -> Montreal Exit", "US-NY", "CA", 0.28f to 0.36f, 0.28f to 0.33f),
     JAPAN_TOKYO("jp_tyo", "Tokyo (Japan)", "San Jose Guard -> Tokyo Exit", "US-WEST", "JP", 0.15f to 0.38f, 0.85f to 0.38f);
 
     companion object {

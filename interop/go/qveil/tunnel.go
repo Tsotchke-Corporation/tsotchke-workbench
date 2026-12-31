@@ -137,9 +137,9 @@ func newAsyncStreamWriter(conn net.Conn) *asyncStreamWriter {
 func newAsyncStreamWriterPaused(conn net.Conn) *asyncStreamWriter {
 	w := &asyncStreamWriter{
 		conn: conn,
-		// 4 MiB byte cap strictly exceeds the 2 MiB expanded byte window regardless of frame size
-		// (even 10,000 x 200-byte frames = 2 MiB fits with zero overflow!).
-		maxBytes: 4 * 1024 * 1024,
+		// 6 MiB byte cap strictly exceeds the 4 MiB expanded byte window (512 KiB + 3.5 MiB)
+		// regardless of frame size (zero spurious overflow during high-BDP 4K/HLS bursts!).
+		maxBytes: 6 * 1024 * 1024,
 		done:     make(chan struct{}),
 	}
 	w.cond = sync.NewCond(&w.mu)
@@ -780,14 +780,13 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				continue
 			}
 			target := string(payload)
-			resolvedDest, err := e.resolveAllowedTarget(target)
-			if err != nil {
-				inFlightStreams.Add(-1)
-				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
-				continue
-			}
-			go func(streamID uint32, dest string) {
+			go func(streamID uint32, rawTarget string) {
 				defer inFlightStreams.Add(-1)
+				dest, err := e.resolveAllowedTarget(rawTarget)
+				if err != nil {
+					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
+					return
+				}
 				targetConn, err := net.DialTimeout("tcp", dest, 10*time.Second)
 				if err != nil {
 					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
@@ -893,7 +892,7 @@ func (e *ExitServer) handleSession(conn net.Conn) {
 				} else {
 					abortStream()
 				}
-			}(sid, resolvedDest)
+			}(sid, target)
 
 		case MsgStreamData:
 			mu.Lock()

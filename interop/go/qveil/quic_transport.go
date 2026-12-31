@@ -96,18 +96,18 @@ type QuicListener struct {
 	padCells bool
 }
 
-// defaultQuicConfig returns high-BDP QUIC transport parameters tuned for 3-hop
-// transatlantic video/bulk streaming (4-16 MiB stream, 8-32 MiB conn windows)
+// defaultQuicConfig returns high-BDP QUIC transport parameters tuned for multi-hop
+// 4K/HLS video & bulk streaming (8-32 MiB stream, 16-64 MiB conn windows)
 // with fast dead-peer detection (35s idle, 10s keepalive).
 func defaultQuicConfig() *quic.Config {
 	return &quic.Config{
 		MaxIdleTimeout:                 35 * time.Second,
 		KeepAlivePeriod:                10 * time.Second,
 		EnableDatagrams:                true, // RFC 9221 unreliable datagrams for zero-HoL L3 VPN!
-		InitialStreamReceiveWindow:     2 * 1024 * 1024,
-		MaxStreamReceiveWindow:         8 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 4 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     16 * 1024 * 1024,
+		InitialStreamReceiveWindow:     8 * 1024 * 1024,
+		MaxStreamReceiveWindow:         32 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 16 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     64 * 1024 * 1024,
 	}
 }
 

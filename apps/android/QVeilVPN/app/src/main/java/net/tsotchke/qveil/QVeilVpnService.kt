@@ -945,6 +945,10 @@ class QVeilVpnService : VpnService() {
             try {
                 sock = Socket("127.0.0.1", QVeilEngineClient.ENGINE_PORT)
                 sock.tcpNoDelay = true
+                try {
+                    sock.sendBufferSize = 2 * 1024 * 1024
+                    sock.receiveBufferSize = 2 * 1024 * 1024
+                } catch (_: Exception) {}
                 tunSocket = sock
                 val rawOut = sock.getOutputStream()
                 val req = "GET /api/tun/stream HTTP/1.1\r\n" +
@@ -979,7 +983,7 @@ class QVeilVpnService : VpnService() {
                 val tunIn = FileInputStream(pfd.fileDescriptor)
                 val tunOut = FileOutputStream(pfd.fileDescriptor)
                 val tunOutLock = Any()
-                val sockIn = DataInputStream(BufferedInputStream(rawIn, 65536))
+                val sockIn = DataInputStream(BufferedInputStream(rawIn, 262144))
 
                 val rxThread = Thread {
                     val rxBuf = ByteArray(2048)

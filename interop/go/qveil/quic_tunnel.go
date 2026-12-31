@@ -279,11 +279,17 @@ func (g *QuicGuardServer) handleSession(ctx context.Context, sess *Session, clie
 	go func() {
 		defer wg.Done()
 		defer sess.Close()
-		// Match exact inner cell capacity (4092B for Guard, 4046B for Middle) so 1 inner cell
-		// fits in 1 outer cell with ZERO 2x-4x cell splitting on 3-hop QUIC downloads!
-		readCap := CellSize - 4
-		if sess.cellSize > 4 && sess.cellSize-4 < readCap {
-			readCap = sess.cellSize - 4
+		// Align padded readCap with Exit's exact padded wire cell size (22B hdr + 4008B pt + 16B tag = 4046B)
+		// so every Exit cell maps 1:1 into an outer Guard cell with ZERO 1ms SetReadDeadline stalls and
+		// ZERO 46-byte cross-cell boundary splits on production Guards (where VoucherVerifier != nil).
+		// In non-padded Fast Mode, read up to 32 KiB jumbo frames cleanly.
+		const exitPaddedWireCell = binHeaderLen + 4008 + 16 // 4046 bytes
+		readCap := 32768
+		if sess.padCells {
+			readCap = exitPaddedWireCell
+			if sess.cellSize > 4 && sess.cellSize-4 < readCap {
+				readCap = sess.cellSize - 4
+			}
 		}
 		buf := make([]byte, readCap)
 		for {
@@ -562,14 +568,13 @@ func (e *QuicExitServer) handleSession(ctx context.Context, sess *Session, clien
 				continue
 			}
 			targetAddr := string(payload)
-			resolvedDest, err := helper.resolveAllowedTarget(targetAddr)
-			if err != nil {
-				inFlightStreams.Add(-1)
-				_ = sess.SendFrame(MsgStreamOpenEr, sid, []byte(err.Error()))
-				continue
-			}
-			go func(streamID uint32, dest string) {
+			go func(streamID uint32, rawTarget string) {
 				defer inFlightStreams.Add(-1)
+				dest, err := helper.resolveAllowedTarget(rawTarget)
+				if err != nil {
+					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
+					return
+				}
 				target, err := net.DialTimeout("tcp", dest, 10*time.Second)
 				if err != nil {
 					_ = sess.SendFrame(MsgStreamOpenEr, streamID, []byte(err.Error()))
@@ -667,7 +672,7 @@ func (e *QuicExitServer) handleSession(ctx context.Context, sess *Session, clien
 				} else {
 					abortStream()
 				}
-			}(sid, resolvedDest)
+			}(sid, targetAddr)
 
 		case MsgStreamData:
 			mu.Lock()

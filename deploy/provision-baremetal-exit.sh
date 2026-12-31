@@ -53,6 +53,15 @@ iptables -t nat -C PREROUTING -i "\$WAN" -p udp --dport 443 -j REDIRECT --to-por
   iptables -t nat -A PREROUTING -i "\$WAN" -p udp --dport 443 -j REDIRECT --to-ports 8443
 iptables -t nat -C POSTROUTING -s 10.77.0.0/16 -o "\$WAN" -j MASQUERADE 2>/dev/null || \
   iptables -t nat -A POSTROUTING -s 10.77.0.0/16 -o "\$WAN" -j MASQUERADE
+# TCP MSS clamping on qveil0 (MTU 1280 -> MSS 1240) prevents CDN PMTUD blackholes & IpFragFails
+iptables -t mangle -C FORWARD -i qveil0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
+  iptables -t mangle -A FORWARD -i qveil0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+iptables -t mangle -C FORWARD -o qveil0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
+  iptables -t mangle -A FORWARD -o qveil0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+ip6tables -t mangle -C FORWARD -i qveil0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
+  ip6tables -t mangle -A FORWARD -i qveil0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+ip6tables -t mangle -C FORWARD -o qveil0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
+  ip6tables -t mangle -A FORWARD -o qveil0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 # Hardened Exit SSRF, client-to-client isolation, and anti-spam firewall on qveil0
 iptables -C INPUT -i qveil0 -j DROP 2>/dev/null || \
   iptables -I INPUT 1 -i qveil0 -j DROP
@@ -92,7 +101,7 @@ Wants=network-online.target
 Type=simple
 ExecStartPre=/usr/local/bin/qveil-443-redirect.sh
 ExecStart=/usr/local/bin/qveild -mode exit -listen :8443 -exit-tun qveil0 -identity-key /etc/qveil/exit-identity.json -descriptor-out /run/qveil/descriptor.json -public-addr ${PUBLIC_IP}:8443 -jurisdiction ${JURISDICTION} -asn ${ASN}
-ExecStartPost=/bin/bash -c 'for i in 1 2 3 4 5 6 7 8 9 10; do ip link show qveil0 >/dev/null 2>&1 && break; sleep 0.5; done; ip addr replace 10.77.0.1/16 dev qveil0 && ip link set dev qveil0 mtu 1280 up'
+ExecStartPost=/bin/bash -c 'for i in 1 2 3 4 5 6 7 8 9 10; do ip link show qveil0 >/dev/null 2>&1 && break; sleep 0.5; done; ip addr replace 10.77.0.1/16 dev qveil0 && ip link set dev qveil0 mtu 1280 txqueuelen 2000 up'
 Environment=QVEIL_QUIC_SNI=${SNI_HOST}
 Restart=always
 RestartSec=2

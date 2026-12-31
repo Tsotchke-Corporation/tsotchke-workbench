@@ -85,7 +85,7 @@ func (r *ExitKernelTUNRouter) RegisterSession(replyFn func(ipPkt []byte) error) 
 		router:     r,
 		assignedIP: ip,
 		replyFn:    replyFn,
-		txCh:       make(chan []byte, 512),
+		txCh:       make(chan []byte, 4096),
 	}
 	s.clientIP.Store(binary.BigEndian.Uint32([]byte{10, 77, 0, 2}))
 	r.sessions[ip] = s
@@ -298,7 +298,37 @@ func (s *ExitKernelSession) InjectFromClient(pkt []byte) error {
 	return err
 }
 
+func (r *ExitKernelTUNRouter) dispatchDownlinkPacket(raw []byte) {
+	if len(raw) < 20 || (raw[0]>>4) != 4 {
+		return
+	}
+	dst := [4]byte{raw[16], raw[17], raw[18], raw[19]}
+	r.mu.RLock()
+	s := r.sessions[dst]
+	if s != nil && !s.closed.Load() {
+		pkt := make([]byte, len(raw))
+		copy(pkt, raw)
+		var cip [4]byte
+		binary.BigEndian.PutUint32(cip[:], s.clientIP.Load())
+		rewriteIPv4AddrAndChecksums(pkt, 16, cip)
+		select {
+		case s.txCh <- pkt:
+		default: // Drop tail on saturated session queue — never stall other sessions on qveil0!
+		}
+	}
+	r.mu.RUnlock()
+}
+
 func (r *ExitKernelTUNRouter) readLoop() {
+	if bd, ok := r.dev.(BatchPacketDevice); ok {
+		for !r.closed.Load() {
+			err := bd.ReadPacketsBatch(r.dispatchDownlinkPacket)
+			if err != nil && r.closed.Load() {
+				return
+			}
+		}
+		return
+	}
 	buf := make([]byte, 2048)
 	for !r.closed.Load() {
 		n, err := r.dev.ReadPacket(buf)
@@ -308,24 +338,10 @@ func (r *ExitKernelTUNRouter) readLoop() {
 			}
 			continue
 		}
-		if n < 20 || (buf[0]>>4) != 4 {
+		if n < 20 {
 			continue
 		}
-		dst := [4]byte{buf[16], buf[17], buf[18], buf[19]}
-		r.mu.RLock()
-		s := r.sessions[dst]
-		if s != nil && !s.closed.Load() {
-			pkt := make([]byte, n)
-			copy(pkt, buf[:n])
-			var cip [4]byte
-			binary.BigEndian.PutUint32(cip[:], s.clientIP.Load())
-			rewriteIPv4AddrAndChecksums(pkt, 16, cip)
-			select {
-			case s.txCh <- pkt:
-			default: // Drop tail on saturated session queue — never stall other sessions on qveil0!
-			}
-		}
-		r.mu.RUnlock()
+		r.dispatchDownlinkPacket(buf[:n])
 	}
 }
 

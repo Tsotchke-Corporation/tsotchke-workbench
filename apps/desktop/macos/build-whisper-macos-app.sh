@@ -28,7 +28,7 @@ esac
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
-ICON_SRC="$REPO/apps/assets/AppIcon.icns"
+ICON_SRC="$REPO/apps/assets/WhisperAppIcon.icns"
 if [[ ! -f "$ICON_SRC" ]]; then
   echo "ERROR: Missing macOS icon asset: $ICON_SRC" >&2
   exit 1

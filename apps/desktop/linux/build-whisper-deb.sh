@@ -24,7 +24,7 @@ OUT_DIR="${4:-$REPO/dist/qveil-release}"
 DESKTOP_SRC="$REPO/apps/desktop/linux/qveil-whisper.desktop"
 LAUNCHER_SRC="$REPO/apps/desktop/linux/qveil-whisper-desktop.sh"
 GTK_SRC="$REPO/apps/desktop/linux/qveil-whisper-gtk.c"
-ICON_SRC="$REPO/apps/assets/qveil-icon-256.png"
+ICON_SRC="$REPO/apps/assets/qveil-whisper-icon-256.png"
 
 if [[ ! -f "$DESKTOP_SRC" ]]; then
   echo "ERROR: Missing desktop entry: $DESKTOP_SRC" >&2

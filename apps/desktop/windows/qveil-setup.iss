@@ -26,14 +26,15 @@ Source: "..\..\..\dist\qveil-release\qveil-v{#MyAppVersion}-windows-amd64\qveil-
 Source: "qveil-whisper-desktop.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qveil-whisper-launch.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\qveil-icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\assets\qveil-whisper-icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\dist\qveil-release\qveil-v{#MyAppVersion}-windows-amd64\qveil-voucher-mint.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\dist\qveil-release\qveil-v{#MyAppVersion}-windows-amd64\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Q-Veil VPN"; Filename: "{app}\qveil-ui.exe"; Parameters: "-listen 127.0.0.1:9443"; IconFilename: "{app}\qveil-icon.ico"
-Name: "{group}\Q-Veil Whisper"; Filename: "wscript.exe"; Parameters: "//B ""{app}\qveil-whisper-launch.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\qveil-icon.ico"
+Name: "{group}\Q-Veil Whisper"; Filename: "wscript.exe"; Parameters: "//B ""{app}\qveil-whisper-launch.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\qveil-whisper-icon.ico"
 Name: "{autodesktop}\Q-Veil VPN"; Filename: "{app}\qveil-ui.exe"; Parameters: "-listen 127.0.0.1:9443"; IconFilename: "{app}\qveil-icon.ico"
-Name: "{autodesktop}\Q-Veil Whisper"; Filename: "wscript.exe"; Parameters: "//B ""{app}\qveil-whisper-launch.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\qveil-icon.ico"
+Name: "{autodesktop}\Q-Veil Whisper"; Filename: "wscript.exe"; Parameters: "//B ""{app}\qveil-whisper-launch.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\qveil-whisper-icon.ico"
 
 [Run]
 Filename: "{app}\qveil-ui.exe"; Parameters: "-listen 127.0.0.1:9443"; Description: "Launch Q-Veil Post-Quantum VPN"; Flags: nowait postinstall skipifsilent

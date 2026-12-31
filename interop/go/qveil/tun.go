@@ -27,16 +27,30 @@ type PacketDevice interface {
 	Close() error
 }
 
+// BatchPacketDevice is an optional high-throughput extension for OS TUN devices (e.g. Linux
+// IFF_VNET_HDR + GSO/TSO/USO via wireguard/tun) that deliver up to BatchSize() coalesced
+// segments per Read() syscall. Passing len(bufs) >= BatchSize() eliminates ErrTooManySegments
+// drops on multi-segment TCP/UDP video bursts!
+type BatchPacketDevice interface {
+	PacketDevice
+	ReadPacketsBatch(fn func(pkt []byte)) error
+}
+
 // OSTunDevice wraps golang.zx2c4.com/wireguard/tun for macOS utun, Linux IFF_TUN, and Windows Wintun.
 type OSTunDevice struct {
-	dev      tun.Device
-	name     string
-	mtu      int
-	offset   int
-	rmu      sync.Mutex
-	wmu      sync.Mutex
-	readBuf  []byte
-	writeBuf []byte
+	dev          tun.Device
+	name         string
+	mtu          int
+	offset       int
+	batchSize    int
+	bufCap       int
+	rmu          sync.Mutex
+	wmu          sync.Mutex
+	readBufs     [][]byte
+	readSizes    []int
+	pendingIdx   int
+	pendingCount int
+	writeBuf     []byte
 }
 
 // OpenOSTunDevice opens a real OS Layer-3 TUN interface (requires root / CAP_NET_ADMIN).
@@ -54,36 +68,97 @@ func OpenOSTunDevice(name string, mtu int) (*OSTunDevice, error) {
 		_ = dev.Close()
 		return nil, err
 	}
+	return newOSTunDevice(dev, actualName, mtu), nil
+}
+
+func newOSTunDevice(dev tun.Device, actualName string, mtu int) *OSTunDevice {
+	const offset = 32 // >= 16B for macOS/BSD utun header AND >= 10B for Linux virtioNetHdrLen
+	batchSize := dev.BatchSize()
+	if batchSize < 1 {
+		batchSize = 1
+	}
+	if batchSize > 256 {
+		batchSize = 256
+	}
+	bufCap := mtu + 256
+	if bufCap < 4096 {
+		bufCap = 4096
+	}
+	readBufs := make([][]byte, batchSize)
+	backing := make([]byte, batchSize*(offset+bufCap))
+	for i := 0; i < batchSize; i++ {
+		start := i * (offset + bufCap)
+		readBufs[i] = backing[start : start+offset+bufCap]
+	}
 	return &OSTunDevice{
-		dev:    dev,
-		name:   actualName,
-		mtu:    mtu,
-		offset: 16, // wireguard/tun requires >= 4 bytes leading headroom on macOS/BSD
-	}, nil
+		dev:       dev,
+		name:      actualName,
+		mtu:       mtu,
+		offset:    offset,
+		batchSize: batchSize,
+		bufCap:    bufCap,
+		readBufs:  readBufs,
+		readSizes: make([]int, batchSize),
+	}
 }
 
 func (d *OSTunDevice) Name() string { return d.name }
 func (d *OSTunDevice) MTU() int     { return d.mtu }
 func (d *OSTunDevice) Close() error { return d.dev.Close() }
 
+// ReadPacketsBatch reads a full GSO/GRO-split batch (up to dev.BatchSize(), 128 on Linux)
+// in one syscall and invokes fn for every non-empty packet without dropping coalesced bursts.
+func (d *OSTunDevice) ReadPacketsBatch(fn func(pkt []byte)) error {
+	d.rmu.Lock()
+	defer d.rmu.Unlock()
+	if d.pendingIdx < d.pendingCount {
+		for i := d.pendingIdx; i < d.pendingCount; i++ {
+			if sz := d.readSizes[i]; sz > 0 {
+				fn(d.readBufs[i][d.offset : d.offset+sz])
+			}
+		}
+		d.pendingIdx = 0
+		d.pendingCount = 0
+		return nil
+	}
+	n, err := d.dev.Read(d.readBufs, d.readSizes, d.offset)
+	for i := 0; i < n; i++ {
+		if sz := d.readSizes[i]; sz > 0 {
+			fn(d.readBufs[i][d.offset : d.offset+sz])
+		}
+	}
+	return err
+}
+
 func (d *OSTunDevice) ReadPacket(dst []byte) (int, error) {
 	d.rmu.Lock()
 	defer d.rmu.Unlock()
-	need := d.offset + len(dst)
-	if len(d.readBuf) < need {
-		d.readBuf = make([]byte, need)
-	}
-	bufs := [][]byte{d.readBuf[:need]}
-	sizes := []int{0}
-	n, err := d.dev.Read(bufs, sizes, d.offset)
-	if err != nil {
-		return 0, err
-	}
-	if n == 0 || sizes[0] <= 0 {
+	for {
+		if d.pendingIdx < d.pendingCount {
+			sz := d.readSizes[d.pendingIdx]
+			idx := d.pendingIdx
+			d.pendingIdx++
+			if d.pendingIdx >= d.pendingCount {
+				d.pendingIdx = 0
+				d.pendingCount = 0
+			}
+			if sz <= 0 {
+				continue
+			}
+			return copy(dst, d.readBufs[idx][d.offset:d.offset+sz]), nil
+		}
+		n, err := d.dev.Read(d.readBufs, d.readSizes, d.offset)
+		if n > 0 {
+			d.pendingIdx = 0
+			d.pendingCount = n
+			// Drain valid packets first even if a partial batch error occurred.
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
 		return 0, nil
 	}
-	copied := copy(dst, d.readBuf[d.offset:d.offset+sizes[0]])
-	return copied, nil
 }
 
 func (d *OSTunDevice) WritePacket(pkt []byte) (int, error) {
@@ -287,8 +362,8 @@ func StartClientTUNBridge(dev PacketDevice, vpn *ClientVPN) *ClientTUNBridge {
 	b := &ClientTUNBridge{
 		Dev:    dev,
 		VPN:    vpn,
-		rxCh:   make(chan []byte, 512),
-		txCh:   make(chan []byte, 512),
+		rxCh:   make(chan []byte, 4096),
+		txCh:   make(chan []byte, 4096),
 		stopCh: make(chan struct{}),
 	}
 	vpn.SetPacketHandler(func(ipPkt []byte) {
@@ -392,8 +467,10 @@ func (b *ClientTUNBridge) txBatchLoop() {
 			return
 		default:
 		}
-		// Interactive UDP/ICMP packets bypass batching to hit RFC 9221 QUIC DATAGRAM immediately!
-		if pkt[9] != 6 {
+		// When the raw-UDP L3 fast-path (:8444) is active, route ALL IPv4 packets (including TCP!)
+		// straight over 8 MiB-buffered raw UDP (zero TCP-over-TCP, zero cell-batching delay!).
+		// Otherwise interactive UDP/ICMP packets bypass batching to hit RFC 9221 QUIC DATAGRAM immediately.
+		if b.VPN.HasUDPFastPath() || pkt[9] != 6 {
 			if err := b.VPN.SendIPPacket(pkt); err != nil {
 				_ = b.Close()
 				return
@@ -412,7 +489,7 @@ func (b *ClientTUNBridge) txBatchLoop() {
 				if !ok {
 					goto flush
 				}
-				if next[9] != 6 {
+				if b.VPN.HasUDPFastPath() || next[9] != 6 {
 					// Flush pending TCP batch then send UDP/ICMP immediately
 					if count == 1 {
 						_ = b.VPN.SendIPPacket(first)

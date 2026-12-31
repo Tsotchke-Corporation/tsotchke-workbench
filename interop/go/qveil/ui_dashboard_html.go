@@ -66,12 +66,12 @@ const desktopDashboardHTML = `<!doctype html>
 
     <div class="countries" id="country-pills">
       <button class="pill-btn active" onclick="pickRoute('', '', this)">🌍 Fastest Auto</button>
-      <button class="pill-btn" onclick="pickRoute('SE', 'US-NY', this)">🇺🇸 New York</button>
-      <button class="pill-btn" onclick="pickRoute('SE', 'US-WEST', this)">🇺🇸 San Jose</button>
-      <button class="pill-btn" onclick="pickRoute('US-WEST', 'SE', this)">🇸🇪 Stockholm</button>
+      <button class="pill-btn" onclick="pickRoute('CA', 'US-NY', this)">🇺🇸 New York</button>
+      <button class="pill-btn" onclick="pickRoute('CA', 'US-WEST', this)">🇺🇸 San Jose</button>
+      <button class="pill-btn" onclick="pickRoute('US-NY', 'SE', this)">🇸🇪 Stockholm</button>
       <button class="pill-btn" onclick="pickRoute('SE', 'CH', this)">🇨🇭 Zurich</button>
-      <button class="pill-btn" onclick="pickRoute('US-WEST', 'NL', this)">🇳🇱 Amsterdam</button>
-      <button class="pill-btn" onclick="pickRoute('US-WEST', 'CA', this)">🇨🇦 Montreal</button>
+      <button class="pill-btn" onclick="pickRoute('US-NY', 'NL', this)">🇳🇱 Amsterdam</button>
+      <button class="pill-btn" onclick="pickRoute('US-NY', 'CA', this)">🇨🇦 Montreal</button>
       <button class="pill-btn" onclick="pickRoute('US-WEST', 'JP', this)">🇯🇵 Tokyo</button>
     </div>
 
@@ -105,7 +105,7 @@ const desktopDashboardHTML = `<!doctype html>
     <summary>Private Selene AI Chat (<span id="credit-balance">Credits: $0.00</span>)</summary>
     <div class="grid" style="margin-top:8px;">
       <div><label>ZK-Proxy Endpoint</label><input id="zkProxyUrl" value="http://127.0.0.1:8090" /></div>
-      <div><label>Model</label><input id="zkModel" value="mothra-selene" /></div>
+      <div><label>Model</label><input id="zkModel" value="selene-1" /></div>
     </div>
     <div class="row" style="margin-top:8px;justify-content:stretch;">
       <input id="zkPrompt" placeholder="Ask Private Selene anything (zero login, blind credits)..." style="flex:1;" />
@@ -442,7 +442,7 @@ async function sendPrivateSelene() {
         model: document.getElementById('zkModel').value.trim(),
         minMicrocredits: 100000,
         body: {
-          model: document.getElementById('zkModel').value.trim() || 'mothra-selene',
+          model: document.getElementById('zkModel').value.trim() || 'selene-1',
           stream: true,
           messages: [{ role: 'user', content: prompt }]
         }

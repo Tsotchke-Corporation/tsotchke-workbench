@@ -1840,6 +1840,11 @@ func (d *DesktopController) Handler() http.Handler {
 		if err != nil {
 			return
 		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetReadBuffer(2 * 1024 * 1024)
+			_ = tc.SetWriteBuffer(2 * 1024 * 1024)
+		}
 		_, _ = bufrw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: qveil-l3-tun\r\nConnection: Upgrade\r\n\r\n")
 		_ = bufrw.Flush()
 		pktConn := NewLengthPrefixedPacketConn(&hijackBufferedConn{r: bufrw.Reader, Conn: conn})
@@ -1852,7 +1857,7 @@ func (d *DesktopController) Handler() http.Handler {
 		// while connected seamlessly rebinds the new ClientVPN with 0ms TUN teardown/reconnect!
 		d.tunStreamActive.Store(true)
 		defer d.tunStreamActive.Store(false)
-		rxCh := make(chan []byte, 512)
+		rxCh := make(chan []byte, 4096)
 		rxDone := make(chan struct{})
 		go func() {
 			defer close(rxDone)
@@ -1885,7 +1890,7 @@ func (d *DesktopController) Handler() http.Handler {
 		// (eliminating 102x TCP ACK padding amplification) while sending UDP/ICMP immediately
 		// over RFC 9221 QUIC DATAGRAM for zero HoL blocking!
 		// Dynamically reads d.currentVPN() so city hot-switches keep /api/tun/stream alive!
-		txCh := make(chan []byte, 512)
+		txCh := make(chan []byte, 4096)
 		txDone := make(chan struct{})
 		go func() {
 			defer close(txDone)

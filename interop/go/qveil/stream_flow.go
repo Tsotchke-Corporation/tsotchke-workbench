@@ -21,10 +21,10 @@ import (
 const (
 	// Start every stream at 512 KiB so older v1.5.8 clients (256-frame buffer) NEVER overflow
 	// when talking to v1.6.0+ relays. Newer v1.6.0+ clients immediately grant ExpandedStreamWindowBoost
-	// (+1.5 MiB = 2 MiB active window) upon stream open for full high-BDP throughput.
+	// (+3.5 MiB = 4 MiB active window) upon stream open for full high-BDP video/HLS throughput.
 	DefaultStreamInitialWindow      uint32 = 512 * 1024
-	ExpandedStreamWindowBoost       uint32 = 1536 * 1024
-	DefaultWindowReplenishThreshold uint32 = 64 * 1024 // Emit MsgStreamWindow every 64 KiB written
+	ExpandedStreamWindowBoost       uint32 = 3584 * 1024
+	DefaultWindowReplenishThreshold uint32 = 128 * 1024 // Emit MsgStreamWindow every 128 KiB written
 	MaxStreamWindowCredit           uint32 = 8 * 1024 * 1024
 )
 
@@ -150,8 +150,8 @@ func NewWindowReplenisher(sess *Session, streamID uint32, threshold uint32) func
 // ============================================================================
 
 const (
-	DefaultDRRQuantum       uint32 = 16 * 1024       // 16 KiB quantum (~4 Q-Veil cells) per round
-	DefaultDRRCircuitBudget int64  = 8 * 1024 * 1024 // 8 MiB max queued bytes across all streams
+	DefaultDRRQuantum       uint32 = 64 * 1024        // 64 KiB quantum (~16 Q-Veil cells) per round
+	DefaultDRRCircuitBudget int64  = 16 * 1024 * 1024 // 16 MiB max queued bytes across all streams
 )
 
 type drrFrame struct {

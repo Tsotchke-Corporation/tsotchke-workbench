@@ -1107,12 +1107,12 @@ const whisperDashboardHTML = `<!doctype html>
         <span id="vpn-exit-ip" class="vpn-exit-ip" hidden></span>
         <select id="vpn-city" class="vpn-city" aria-label="VPN Exit City">
           <option value="|">Fastest Auto</option>
-          <option value="SE|US-NY">New York</option>
-          <option value="SE|US-WEST">San Jose</option>
-          <option value="US-WEST|SE">Stockholm</option>
+          <option value="CA|US-NY">New York</option>
+          <option value="CA|US-WEST">San Jose</option>
+          <option value="US-NY|SE">Stockholm</option>
           <option value="SE|CH">Z&#252;rich</option>
-          <option value="US-WEST|NL">Amsterdam</option>
-          <option value="US-WEST|CA">Montr&#233;al</option>
+          <option value="US-NY|NL">Amsterdam</option>
+          <option value="US-NY|CA">Montr&#233;al</option>
           <option value="US-WEST|JP">Tokyo</option>
         </select>
         <button id="btn-vpn-toggle" class="vpn-toggle-btn">Connect</button>
