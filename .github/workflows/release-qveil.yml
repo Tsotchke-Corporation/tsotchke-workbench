@@ -38,6 +38,8 @@ jobs:
           bash apps/desktop/linux/build-deb.sh "$VER" arm64 "" interop/go/dist
           bash apps/desktop/linux/build-whisper-deb.sh "$VER" amd64 "" interop/go/dist
           bash apps/desktop/linux/build-whisper-deb.sh "$VER" arm64 "" interop/go/dist
+      - name: Remove partial SHA256SUMS.txt before attestation & release upload
+        run: rm -f -- interop/go/dist/SHA256SUMS.txt
       - name: Generate SLSA Build Provenance Attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -463,17 +465,24 @@ jobs:
     needs: [build-and-release, build-windows-installer, build-android-apk, build-macos-app]
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download all release assets and publish complete SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/release-sums
-          cd /tmp/release-sums
+          STAGE="${RUNNER_TEMP}/release-sums"
+          rm -rf -- "$STAGE"
+          mkdir -p "$STAGE" "${GITHUB_WORKSPACE}"
+          cd "$STAGE"
           gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --pattern '*'
-          rm -f -- SHA256SUMS.txt /tmp/SHA256SUMS.txt
-          LC_ALL=C sh -c 'sha256sum -- * | sort -k2' > /tmp/SHA256SUMS.txt
-          mv /tmp/SHA256SUMS.txt SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          gh release upload "${GITHUB_REF_NAME}" SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
+          rm -f -- SHA256SUMS.txt "${GITHUB_WORKSPACE}/SHA256SUMS.txt"
+          LC_ALL=C sh -c 'sha256sum -- * | sort -k2' > "${GITHUB_WORKSPACE}/SHA256SUMS.txt"
+          cat "${GITHUB_WORKSPACE}/SHA256SUMS.txt"
+          gh release upload "${GITHUB_REF_NAME}" "${GITHUB_WORKSPACE}/SHA256SUMS.txt" --repo "${GITHUB_REPOSITORY}" --clobber
+      - name: Generate SLSA Build Provenance Attestation (Final SHA256SUMS.txt)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: SHA256SUMS.txt
