@@ -20,8 +20,6 @@
   const OUTGOING_TTL_MS = 10 * 60 * 1000; // Expire genuinely IDLE outbound transfers after 10 min of inactivity
   const OPFS_WORKER_URL = '/qveil_opfs_worker.js?v=20270101a';
   const SW_URL = '/qveil_drop_sw.js?v=20270101a';
-  const WALL_SUBSCRIBE_URL = 'https://vpn.tsotchke.net/#pricing';
-  const CONVERSION_BANNER_HTML = '<div class="conv-banner"><span>Verified end-to-end post-quantum transfer.</span><a href="https://vpn.tsotchke.net/#pricing" target="_blank" rel="noopener">Get Q-Veil VPN + Whisper + 2 GB Offline Drops &rarr;</a></div>';
   const OPFS_MAIN_INIT_TIMEOUT_MS = 8_000;
   const OPFS_WORKER_INIT_TIMEOUT_MS = 15_000;
   const OPFS_WORKER_OP_TIMEOUT_MS = 60_000;
@@ -61,7 +59,6 @@
   let pendingInvite = null;
   let activeBroadcastMeta = null;
   let activeAsyncUpload = null;
-  let activeWallStatus = null;
   let swRegistrationPromise = null;
   let heartbeatController = null;
   let activeHeartbeatCount = 0;
@@ -1415,7 +1412,7 @@
     const dlId = 'dl-' + st.transferId;
     appendMsg(
       'peer',
-      `<strong>Encrypted File Received:</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>${CONVERSION_BANNER_HTML}`
+      `<strong>Encrypted File Received:</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks) · Per-Chunk SHA-256 Verified<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
     );
     await triggerAutoDownload({
       url,
@@ -1510,7 +1507,7 @@
       const dlId = 'dl-' + st.transferId;
       appendMsg(
         'peer',
-        `<strong>Encrypted File Ready (OPFS Worker Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>${CONVERSION_BANNER_HTML}`
+        `<strong>Encrypted File Ready (OPFS Worker Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
       );
       const dlAnchor = $(dlId);
       if (dlAnchor) {
@@ -1649,44 +1646,6 @@
       }
     } catch (_e) {}
     return { roomId: trimmed, ik: '', pinRequired: false, mode: 'p2p', bk: '', jt: '', ct: '' };
-  }
-
-  function countLeadingZeroBitsBytes(u8) {
-    let bits = 0;
-    for (let i = 0; i < u8.length; i++) {
-      if (u8[i] === 0) bits += 8;
-      else { bits += Math.clz32(u8[i]) - 24; break; }
-    }
-    return bits;
-  }
-
-  async function solveBrowserPowChallenge(challenge, bits, onProgress = null) {
-    const enc = new TextEncoder();
-    for (let nonce = 0; nonce < 12_000_000; nonce++) {
-      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(`${challenge}:${nonce}`)));
-      if (countLeadingZeroBitsBytes(hash) >= bits) return String(nonce);
-      if ((nonce & 255) === 255) {
-        if (typeof onProgress === 'function') onProgress(nonce + 1);
-        await new Promise((r) => setTimeout(r, 0));
-      }
-    }
-    throw new Error('PoW search exceeded iteration limit');
-  }
-
-  async function requestRoomJoinToken(roomId, baseUrl = '', fetchImpl = (typeof fetch === 'function' ? fetch : null)) {
-    if (!fetchImpl || !roomId) return '';
-    try {
-      const resp = await fetchImpl(`${String(baseUrl || '').replace(/\/+$/, '')}/api/qveil/wall/room-invite`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roomId }),
-      });
-      if (!resp.ok) return '';
-      const data = await resp.json();
-      return (data && typeof data.joinToken === 'string' && data.joinToken.trim()) ? data.joinToken.trim() : '';
-    } catch (_e) {
-      return '';
-    }
   }
 
   function appendMsg(kind, htmlText) {
@@ -2780,7 +2739,7 @@
           const dlId = 'dl-' + st.transferId;
           appendMsg(
             'peer',
-            `<strong>Encrypted File Ready (OPFS Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>${CONVERSION_BANNER_HTML}`
+            `<strong>Encrypted File Ready (OPFS Zero-RAM Disk Stream · Saved Offline):</strong> ${esc(safeName)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;15 MB RAM)<br/><a id="${esc(dlId)}" href="${url}" download="${esc(safeName)}" style="color:#22d3ee;">Download Decrypted File ↓</a>`
           );
           const dlAnchor = $(dlId);
           if (dlAnchor) {
@@ -2803,7 +2762,7 @@
           rememberBoundedId(completedIncomingIds, st.transferId);
           appendMsg(
             'peer',
-            `<strong>Encrypted File Saved Directly to Disk:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;5 MB RAM)${CONVERSION_BANNER_HTML}`
+            `<strong>Encrypted File Saved Directly to Disk:</strong> ${esc(st.name)} (${formatSize(st.size)} · ${st.totalChunks} PQ chunks · Per-Chunk SHA-256 Verified · &lt;5 MB RAM)`
           );
         }
       } finally {
@@ -3418,13 +3377,6 @@
                 const viewerLink = buildBroadcastInviteUrl(activeBroadcastMeta);
                 if ($('broadcast-invite-link')) $('broadcast-invite-link').textContent = viewerLink;
                 if ($('invite-link')) $('invite-link').textContent = viewerLink;
-                requestRoomJoinToken(roomId).then((jt) => {
-                  if (!jt || !activeBroadcastMeta || activeBroadcastMeta.roomId !== roomId) return;
-                  activeBroadcastMeta.joinToken = jt;
-                  const withJt = buildBroadcastInviteUrl(activeBroadcastMeta);
-                  if ($('broadcast-invite-link')) $('broadcast-invite-link').textContent = withJt;
-                  if ($('invite-link')) $('invite-link').textContent = withJt;
-                }).catch(() => {});
                 if ($('broadcast-invite-box')) $('broadcast-invite-box').classList.remove('hidden');
                 if ($('broadcast-pin-note')) {
                   if (pairingPin) {
@@ -4325,8 +4277,7 @@
       try {
         const c = await startRoom(id, 'initiator', { pairingPin: pin });
         const ikHash = c.getInitiatorKeyHash() || '';
-        const jt = await requestRoomJoinToken(id);
-        const link = `${location.origin}/drop#r=${encodeURIComponent(id)}&ik=${encodeURIComponent(ikHash)}${jt ? `&jt=${encodeURIComponent(jt)}` : ''}${pin ? '&pin=1' : ''}`;
+        const link = `${location.origin}/drop#r=${encodeURIComponent(id)}&ik=${encodeURIComponent(ikHash)}${pin ? '&pin=1' : ''}`;
         $('invite-link').textContent = link;
         if (pin) {
           $('invite-pin-val').textContent = pin;
@@ -4460,9 +4411,6 @@
             row.appendChild(burnLocal);
           }
           doneEl.appendChild(row);
-          const convWrap = document.createElement('div');
-          convWrap.innerHTML = CONVERSION_BANNER_HTML;
-          if (convWrap.firstChild) doneEl.appendChild(convWrap.firstChild);
         }
       } catch (err) {
         if (statusEl) {
@@ -4862,130 +4810,6 @@
       });
     }
 
-    async function refreshDropWallStatus(hasInvitedJt = false) {
-      const panel = $('wall-access-panel');
-      const pill = $('wall-status-pill');
-      const powBtn = $('wall-pow-btn');
-      const subCta = $('wall-subscribe-cta');
-      const invitedBadge = $('invited-access-badge');
-      try {
-        const resp = await fetch('/api/qveil/wall/status');
-        if (!resp.ok) return null;
-        const st = await resp.json();
-        activeWallStatus = st;
-        if (subCta && st.subscribeUrl) subCta.href = st.subscribeUrl;
-        if (st.mode === 'open') {
-          if (panel) panel.classList.add('hidden');
-          if (pill) pill.classList.add('hidden');
-          if (invitedBadge) invitedBadge.classList.add('hidden');
-          return st;
-        }
-        if (st.unlocked) {
-          if (panel) panel.classList.add('hidden');
-          if (pill) {
-            pill.textContent = `Q-Veil Pass: ${String(st.tier || 'active').toUpperCase()}`;
-            pill.classList.remove('hidden');
-            pill.classList.add('ok');
-          }
-          return st;
-        }
-        if (pill) {
-          pill.textContent = hasInvitedJt ? 'Invited Recipient' : 'Access Wall Locked';
-          pill.classList.remove('hidden');
-          if (hasInvitedJt) pill.classList.add('ok');
-        }
-        if (hasInvitedJt) {
-          if (invitedBadge) invitedBadge.classList.remove('hidden');
-          if (panel) panel.classList.add('hidden');
-        } else {
-          if (invitedBadge) invitedBadge.classList.add('hidden');
-          if (panel) panel.classList.remove('hidden');
-        }
-        if (powBtn) {
-          if (st.powRequired) powBtn.classList.remove('hidden');
-          else powBtn.classList.add('hidden');
-        }
-        return st;
-      } catch (_e) {
-        return null;
-      }
-    }
-
-    if ($('wall-unlock-btn')) {
-      const doWallUnlock = async () => {
-        const input = $('wall-cred-input');
-        const statusEl = $('wall-panel-status');
-        const btn = $('wall-unlock-btn');
-        const raw = (input && input.value || '').trim();
-        if (!raw) {
-          if (statusEl) statusEl.textContent = 'Please enter a QV-... Pass Key or QVI-... Invite Code.';
-          return;
-        }
-        const payload = raw.startsWith('QVI-')
-          ? { inviteCode: raw }
-          : (raw.startsWith('QV-') ? { accessKey: raw } : { voucher: raw });
-        btn.disabled = true;
-        if (statusEl) statusEl.textContent = 'Verifying Q-Veil access credential...';
-        try {
-          const resp = await fetch('/api/qveil/wall/unlock', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          });
-          const data = await resp.json();
-          if (!resp.ok || !data.ok) {
-            if (statusEl) statusEl.innerHTML = `<span style="color:var(--err);">${esc(data.error || `Unlock failed (HTTP ${resp.status})`)}</span>`;
-          } else {
-            if (statusEl) statusEl.innerHTML = `<span style="color:var(--ok);">Unlocked (${esc(data.tier)} tier)!</span>`;
-            if (input) input.value = '';
-            await refreshDropWallStatus(false);
-          }
-        } catch (err) {
-          if (statusEl) statusEl.innerHTML = `<span style="color:var(--err);">${esc(err && err.message ? err.message : String(err))}</span>`;
-        } finally {
-          btn.disabled = false;
-        }
-      };
-      $('wall-unlock-btn').addEventListener('click', doWallUnlock);
-      if ($('wall-cred-input')) {
-        $('wall-cred-input').addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') doWallUnlock();
-        });
-      }
-    }
-
-    if ($('wall-pow-btn')) {
-      $('wall-pow-btn').addEventListener('click', async () => {
-        const btn = $('wall-pow-btn');
-        const statusEl = $('wall-panel-status');
-        btn.disabled = true;
-        try {
-          if (statusEl) statusEl.textContent = 'Requesting SHA-256 anti-abuse challenge...';
-          const ch = await fetch('/api/qveil/wall/challenge').then((r) => r.json());
-          if (statusEl) statusEl.textContent = `Solving ${ch.bits}-bit SHA-256 Proof-of-Work locally in your browser...`;
-          const nonce = await solveBrowserPowChallenge(ch.challenge, ch.bits, (n) => {
-            if (statusEl) statusEl.textContent = `Solving ${ch.bits}-bit PoW (${n.toLocaleString()} hashes)...`;
-          });
-          const resp = await fetch('/api/qveil/wall/unlock', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ challenge: ch.challenge, nonce }),
-          });
-          const data = await resp.json();
-          if (!resp.ok || !data.ok) {
-            if (statusEl) statusEl.innerHTML = `<span style="color:var(--err);">${esc(data.error || `PoW unlock failed (HTTP ${resp.status})`)}</span>`;
-          } else {
-            if (statusEl) statusEl.innerHTML = '<span style="color:var(--ok);">PoW verified — Free Tier unlocked!</span>';
-            await refreshDropWallStatus(false);
-          }
-        } catch (err) {
-          if (statusEl) statusEl.innerHTML = `<span style="color:var(--err);">${esc(err && err.message ? err.message : String(err))}</span>`;
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    }
-
     // Boot: register Service Worker, sweep stale OPFS BEFORE launching async receive, restore vault banner
     registerDropServiceWorker().catch(() => {});
     (async () => {
@@ -4993,9 +4817,6 @@
         await sweepStaleOpfsFiles().catch(() => {});
         renderCompletedVaultBanner().catch(() => {});
         const asyncLink = parseAsyncDropUrl(location.href);
-        const earlyInvite = !asyncLink ? parseInviteString(location.href) : null;
-        const hasInvitedJt = Boolean(earlyInvite && earlyInvite.roomId && (earlyInvite.jt || earlyInvite.ct) && (location.hash.includes('r=') || location.search.includes('room=')));
-        await refreshDropWallStatus(hasInvitedJt);
         if (asyncLink) {
           pendingAsyncDrop = asyncLink;
           if ($('async-receive-box')) $('async-receive-box').classList.remove('hidden');
@@ -5049,10 +4870,6 @@
       OUTGOING_TTL_MS,
       OPFS_WORKER_URL,
       SW_URL,
-      WALL_SUBSCRIBE_URL,
-      CONVERSION_BANNER_HTML,
-      requestRoomJoinToken,
-      solveBrowserPowChallenge,
       AUTO_DOWNLOAD_STORAGE_KEY,
       VAULT_MANIFEST_NAME,
       VAULT_TTL_MS,

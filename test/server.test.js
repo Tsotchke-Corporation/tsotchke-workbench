@@ -45,6 +45,39 @@ test('Same Circuit? Workbench HTTP server serves zero-wallet HTML, describe, run
       body: JSON.stringify({ card: pucCard }),
     }).then((r) => r.json());
     assert.equal(pucVer.valid, true);
+
+    // Pure open-source mode exposes zero proprietary commercial routes
+    for (const removedRoute of ['/cast', '/partners', '/support', '/api/qveil/wall/status']) {
+      const r = await fetch(`${base}${removedRoute}`);
+      assert.equal(r.status, 404, `Expected 404 for removed commercial route ${removedRoute}`);
+    }
+  } finally {
+    srv.close();
+  }
+});
+
+test('createWorkbenchServer supports optional pluggable options.beforeRoute hook (no-op when unset)', async () => {
+  const srv = createWorkbenchServer({
+    beforeRoute: async (req, res, ctx) => {
+      if (req.method === 'GET' && ctx.pathname === '/api/custom-hook') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, pathname: ctx.pathname, loopback: ctx.loopback }));
+        return true;
+      }
+      return false;
+    },
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const custom = await fetch(`${base}/api/custom-hook`).then((r) => r.json());
+    assert.equal(custom.ok, true);
+    assert.equal(custom.pathname, '/api/custom-hook');
+    assert.equal(custom.loopback, true);
+
+    // Unhandled routes fall through cleanly to core workbench handlers
+    const desc = await fetch(`${base}/api/describe`).then((r) => r.json());
+    assert.equal(desc.service, 'tsotchke-workbench');
   } finally {
     srv.close();
   }

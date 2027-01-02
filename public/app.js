@@ -5,120 +5,7 @@
   const esc = (s) => String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-  const state = { fixtures: [], activeCard: null, wallStatus: null };
-
-  function countZeroBitsU8(u8) {
-    let bits = 0;
-    for (let i = 0; i < u8.length; i++) {
-      if (u8[i] === 0) bits += 8;
-      else { bits += Math.clz32(u8[i]) - 24; break; }
-    }
-    return bits;
-  }
-
-  async function solveWorkbenchPow(challenge, bits) {
-    const enc = new TextEncoder();
-    for (let nonce = 0; nonce < 10_000_000; nonce++) {
-      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(`${challenge}:${nonce}`)));
-      if (countZeroBitsU8(hash) >= bits) return String(nonce);
-      if ((nonce & 255) === 255) await new Promise((r) => setTimeout(r, 0));
-    }
-    throw new Error('PoW search limit reached');
-  }
-
-  async function refreshWorkbenchWallStatus() {
-    const badge = $('wb-wall-badge');
-    if (!badge) return;
-    try {
-      const resp = await fetch('/api/qveil/wall/status');
-      if (!resp.ok) return;
-      const st = await resp.json();
-      state.wallStatus = st;
-      if (st.mode === 'open') {
-        badge.classList.add('hidden');
-        return;
-      }
-      badge.classList.remove('hidden');
-      if (st.unlocked) {
-        badge.textContent = `Q-Veil Pass: ${String(st.tier || 'active').toUpperCase()}`;
-        badge.className = 'btn btn-secondary';
-      } else {
-        badge.textContent = 'Access Wall: Locked — Unlock';
-        badge.className = 'btn btn-ghost';
-      }
-      const powBtn = $('wb-wall-pow-btn');
-      if (powBtn) {
-        if (st.powRequired) powBtn.classList.remove('hidden');
-        else powBtn.classList.add('hidden');
-      }
-    } catch (_e) {}
-  }
-
-  function openWallModal(promptMsg) {
-    const modal = $('wb-wall-modal');
-    if (!modal) return;
-    if (promptMsg && $('wb-wall-msg')) $('wb-wall-msg').textContent = promptMsg;
-    modal.classList.remove('hidden');
-    $('wb-wall-input')?.focus();
-  }
-
-  $('wb-wall-badge')?.addEventListener('click', () => openWallModal(''));
-  $('wb-wall-close-btn')?.addEventListener('click', () => $('wb-wall-modal')?.classList.add('hidden'));
-  const submitWorkbenchWallUnlock = async () => {
-    const inputEl = $('wb-wall-input');
-    const raw = (inputEl?.value || '').trim();
-    const msgEl = $('wb-wall-msg');
-    if (!raw) { if (msgEl) msgEl.textContent = 'Enter a QV-... Pass Key or QVI-... Invite Code.'; return; }
-    const payload = raw.startsWith('QVI-') ? { inviteCode: raw } : (raw.startsWith('QV-') ? { accessKey: raw } : { voucher: raw });
-    if (msgEl) msgEl.textContent = 'Verifying credential...';
-    try {
-      const resp = await fetch('/api/qveil/wall/unlock', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
-        if (msgEl) msgEl.textContent = data.error || `Unlock failed (HTTP ${resp.status})`;
-      } else {
-        if (inputEl) inputEl.value = '';
-        if (msgEl) msgEl.textContent = `Unlocked (${data.tier} tier)!`;
-        await refreshWorkbenchWallStatus();
-        setTimeout(() => $('wb-wall-modal')?.classList.add('hidden'), 600);
-      }
-    } catch (err) {
-      if (msgEl) msgEl.textContent = `Unlock error: ${err.message}`;
-    }
-  };
-  $('wb-wall-submit-btn')?.addEventListener('click', submitWorkbenchWallUnlock);
-  $('wb-wall-input')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') submitWorkbenchWallUnlock();
-  });
-  $('wb-wall-pow-btn')?.addEventListener('click', async () => {
-    const btn = $('wb-wall-pow-btn');
-    const msgEl = $('wb-wall-msg');
-    if (btn) btn.disabled = true;
-    try {
-      if (msgEl) msgEl.textContent = 'Fetching anti-abuse PoW challenge...';
-      const ch = await fetch('/api/qveil/wall/challenge').then((r) => r.json());
-      if (msgEl) msgEl.textContent = `Solving ${ch.bits}-bit SHA-256 Proof-of-Work locally...`;
-      const nonce = await solveWorkbenchPow(ch.challenge, ch.bits);
-      const resp = await fetch('/api/qveil/wall/unlock', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ challenge: ch.challenge, nonce }),
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
-        if (msgEl) msgEl.textContent = data.error || `PoW unlock failed (HTTP ${resp.status})`;
-      } else {
-        if (msgEl) msgEl.textContent = 'Unlocked (Free PoW Tier)!';
-        await refreshWorkbenchWallStatus();
-        setTimeout(() => $('wb-wall-modal')?.classList.add('hidden'), 600);
-      }
-    } catch (err) {
-      if (msgEl) msgEl.textContent = `PoW error: ${err.message}`;
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
+  const state = { fixtures: [], activeCard: null };
 
   const PREVIEW_DESCRIPTIONS = {
     z_vs_identity: {
@@ -312,21 +199,15 @@
     if (state.fixtures.some((f) => f.id === 'z_vs_identity')) sel.value = 'z_vs_identity';
     renderPreview(sel.value);
     sel.addEventListener('change', () => renderPreview(sel.value));
-    refreshWorkbenchWallStatus();
   }
 
   $('run-check-btn').addEventListener('click', async () => {
     const fixtureId = $('fixture-select').value;
     const pred = document.querySelector('input[name="prediction"]:checked')?.value;
-    const runRes = await fetch('/api/run', {
+    const card = await fetch('/api/run', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fixtureId }),
-    });
-    const card = await runRes.json();
-    if (runRes.status === 401 || runRes.status === 403) {
-      openWallModal(card.error || 'Unlock with a Q-Veil Pass Key or Invite Code to run server compute.');
-      return;
-    }
+    }).then((r) => r.json());
     const verifyRes = await fetch('/api/verify', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ card }),
