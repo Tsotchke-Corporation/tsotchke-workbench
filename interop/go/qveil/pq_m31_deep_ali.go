@@ -520,10 +520,35 @@ func ProveM31DeepAliSpend(
 	}, nil
 }
 
+func isCanonicalM31(v M31) bool {
+	return uint32(v) < M31Prime
+}
+
+func isCanonicalM31Quad(q [4]M31) bool {
+	return isCanonicalM31(q[0]) && isCanonicalM31(q[1]) && isCanonicalM31(q[2]) && isCanonicalM31(q[3])
+}
+
 // VerifyM31DeepAliSpend verifies a full DEEP-ALI Circle-STARK proof bit-exact with Rust `verify_deep_ali_shielded_spend`.
 func VerifyM31DeepAliSpend(proof *M31DeepAliShieldedProof, expectedRoot [4]M31) bool {
-	if proof == nil || proof.Root != expectedRoot || len(proof.Queries) != M31DeepAliFRIQueries {
+	expectedFinalLen := M31DeepAliDomainSize >> M31DeepAliFRIRounds
+	if proof == nil || proof.Root != expectedRoot || len(proof.Queries) != M31DeepAliFRIQueries || len(proof.FRIFinalLayer) != expectedFinalLen {
 		return false
+	}
+	if !isCanonicalM31Quad(proof.Root) || !isCanonicalM31Quad(proof.Nullifier) || !isCanonicalM31Quad(proof.ChangeCommitment) || proof.Debit >= M31Prime {
+		return false
+	}
+	if !isCanonicalM31(proof.OODPoint.X) || !isCanonicalM31(proof.OODPoint.Y) || !isCanonicalM31(proof.OODTraceEval) || !isCanonicalM31(proof.OODQuotientEval) || !isCanonicalM31(proof.OODTransQuotient) {
+		return false
+	}
+	for i := 0; i < 8; i++ {
+		if !isCanonicalM31(proof.OODCurrLanes[i]) || !isCanonicalM31(proof.OODNextLanes[i]) {
+			return false
+		}
+	}
+	for _, v := range proof.FRIFinalLayer {
+		if !isCanonicalM31(v) {
+			return false
+		}
 	}
 	dom0 := m31CircleDomain64Exact()
 	oodSeed := deepAliTranscriptHash(

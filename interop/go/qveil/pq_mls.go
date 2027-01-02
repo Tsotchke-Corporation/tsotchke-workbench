@@ -1488,6 +1488,8 @@ func (d *SFrameDecryptor) Check(epoch, kid, ctr uint64) error {
 	return win.Check(ctr)
 }
 
+const maxSFrameReplayWindows = 4096
+
 // Mark records an authenticated counter for (epoch, kid, ctr), lazily creating the window.
 func (d *SFrameDecryptor) Mark(epoch, kid, ctr uint64) error {
 	k := sframeReplayKey{epoch: epoch, kid: kid}
@@ -1497,6 +1499,21 @@ func (d *SFrameDecryptor) Mark(epoch, kid, ctr uint64) error {
 	}
 	win := d.windows[k]
 	if win == nil {
+		if len(d.windows) >= maxSFrameReplayWindows {
+			// Evict strictly older epochs first; refuse unbounded new KIDs on the same epoch.
+			evicted := false
+			for ek := range d.windows {
+				if ek.epoch < epoch {
+					delete(d.windows, ek)
+					evicted = true
+					break
+				}
+			}
+			if !evicted {
+				d.mu.Unlock()
+				return errors.New("sframe: replay window capacity exceeded for active epoch")
+			}
+		}
 		win = &SFrameReplayWindow{}
 		d.windows[k] = win
 	}

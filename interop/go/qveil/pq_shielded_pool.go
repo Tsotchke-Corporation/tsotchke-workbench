@@ -405,9 +405,12 @@ func (p *PQShieldedPool) HasM31Root(root [4]M31) bool {
 	return ok
 }
 
-// SpendM31Nullifier atomically checks, journals, and burns a post-quantum M31 nullifier
-// without the issuer ever observing the underlying spendKey, rho, or note amount.
-func (p *PQShieldedPool) SpendM31Nullifier(nf [4]M31) (string, error) {
+func m31NullifierDigest(nf [4]M31) ([32]byte, string, error) {
+	for i := 0; i < 4; i++ {
+		if uint32(nf[i]) >= M31Prime {
+			return [32]byte{}, "", errors.New("FAIL-CLOSED: non-canonical M31 nullifier limb >= M31Prime")
+		}
+	}
 	h := sha3.New256()
 	h.Write([]byte("puc-m31-null-v1:"))
 	var b [4]byte
@@ -417,7 +420,28 @@ func (p *PQShieldedPool) SpendM31Nullifier(nf [4]M31) (string, error) {
 	}
 	var nf32 [32]byte
 	copy(nf32[:], h.Sum(nil))
-	nfHex := hex.EncodeToString(nf32[:])
+	return nf32, hex.EncodeToString(nf32[:]), nil
+}
+
+// IsM31NullifierSpent reports whether a canonical M31 nullifier has already been spent.
+func (p *PQShieldedPool) IsM31NullifierSpent(nf [4]M31) bool {
+	nf32, _, err := m31NullifierDigest(nf)
+	if err != nil {
+		return true // fail closed on non-canonical limb
+	}
+	p.mu.RLock()
+	_, spent := p.spentNullifiers[nf32]
+	p.mu.RUnlock()
+	return spent
+}
+
+// SpendM31Nullifier atomically checks, journals, and burns a post-quantum M31 nullifier
+// without the issuer ever observing the underlying spendKey, rho, or note amount.
+func (p *PQShieldedPool) SpendM31Nullifier(nf [4]M31) (string, error) {
+	nf32, nfHex, err := m31NullifierDigest(nf)
+	if err != nil {
+		return "", err
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -1,0 +1,22 @@
+{
+  "consequences": "Zero-downtime Railway switchover to qveil-cloud before removing extracted commercial SaaS files from public tsotchke-workbench; clean open-core library boundary via Go module imports and ICC cross-repo dependency tracking.",
+  "context": "Q-Veil VPN, PQC cryptography, PQ-MLS, hidden services, and core Whisper/Drop clients require public auditability for user and auditor trust, whereas commercial SaaS applications, social/workspace platforms, and monetization control planes represent proprietary Tsotchke Corporation IP.",
+  "created_at": "2027-01-02T03:12:56Z",
+  "decision": "Keep tsotchke-workbench and peercompute public as auditable open-core protocol and client repositories. House all proprietary commercial applications in four separate private Tsotchke-Corporation repositories registered and indexed in ICC: qveil-cloud (Cast PPV + Poincare Lens, Support Concierge, Partner Portal, Abuse Wall, Commercial Stripe Billing), qveil-zk-inference (PeerCompute + Mothra trustless ZK-AI marketplace), whisper-spaces (PQ-MLS Teams/Slack/Signal workspace platform), and whisper-mesh (Parallel Internet and sovereign social media mesh).",
+  "id": "ADR-0001",
+  "links": {
+    "audit_policy_refs": [],
+    "graph_nodes": [],
+    "release_streams": [],
+    "tasks": []
+  },
+  "schema_version": "1.0",
+  "status": "accepted",
+  "tags": [
+    "architecture",
+    "open-core",
+    "security"
+  ],
+  "title": "Open-Core Protocol vs 4 Closed-Source Commercial Product Repositories",
+  "updated_at": "2027-01-02T03:12:56Z"
+}

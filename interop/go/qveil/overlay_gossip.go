@@ -27,11 +27,12 @@ import (
 // ============================================================================
 
 const (
-	OverlayMaxPeers          = 512
-	OverlayMaxPeersPerASN    = 16
-	OverlayMaxPeersPerPrefix = 8 // Max peers per IPv4 /16 prefix
-	OverlayPeerTTL           = 15 * time.Minute
-	OverlayGossipBatchSize   = 16 // Constant-size gossip exchange batch
+	OverlayMaxPeers           = 512
+	OverlayMaxPeersPerASN     = 16
+	OverlayMaxPeersPerZeroASN = 8 // Hard cap on peers declaring ASN == 0 (anti-eclipse)
+	OverlayMaxPeersPerPrefix  = 8 // Max peers per IPv4 /16 or IPv6 /48 prefix
+	OverlayPeerTTL            = 15 * time.Minute
+	OverlayGossipBatchSize    = 16 // Constant-size gossip exchange batch
 )
 
 // OverlayPeerAnnouncement is a dual-signed (Ed25519 + SLH-DSA + ML-DSA-87), blind-pass-gated
@@ -101,16 +102,22 @@ func (t *OverlayPeerTable) SetMultiEpochVerifier(mv *MultiEpochVoucherVerifier) 
 	t.mu.Unlock()
 }
 
-func ipv4Prefix16(addr string) string {
+func ipNetworkPrefix(addr string) string {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return ""
 	}
-	ip := net.ParseIP(host).To4()
+	ip := net.ParseIP(host)
 	if ip == nil {
 		return ""
 	}
-	return hex.EncodeToString(ip[:2])
+	if v4 := ip.To4(); v4 != nil {
+		return "v4:" + hex.EncodeToString(v4[:2])
+	}
+	if v6 := ip.To16(); v6 != nil {
+		return "v6:" + hex.EncodeToString(v6[:6]) // IPv6 /48 prefix
+	}
+	return ""
 }
 
 // Admit verifies the announcement's blind pass, dual PQ signature, TTL freshness, and
@@ -163,25 +170,31 @@ func (t *OverlayPeerTable) Admit(ann *OverlayPeerAnnouncement, now time.Time) er
 		return nil
 	}
 
-	// 4. Anti-eclipse diversity enforcement (global cap, ASN cap, IPv4 /16 cap)
+	// 4. Anti-eclipse diversity enforcement (global cap, ASN cap, ASN==0 cap, IPv4 /16 & IPv6 /48 cap)
 	if len(t.peers) >= OverlayMaxPeers {
 		return errors.New("overlay peer table full")
 	}
-	prefix := ipv4Prefix16(ann.Addr)
-	asnCount, prefixCount := 0, 0
+	prefix := ipNetworkPrefix(ann.Addr)
+	asnCount, zeroASNCount, prefixCount := 0, 0, 0
 	for _, p := range t.peers {
 		if ann.ASN != 0 && p.ASN == ann.ASN {
 			asnCount++
 		}
-		if prefix != "" && ipv4Prefix16(p.Addr) == prefix {
+		if ann.ASN == 0 && p.ASN == 0 {
+			zeroASNCount++
+		}
+		if prefix != "" && ipNetworkPrefix(p.Addr) == prefix {
 			prefixCount++
 		}
 	}
 	if ann.ASN != 0 && asnCount >= OverlayMaxPeersPerASN {
 		return errors.New("anti-eclipse: ASN peer quota exceeded")
 	}
+	if ann.ASN == 0 && zeroASNCount >= OverlayMaxPeersPerZeroASN {
+		return errors.New("anti-eclipse: undeclared ASN (0) peer quota exceeded")
+	}
 	if prefix != "" && prefixCount >= OverlayMaxPeersPerPrefix {
-		return errors.New("anti-eclipse: IPv4 /16 subnet quota exceeded")
+		return errors.New("anti-eclipse: IPv4 /16 or IPv6 /48 subnet quota exceeded")
 	}
 
 	cp := *ann

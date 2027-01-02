@@ -1,0 +1,23 @@
+{
+  "consequences": "Even a complete cryptanalytic break of both classical ECC/RSA and lattice PQC preserves confidentiality, authentication, and payment privacy via code-based and hash-based hardness assumptions.",
+  "context": "Relying solely on lattice-based PQC (ML-KEM, ML-DSA) creates a single point of failure if algebraic lattice attacks advance. Tsotchke already ships SHA-256-pinned Moonlab HQC-256 (code-based KEM), FIPS-205 SLH-DSA-SHA2-128f/SHAKE-128f (stateless hash-based signatures), and Circle-STARK M31 DEEP-ALI (pure hash-based ZK shielded credits).",
+  "created_at": "2027-01-02T03:13:04Z",
+  "decision": "Mandate non-lattice post-quantum protection at every cryptographic boundary across Q-Veil, qveil-cloud, qveil-zk-inference, whisper-spaces, and whisper-mesh: (1) HQC-256 code-based KEM alongside or replacing lattice KEMs (including per-epoch HQC-256 key mixing layered onto PQ-MLS in whisper-spaces), (2) mandatory FIPS-205 SLH-DSA hash-based signatures via DualSign/DualVerify and Moonlab WASM, and (3) pure hash-based Circle-STARK M31 shielded credit support alongside RFC 9474 blind notes.",
+  "id": "ADR-0002",
+  "links": {
+    "audit_policy_refs": [],
+    "graph_nodes": [],
+    "release_streams": [],
+    "tasks": []
+  },
+  "schema_version": "1.0",
+  "status": "accepted",
+  "tags": [
+    "cryptography",
+    "non-lattice",
+    "pqc",
+    "security"
+  ],
+  "title": "Zero-Lattice-SPOF Mandate: Maximize Non-Lattice Post-Quantum Cryptography",
+  "updated_at": "2027-01-02T03:13:04Z"
+}
