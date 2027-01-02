@@ -9,12 +9,12 @@
 
 services:
   qveil-node:
-    image: ${QVEIL_NODE_IMAGE:-ghcr.io/tsotchke-corporation/qveil-node:1.6.9}
+    image: ${QVEIL_NODE_IMAGE:-ghcr.io/tsotchke-corporation/qveil-node:1.7.0}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.qveil-node
       args:
-        VERSION: ${QVEIL_VERSION:-1.6.9}
+        VERSION: ${QVEIL_VERSION:-1.7.0}
     container_name: qveil-node
     command:
       - "serve"

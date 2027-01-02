@@ -34,14 +34,16 @@ func (s *IssuerHTTPServer) handleSecurityPosture(w http.ResponseWriter, r *http.
 	}
 
 	posture := map[string]any{
-		"service":     "vpn.tsotchke.net",
-		"version":     "v1.5.2",
-		"epoch":       epoch,
-		"authorityId": authorityID,
-		"checkedAt":   time.Now().UTC().Format(time.RFC3339),
+		"service":        "vpn.tsotchke.net",
+		"version":        QVeilCurrentVersion,
+		"epoch":          epoch,
+		"authorityId":    authorityID,
+		"checkedAt":      time.Now().UTC().Format(time.RFC3339),
+		"cryptoProfiles": SupportedCryptoProfiles(),
 		"cryptoSuites": []string{
 			ProtocolID,
 			ProtocolIDPureNonLattice,
+			ProtocolIDCNSA20Strict,
 			"RFC-9474-RSABSSA-SHA384-PSS-Randomized",
 		},
 		"wasmProvenance": map[string]any{
@@ -58,9 +60,9 @@ func (s *IssuerHTTPServer) handleSecurityPosture(w http.ResponseWriter, r *http.
 			"stealthAdminFailClosed": len(s.AnalyticsToken) >= 16 && s.AdminPath != "",
 		},
 		"network": map[string]any{
-			"activeRelays":      len(relays),
-			"uniqueASNs":        len(asnSet),
-			"uniqueCountries":   len(countrySet),
+			"activeRelays":    len(relays),
+			"uniqueASNs":      len(asnSet),
+			"uniqueCountries": len(countrySet),
 		},
 	}
 	raw, _ := json.Marshal(posture)

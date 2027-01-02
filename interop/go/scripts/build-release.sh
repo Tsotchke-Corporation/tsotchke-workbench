@@ -45,9 +45,21 @@ for target in "${TARGETS[@]}"; do
   DROP_BIN="$OUT_DIR/qveil-drop-${GOOS}-${GOARCH}${EXT}"
   echo "Building $DROP_BIN (reproducible)..."
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$DROP_BIN" ./cmd/qveil-drop
+
+  NODE_BIN="$OUT_DIR/qveil-node-${GOOS}-${GOARCH}${EXT}"
+  echo "Building $NODE_BIN (reproducible)..."
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$NODE_BIN" ./cmd/qveil-node
+
+  IRCD_BIN="$OUT_DIR/qveil-ircd-${GOOS}-${GOARCH}${EXT}"
+  echo "Building $IRCD_BIN (reproducible)..."
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$IRCD_BIN" ./cmd/qveil-ircd
+
+  HS_FWD_BIN="$OUT_DIR/qveil-hs-forward-${GOOS}-${GOARCH}${EXT}"
+  echo "Building $HS_FWD_BIN (reproducible)..."
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$HS_FWD_BIN" ./cmd/qveil-hs-forward
 done
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$OUT_DIR/qveil-issuer-linux-amd64" ./cmd/qveil-issuer
 
-(cd "$OUT_DIR" && shasum -a 256 qveild-* qveil-ui-* qveil-whisper-* qveil-mesh-* qveil-drop-* qveil-issuer-* > SHA256SUMS.txt)
+(cd "$OUT_DIR" && shasum -a 256 qveild-* qveil-ui-* qveil-whisper-* qveil-mesh-* qveil-drop-* qveil-node-* qveil-ircd-* qveil-hs-forward-* qveil-issuer-* > SHA256SUMS.txt)
 cat "$OUT_DIR/SHA256SUMS.txt"

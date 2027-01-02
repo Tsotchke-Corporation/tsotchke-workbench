@@ -767,9 +767,9 @@ func TestWave132_PortalPricingAndDownloadAliases(t *testing.T) {
 
 	// 1. Download aliases fix /download/android, /download/whisper-android-arm64, /download/whisper-android
 	for path, wantSub := range map[string]string{
-		"/download/android":               "v1.6.9/Q-Veil-v1.6.9-android-arm64.apk",
-		"/download/whisper-android-arm64": "v1.6.9/Q-Veil-Whisper-v1.6.9-android-arm64.apk",
-		"/download/whisper-android":       "v1.6.9/Q-Veil-Whisper-v1.6.9-android-arm64.apk",
+		"/download/android":               "v1.7.0/Q-Veil-v1.7.0-android-arm64.apk",
+		"/download/whisper-android-arm64": "v1.7.0/Q-Veil-v1.7.0-android-arm64.apk",
+		"/download/whisper-android":       "v1.7.0/Q-Veil-v1.7.0-android-arm64.apk",
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))

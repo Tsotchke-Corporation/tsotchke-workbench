@@ -288,7 +288,7 @@ func TestWave132ParseActivateURIAndSilentRFC9474AutoMint(t *testing.T) {
 		t.Fatal(err)
 	}
 	signedDir, err := SignDirectory(DirectoryPayload{
-		Version:         "1.6.9",
+		Version:         "1.7.0",
 		Epoch:           epoch,
 		IssuedAtUnix:    time.Now().Unix() - 10,
 		ExpiresAtUnix:   time.Now().Unix() + 3600,
@@ -417,7 +417,7 @@ func TestWave132DesktopControllerActivateSubscriptionAndCustomServerEndpoints(t 
 		t.Fatal(err)
 	}
 	signedDir, err := SignDirectory(DirectoryPayload{
-		Version:         "1.6.9",
+		Version:         "1.7.0",
 		Epoch:           "2027-01",
 		IssuedAtUnix:    time.Now().Unix() - 10,
 		ExpiresAtUnix:   time.Now().Unix() + 3600,
@@ -628,7 +628,7 @@ func TestWave132SubscriptionClientC6SignedTierKeysOnly(t *testing.T) {
 	// A MITM / tampered HTTP body injects roguePubDER into unsigned top-level JSON fields
 	// (tierVoucherPubDer, tierRsaPubDer, tierVoucherPubKeys) outside `payload`!
 	signedDir, err := SignDirectory(DirectoryPayload{
-		Version:         "1.6.9",
+		Version:         "1.7.0",
 		Epoch:           epoch,
 		IssuedAtUnix:    time.Now().Unix() - 10,
 		ExpiresAtUnix:   time.Now().Unix() + 3600,
@@ -773,7 +773,7 @@ func TestWave132SubscriptionClientH8VerifyBeforeSaveAndAntiSSRF(t *testing.T) {
 		t.Fatal(err)
 	}
 	signedDir, err := SignDirectory(DirectoryPayload{
-		Version:         "1.6.9",
+		Version:         "1.7.0",
 		Epoch:           "2027-01",
 		IssuedAtUnix:    time.Now().Unix() - 10,
 		ExpiresAtUnix:   time.Now().Unix() + 3600,
@@ -871,7 +871,7 @@ func TestWave132DesktopActivateH8RejectsLoopbackAndPreservesPaidKey(t *testing.T
 		t.Fatal(err)
 	}
 	signedDir, err := SignDirectory(DirectoryPayload{
-		Version:         "1.6.9",
+		Version:         "1.7.0",
 		Epoch:           "2027-01",
 		IssuedAtUnix:    time.Now().Unix() - 10,
 		ExpiresAtUnix:   time.Now().Unix() + 3600,
@@ -1140,7 +1140,7 @@ func TestWave132BYOH7BondedAndPersonalGuardAuthEnforcement(t *testing.T) {
 	rogueDER, _ := EncodeRSAPublicKeyDER(rogueVI.PublicKey())
 
 	signedDir, err := SignDirectory(DirectoryPayload{
-		Version:         "1.6.9",
+		Version:         "1.7.0",
 		Epoch:           epoch,
 		IssuedAtUnix:    time.Now().Unix() - 10,
 		ExpiresAtUnix:   time.Now().Unix() + 3600,

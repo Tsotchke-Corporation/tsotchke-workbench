@@ -8,7 +8,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=1.6.9
+ARG VERSION=1.7.0
 
 WORKDIR /src
 
@@ -26,7 +26,7 @@ RUN set -eu; \
 
 FROM alpine:3.21
 
-ARG VERSION=1.6.9
+ARG VERSION=1.7.0
 
 LABEL org.opencontainers.image.title="Q-Veil BYO Server (qveil-node)" \
       org.opencontainers.image.description="Self-hosted personal Guard/Exit/Overlay relay + encrypted Whisper dead-drop node" \

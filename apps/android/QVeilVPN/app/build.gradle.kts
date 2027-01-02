@@ -14,8 +14,8 @@ android {
         targetSdk = 35
         val envVerName = System.getenv("QVEIL_VERSION_NAME")?.removePrefix("v")?.takeIf { it.isNotBlank() }
         val envVerCode = System.getenv("QVEIL_VERSION_CODE")?.toIntOrNull()
-        versionCode = envVerCode ?: 10609
-        versionName = envVerName ?: "1.6.9"
+        versionCode = envVerCode ?: 10700
+        versionName = envVerName ?: "1.7.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
