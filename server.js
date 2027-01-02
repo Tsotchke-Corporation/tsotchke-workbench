@@ -20,6 +20,12 @@ const crypto = require('node:crypto');
 const EPHEMERAL_DSSE_KEY = crypto.generateKeyPairSync('ed25519');
 const { QUANTUM_PREFLIGHT_FIXTURES } = require('./src/fixtures');
 const { createInitialGoldenState, stepGoldenTrainer } = require('./src/model_handoff');
+const { createAbuseWall } = require('./src/abuse_wall');
+const { createCastStore } = require('./src/cast_ppv');
+const { applyRoomWallQuotas, checkRoomCreationQuota, handleWave132Http } = require('./src/wall_cast_routes');
+const { createSupportConcierge } = require('./src/support_concierge');
+const { createPartnerStore } = require('./src/growth_and_seo');
+const { handleWave134Http } = require('./src/wave134_routes');
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -941,8 +947,10 @@ function deriveRelayMacKey(options = {}) {
 function signRoomTicket(macKey, { roomId, mode, senderId, slotRole, ttlSec = QVEIL_ROOM_TICKET_DEFAULT_TTL_SEC, nowSec = Math.floor(Date.now() / 1000) }) {
   if (!roomId || !senderId || /[\|\r\n]/.test(senderId)) return null;
   const normMode = mode === 'broadcast' ? 'broadcast' : 'p2p';
-  const normRole = slotRole === 'broadcaster' ? 'broadcaster' : 'p2p';
-  if ((normMode === 'broadcast') !== (normRole === 'broadcaster')) return null;
+  const normRole = normMode === 'broadcast'
+    ? (slotRole === 'broadcaster' ? 'broadcaster' : '')
+    : (slotRole === 'initiator' ? 'initiator' : (slotRole === 'broadcaster' ? '' : 'p2p'));
+  if (!normRole) return null;
   const exp = nowSec + Math.max(60, Math.floor(ttlSec));
   const payload = `v1|${roomId}|${normMode}|${senderId}|${normRole}|${exp}`;
   const macB64 = crypto.createHmac('sha256', macKey).update(payload, 'utf8').digest('base64url');
@@ -950,7 +958,7 @@ function signRoomTicket(macKey, { roomId, mode, senderId, slotRole, ttlSec = QVE
   return `${payloadB64}.${macB64}`;
 }
 
-function verifyRoomTicket(macKey, ticketStr, { roomId, senderId, nowSec = Math.floor(Date.now() / 1000) }) {
+function verifyRoomTicketPayload(macKey, ticketStr, { roomId, senderId = '', allowedRoles = null, nowSec = Math.floor(Date.now() / 1000) }) {
   if (typeof ticketStr !== 'string') return null;
   const trimmed = ticketStr.trim();
   if (!trimmed || trimmed.length > 1024) return null;
@@ -973,14 +981,21 @@ function verifyRoomTicket(macKey, ticketStr, { roomId, senderId, nowSec = Math.f
   if (parts.length !== 6) return null;
   const [ver, tRoomId, tMode, tSenderId, tSlotRole, tExpStr] = parts;
   if (ver !== 'v1') return null;
-  if (tRoomId !== roomId || tSenderId !== senderId) return null;
+  if (tRoomId !== roomId) return null;
+  if (senderId && tSenderId !== senderId) return null;
   if (tMode !== 'p2p' && tMode !== 'broadcast') return null;
-  const expectedRole = tMode === 'broadcast' ? 'broadcaster' : 'p2p';
-  if (tSlotRole !== expectedRole) return null;
+  if (tMode === 'broadcast' && tSlotRole !== 'broadcaster') return null;
+  if (tMode === 'p2p' && tSlotRole !== 'p2p' && tSlotRole !== 'initiator') return null;
+  if (Array.isArray(allowedRoles) && !allowedRoles.includes(tSlotRole)) return null;
   if (!/^\d+$/.test(tExpStr)) return null;
   const exp = Number(tExpStr);
   if (!Number.isSafeInteger(exp) || exp <= nowSec) return null;
   return { roomId: tRoomId, mode: tMode, senderId: tSenderId, slotRole: tSlotRole, exp };
+}
+
+function verifyRoomTicket(macKey, ticketStr, { roomId, senderId, nowSec = Math.floor(Date.now() / 1000) }) {
+  if (!senderId) return null;
+  return verifyRoomTicketPayload(macKey, ticketStr, { roomId, senderId, nowSec });
 }
 
 function extractRoomTicket(req, bodyObj = null, urlObj = null) {
@@ -1045,7 +1060,7 @@ function admitQveilRelayParticipant({
         existingRoom.participants.add(rawSenderId);
         existingRoom.ticketedParticipants.add(rawSenderId);
       }
-    } else if (isPreexistingTicketHolder && validTicket.slotRole === 'p2p') {
+    } else if (isPreexistingTicketHolder && (validTicket.slotRole === 'p2p' || validTicket.slotRole === 'initiator')) {
       if (existingRoom.mode === 'broadcast') {
         if (existingRoom.broadcasterId && existingRoom.ticketedParticipants.has(existingRoom.broadcasterId)) {
           return { statusCode: 403, error: 'Broadcast room is locked to its single authorized broadcaster' };
@@ -1058,6 +1073,9 @@ function admitQveilRelayParticipant({
         existingRoom.pinned.clear();
         existingRoom.mode = 'p2p';
         existingRoom.broadcasterId = '';
+      }
+      if (validTicket.slotRole === 'initiator') {
+        existingRoom.initiatorId = rawSenderId;
       }
       if (existingRoom.participants.has(rawSenderId)) {
         existingRoom.ticketedParticipants.add(rawSenderId);
@@ -1114,6 +1132,9 @@ function admitQveilRelayParticipant({
     }
   }
   const wasParticipant = room.participants.has(rawSenderId);
+  if (room.mode === 'p2p' && !room.initiatorId && room.participants.size === 0) {
+    room.initiatorId = rawSenderId;
+  }
   room.participants.add(rawSenderId);
   if (isPreexistingTicketHolder) {
     room.ticketedParticipants.add(rawSenderId);
@@ -1126,11 +1147,14 @@ function admitQveilRelayParticipant({
   let roomTicket = null;
   if (!validTicket) {
     const ticketMode = room.mode === 'broadcast' ? 'broadcast' : 'p2p';
+    const slotRole = ticketMode === 'broadcast'
+      ? 'broadcaster'
+      : (room.initiatorId === rawSenderId ? 'initiator' : 'p2p');
     roomTicket = signRoomTicket(relayMacKey, {
       roomId,
       mode: ticketMode,
       senderId: rawSenderId,
-      slotRole: ticketMode === 'broadcast' ? 'broadcaster' : 'p2p',
+      slotRole,
       ttlSec: roomTicketTtlSec,
       nowSec,
     });
@@ -1138,31 +1162,98 @@ function admitQveilRelayParticipant({
   return { room, roomTicket };
 }
 
-function trustCfProxy() {
-  return process.env.TRUST_CF_PROXY === '1' || Boolean(process.env.RAILWAY_ENVIRONMENT);
+function timingSafeHeaderEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const ab = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
-function getClientIp(req) {
-  if (trustCfProxy()) {
-    const cfIp = req.headers && req.headers['cf-connecting-ip'];
-    if (typeof cfIp === 'string' && cfIp.trim()) {
-      return cfIp.trim();
-    }
-  }
-  return (req.socket && req.socket.remoteAddress) || 'unknown';
+function normalizeIpAddress(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim().toLowerCase();
+  if (s.startsWith('::ffff:')) s = s.slice(7);
+  return s;
 }
 
 function isLoopbackIp(ip) {
-  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+  const norm = normalizeIpAddress(ip);
+  return norm === '127.0.0.1' || norm === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(norm);
+}
+
+function isPrivateOrLoopbackIp(rawIp) {
+  const ip = normalizeIpAddress(rawIp);
+  if (!ip) return false;
+  if (ip === '::1') return true;
+  if (/^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 127) return true;
+  if (a === 10) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  return false;
+}
+
+function extractRightmostPublicXff(xffHeader) {
+  if (typeof xffHeader !== 'string' || !xffHeader.trim()) return '';
+  const parts = xffHeader.split(',');
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const cand = parts[i].trim();
+    if (!cand || cand.length > 64 || /\s/.test(cand)) continue;
+    if (!isPrivateOrLoopbackIp(cand)) return cand;
+  }
+  return '';
+}
+
+function trustCfProxy(req = null) {
+  if (process.env.TRUST_CF_PROXY !== '1') return false;
+  const originAuthSecret = String(process.env.CF_ORIGIN_AUTH_SECRET || '').trim();
+  if (originAuthSecret) {
+    if (!req || !req.headers) return false;
+    const hdr = typeof req.headers['x-cf-origin-auth'] === 'string' ? req.headers['x-cf-origin-auth'].trim() : '';
+    return timingSafeHeaderEqual(hdr, originAuthSecret);
+  }
+  if (!req) return true;
+  const remote = (req.socket && req.socket.remoteAddress) || '';
+  return isPrivateOrLoopbackIp(remote);
+}
+
+function resolveClientIpInfo(req) {
+  const remote = (req && req.socket && req.socket.remoteAddress) || '';
+  if (trustCfProxy(req)) {
+    const cfIp = req && req.headers && req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string') {
+      const cleanCf = cfIp.trim();
+      if (cleanCf && cleanCf.length <= 64 && !/\s/.test(cleanCf)) {
+        return { ip: cleanCf, proxied: true };
+      }
+    }
+  }
+  if ((Boolean(process.env.RAILWAY_ENVIRONMENT) || process.env.TRUST_PROXY === '1') && isPrivateOrLoopbackIp(remote)) {
+    const xffIp = extractRightmostPublicXff(req && req.headers && req.headers['x-forwarded-for']);
+    if (xffIp) {
+      return { ip: xffIp, proxied: true };
+    }
+  }
+  return { ip: remote || 'unknown', proxied: false };
+}
+
+function getClientIp(req) {
+  return resolveClientIpInfo(req).ip;
 }
 
 function isRequestLoopback(req) {
-  if (trustCfProxy()) {
-    const cfIp = req.headers && req.headers['cf-connecting-ip'];
-    if (typeof cfIp === 'string' && cfIp.trim()) return false;
-  }
-  const remote = (req.socket && req.socket.remoteAddress) || '';
-  return isLoopbackIp(remote);
+  const info = resolveClientIpInfo(req);
+  if (info.proxied) return false;
+  return isLoopbackIp(info.ip);
 }
 
 function checkQveilRateLimit(ip, now = Date.now(), allowLoopbackExempt = true, cost = 1) {
@@ -1392,6 +1483,7 @@ function getOrCreateQveilRoom(roomId, now = Date.now(), maxRooms = QVEIL_MAX_ROO
       creatorIp: isLoopback ? '' : (creatorIp || ''),
       mode,
       broadcasterId,
+      initiatorId: '',
       participants: new Set(),
       ticketedParticipants: new Set(),
       unverifiedAdmitted: new Set(),
@@ -1815,17 +1907,20 @@ function createAsyncDropStore(options = {}) {
     } catch {}
   }
 
-  function createDrop(clientIp, isLoopback, declaredCipherBytes = 0, expectedChunks = 0) {
+  function createDrop(clientIp, isLoopback, declaredCipherBytes = 0, expectedChunks = 0, maxFileBytesOverride = null) {
     const now = nowFn();
     pruneExpired(now);
+    const effectiveMaxFileBytes = Number.isSafeInteger(maxFileBytesOverride) && maxFileBytesOverride > 0
+      ? Math.min(maxFileBytes, maxFileBytesOverride)
+      : maxFileBytes;
     if (!isLoopback && clientIp && countForIp(clientIp) >= QVEIL_ASYNC_DROP_MAX_PER_IP) {
       return { statusCode: 429, error: 'Too many active async drops for this IP' };
     }
     if (drops.size >= QVEIL_ASYNC_DROP_MAX_ACTIVE) {
       return { statusCode: 503, error: 'Async drop storage at capacity — retry shortly' };
     }
-    if (declaredCipherBytes > maxFileBytes) {
-      return { statusCode: 413, error: `File exceeds async drop limit (${maxFileBytes} bytes)` };
+    if (declaredCipherBytes > effectiveMaxFileBytes) {
+      return { statusCode: 413, error: `File exceeds async drop limit (${effectiveMaxFileBytes} bytes)` };
     }
     if (expectedChunks > maxChunks) {
       return { statusCode: 413, error: `Chunk count exceeds async drop limit (${maxChunks})` };
@@ -1853,6 +1948,7 @@ function createAsyncDropStore(options = {}) {
       finalized: false,
       totalChunks: 0,
       totalCipherBytes: 0,
+      maxFileBytes: effectiveMaxFileBytes,
       metaCiphertextB64: '',
       burnAfterDownload: false,
       chunkSizes: new Map(),
@@ -1914,10 +2010,11 @@ function createAsyncDropStore(options = {}) {
             req.resume();
             return finishResolve({ statusCode: 413, error: `Chunk exceeds max ciphertext size (${maxChunkBytes} bytes)` });
           }
+          const recMaxFileBytes = rec.maxFileBytes || maxFileBytes;
           const projectedFile = rec.totalCipherBytes + rec.inFlightBytes - prevChunkSize + declaredLen;
-          if (projectedFile > maxFileBytes) {
+          if (projectedFile > recMaxFileBytes) {
             req.resume();
-            return finishResolve({ statusCode: 413, error: `Drop exceeds max file quota (${maxFileBytes} bytes)` });
+            return finishResolve({ statusCode: 413, error: `Drop exceeds max file quota (${recMaxFileBytes} bytes)` });
           }
           const projectedGlobal = globalBytes - prevChunkSize + declaredLen;
           if (projectedGlobal > maxGlobalBytes) {
@@ -1964,9 +2061,10 @@ function createAsyncDropStore(options = {}) {
           if (receivedBytes + len > maxChunkBytes) {
             return fail(413, `Chunk exceeds max ciphertext size (${maxChunkBytes} bytes)`);
           }
+          const recMaxFileBytes = rec.maxFileBytes || maxFileBytes;
           const projectedFile = rec.totalCipherBytes + rec.inFlightBytes - prevChunkSize + len;
-          if (projectedFile > maxFileBytes) {
-            return fail(413, `Drop exceeds max file quota (${maxFileBytes} bytes)`);
+          if (projectedFile > recMaxFileBytes) {
+            return fail(413, `Drop exceeds max file quota (${recMaxFileBytes} bytes)`);
           }
           if (globalBytes - prevChunkSize + len > maxGlobalBytes) {
             return fail(507, 'Global async drop storage quota exceeded');
@@ -2139,10 +2237,94 @@ function createWorkbenchServer(options = {}) {
     pucWalCompactThreshold
   );
   const asyncDropStore = createAsyncDropStore(options);
+  const abuseWall = createAbuseWall(options);
+  const castStore = createCastStore(options);
+  const concierge = createSupportConcierge({
+    adminKey: options.wallAdminKey || process.env.QVEIL_WALL_ADMIN_KEY || '',
+    llmUrl: options.supportLlmUrl || process.env.QVEIL_SUPPORT_LLM_URL || '',
+    ticketLogPath: options.supportTicketLogPath || process.env.QVEIL_SUPPORT_TICKET_LOG || '',
+    escalateWebhookUrl: options.supportEscalateWebhook || process.env.QVEIL_SUPPORT_ESCALATE_WEBHOOK || '',
+    getLiveStatusFn: async () => ({
+      wallMode: abuseWall.mode,
+      activeRooms: QVEIL_ROOMS.size,
+      maxRooms: maxQveilRooms,
+      service: 'tsotchke-workbench',
+      version: 'v1.6.9',
+    }),
+  });
+  const partnerStore = createPartnerStore({
+    partnerLogPath: options.partnerLogPath || process.env.QVEIL_PARTNER_LOG || '',
+  });
+  const verifyCreatorRoomTicket = (req, body, roomId, room) => {
+    const rawTicket = extractRoomTicket(req, body, null);
+    if (!rawTicket || !room) return false;
+    const parsed = verifyRoomTicketPayload(relayMacKey, rawTicket, {
+      roomId,
+      allowedRoles: ['initiator', 'broadcaster'],
+    });
+    if (!parsed) return false;
+    if (room.mode === 'broadcast') {
+      return parsed.slotRole === 'broadcaster' && (!room.broadcasterId || room.broadcasterId === parsed.senderId);
+    }
+    return parsed.slotRole === 'initiator' && (!room.initiatorId || room.initiatorId === parsed.senderId);
+  };
+  const hasBroadcasterReadTicket = (req, urlObj, roomId, room) => {
+    const rawTicket = extractRoomTicket(req, null, urlObj);
+    if (!rawTicket) return false;
+    const parsed = verifyRoomTicketPayload(relayMacKey, rawTicket, {
+      roomId,
+      allowedRoles: ['broadcaster', 'initiator'],
+    });
+    if (!parsed) return false;
+    if (room && room.mode === 'broadcast') {
+      return parsed.slotRole === 'broadcaster' && (!room.broadcasterId || room.broadcasterId === parsed.senderId);
+    }
+    if (room && room.initiatorId) {
+      return parsed.slotRole === 'broadcaster' || parsed.senderId === room.initiatorId;
+    }
+    return true;
+  };
   const server = http.createServer(async (req, res) => {
+    let pathname = '/';
     try {
       const urlObj = new URL(req.url || '/', 'http://workbench.local');
-      const pathname = urlObj.pathname;
+      pathname = urlObj.pathname;
+      const reqClientIp = getClientIp(req);
+      const reqLoopback = isRequestLoopback(req);
+      if (await handleWave132Http({
+        req,
+        res,
+        pathname,
+        clientIp: reqClientIp,
+        loopback: reqLoopback,
+        abuseWall,
+        castStore,
+        roomsMap: QVEIL_ROOMS,
+        maxQveilRooms,
+        serverInstanceId,
+        getOrCreateQveilRoom,
+        pruneQveilRooms,
+        readJsonBody,
+        sendJson,
+        planJob,
+        executeAndBuildCard,
+        gallery: GALLERY,
+        checkComputeRateLimit,
+        verifyCreatorRoomTicket,
+      })) {
+        return;
+      }
+      if (await handleWave134Http(req, res, {
+        pathname,
+        url: urlObj,
+        clientIp: reqClientIp,
+        concierge,
+        partnerStore,
+        publicOrigin: String(options.publicOrigin || process.env.QVEIL_PUBLIC_ORIGIN || 'https://workbench.tsotchke.net').replace(/\/+$/, ''),
+        adminKey: options.wallAdminKey || process.env.QVEIL_WALL_ADMIN_KEY || '',
+      })) {
+        return;
+      }
       if (req.method === 'GET' && pathname === '/api/describe') {
         return sendJson(res, 200, {
           service: 'tsotchke-workbench',
@@ -2227,6 +2409,10 @@ function createWorkbenchServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/verify') {
+        const rl = checkComputeRateLimit(getClientIp(req), Date.now(), isRequestLoopback(req));
+        if (!rl.allowed) {
+          return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
+        }
         const body = await readJsonBody(req);
         const card = body.card || body;
         if (!card || !card.job) return sendJson(res, 400, { error: 'card object required' });
@@ -2514,6 +2700,17 @@ function createWorkbenchServer(options = {}) {
           : 'p2p';
         const now = Date.now();
         pruneQveilRooms(now);
+        const roomExistedBefore = QVEIL_ROOMS.has(roomId);
+        const wallAccess = await abuseWall.authorizeRoomAccess({
+          req, urlObj, bodyObj: body, roomId, isWrite: true, roomExists: roomExistedBefore, clientIp, isLoopback: loopback,
+        });
+        if (!wallAccess.allowed) {
+          return sendJson(res, wallAccess.statusCode, { error: wallAccess.error, subscribeUrl: abuseWall.SUBSCRIBE_URL }, wallAccess.headers);
+        }
+        if (!roomExistedBefore) {
+          const qCheck = checkRoomCreationQuota(QVEIL_ROOMS, wallAccess, clientIp, abuseWall.mode);
+          if (!qCheck.ok) return sendJson(res, qCheck.statusCode, { error: qCheck.error });
+        }
         const incomingTicket = extractRoomTicket(req, body, urlObj);
         const admitRes = admitQveilRelayParticipant({
           roomId,
@@ -2531,6 +2728,7 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, admitRes.statusCode, { error: admitRes.error });
         }
         const room = admitRes.room;
+        if (!roomExistedBefore) applyRoomWallQuotas(room, wallAccess, clientIp);
         // Opportunistic ackSeq pruning on POST /relay so file_ack/file_complete/chat frees received peer chunks immediately
         const rawRelayAckSeq = Number(body.ackSeq !== undefined ? body.ackSeq : (urlObj.searchParams.get('ackSeq') || '0'));
         const relayAckSeq = Number.isFinite(rawRelayAckSeq) && rawRelayAckSeq > 2 ? Math.floor(rawRelayAckSeq) : 0;
@@ -2539,6 +2737,10 @@ function createWorkbenchServer(options = {}) {
           pruneQveilAckedMessages(room, relayAckSeq, rawSenderId);
         }
         const approxBytes = Buffer.byteLength(JSON.stringify(body.opaqueEnvelope), 'utf8');
+        if (room.quotaMaxLiveBytes > 0 && ((room.cumulativeLiveBytes || 0) + approxBytes) > room.quotaMaxLiveBytes) {
+          return sendJson(res, 413, { error: `Live transfer exceeds tier quota (${room.quotaMaxLiveBytes} bytes)` });
+        }
+        room.cumulativeLiveBytes = (room.cumulativeLiveBytes || 0) + approxBytes;
         const seq = room.nextSeq++;
         room.updatedAt = now;
         const pinType = parseQveilPin(
@@ -2609,12 +2811,27 @@ function createWorkbenchServer(options = {}) {
         const requestedMode = String(urlObj.searchParams.get('mode') || 'p2p').trim().toLowerCase() === 'broadcast'
           ? 'broadcast'
           : 'p2p';
+        const now = Date.now();
+        pruneQveilRooms(now);
+        const roomExistedBefore = QVEIL_ROOMS.has(roomId);
+        const wallAccess = await abuseWall.authorizeRoomAccess({
+          req, urlObj, roomId, isWrite: true, roomExists: roomExistedBefore, clientIp, isLoopback: loopback,
+        });
+        if (!wallAccess.allowed) {
+          req.resume();
+          return sendJson(res, wallAccess.statusCode, { error: wallAccess.error, subscribeUrl: abuseWall.SUBSCRIBE_URL }, wallAccess.headers);
+        }
+        if (!roomExistedBefore) {
+          const qCheck = checkRoomCreationQuota(QVEIL_ROOMS, wallAccess, clientIp, abuseWall.mode);
+          if (!qCheck.ok) {
+            req.resume();
+            return sendJson(res, qCheck.statusCode, { error: qCheck.error });
+          }
+        }
         const buf = await readRawBody(req, 4 * 1024 * 1024);
         if (!buf || buf.length === 0) {
           return sendJson(res, 400, { error: 'Binary payload required' });
         }
-        const now = Date.now();
-        pruneQveilRooms(now);
         const incomingTicket = extractRoomTicket(req, null, urlObj);
         const admitRes = admitQveilRelayParticipant({
           roomId,
@@ -2632,6 +2849,11 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, admitRes.statusCode, { error: admitRes.error });
         }
         const room = admitRes.room;
+        if (!roomExistedBefore) applyRoomWallQuotas(room, wallAccess, clientIp);
+        if (room.quotaMaxLiveBytes > 0 && ((room.cumulativeLiveBytes || 0) + buf.length) > room.quotaMaxLiveBytes) {
+          return sendJson(res, 413, { error: `Live transfer exceeds tier quota (${room.quotaMaxLiveBytes} bytes)` });
+        }
+        room.cumulativeLiveBytes = (room.cumulativeLiveBytes || 0) + buf.length;
         // Opportunistic ackSeq pruning on POST /relay-bin so bidirectional senders free received peer chunks immediately
         const rawBinAckSeq = Number(urlObj.searchParams.get('ackSeq') || '0');
         const binAckSeq = Number.isFinite(rawBinAckSeq) && rawBinAckSeq > 2 ? Math.floor(rawBinAckSeq) : 0;
@@ -2705,6 +2927,17 @@ function createWorkbenchServer(options = {}) {
         const ackInstanceOk = !chunkInstanceId || chunkInstanceId === serverInstanceId;
         pruneQveilRooms();
         const room = QVEIL_ROOMS.get(roomId);
+        const paidCastChannel = castStore.getPaidChannelByRoomId(roomId);
+        const chunkWall = await abuseWall.authorizeRoomAccess({
+          req, urlObj, roomId, isWrite: false, roomExists: Boolean(room),
+          verifyCastTicketFn: castStore.verifyCastTicket,
+          paidCastChannel,
+          hasBroadcasterTicket: paidCastChannel ? hasBroadcasterReadTicket(req, urlObj, roomId, room) : false,
+          clientIp: getClientIp(req), isLoopback: isRequestLoopback(req),
+        });
+        if (!chunkWall.allowed) {
+          return sendJson(res, chunkWall.statusCode, { error: chunkWall.error, subscribeUrl: abuseWall.SUBSCRIBE_URL }, chunkWall.headers);
+        }
         const found = findQveilBinaryMessage(room, rawSeq);
         const binBuf = found ? found.binBuf : null;
         if (room && ackInstanceOk && ackSeq > 2 && chunkSenderId && room.participants.has(chunkSenderId)) {
@@ -2744,11 +2977,13 @@ function createWorkbenchServer(options = {}) {
           return sendJson(res, 400, { error: 'Invalid roomId' });
         }
         const role = String(urlObj.searchParams.get('role') || '').trim();
+        let hasValidAgentCert = false;
         if (role === 'agent_listener') {
           const agentCert = getAgentCert(req, urlObj);
           if (!isValidAgentCert(agentCert)) {
             return sendJson(res, 403, { error: 'Approved QVEIL-AGENT-CERT-V1 required for agent_listener role' });
           }
+          hasValidAgentCert = true;
         }
         const rawSince = Number(urlObj.searchParams.get('since') || '0');
         const sinceQuery = Number.isFinite(rawSince) && rawSince >= 0 ? Math.floor(rawSince) : 0;
@@ -2758,6 +2993,17 @@ function createWorkbenchServer(options = {}) {
         const now = Date.now();
         pruneQveilRooms(now);
         let room = QVEIL_ROOMS.get(roomId);
+        const paidCastChannel = castStore.getPaidChannelByRoomId(roomId);
+        const streamWall = await abuseWall.authorizeRoomAccess({
+          req, urlObj, roomId, isWrite: false, roomExists: Boolean(room), role, hasValidAgentCert,
+          verifyCastTicketFn: castStore.verifyCastTicket,
+          paidCastChannel,
+          hasBroadcasterTicket: paidCastChannel ? hasBroadcasterReadTicket(req, urlObj, roomId, room) : false,
+          clientIp, isLoopback: loopback,
+        });
+        if (!streamWall.allowed) {
+          return sendJson(res, streamWall.statusCode, { error: streamWall.error, subscribeUrl: abuseWall.SUBSCRIBE_URL }, streamWall.headers);
+        }
         if (!room) {
           if (!loopback && clientIp && countActiveRoomsForIp(clientIp) >= QVEIL_MAX_ROOMS_PER_IP) {
             return sendJson(res, 429, { error: 'Too many active rooms for this IP' });
@@ -2779,7 +3025,9 @@ function createWorkbenchServer(options = {}) {
             });
           }
         }
-        const maxSseForRoom = room.mode === 'broadcast' ? QVEIL_MAX_BROADCAST_SSE : QVEIL_MAX_SSE_PER_ROOM;
+        const maxSseForRoom = room.mode === 'broadcast'
+          ? (room.quotaMaxBroadcastViewers || QVEIL_MAX_BROADCAST_SSE)
+          : QVEIL_MAX_SSE_PER_ROOM;
         if (room.sseClients.size >= maxSseForRoom) {
           return sendJson(res, 429, { error: 'Too many active SSE streams for this room' });
         }
@@ -2854,16 +3102,29 @@ function createWorkbenchServer(options = {}) {
         if (!/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
           return sendJson(res, 400, { error: 'Invalid roomId' });
         }
+        let pollValidAgentCert = false;
         if (role === 'agent_listener') {
           const agentCert = getAgentCert(req, urlObj);
           if (!isValidAgentCert(agentCert)) {
             return sendJson(res, 403, { error: 'Approved QVEIL-AGENT-CERT-V1 required for agent_listener role' });
           }
+          pollValidAgentCert = true;
         }
         const pollInstanceId = String(urlObj.searchParams.get('instanceId') || '').trim().toLowerCase();
         const ackInstanceOk = !pollInstanceId || pollInstanceId === serverInstanceId;
         pruneQveilRooms();
         const room = QVEIL_ROOMS.get(roomId);
+        const paidCastChannel = castStore.getPaidChannelByRoomId(roomId);
+        const pollWall = await abuseWall.authorizeRoomAccess({
+          req, urlObj, roomId, isWrite: false, roomExists: Boolean(room), role, hasValidAgentCert: pollValidAgentCert,
+          verifyCastTicketFn: castStore.verifyCastTicket,
+          paidCastChannel,
+          hasBroadcasterTicket: paidCastChannel ? hasBroadcasterReadTicket(req, urlObj, roomId, room) : false,
+          clientIp: getClientIp(req), isLoopback: isRequestLoopback(req),
+        });
+        if (!pollWall.allowed) {
+          return sendJson(res, pollWall.statusCode, { error: pollWall.error, subscribeUrl: abuseWall.SUBSCRIBE_URL }, pollWall.headers);
+        }
         if (room && ackInstanceOk && ackSeq > 2 && role !== 'agent_listener' && pollSenderId && room.participants.has(pollSenderId)) {
           pruneQveilAckedMessages(room, ackSeq, pollSenderId);
         }
@@ -2875,11 +3136,30 @@ function createWorkbenchServer(options = {}) {
       }
 
       // ---- Bounded Zero-Knowledge Async Encrypted File Drop Routes (0 MB Server RAM) ----
-      if (pathname === '/api/qveil/drop/async/create' || pathname.startsWith('/api/qveil/drop/async/')) {
+      if (
+        pathname === '/api/qveil/drop/async/create' ||
+        pathname.startsWith('/api/qveil/drop/async/') ||
+        pathname === '/api/qveil/async-drop' ||
+        pathname.startsWith('/api/qveil/async-drop/')
+      ) {
         const clientIp = getClientIp(req);
         const loopback = isRequestLoopback(req);
+        let asyncWallAuth = null;
+        if (abuseWall.mode !== 'open' && abuseWall.isAsyncDropUploadPath(req.method, pathname)) {
+          asyncWallAuth = await abuseWall.authenticateRequest(req);
+          if (!asyncWallAuth.ok) {
+            req.resume();
+            const st = abuseWall.recordStrike(clientIp, loopback, 'async_drop_wall_denied');
+            return sendJson(
+              res,
+              st.blocked ? 429 : (asyncWallAuth.statusCode || 401),
+              { ok: false, error: asyncWallAuth.error || 'Unlocked Q-Veil Pass required to upload async drops', subscribeUrl: abuseWall.SUBSCRIBE_URL },
+              st.blocked ? { 'Retry-After': String(st.retryAfterSec) } : undefined
+            );
+          }
+        }
 
-        if (req.method === 'POST' && pathname === '/api/qveil/drop/async/create') {
+        if (req.method === 'POST' && (pathname === '/api/qveil/drop/async/create' || pathname === '/api/qveil/async-drop' || pathname === '/api/qveil/async-drop/create')) {
           const rl = checkQveilRateLimit(clientIp, Date.now(), loopback);
           if (!rl.allowed) {
             return sendJson(res, 429, { error: 'Rate limit exceeded — retry shortly' }, { 'Retry-After': String(rl.retryAfterSec) });
@@ -2891,7 +3171,10 @@ function createWorkbenchServer(options = {}) {
           const expectedChunks = Number.isSafeInteger(body.expectedChunks) && body.expectedChunks >= 0
             ? body.expectedChunks
             : 0;
-          const created = asyncDropStore.createDrop(clientIp, loopback, declaredCipherBytes, expectedChunks);
+          const quotaMaxAsyncBytes = asyncWallAuth && asyncWallAuth.quotas && asyncWallAuth.quotas.maxAsyncBytes > 0
+            ? asyncWallAuth.quotas.maxAsyncBytes
+            : null;
+          const created = asyncDropStore.createDrop(clientIp, loopback, declaredCipherBytes, expectedChunks, quotaMaxAsyncBytes);
           if (created.error) {
             return sendJson(res, created.statusCode, { error: created.error });
           }
@@ -2901,7 +3184,7 @@ function createWorkbenchServer(options = {}) {
             uploadToken: rec.uploadToken,
             deleteToken: rec.deleteToken,
             consumeToken: rec.consumeToken,
-            maxFileBytes: asyncDropStore.maxFileBytes,
+            maxFileBytes: rec.maxFileBytes || asyncDropStore.maxFileBytes,
             maxChunks: asyncDropStore.maxChunks,
             maxChunkBytes: asyncDropStore.maxChunkBytes,
             ttlSec: Math.floor(asyncDropStore.ttlMs / 1000),
@@ -3076,7 +3359,7 @@ function createWorkbenchServer(options = {}) {
             if (body.totalCipherBytes !== undefined && body.totalCipherBytes !== actualCipherSum) {
               return sendJson(res, 400, { error: 'totalCipherBytes mismatch with uploaded chunks' });
             }
-            if (actualCipherSum > asyncDropStore.maxFileBytes) {
+            if (actualCipherSum > (rec.maxFileBytes || asyncDropStore.maxFileBytes)) {
               return sendJson(res, 413, { error: 'Drop exceeds max file quota' });
             }
             rec.finalized = true;
@@ -3170,9 +3453,11 @@ function createWorkbenchServer(options = {}) {
         ? '/index.html'
         : pathname === '/drop' || pathname === '/filedrop'
           ? '/drop.html'
-          : pathname === '/whisper'
-            ? '/whisper.html'
-            : pathname;
+          : pathname === '/cast'
+            ? '/cast.html'
+            : pathname === '/whisper'
+              ? '/whisper.html'
+              : pathname;
       let decodedSafePath = safePath;
       try {
         decodedSafePath = decodeURIComponent(safePath);
@@ -3247,6 +3532,12 @@ function createWorkbenchServer(options = {}) {
       res.on('close', () => fileStream.destroy());
     } catch (err) {
       const code = Number.isInteger(err && err.statusCode) ? err.statusCode : 400;
+      if (pathname.startsWith('/api/') && (code === 400 || code === 413)) {
+        const st = abuseWall.recordStrike(getClientIp(req), isRequestLoopback(req), 'malformed_request');
+        if (st.blocked && !res.headersSent) {
+          return sendJson(res, 429, { ok: false, error: 'Too many malformed requests — temporarily blocked', retryAfterSec: st.retryAfterSec }, { 'Retry-After': String(st.retryAfterSec) });
+        }
+      }
       if (!res.headersSent) {
         sendJson(res, code, { error: err.message });
       }
@@ -3257,6 +3548,8 @@ function createWorkbenchServer(options = {}) {
   });
   server.asyncDropStore = asyncDropStore;
   server.serverInstanceId = serverInstanceId;
+  server.abuseWall = abuseWall;
+  server.castStore = castStore;
   return server;
 }
 
@@ -3286,6 +3579,11 @@ module.exports = {
   deriveRelayMacKey,
   signRoomTicket,
   verifyRoomTicket,
+  verifyRoomTicketPayload,
+  trustCfProxy,
+  getClientIp,
+  isRequestLoopback,
+  isPrivateOrLoopbackIp,
   deleteQveilRoom,
   checkQveilRateLimit,
   checkComputeRateLimit,

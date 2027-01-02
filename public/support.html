@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Q-Veil Support Concierge — Zero-PII Help, Diagnostics &amp; Refunds</title>
+  <meta name="description" content="Zero-PII autonomous support concierge for Q-Veil VPN, .qveil PQ-Tor, Whisper, Drop, Cast, IRC, and BYO Docker nodes. Automatic client and server secret redaction." />
+  <style>
+    :root { --bg:#080c14; --card:#101726; --card2:#0c1322; --border:#1f2a44; --fg:#f1f5f9; --muted:#94a3b8; --accent:#22d3ee; --ok:#34d399; --warn:#fbbf24; --err:#f87171; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); min-height:100vh; padding:24px 16px 56px; line-height:1.55; }
+    .wrap { max-width:1040px; margin:0 auto; }
+    .top { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:18px; }
+    .brand { font-size:21px; font-weight:800; text-decoration:none; color:var(--fg); }
+    .brand span { color:var(--accent); }
+    .nav { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    .nav a { font-size:12px; padding:6px 11px; border-radius:999px; background:#152035; border:1px solid var(--border); color:var(--muted); font-weight:600; text-decoration:none; }
+    .nav a:hover, .nav a.active { border-color:var(--accent); color:var(--fg); }
+    .hero { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:22px; margin-bottom:18px; }
+    .hero h1 { margin:0 0 8px; font-size:26px; }
+    .hero p { margin:0; color:var(--muted); font-size:14px; max-width:800px; }
+    .pill-row { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+    .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:rgba(34,211,238,.12); border:1px solid rgba(34,211,238,.35); color:var(--accent); font-weight:600; }
+    .pill.ok { background:rgba(52,211,153,.12); border-color:rgba(52,211,153,.4); color:var(--ok); }
+    .pill.warn { background:rgba(251,191,36,.12); border-color:rgba(251,191,36,.4); color:var(--warn); }
+    .grid { display:grid; grid-template-columns:1.15fr .85fr; gap:18px; align-items:start; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:20px; }
+    .card h2 { margin:0 0 6px; font-size:18px; }
+    .sub { margin:0 0 14px; color:var(--muted); font-size:13px; }
+    .topics { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:14px; }
+    label { display:block; font-size:12.5px; font-weight:600; color:#cbd5e1; margin:10px 0 5px; }
+    textarea, input, select { width:100%; background:#070c16; border:1px solid var(--border); color:var(--fg); border-radius:10px; padding:10px 12px; font-size:13.5px; font-family:inherit; outline:none; }
+    textarea:focus, input:focus, select:focus { border-color:var(--accent); }
+    .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:12px; }
+    button { cursor:pointer; border:0; border-radius:10px; padding:9px 14px; font-size:13px; font-weight:700; }
+    button.primary { background:var(--accent); color:#042f2e; }
+    button.ghost { background:#1a2438; color:var(--fg); border:1px solid var(--border); }
+    button.sm { padding:6px 10px; font-size:12px; border-radius:8px; font-weight:600; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .answer-box { margin-top:16px; padding:16px; background:var(--card2); border:1px solid var(--border); border-radius:12px; display:none; }
+    .answer-box.visible { display:block; }
+    .answer-text { white-space:pre-wrap; font-size:13.5px; color:var(--fg); margin:0 0 12px; }
+    .cmd-list { display:flex; flex-direction:column; gap:6px; margin:10px 0; }
+    .cmd-item { background:#060a12; border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#7dd3fc; display:flex; justify-content:space-between; align-items:center; gap:8px; word-break:break-all; }
+    .link-list { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+    .link-list a { font-size:12px; color:var(--accent); text-decoration:none; padding:4px 9px; border-radius:8px; border:1px solid rgba(34,211,238,.3); background:rgba(34,211,238,.08); }
+    .diag-box { margin-top:10px; padding:10px 12px; border-radius:8px; background:#060a12; border:1px solid var(--border); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:var(--ok); white-space:pre-wrap; }
+    .status { font-size:12.5px; margin-top:10px; min-height:18px; color:var(--muted); }
+    .status.ok { color:var(--ok); }
+    .status.err { color:var(--err); }
+    .hint { font-size:11.5px; color:var(--muted); margin-top:4px; }
+    footer { text-align:center; font-size:12px; color:var(--muted); margin-top:26px; }
+    footer a { color:var(--accent); text-decoration:none; }
+    @media (max-width:860px) { .grid { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <a class="brand" href="/">Q-Veil <span>Support</span></a>
+      <nav class="nav" aria-label="Q-Veil Ecosystem Navigation">
+        <a href="https://vpn.tsotchke.net">VPN</a>
+        <a href="/whisper">Whisper</a>
+        <a href="/drop">Drop</a>
+        <a href="/cast">Cast</a>
+        <a href="/partners">Partners</a>
+        <a class="active" href="/support">Support</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <h1>Autonomous Zero-PII Support Concierge</h1>
+      <p>
+        Ask technical, installation, billing, or diagnostic questions across Q-Veil VPN, .qveil 3-hop PQ-Tor, Whisper, Drop, Cast, IRC, and self-hosted Docker nodes.
+        Sensitive inputs (<code>QV-...</code> access keys, <code>QVI-...</code> invites, Stripe API keys, private keys, hex secrets, and 12/24-word seed phrases) are stripped automatically before processing or ticket storage.
+      </p>
+      <div class="pill-row">
+        <span class="pill ok">Zero Cookies &middot; Zero Accounts</span>
+        <span class="pill">30-Day Stripe Refund Policy</span>
+        <span class="pill warn">Never Paste Private Keys or Seed Phrases</span>
+      </div>
+    </section>
+
+    <div class="grid">
+      <section class="card" aria-label="Ask Support Concierge">
+        <h2>Ask the Concierge</h2>
+        <p class="sub">Pick a quick topic or enter your own question. Include live diagnostics to check relay and wall health.</p>
+
+        <div class="topics" id="quick-topics">
+          <button type="button" class="ghost sm" data-q="How do I activate my Q-Veil subscription with qveil://activate?">Activation</button>
+          <button type="button" class="ghost sm" data-q="How do I cancel or request a 30-day Stripe refund with cs_live_?">Billing &amp; Refund</button>
+          <button type="button" class="ghost sm" data-q="How do I install Q-Veil on macOS Gatekeeper, Windows SmartScreen, Linux deb, or Android F-Droid?">Install &amp; OS Trust</button>
+          <button type="button" class="ghost sm" data-q="How do invited recipients use Q-Veil Drop with jt= join tokens and 6-digit Pairing PIN?">Q-Veil Drop</button>
+          <button type="button" class="ghost sm" data-q="How do I run BYO self-hosted qveil-node Docker Compose for Whisper?">Whisper &amp; BYO Docker</button>
+          <button type="button" class="ghost sm" data-q="How do I configure qveil-ircd on 127.0.0.1:6667 and qveil-tui encryption?">IRC &amp; TUI</button>
+          <button type="button" class="ghost sm" data-q="How does .qveil virtual DNS and 3-hop PQ-Tor onion routing work?">.qveil PQ-Tor</button>
+          <button type="button" class="ghost sm" data-q="How does Q-Veil Cast 95% creator payout and local curved-geometry lens work?">Q-Veil Cast</button>
+          <button type="button" class="ghost sm" data-q="Check live relay status and diagnostics.">Live Status</button>
+        </div>
+
+        <form id="ask-form">
+          <label for="ask-input">Your Question</label>
+          <textarea id="ask-input" rows="4" maxlength="2000" placeholder="Example: macOS Gatekeeper warns on Q-Veil VPN.app after download — what command verifies and clears quarantine?"></textarea>
+          <div class="row">
+            <label style="margin:0;display:inline-flex;align-items:center;gap:6px;font-weight:500;">
+              <input id="ask-live-status" type="checkbox" style="width:auto;" />
+              Include live relay diagnostics
+            </label>
+          </div>
+          <div class="row">
+            <button id="ask-submit" type="submit" class="primary">Ask Concierge</button>
+            <button id="ask-clear" type="button" class="ghost">Clear</button>
+          </div>
+        </form>
+
+        <div id="ask-status" class="status" role="status" aria-live="polite"></div>
+
+        <div id="answer-box" class="answer-box" aria-live="polite">
+          <div id="answer-meta" class="hint" style="margin-bottom:8px;"></div>
+          <div id="answer-text" class="answer-text"></div>
+          <div id="answer-commands" class="cmd-list"></div>
+          <div id="answer-links" class="link-list"></div>
+          <div id="answer-diag" class="diag-box" style="display:none;"></div>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Guardrailed Support Escalation Ticket">
+        <h2>Escalate to Operator Queue</h2>
+        <p class="sub">
+          Need a 30-day Stripe refund review, bug triage, or partner verification? Tickets are rate-limited (5 per 10 minutes) and automatically redacted before persistence.
+        </p>
+
+        <form id="ticket-form">
+          <label for="ticket-category">Category</label>
+          <select id="ticket-category">
+            <option value="general">General Technical Support</option>
+            <option value="refund_request">30-Day Stripe Refund Request</option>
+            <option value="billing">Billing / Upgrade / Cancellation</option>
+            <option value="bug_report">Bug Report</option>
+            <option value="partner_inquiry">Partner / Affiliate Inquiry</option>
+            <option value="abuse_report">Abuse / Security Report</option>
+          </select>
+
+          <label for="ticket-session">Stripe Checkout Session ID (optional, for refunds)</label>
+          <input id="ticket-session" type="text" maxlength="140" placeholder="cs_live_..." autocomplete="off" />
+          <div class="hint">Manage subscriptions directly at <a href="https://vpn.tsotchke.net/billing" style="color:var(--accent);">vpn.tsotchke.net/billing</a>.</div>
+
+          <label for="ticket-contact">Optional Reply Handle (e.g. Whisper link, Matrix, or email)</label>
+          <input id="ticket-contact" type="text" maxlength="200" placeholder="Optional — zero PII required" autocomplete="off" />
+
+          <label for="ticket-message">Details (max 2,000 characters)</label>
+          <textarea id="ticket-message" rows="5" maxlength="2000" placeholder="Describe your issue, OS/version, or refund request without pasting QV- keys or private keys..."></textarea>
+          <div id="ticket-counter" class="hint">0 / 2000</div>
+
+          <div class="row">
+            <button id="ticket-submit" type="submit" class="primary">Submit Redacted Ticket</button>
+          </div>
+        </form>
+
+        <div id="ticket-status" class="status" role="status" aria-live="polite"></div>
+      </section>
+    </div>
+
+    <footer>
+      Q-Veil Support &middot; <a href="/partners">30% Partner Portal</a> &middot; <a href="/compare/mullvad">Comparisons</a> &middot; <a href="/llms.txt">llms.txt</a> &middot; <a href="https://vpn.tsotchke.net/billing">Billing Portal</a>
+    </footer>
+  </div>
+
+  <script src="/support.js"></script>
+</body>
+</html>

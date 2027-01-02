@@ -287,7 +287,8 @@ type DirectoryPayload struct {
 	PreviousIssuerRSAPubDER string            `json:"previousIssuerRsaPubDer,omitempty"` // base64 PKIX DER for PreviousEpoch
 	IssuedAtUnix            int64             `json:"issuedAtUnix"`
 	ExpiresAtUnix           int64             `json:"expiresAtUnix"`
-	IssuerRSAPubDER         string            `json:"issuerRsaPubDer"` // base64 PKIX DER for RFC 9474 voucher blinding
+	IssuerRSAPubDER         string            `json:"issuerRsaPubDer"`          // base64 PKIX DER for RFC 9474 voucher blinding
+	TierRSAPubDER           map[string]string `json:"tierRsaPubDer,omitempty"`  // Signed "<epoch>:<tier>" -> base64 PKIX DER for tier-isolated blind vouchers
 	Relays                  []RelayDescriptor `json:"relays"`
 }
 
@@ -352,6 +353,22 @@ func VerifyDirectory(sd *SignedDirectory, pinnedAuthorityIDHex string, now time.
 		rsaPub, ok = pubAny.(*rsa.PublicKey)
 		if !ok {
 			return nil, errors.New("issuer public key is not RSA")
+		}
+	}
+	for tierTag, tierDERB64 := range sd.Payload.TierRSAPubDER {
+		if strings.TrimSpace(tierTag) == "" || strings.TrimSpace(tierDERB64) == "" {
+			return nil, fmt.Errorf("invalid empty entry in tierRsaPubDer[%q]", tierTag)
+		}
+		der, err := base64.StdEncoding.DecodeString(tierDERB64)
+		if err != nil {
+			return nil, fmt.Errorf("decode tierRsaPubDer[%q]: %w", tierTag, err)
+		}
+		pubAny, err := x509.ParsePKIXPublicKey(der)
+		if err != nil {
+			return nil, fmt.Errorf("parse tierRsaPubDer[%q]: %w", tierTag, err)
+		}
+		if _, ok := pubAny.(*rsa.PublicKey); !ok {
+			return nil, fmt.Errorf("tierRsaPubDer[%q] is not an RSA public key", tierTag)
 		}
 	}
 	return rsaPub, nil

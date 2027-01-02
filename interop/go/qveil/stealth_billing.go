@@ -439,7 +439,7 @@ func (s *IssuerHTTPServer) handleStealthInvoiceCreate(w http.ResponseWriter, r *
 		http.Error(w, "stealth billing not configured", http.StatusServiceUnavailable)
 		return
 	}
-	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(r.RemoteAddr) {
+	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(clientIPFromRequest(r)) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}

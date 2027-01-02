@@ -164,6 +164,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("issuer server init: %v", err)
 	}
+	srv.EnforceFreeTierPoW = true
 	srv.PoWVerifier = powVerifier
 	srv.PriceOracle = priceOracle
 	srv.StealthInvoices = stealthStore
@@ -217,6 +218,14 @@ func main() {
 	if mev, mErr := qveil.LoadRollingEpochVerifiers(stateDir, *epoch, issuer.PublicKey(), 12); mErr == nil {
 		srv.MultiEpoch = mev
 	}
+	tierRing, err := qveil.OpenTierVoucherRing(stateDir, *epoch, issuer)
+	if err != nil {
+		log.Fatalf("tier voucher ring init: %v", err)
+	}
+	if err := srv.AttachTierRing(tierRing); err != nil {
+		log.Fatalf("attach tier voucher ring: %v", err)
+	}
+	log.Printf("qveil-issuer persisted distinct per-tier RSA keys active (epoch=%s enforceFreeTierPoW=%v)", *epoch, srv.EnforceFreeTierPoW)
 	if *solanaRPC != "" {
 		srv.RelayBondVerifier = &qveil.SolanaRelayBondVerifier{
 			RPCURL:       *solanaRPC,

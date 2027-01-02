@@ -51,8 +51,8 @@
     h2 { margin:0 0 8px; font-size:18px; }
     p.sub { margin:0 0 18px; color:var(--muted); font-size:14px; line-height:1.6; }
     .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
-    input[type=text], textarea { width:100%; background:#0a101d; border:1px solid var(--border); color:var(--fg); border-radius:10px; padding:11px 13px; font-size:14px; outline:none; }
-    input[type=text]:focus, textarea:focus { border-color:var(--accent); }
+    input[type=text], input[type=password], textarea { width:100%; background:#0a101d; border:1px solid var(--border); color:var(--fg); border-radius:10px; padding:11px 13px; font-size:14px; outline:none; }
+    input[type=text]:focus, input[type=password]:focus, textarea:focus { border-color:var(--accent); }
     button, .btn { cursor:pointer; border:0; border-radius:10px; padding:11px 18px; font-weight:600; font-size:14px; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }
     .primary { background:var(--accent); color:#042f2e; }
     .ghost { background:#1a2438; color:var(--fg); }
@@ -91,10 +91,20 @@
     .live-controls select:focus { border-color:var(--accent); }
     .viewer-controls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:6px; }
     .viewer-controls button { padding:8px 12px; font-size:13px; }
+    .wall-panel { background:linear-gradient(135deg,#0d172a,#101f36); border:1px solid rgba(34,211,238,.45); border-radius:14px; padding:16px 18px; margin-bottom:16px; }
+    .wall-panel-head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+    .wall-panel-title { font-size:15px; font-weight:700; color:var(--accent); }
+    .wall-panel-sub { font-size:13px; color:var(--muted); margin:0 0 12px; line-height:1.5; }
+    .wall-cta { color:var(--accent); font-weight:700; text-decoration:none; font-size:13px; }
+    .wall-cta:hover { text-decoration:underline; }
+    .invited-badge { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; padding:4px 10px; border-radius:999px; background:rgba(52,211,153,.14); border:1px solid rgba(52,211,153,.4); color:var(--ok); margin-bottom:8px; }
+    .conv-banner { margin-top:10px; padding:10px 12px; background:rgba(34,211,238,.08); border:1px solid rgba(34,211,238,.32); border-radius:10px; font-size:12.5px; color:var(--fg); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; }
+    .conv-banner a { color:var(--accent); font-weight:700; text-decoration:none; }
+    .conv-banner a:hover { text-decoration:underline; }
     footer { text-align:center; font-size:12px; color:var(--muted); margin-top:18px; }
     footer a { color:#38bdf8; text-decoration:none; }
     @media (max-width: 640px) {
-      input[type=text], textarea { font-size:16px; }
+      input[type=text], input[type=password], textarea { font-size:16px; }
     }
   </style>
 </head>
@@ -102,7 +112,17 @@
   <div class="wrap">
     <div class="top">
       <div class="brand">Q-Veil <span>Drop</span></div>
-      <div id="crypto-pill" class="pill" role="status" aria-live="polite">Loading Moonlab PQC WASM (100 KB)...</div>
+      <div class="row">
+        <nav aria-label="Q-Veil Suite" style="display:flex;gap:10px;flex-wrap:wrap;font-size:12.5px;align-items:center;">
+          <a href="https://vpn.tsotchke.net" target="_blank" rel="noopener noreferrer" style="color:var(--muted);text-decoration:none;">VPN</a>
+          <a href="https://whisper.tsotchke.net" target="_blank" rel="noopener noreferrer" style="color:var(--muted);text-decoration:none;">Whisper</a>
+          <a href="/cast" style="color:var(--muted);text-decoration:none;">Cast</a>
+          <a href="/partners" style="color:var(--muted);text-decoration:none;">Partners</a>
+          <a href="/support" style="color:var(--muted);text-decoration:none;">Support</a>
+        </nav>
+        <div id="wall-status-pill" class="pill hidden" role="status"></div>
+        <div id="crypto-pill" class="pill" role="status" aria-live="polite">Loading Moonlab PQC WASM (100 KB)...</div>
+      </div>
     </div>
 
     <!-- Auto-Download Preference Bar (persisted in localStorage, ON by default) -->
@@ -144,6 +164,7 @@
 
       <!-- Click-to-Join Bot Shield (shown when opening #r=... invite links) -->
       <div id="bot-shield-box" class="invite-box hidden" style="margin-top:0;margin-bottom:16px;border-style:solid;">
+        <div id="invited-access-badge" class="invited-badge hidden">Invited Recipient Access — Authorized by Room Creator</div>
         <div style="font-size:15px;font-weight:700;color:var(--ok);margin-bottom:6px;">Encrypted Room Ready — Click to Join</div>
         <div style="font-size:13px;color:var(--muted);margin-bottom:8px;">
           Bot Shield active: handshake does not start until you click Join.
@@ -157,6 +178,23 @@
           <button id="bot-shield-join-btn" class="primary">Encrypted Room Ready — Click to Join</button>
           <span id="bot-shield-status" aria-live="polite" style="font-size:13px;color:var(--muted);"></span>
         </div>
+      </div>
+
+      <!-- Q-Veil Access Wall Panel (shown when anti-abuse wall is active & user is not unlocked) -->
+      <div id="wall-access-panel" class="wall-panel hidden" role="region" aria-label="Q-Veil Access Wall">
+        <div class="wall-panel-head">
+          <span class="wall-panel-title">Q-Veil Access Wall</span>
+          <a id="wall-subscribe-cta" class="wall-cta" href="https://vpn.tsotchke.net/#pricing" target="_blank" rel="noopener">Get Q-Veil Pro ($7/mo) or Sovereign ($19/mo) &rarr;</a>
+        </div>
+        <p id="wall-panel-desc" class="wall-panel-sub">
+          Enter your Q-Veil Pass Key (<code>QV-...</code>) or Operator Invite Code (<code>QVI-...</code>) to create rooms, upload offline async drops, or run Workbench compute. Invited recipients joining via a room link do not need a pass.
+        </p>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="wall-cred-input" type="password" autocomplete="off" spellcheck="false" aria-label="Q-Veil Pass Key or Invite Code" placeholder="Enter QV-... Pass Key or QVI-... Invite Code..." style="flex:1;min-width:220px;" />
+          <button id="wall-unlock-btn" class="primary" type="button">Unlock</button>
+          <button id="wall-pow-btn" class="ghost hidden" type="button">Solve Anti-Abuse PoW (Free Tier)</button>
+        </div>
+        <div id="wall-panel-status" aria-live="polite" style="font-size:12.5px;color:var(--muted);"></div>
       </div>
 
       <!-- Async / Offline Encrypted Drop (No Live Tab Needed) -->
@@ -309,17 +347,18 @@
 
     <footer>
       Powered by <a href="/">Tsotchke Q-Veil (QIP-01)</a> &middot;
-      <a href="https://vpn.tsotchke.net/" target="_blank" rel="noopener">Get Q-Veil VPN &amp; Blind Vouchers ↗</a> &middot;
+      <a href="/cast">Q-Veil Cast</a> &middot;
+      <a href="https://vpn.tsotchke.net/#pricing" target="_blank" rel="noopener">Get Q-Veil Pro ($7/mo) or Sovereign ($19/mo) ↗</a> &middot;
       <a href="https://pq.tsotchke.net" target="_blank" rel="noopener">Solana PQ-AEGIS ↗</a>
     </footer>
   </div>
 
-  <script src="/moonlab_pqc_wasm.js?v=20261231a"></script>
-  <script src="/qip01_browser.js?v=20261231a"></script>
-  <script src="/qveil_room.js?v=20261231a"></script>
-  <script src="/qveil_fec.js?v=20261231a"></script>
-  <script src="/qveil_webcodecs.js?v=20261231a"></script>
-  <script src="/qveil_livestream.js?v=20261231a"></script>
-  <script src="/drop.js?v=20261231a"></script>
+  <script src="/moonlab_pqc_wasm.js?v=20270101a"></script>
+  <script src="/qip01_browser.js?v=20270101a"></script>
+  <script src="/qveil_room.js?v=20270101a"></script>
+  <script src="/qveil_fec.js?v=20270101a"></script>
+  <script src="/qveil_webcodecs.js?v=20270101a"></script>
+  <script src="/qveil_livestream.js?v=20270101a"></script>
+  <script src="/drop.js?v=20270101a"></script>
 </body>
 </html>

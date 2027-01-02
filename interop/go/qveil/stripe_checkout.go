@@ -2,8 +2,8 @@ package qveil
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -71,6 +71,7 @@ type stripeCheckoutSession struct {
 	PaymentStatus string            `json:"payment_status"`
 	Currency      string            `json:"currency"`
 	AmountTotal   int64             `json:"amount_total"`
+	Subscription  string            `json:"subscription,omitempty"`
 	Metadata      map[string]string `json:"metadata"`
 }
 
@@ -123,7 +124,7 @@ func (s *IssuerHTTPServer) handleStripeCheckout(w http.ResponseWriter, r *http.R
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(r.RemoteAddr) {
+	if s.bridgeRateLimiter != nil && !s.bridgeRateLimiter.Allow(clientIPFromRequest(r)) {
 		http.Error(w, "too many checkout requests — please wait a moment", http.StatusTooManyRequests)
 		return
 	}
@@ -132,33 +133,73 @@ func (s *IssuerHTTPServer) handleStripeCheckout(w http.ResponseWriter, r *http.R
 		return
 	}
 	var req struct {
-		PlanID string `json:"planId"`
+		PlanID   string `json:"planId"`
+		Ref      string `json:"ref"`
+		Quantity int    `json:"quantity"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	plan, ok := DefaultStripePlans[req.PlanID]
-	if !ok {
-		http.Error(w, "unknown planId (valid: vpn_monthly, vpn_yearly, zk_pack_10, zk_pack_50)", http.StatusBadRequest)
-		return
+	refCode := SanitizeRefCode(req.Ref)
+	if refCode == "" {
+		refCode = SanitizeRefCode(r.URL.Query().Get("ref"))
 	}
 
 	origin := s.publicOrigin(r)
 	form := url.Values{}
-	form.Set("mode", "payment")
 	form.Set("success_url", origin+"/checkout/success?session_id={CHECKOUT_SESSION_ID}")
 	form.Set("cancel_url", origin+"/?checkout=canceled")
-	form.Set("line_items[0][quantity]", "1")
-	form.Set("line_items[0][price_data][currency]", plan.Currency)
-	form.Set("line_items[0][price_data][unit_amount]", strconv.FormatInt(plan.AmountCents, 10))
-	form.Set("line_items[0][price_data][product_data][name]", plan.Name)
-	form.Set("line_items[0][price_data][product_data][description]", plan.Description)
-	form.Set("line_items[0][price_data][product_data][tax_code]", "txcd_10103001")
-	form.Set("metadata[application]", stripeCheckoutApplication)
-	form.Set("payment_intent_data[metadata][application]", stripeCheckoutApplication)
-	form.Set("metadata[plan_id]", plan.ID)
-	form.Set("metadata[voucher_quota]", strconv.Itoa(plan.VoucherQuota))
+
+	subPlan, isRecurring := RecurringSubscriptionPlans[req.PlanID]
+	var legacyPlan StripePlan
+	if isRecurring {
+		qty := 1
+		if subPlan.ID == "team_seat" && req.Quantity >= 1 && req.Quantity <= 100 {
+			qty = req.Quantity
+		}
+		form.Set("mode", "subscription")
+		form.Set("line_items[0][quantity]", strconv.Itoa(qty))
+		form.Set("line_items[0][price_data][currency]", subPlan.Currency)
+		form.Set("line_items[0][price_data][unit_amount]", strconv.FormatInt(subPlan.AmountCents, 10))
+		form.Set("line_items[0][price_data][recurring][interval]", subPlan.Interval)
+		form.Set("line_items[0][price_data][product_data][name]", subPlan.Name)
+		form.Set("line_items[0][price_data][product_data][description]", subPlan.Description)
+		form.Set("line_items[0][price_data][product_data][tax_code]", "txcd_10103001")
+		form.Set("metadata[application]", stripeCheckoutApplication)
+		form.Set("metadata[plan_id]", subPlan.ID)
+		form.Set("metadata[tier]", subPlan.Tier)
+		form.Set("metadata[monthly_cap]", strconv.Itoa(subPlan.MonthlyCap))
+		form.Set("subscription_data[metadata][application]", stripeCheckoutApplication)
+		form.Set("subscription_data[metadata][plan_id]", subPlan.ID)
+		form.Set("subscription_data[metadata][tier]", subPlan.Tier)
+		form.Set("subscription_data[metadata][monthly_cap]", strconv.Itoa(subPlan.MonthlyCap))
+		if refCode != "" {
+			form.Set("metadata[ref_code]", refCode)
+			form.Set("subscription_data[metadata][ref_code]", refCode)
+		}
+	} else {
+		var ok bool
+		legacyPlan, ok = DefaultStripePlans[req.PlanID]
+		if !ok {
+			http.Error(w, "unknown planId (valid: pro_monthly, pro_yearly, sovereign_monthly, sovereign_yearly, team_seat, vpn_monthly, vpn_yearly, zk_pack_10, zk_pack_50)", http.StatusBadRequest)
+			return
+		}
+		form.Set("mode", "payment")
+		form.Set("line_items[0][quantity]", "1")
+		form.Set("line_items[0][price_data][currency]", legacyPlan.Currency)
+		form.Set("line_items[0][price_data][unit_amount]", strconv.FormatInt(legacyPlan.AmountCents, 10))
+		form.Set("line_items[0][price_data][product_data][name]", legacyPlan.Name)
+		form.Set("line_items[0][price_data][product_data][description]", legacyPlan.Description)
+		form.Set("line_items[0][price_data][product_data][tax_code]", "txcd_10103001")
+		form.Set("metadata[application]", stripeCheckoutApplication)
+		form.Set("payment_intent_data[metadata][application]", stripeCheckoutApplication)
+		form.Set("metadata[plan_id]", legacyPlan.ID)
+		form.Set("metadata[voucher_quota]", strconv.Itoa(legacyPlan.VoucherQuota))
+		if refCode != "" {
+			form.Set("metadata[ref_code]", refCode)
+		}
+	}
 
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.stripeBaseURL()+"/v1/checkout/sessions", strings.NewReader(form.Encode()))
 	if err != nil {
@@ -171,13 +212,15 @@ func (s *IssuerHTTPServer) handleStripeCheckout(w http.ResponseWriter, r *http.R
 	client := &http.Client{Timeout: 12 * time.Second}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		http.Error(w, "stripe API unreachable: "+err.Error(), http.StatusBadGateway)
+		log.Printf("qveil stripe-checkout upstream transport error")
+		http.Error(w, "payment provider temporarily unavailable", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		http.Error(w, fmt.Sprintf("stripe API error (%d): %s", resp.StatusCode, string(raw)), http.StatusBadGateway)
+		log.Printf("qveil stripe-checkout upstream error: status=%d", resp.StatusCode)
+		http.Error(w, "payment provider temporarily unavailable", http.StatusBadGateway)
 		return
 	}
 	var session struct {
@@ -190,14 +233,29 @@ func (s *IssuerHTTPServer) handleStripeCheckout(w http.ResponseWriter, r *http.R
 	}
 	if s.Analytics != nil {
 		s.Analytics.RecordStripeStarted()
+		if refCode != "" {
+			s.Analytics.RecordReferralCheckout(refCode)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if isRecurring {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":         true,
+			"mode":       "subscription",
+			"sessionId":  session.ID,
+			"url":        session.URL,
+			"planId":     subPlan.ID,
+			"tier":       subPlan.Tier,
+			"monthlyCap": subPlan.MonthlyCap,
+		})
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":           true,
 		"sessionId":    session.ID,
 		"url":          session.URL,
-		"planId":       plan.ID,
-		"voucherQuota": plan.VoucherQuota,
+		"planId":       legacyPlan.ID,
+		"voucherQuota": legacyPlan.VoucherQuota,
 	})
 }
 
@@ -208,7 +266,7 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.billingRateLimiter != nil && !s.billingRateLimiter.Allow(r.RemoteAddr) {
+	if s.billingRateLimiter != nil && !s.billingRateLimiter.Allow(clientIPFromRequest(r)) {
 		http.Error(w, "too many verification requests — please wait a moment", http.StatusTooManyRequests)
 		return
 	}
@@ -232,13 +290,15 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 	client := &http.Client{Timeout: 12 * time.Second}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		http.Error(w, "stripe API unreachable", http.StatusBadGateway)
+		log.Printf("qveil stripe-session upstream transport error")
+		http.Error(w, "payment provider temporarily unavailable", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode != http.StatusOK {
-		http.Error(w, "stripe session lookup failed", http.StatusBadGateway)
+		log.Printf("qveil stripe-session upstream error: status=%d", resp.StatusCode)
+		http.Error(w, "payment provider temporarily unavailable", http.StatusBadGateway)
 		return
 	}
 	var session stripeCheckoutSession
@@ -248,6 +308,35 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 	}
 	if session.PaymentStatus != "paid" {
 		http.Error(w, "checkout session is not paid yet", http.StatusPaymentRequired)
+		return
+	}
+	if session.Mode == "subscription" {
+		subPlan, eligible := session.grantSubscriptionPlan()
+		if !eligible {
+			http.Error(w, "checkout does not match a Q-Veil plan", http.StatusForbidden)
+			return
+		}
+		entry, err := s.claimProvisionedSubscriptionForSession(session, subPlan)
+		if err != nil {
+			http.Error(w, "subscription provisioning failed", http.StatusInternalServerError)
+			return
+		}
+		if s.Analytics != nil {
+			s.Analytics.RecordStripeCompletedOnce(session.ID)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"mode":        "subscription",
+			"sessionId":   session.ID,
+			"planId":      subPlan.ID,
+			"tier":        entry.Tier,
+			"monthlyCap":  entry.MonthlyCap,
+			"activeUntil": entry.ActiveUntil.UTC().Format(time.RFC3339),
+			"accessKey":   entry.AccessKey,
+			"keyExpired":  entry.AccessKey == "",
+		})
 		return
 	}
 	quota, eligible := session.grantQuota()
@@ -260,6 +349,7 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 	}
 	signedReceipt := SignStripeReceipt(s.StripeReceiptSecret, session.ID, quota)
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":             true,
 		"sessionId":      session.ID,
@@ -270,6 +360,7 @@ func (s *IssuerHTTPServer) handleStripeSessionVerify(w http.ResponseWriter, r *h
 
 func (s *IssuerHTTPServer) handleCheckoutSuccess(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -293,9 +384,13 @@ const checkoutSuccessHTML = `<!doctype html>
   main { max-width:760px; margin:2.5rem auto; padding:0 1.25rem; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:1.6rem; margin:1rem 0; }
   .row { display:flex; gap:.75rem; flex-wrap:wrap; align-items:center; margin-top:1rem; }
-  button, a.btn { cursor:pointer; border:1px solid transparent; border-radius:10px; padding:.75rem 1.25rem; font-weight:700; font-size:.94rem; text-decoration:none; display:inline-flex; align-items:center; }
+  button, a.btn { cursor:pointer; border:1px solid transparent; border-radius:10px; padding:.75rem 1.25rem; font-weight:700; font-size:.94rem; text-decoration:none; display:inline-flex; align-items:center; justify-content:center; }
   button.primary, a.primary { background:var(--accent); color:#042f2e; }
   button.ghost, a.ghost { background:#162033; color:var(--fg); border-color:var(--border); }
+  .key-box { background:#0a101d; border:1px solid rgba(34,211,238,.45); border-radius:12px; padding:1rem 1.15rem; margin:1rem 0; display:flex; align-items:center; justify-content:space-between; gap:.75rem; flex-wrap:wrap; }
+  .key-code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:1.25rem; font-weight:800; letter-spacing:.06em; color:#7dd3fc; word-break:break-all; }
+  .qr-wrap { display:flex; gap:1.2rem; align-items:center; flex-wrap:wrap; margin-top:1.1rem; padding-top:1rem; border-top:1px solid var(--border); }
+  .qr-box { background:#ffffff; padding:10px; border-radius:10px; line-height:0; flex-shrink:0; }
   code { background:#0a101d; border:1px solid #1a253b; padding:.15rem .45rem; border-radius:6px; color:#7dd3fc; }
   a { color:#38bdf8; }
 </style>
@@ -311,6 +406,30 @@ const checkoutSuccessHTML = `<!doctype html>
   <div class="card">
     <h1 style="margin-top:0;">Payment Confirmed</h1>
     <p id="status" aria-live="polite" style="color:var(--muted);">Verifying your Stripe Checkout session...</p>
+    <div id="sub-box" style="display:none;margin-top:1rem;">
+      <p id="sub-meta" style="font-size:.94rem;color:var(--muted);margin:.25rem 0 .85rem;"></p>
+      <div class="row" style="margin-top:.5rem;">
+        <a class="btn primary" id="sub-activate-btn" href="#" style="font-size:1.02rem;padding:.9rem 1.5rem;">Open in Q-Veil App</a>
+        <button class="ghost" id="sub-copy-btn" onclick="copyAccessKey(this)">Copy Access Key</button>
+        <button class="ghost" onclick="downloadAccessKey()">Save Backup (.txt)</button>
+      </div>
+      <div class="key-box">
+        <span class="key-code" id="sub-key-display">—</span>
+        <span id="sub-tier-pill" style="font-size:.78rem;font-weight:700;text-transform:uppercase;color:var(--ok);border:1px solid rgba(52,211,153,.35);background:rgba(52,211,153,.1);padding:.22rem .65rem;border-radius:999px;">PRO</span>
+      </div>
+      <p style="font-size:.9rem;color:var(--warn);margin:.6rem 0;"><strong>Save this Access Key now — zero account recovery by design:</strong> Q-Veil stores only a one-way SHA3-256 hash of your key and never records your email or identity. Your app uses this key to silently auto-mint cryptographically unlinkable RFC 9474 passes every month.</p>
+      <div class="qr-wrap">
+        <div class="qr-box" id="sub-qr-box" aria-label="Mobile activation QR code"></div>
+        <div style="flex:1;min-width:220px;">
+          <strong style="display:block;font-size:.94rem;margin-bottom:.3rem;">Activate on Mobile or Another Device</strong>
+          <p style="font-size:.86rem;color:var(--muted);margin:0 0 .55rem;">Scan the QR code with Q-Veil on Android/iOS, or copy the activation deep link below:</p>
+          <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;">
+            <code id="sub-deeplink" style="font-size:.82rem;word-break:break-all;">—</code>
+            <button class="ghost" style="padding:.4rem .75rem;font-size:.82rem;" onclick="copyDeepLink(this)">Copy Link</button>
+          </div>
+        </div>
+      </div>
+    </div>
     <div id="confirm-box" style="display:none;margin-top:1rem;">
       <p style="font-size:.92rem;color:var(--warn);margin-bottom:.75rem;"><strong>One-time mint:</strong> Your receipt can only be minted once so your passes stay cryptographically unlinkable. Make sure you can save a file before clicking below.</p>
       <button class="primary" id="mint-btn" onclick="mintPaidVouchers()">Blind &amp; Save My Access Passes</button>
@@ -328,8 +447,172 @@ const checkoutSuccessHTML = `<!doctype html>
 <script>` + BrowserRFC9474JS + `
 let vouchers = [];
 let verifiedSession = null;
+let activeAccessKey = '';
+let activeDeepLink = '';
 const sid = new URLSearchParams(location.search).get('session_id') || '';
 const cacheKey = sid ? ('qveil_paid_vouchers_' + sid) : '';
+
+// Minimal ISO/IEC 18004 QR Version 3-L (29x29, 53-byte UTF-8 capacity) SVG encoder for mobile deep links.
+function buildQRv3SVG(text) {
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length > 53) return '';
+  const size = 29, dataCap = 55, ecLen = 15;
+  const bits = [];
+  const pushBits = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  pushBits(0x4, 4); // Byte mode
+  pushBits(bytes.length, 8);
+  for (const b of bytes) pushBits(b, 8);
+  pushBits(0, Math.min(4, dataCap * 8 - bits.length));
+  while (bits.length % 8 !== 0) bits.push(0);
+  const data = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let v = 0; for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j];
+    data.push(v);
+  }
+  const padBytes = [0xec, 0x11];
+  for (let i = 0; data.length < dataCap; i++) data.push(padBytes[i & 1]);
+  const gfMul = (a, b) => {
+    let r = 0;
+    for (let i = 0; i < 8; i++) {
+      if (b & 1) r ^= a;
+      const hi = a & 0x80;
+      a = (a << 1) & 0xff;
+      if (hi) a ^= 0x1d;
+      b >>>= 1;
+    }
+    return r;
+  };
+  let gen = [1];
+  let root = 1;
+  for (let i = 0; i < ecLen; i++) {
+    const next = new Array(gen.length + 1).fill(0);
+    for (let j = 0; j < gen.length; j++) {
+      next[j] ^= gen[j];
+      next[j + 1] ^= gfMul(gen[j], root);
+    }
+    gen = next;
+    root = gfMul(root, 2);
+  }
+  const ec = new Array(ecLen).fill(0);
+  for (const b of data) {
+    const f = b ^ ec.shift();
+    ec.push(0);
+    for (let j = 0; j < ecLen; j++) ec[j] ^= gfMul(gen[j + 1], f);
+  }
+  const cw = data.concat(ec);
+  const m = Array.from({ length: size }, () => new Array(size).fill(-1));
+  const fn = Array.from({ length: size }, () => new Array(size).fill(false));
+  const setFn = (r, c, v) => { if (r >= 0 && r < size && c >= 0 && c < size) { m[r][c] = v ? 1 : 0; fn[r][c] = true; } };
+  const placeFinder = (r0, c0) => {
+    for (let dr = -1; dr <= 7; dr++) for (let dc = -1; dc <= 7; dc++) {
+      const inBox = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+      const dark = inBox && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+      setFn(r0 + dr, c0 + dc, dark);
+    }
+  };
+  placeFinder(0, 0); placeFinder(0, size - 7); placeFinder(size - 7, 0);
+  for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+    const d = Math.max(Math.abs(dr), Math.abs(dc));
+    setFn(22 + dr, 22 + dc, d === 0 || d === 2);
+  }
+  for (let i = 8; i < size - 8; i++) { setFn(6, i, (i & 1) === 0); setFn(i, 6, (i & 1) === 0); }
+  setFn(size - 8, 8, true);
+  // Reserve format info cells (mask 0, EC level L -> 15-bit BCH format = 0x77c4)
+  const fmt = 0x77c4;
+  const fCoords1 = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
+  const fCoords2 = [[size-1,8],[size-2,8],[size-3,8],[size-4,8],[size-5,8],[size-6,8],[size-7,8],[8,size-8],[8,size-7],[8,size-6],[8,size-5],[8,size-4],[8,size-3],[8,size-2],[8,size-1]];
+  for (let i = 0; i < 15; i++) {
+    const bit = ((fmt >>> (14 - i)) & 1) === 1;
+    setFn(fCoords1[i][0], fCoords1[i][1], bit);
+    setFn(fCoords2[i][0], fCoords2[i][1], bit);
+  }
+  let bitIdx = 0;
+  let up = true;
+  for (let col = size - 1; col > 0; col -= 2) {
+    if (col === 6) col--;
+    for (let step = 0; step < size; step++) {
+      const row = up ? (size - 1 - step) : step;
+      for (let dc = 0; dc < 2; dc++) {
+        const c = col - dc;
+        if (fn[row][c]) continue;
+        const b = bitIdx < cw.length * 8 ? ((cw[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1) : 0;
+        bitIdx++;
+        m[row][c] = b ^ (((row + c) & 1) === 0 ? 1 : 0); // Mask 0
+      }
+    }
+    up = !up;
+  }
+  let rects = '';
+  for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) {
+    if (m[r][c] === 1) rects += '<rect x="' + (c + 2) + '" y="' + (r + 2) + '" width="1" height="1"/>';
+  }
+  const vb = size + 4;
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + vb + ' ' + vb + '" width="144" height="144" role="img" aria-label="Q-Veil activation QR"><rect width="' + vb + '" height="' + vb + '" fill="#fff"/><g fill="#080c14">' + rects + '</g></svg>';
+}
+
+function showSubscriptionCard(sub) {
+  const st = document.getElementById('status');
+  const box = document.getElementById('sub-box');
+  if (!sub.accessKey) {
+    st.style.color = '#fbbf24';
+    st.textContent = 'Subscription active (' + String(sub.tier || 'pro').toUpperCase() + '), but the one-time Access Key has already been viewed or expired (15-minute window). Zero raw keys are kept on disk.';
+    return;
+  }
+  activeAccessKey = sub.accessKey;
+  activeDeepLink = 'qveil://activate?k=' + encodeURIComponent(activeAccessKey);
+  st.style.color = '#34d399';
+  st.textContent = 'Subscription active! Save your zero-account Q-Veil Access Key below or open it directly in the Q-Veil app.';
+  document.getElementById('sub-key-display').textContent = activeAccessKey;
+  document.getElementById('sub-tier-pill').textContent = String(sub.tier || 'pro').toUpperCase();
+  document.getElementById('sub-activate-btn').setAttribute('href', activeDeepLink);
+  document.getElementById('sub-deeplink').textContent = activeDeepLink;
+  const untilStr = sub.activeUntil ? new Date(sub.activeUntil).toLocaleDateString() : '';
+  document.getElementById('sub-meta').textContent = 'Plan: ' + (sub.planId || sub.tier) + ' · Allowance: ' + (sub.monthlyCap || 300) + ' unlinkable blind passes/month' + (untilStr ? (' · Active through ' + untilStr) : '');
+  const qrBox = document.getElementById('sub-qr-box');
+  const svg = buildQRv3SVG(activeDeepLink);
+  if (svg) {
+    qrBox.innerHTML = svg;
+    qrBox.style.display = 'block';
+  } else {
+    qrBox.style.display = 'none';
+  }
+  box.style.display = 'block';
+}
+
+async function copyAccessKey(btn) {
+  if (!activeAccessKey) return;
+  try {
+    await navigator.clipboard.writeText(activeAccessKey);
+    const prev = btn.textContent;
+    btn.textContent = 'Copied Key';
+    setTimeout(() => { btn.textContent = prev; }, 1400);
+  } catch (_) {}
+}
+
+async function copyDeepLink(btn) {
+  if (!activeDeepLink) return;
+  try {
+    await navigator.clipboard.writeText(activeDeepLink);
+    const prev = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = prev; }, 1400);
+  } catch (_) {}
+}
+
+function downloadAccessKey() {
+  if (!activeAccessKey) return;
+  const content = 'Q-Veil Zero-Account Access Key\n' +
+    'Key: ' + activeAccessKey + '\n' +
+    'Activation Link: ' + activeDeepLink + '\n' +
+    'Keep this file offline and private. Tsotchke cannot recover lost keys.\n';
+  const blob = new Blob([content], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'qveil-access-key.txt';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
 
 function downloadNow() {
   const blob = new Blob([JSON.stringify(vouchers, null, 2)], { type: 'application/json' });
@@ -405,6 +688,11 @@ async function mintPaidVouchers() {
     const vr = await fetch('/v1/billing/stripe-session?session_id=' + encodeURIComponent(sid));
     if (!vr.ok) throw new Error(await vr.text());
     verifiedSession = await vr.json();
+    if (verifiedSession.mode === 'subscription') {
+      // Keep raw accessKey strictly in tab memory (NEVER persist to sessionStorage/localStorage).
+      showSubscriptionCard(verifiedSession);
+      return;
+    }
     st.style.color = '#34d399';
     st.textContent = 'Stripe payment verified! Ready to mint ' + verifiedSession.voucherQuota + ' unlinkable Q-Veil access passes locally in your browser.';
     document.getElementById('confirm-box').style.display = 'block';

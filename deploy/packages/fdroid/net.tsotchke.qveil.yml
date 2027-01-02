@@ -1,0 +1,35 @@
+Categories:
+  - Internet
+  - Security
+License: Apache-2.0
+AuthorName: Tsotchke Corporation
+AuthorWebSite: https://tsotchke.org
+WebSite: https://vpn.tsotchke.net
+SourceCode: https://github.com/Tsotchke-Corporation/tsotchke-workbench
+IssueTracker: https://github.com/Tsotchke-Corporation/tsotchke-workbench/issues
+
+AutoName: Q-Veil VPN & Whisper
+Summary: Post-quantum multi-hop VPN and Whisper messenger
+Description: |-
+  Zero-account post-quantum multi-hop VPN (X25519 + HQC-256 + ML-KEM-1024,
+  Ed25519 + SLH-DSA + ML-DSA-87) with Layer-3 Android VpnService, optional
+  3-hop onion circuits, custom BYO relay support, and integrated Q-Veil Whisper
+  end-to-end encrypted messaging.
+
+RepoType: git
+Repo: https://github.com/Tsotchke-Corporation/tsotchke-workbench.git
+
+Builds:
+  - versionName: 1.6.9
+    versionCode: 169
+    commit: v1.6.9
+    subdir: apps/android/QVeilVPN/app
+    gradle:
+      - yes
+    prebuild:
+      - cd ../../../interop/go && gomobile bind -target=android/arm64 -o ../../apps/android/QVeilVPN/app/libs/qveilmobile.aar ./mobile
+
+AutoUpdateMode: Version v%v
+UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
+CurrentVersion: 1.6.9
+CurrentVersionCode: 169

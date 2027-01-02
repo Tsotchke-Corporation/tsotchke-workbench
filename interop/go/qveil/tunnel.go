@@ -287,18 +287,114 @@ func (p *sessionPipe) Close() error {
 // GuardServer is a RAM-only Q-Veil Hop-1 Guard Relay.
 // It sees ONLY (Client IP, Exit Address) and opaque encrypted bytes—never destination or plaintext.
 type GuardServer struct {
-	Identity           *ScopedIdentity
-	Listener           net.Listener
-	PadCells           bool
-	VoucherVerifier    *VoucherVerifier        // Optional: if non-nil, requires valid RFC 9474 blind voucher before dialing Exit
-	Resumption         *ResumptionTicketIssuer // RAM-only 24h AEAD session resumption tickets (zero extra pass on reconnect!)
-	rateLimiter        atomic.Pointer[IPRateLimiter]
-	handshakeTimeoutNs atomic.Int64
-	maxConcurrentConns atomic.Int64
-	activeConns        atomic.Int64
-	rejectedConns      atomic.Uint64
-	connMu             sync.Mutex
-	conns              map[net.Conn]struct{}
+	Identity             *ScopedIdentity
+	Listener             net.Listener
+	PadCells             bool
+	VoucherVerifier      *VoucherVerifier             // Optional: if non-nil, requires valid RFC 9474 blind voucher before dialing Exit
+	MultiEpochVerifier   *MultiEpochVoucherVerifier   // Optional: accepts tier-tagged (<epoch>:free|pro|sovereign|team) & rolling epochs
+	TierPolicyOverride   func(tier string) TierPolicy // Optional override for per-tier Guard rate/cap enforcement (used in tests/ops)
+	Resumption           *ResumptionTicketIssuer      // RAM-only 24h AEAD session resumption tickets (disabled for TierFree)
+	MiddleRelayAddrs     map[string]bool              // Optional: middle relay addrs (host:port) rejected server-side for TierFree regardless of client flags
+	AllowedFreeExitAddrs map[string]bool              // Optional: if non-empty, TierFree may ONLY dial listed exit addrs
+	RelayRoleByAddr      map[string]string            // Optional: addr -> role ("guard"|"middle"|"exit"); any non-"exit" role is rejected server-side for TierFree
+	policyMu             sync.RWMutex
+	rateLimiter          atomic.Pointer[IPRateLimiter]
+	handshakeTimeoutNs   atomic.Int64
+	maxConcurrentConns   atomic.Int64
+	activeConns          atomic.Int64
+	rejectedConns        atomic.Uint64
+	connMu               sync.Mutex
+	conns                map[net.Conn]struct{}
+}
+
+func normalizeGuardRelayAddr(addr string) string {
+	return strings.ToLower(strings.TrimSpace(addr))
+}
+
+// SetMiddleRelayAddrs atomically replaces the server-side set of middle relay addresses blocked for TierFree.
+func (g *GuardServer) SetMiddleRelayAddrs(addrs []string) {
+	m := make(map[string]bool, len(addrs))
+	for _, a := range addrs {
+		if norm := normalizeGuardRelayAddr(a); norm != "" {
+			m[norm] = true
+		}
+	}
+	g.policyMu.Lock()
+	g.MiddleRelayAddrs = m
+	g.policyMu.Unlock()
+}
+
+// SetAllowedFreeExitAddrs atomically replaces the server-side allowlist of exit addresses permitted for TierFree.
+func (g *GuardServer) SetAllowedFreeExitAddrs(addrs []string) {
+	m := make(map[string]bool, len(addrs))
+	for _, a := range addrs {
+		if norm := normalizeGuardRelayAddr(a); norm != "" {
+			m[norm] = true
+		}
+	}
+	g.policyMu.Lock()
+	g.AllowedFreeExitAddrs = m
+	g.policyMu.Unlock()
+}
+
+// SetRelayRoleByAddr atomically replaces the server-side addr -> role ("guard"|"middle"|"exit") map.
+func (g *GuardServer) SetRelayRoleByAddr(roles map[string]string) {
+	m := make(map[string]string, len(roles))
+	for a, r := range roles {
+		if norm := normalizeGuardRelayAddr(a); norm != "" {
+			m[norm] = strings.ToLower(strings.TrimSpace(r))
+		}
+	}
+	g.policyMu.Lock()
+	g.RelayRoleByAddr = m
+	g.policyMu.Unlock()
+}
+
+// checkFreeTierTargetAllowed enforces server-side 3-hop/middle-relay blocking for tiers where
+// AllowMultiHop3 is false, checking both raw requested host:port and DNS-resolved ip:port
+// so a client cannot bypass free-tier 2-hop enforcement by omitting "|hops=3" or via DNS aliases.
+func (g *GuardServer) checkFreeTierTargetAllowed(rawAddr, resolvedAddr string) error {
+	cands := []string{normalizeGuardRelayAddr(rawAddr)}
+	if normRes := normalizeGuardRelayAddr(resolvedAddr); normRes != "" && normRes != cands[0] {
+		cands = append(cands, normRes)
+	}
+	g.policyMu.RLock()
+	defer g.policyMu.RUnlock()
+
+	for _, c := range cands {
+		if c == "" {
+			continue
+		}
+		if g.MiddleRelayAddrs != nil && (g.MiddleRelayAddrs[c] || g.MiddleRelayAddrs[rawAddr] || g.MiddleRelayAddrs[resolvedAddr]) {
+			return ErrTierMultiHopNotAllowed
+		}
+		if g.RelayRoleByAddr != nil {
+			role := ""
+			if r, ok := g.RelayRoleByAddr[c]; ok {
+				role = r
+			} else if r, ok := g.RelayRoleByAddr[rawAddr]; ok {
+				role = r
+			} else if r, ok := g.RelayRoleByAddr[resolvedAddr]; ok {
+				role = r
+			}
+			if role != "" && strings.ToLower(strings.TrimSpace(role)) != "exit" {
+				return ErrTierMultiHopNotAllowed
+			}
+		}
+	}
+	if len(g.AllowedFreeExitAddrs) > 0 {
+		allowed := false
+		for _, c := range cands {
+			if g.AllowedFreeExitAddrs[c] {
+				allowed = true
+				break
+			}
+		}
+		if !allowed && !g.AllowedFreeExitAddrs[rawAddr] && !g.AllowedFreeExitAddrs[resolvedAddr] {
+			return ErrTierMultiHopNotAllowed
+		}
+	}
+	return nil
 }
 
 func StartGuard(listenAddr string, padCells bool) (*GuardServer, error) {
@@ -423,7 +519,7 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	if g.PadCells && g.VoucherVerifier == nil {
+	if g.PadCells && g.VoucherVerifier == nil && g.MultiEpochVerifier == nil {
 		sess.cellSize = 4050 // 1 Middle cell (4088B wire) fits 1:1 inside 1 Guard 4096B cell
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -432,23 +528,54 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	// If commercial RFC 9474 blind voucher admission is enabled, enforce it strictly before dialing Exit.
 	// Also accepts RAM-only 24h AEAD Session Resumption Tickets (MsgVoucherResume) so Wi-Fi blinks,
 	// 5G handoffs, and laptop sleeps reconnect with ZERO extra passes burned from the user's wallet.
-	if g.VoucherVerifier != nil {
+	// Tier-tagged epochs ("2027-01:free"|"pro"|"sovereign"|"team") enforce bandwidth & hop policies;
+	// legacy bare epochs ("2026-12") map to "pro" (unlimited) for 100% backward compatibility.
+	sessionTier := TierPro
+	requireVoucher := g.VoucherVerifier != nil || g.MultiEpochVerifier != nil
+	if requireVoucher {
 		mt, _, payload, _, err := sess.RecvFrame()
 		if err != nil {
 			return
 		}
 		switch mt {
 		case MsgVoucherResume:
-			g.VoucherVerifier.mu.Lock()
-			activeEpoch := g.VoucherVerifier.Epoch
-			graceEpoch := g.VoucherVerifier.graceEpoch
-			g.VoucherVerifier.mu.Unlock()
 			if g.Resumption == nil {
 				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
 				return
 			}
-			if _, err := g.Resumption.VerifyForEpochs(string(payload), activeEpoch, graceEpoch); err != nil {
-				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
+			var claims *ResumptionClaims
+			if g.MultiEpochVerifier != nil {
+				var vErr error
+				claims, vErr = g.Resumption.VerifyForEpochs(string(payload), "", "")
+				if vErr != nil || (!g.MultiEpochVerifier.HasEpoch(claims.Epoch) && g.VoucherVerifier == nil) {
+					_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
+					return
+				}
+				if !g.MultiEpochVerifier.HasEpoch(claims.Epoch) && g.VoucherVerifier != nil {
+					g.VoucherVerifier.mu.Lock()
+					activeEpoch := g.VoucherVerifier.Epoch
+					graceEpoch := g.VoucherVerifier.graceEpoch
+					g.VoucherVerifier.mu.Unlock()
+					if _, vErr2 := g.Resumption.VerifyForEpochs(string(payload), activeEpoch, graceEpoch); vErr2 != nil {
+						_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
+						return
+					}
+				}
+			} else {
+				g.VoucherVerifier.mu.Lock()
+				activeEpoch := g.VoucherVerifier.Epoch
+				graceEpoch := g.VoucherVerifier.graceEpoch
+				g.VoucherVerifier.mu.Unlock()
+				var vErr error
+				claims, vErr = g.Resumption.VerifyForEpochs(string(payload), activeEpoch, graceEpoch)
+				if vErr != nil {
+					_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("resumption ticket invalid or expired"))
+					return
+				}
+			}
+			sessionTier = ParseVoucherTier(claims.Epoch)
+			if !PolicyForTier(sessionTier).AllowResumption {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("session resumption is disabled on the free tier"))
 				return
 			}
 			if err := sess.SendFrame(MsgVoucherAccepted, 0, encodeVoucherAccepted(string(payload))); err != nil {
@@ -460,12 +587,19 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte("malformed access voucher"))
 				return
 			}
-			if err := g.VoucherVerifier.Redeem(&voucher); err != nil {
-				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(err.Error()))
+			var redeemErr error
+			if g.MultiEpochVerifier != nil && (g.MultiEpochVerifier.HasEpoch(voucher.Epoch) || g.VoucherVerifier == nil) {
+				redeemErr = g.MultiEpochVerifier.Redeem(&voucher)
+			} else if g.VoucherVerifier != nil {
+				redeemErr = g.VoucherVerifier.Redeem(&voucher)
+			}
+			if redeemErr != nil {
+				_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(redeemErr.Error()))
 				return
 			}
+			sessionTier = ParseVoucherTier(voucher.Epoch)
 			ticket := ""
-			if g.Resumption != nil {
+			if g.Resumption != nil && PolicyForTier(sessionTier).AllowResumption {
 				ticket, _ = g.Resumption.Mint(voucher.Epoch)
 			}
 			if err := sess.SendFrame(MsgVoucherAccepted, 0, encodeVoucherAccepted(ticket)); err != nil {
@@ -482,7 +616,7 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	if (mt == MsgVoucherPresent || mt == MsgVoucherResume) && g.VoucherVerifier == nil {
+	if (mt == MsgVoucherPresent || mt == MsgVoucherResume) && !requireVoucher {
 		if err := sess.SendFrame(MsgVoucherAccepted, 0, nil); err != nil {
 			return
 		}
@@ -494,7 +628,17 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	if mt != MsgGuardDialExit {
 		return
 	}
-	exitAddr := string(payload)
+	exitAddr, requestedHops := ParseDialExitTarget(payload)
+	var limiter *TierBandwidthLimiter
+	if g.TierPolicyOverride != nil {
+		limiter = NewTierBandwidthLimiterWithPolicy(g.TierPolicyOverride(sessionTier))
+	} else {
+		limiter = NewTierBandwidthLimiter(sessionTier)
+	}
+	if err := limiter.CheckHopPolicy(requestedHops); err != nil {
+		_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(err.Error()))
+		return
+	}
 	eHost, ePortStr, err := net.SplitHostPort(exitAddr)
 	if err != nil {
 		return
@@ -510,7 +654,14 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	exitConn, err := net.DialTimeout("tcp", net.JoinHostPort(resolvedExitIP, ePortStr), 10*time.Second)
+	resolvedExitAddr := net.JoinHostPort(resolvedExitIP, ePortStr)
+	if !limiter.Policy().AllowMultiHop3 {
+		if err := g.checkFreeTierTargetAllowed(exitAddr, resolvedExitAddr); err != nil {
+			_ = sess.SendFrame(MsgVoucherRejected, 0, []byte(err.Error()))
+			return
+		}
+	}
+	exitConn, err := net.DialTimeout("tcp", resolvedExitAddr, 10*time.Second)
 	if err != nil {
 		return
 	}
@@ -521,16 +672,22 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	}
 
 	// Bidirectional opaque relay: Client <-> Guard(QIP-01 outer) <-> Exit(raw TCP carrying QIP-01 inner)
+	relayCtx, relayCancel := context.WithCancel(context.Background())
+	defer relayCancel()
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	// Guard -> Exit
 	go func() {
 		defer wg.Done()
+		defer relayCancel()
 		defer exitConn.Close()
 		for {
 			mType, _, data, _, err := sess.RecvFrame()
 			if err != nil || mType != MsgGuardTunnelRaw {
+				return
+			}
+			if err := limiter.WaitAndAccount(relayCtx, len(data)); err != nil {
 				return
 			}
 			if _, err := exitConn.Write(data); err != nil {
@@ -542,6 +699,7 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 	// Exit -> Guard -> Client
 	go func() {
 		defer wg.Done()
+		defer relayCancel()
 		defer sess.Close()
 		readCap := CellSize - 4
 		if sess.cellSize > 4 && sess.cellSize-4 < readCap {
@@ -551,6 +709,9 @@ func (g *GuardServer) handleClient(conn net.Conn) {
 		for {
 			n, err := exitConn.Read(buf)
 			if n > 0 {
+				if limErr := limiter.WaitAndAccount(relayCtx, n); limErr != nil {
+					return
+				}
 				if wErr := sess.SendFrame(MsgGuardTunnelRaw, 0, buf[:n]); wErr != nil {
 					return
 				}

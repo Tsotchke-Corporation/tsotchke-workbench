@@ -1,0 +1,29 @@
+PackageIdentifier: Tsotchke.QVeilVPN
+PackageVersion: 1.6.9
+PackageLocale: en-US
+Publisher: Tsotchke Corporation
+PublisherUrl: https://tsotchke.org
+PublisherSupportUrl: https://vpn.tsotchke.net/status
+PrivacyUrl: https://vpn.tsotchke.net/privacy
+PackageName: Q-Veil VPN & Whisper
+PackageUrl: https://vpn.tsotchke.net
+License: Apache-2.0
+LicenseUrl: https://github.com/Tsotchke-Corporation/tsotchke-workbench/blob/main/LICENSE
+ShortDescription: Post-quantum multi-hop VPN, Whisper messenger, and File Drop client.
+Description: >-
+  Q-Veil provides hybrid post-quantum multi-hop VPN routing (X25519 + HQC-256 + ML-KEM-1024,
+  Ed25519 + SLH-DSA + ML-DSA-87), RFC 9474 unlinkable blind access passes, and integrated
+  end-to-end encrypted Whisper messaging.
+Tags:
+  - vpn
+  - post-quantum
+  - privacy
+  - security
+  - messenger
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    InstallerUrl: https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/Q-Veil-v1.6.9-windows-amd64-setup.exe
+    InstallerSha256: 98BEA252320296D36AB51C4B464872F31C9B939803BBFAF7C9F875792150F74F
+ManifestType: singleton
+ManifestVersion: 1.6.0

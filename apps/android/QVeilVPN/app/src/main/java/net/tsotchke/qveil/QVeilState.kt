@@ -87,6 +87,7 @@ data class QVeilUiState(
     val dnsProfile: DnsProfile = DnsProfile.STANDARD,
     val customDns: String = "",
     val daitaStealth: Boolean = false,
+    val onion3Hop: Boolean = false,
     val autoConnectOnBoot: Boolean = false,
     val guardLabel: String = "",
     val exitLabel: String = "",
@@ -164,6 +165,12 @@ object SplitTunnelStore {
     private const val KEY_DNS_PROFILE = "dns_profile"
     private const val KEY_CUSTOM_DNS = "custom_dns"
     private const val KEY_DAITA_STEALTH = "daita_stealth"
+    private const val KEY_ONION_3HOP = "onion_3hop"
+    private const val KEY_STEALTH3HOP_GUARD = "stealth3hop_guard"
+    private const val KEY_STEALTH3HOP_MIDDLE = "stealth3hop_middle"
+    private const val KEY_STEALTH3HOP_EXIT = "stealth3hop_exit"
+    private const val KEY_STEALTH3HOP_SNI = "stealth3hop_sni"
+    private const val KEY_STEALTH3HOP_SECRET = "stealth3hop_secret"
     private const val KEY_AUTO_BOOT = "auto_connect_boot"
     private const val KEY_DESIRED_CONNECTED = "desired_connected"
 
@@ -223,6 +230,35 @@ object SplitTunnelStore {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_DAITA_STEALTH, enabled).apply()
         QVeilStateBus.update { it.copy(daitaStealth = enabled) }
+    }
+
+    fun isOnion3Hop(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ONION_3HOP, false)
+
+    fun setOnion3Hop(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_ONION_3HOP, enabled).apply()
+        QVeilStateBus.update { it.copy(onion3Hop = enabled) }
+    }
+
+    data class Stealth3HopConfig(
+        val guardAddr: String,
+        val middleAddr: String,
+        val exitAddr: String,
+        val serverName: String,
+        val bridgeSecret: String
+    )
+
+    fun getStealth3HopConfig(context: Context): Stealth3HopConfig? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val guard = prefs.getString(KEY_STEALTH3HOP_GUARD, "")?.trim().orEmpty()
+        val middle = prefs.getString(KEY_STEALTH3HOP_MIDDLE, "")?.trim().orEmpty()
+        val exit = prefs.getString(KEY_STEALTH3HOP_EXIT, "")?.trim().orEmpty()
+        if (guard.isEmpty() || middle.isEmpty() || exit.isEmpty()) return null
+        val sni = prefs.getString(KEY_STEALTH3HOP_SNI, "cloudflare.com")?.trim().orEmpty().ifEmpty { "cloudflare.com" }
+        val secret = prefs.getString(KEY_STEALTH3HOP_SECRET, "")?.trim().orEmpty()
+        return Stealth3HopConfig(guard, middle, exit, sni, secret)
     }
 
     fun isAutoConnectOnBoot(context: Context): Boolean =
@@ -478,7 +514,7 @@ object QVeilEngineClient {
         }
     }
 
-    fun connect(preset: CircuitPreset, daitaStealth: Boolean): Pair<Boolean, String?> {
+    fun connect(preset: CircuitPreset, daitaStealth: Boolean, onion3Hop: Boolean = false): Pair<Boolean, String?> {
         return try {
             val payload = JSONObject().apply {
                 put("mode", "auto")
@@ -489,6 +525,7 @@ object QVeilEngineClient {
                 put("socksListen", DEFAULT_ENGINE_SOCKS5)
                 put("padCells", true)
                 put("daitaMs", if (daitaStealth) 120 else 0)
+                put("onion3Hop", onion3Hop)
             }
             val conn = URL("$BASE/api/connect").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
@@ -507,6 +544,65 @@ object QVeilEngineClient {
             if (code in 200..299) true to null else false to (body.trim().ifEmpty { "HTTP $code" })
         } catch (e: Exception) {
             false to (e.message ?: "Connection failed")
+        }
+    }
+
+    fun activateSubscription(uriOrKey: String): Pair<Boolean, String> {
+        return try {
+            val trimmed = uriOrKey.trim()
+            val payload = if (trimmed.startsWith("qveil://", ignoreCase = true)) {
+                JSONObject().put("uri", trimmed)
+            } else {
+                JSONObject().put("accessKey", trimmed)
+            }
+            val conn = URL("$BASE/api/activate").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 4000
+            conn.readTimeout = 20000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("X-QVeil-Token", QVeilStateBus.authToken)
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val body = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() } ?: ""
+            } catch (_: Exception) { "" }
+            conn.disconnect()
+            if (code in 200..299) {
+                val obj = JSONObject(body)
+                val tier = obj.optString("tier", "active")
+                val minted = obj.optInt("minted", 0)
+                true to "Subscription activated ($tier) • $minted unlinkable passes minted"
+            } else {
+                false to (body.trim().ifEmpty { "Activation failed (HTTP $code)" })
+            }
+        } catch (e: Exception) {
+            false to (e.message ?: "Activation error")
+        }
+    }
+
+    fun addCustomServer(nodeUri: String): Pair<Boolean, String> {
+        return try {
+            val payload = JSONObject().put("uri", nodeUri.trim())
+            val conn = URL("$BASE/api/custom-servers").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 4000
+            conn.readTimeout = 8000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("X-QVeil-Token", QVeilStateBus.authToken)
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val body = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() } ?: ""
+            } catch (_: Exception) { "" }
+            conn.disconnect()
+            if (code in 200..299) true to "BYO Q-Veil node saved and pinned"
+            else false to (body.trim().ifEmpty { "Add server failed (HTTP $code)" })
+        } catch (e: Exception) {
+            false to (e.message ?: "Add server error")
         }
     }
 

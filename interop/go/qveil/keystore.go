@@ -249,12 +249,19 @@ type MultiEpochVoucherVerifier struct {
 func NewMultiEpochVoucherVerifier() *MultiEpochVoucherVerifier {
 	return &MultiEpochVoucherVerifier{
 		verifiers: make(map[string]*VoucherVerifier),
+		store:     NewMemoryNullifierStore(),
 	}
 }
 
 func (m *MultiEpochVoucherVerifier) AttachNullifierStore(store NullifierStore) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if store == nil {
+		if m.store == nil {
+			m.store = NewMemoryNullifierStore()
+		}
+		return
+	}
 	m.store = store
 	for _, vv := range m.verifiers {
 		vv.AttachNullifierStore(store)
@@ -267,9 +274,10 @@ func (m *MultiEpochVoucherVerifier) AddEpoch(epoch string, issuerPK *rsa.PublicK
 		return err
 	}
 	m.mu.Lock()
-	if m.store != nil {
-		vv.AttachNullifierStore(m.store)
+	if m.store == nil {
+		m.store = NewMemoryNullifierStore()
 	}
+	vv.AttachNullifierStore(m.store)
 	m.verifiers[epoch] = vv
 	m.mu.Unlock()
 	return nil

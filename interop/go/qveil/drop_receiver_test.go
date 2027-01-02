@@ -407,6 +407,7 @@ const drop = require('./public/drop.js');
 	defer cancel()
 	cmd := exec.CommandContext(ctx, nodeBin, "-e", helperScript)
 	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "QVEIL_WALL_MODE=open")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

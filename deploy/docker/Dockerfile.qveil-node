@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+# Multi-stage static multi-arch build for Q-Veil BYO Server (`qveil-node`).
+#
+# Build from repository root:
+#   docker build -f deploy/docker/Dockerfile.qveil-node -t qveil-node:latest .
+
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG VERSION=1.6.9
+
+WORKDIR /src
+
+COPY interop/go/go.mod interop/go/go.sum ./
+RUN go mod download
+
+COPY interop/go/ ./
+
+RUN set -eu; \
+    GOOS_VAL="${TARGETOS:-linux}"; \
+    GOARCH_VAL="${TARGETARCH:-$(go env GOARCH)}"; \
+    CGO_ENABLED=0 GOOS="${GOOS_VAL}" GOARCH="${GOARCH_VAL}" \
+      go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" \
+      -o /out/qveil-node ./cmd/qveil-node
+
+FROM alpine:3.21
+
+ARG VERSION=1.6.9
+
+LABEL org.opencontainers.image.title="Q-Veil BYO Server (qveil-node)" \
+      org.opencontainers.image.description="Self-hosted personal Guard/Exit/Overlay relay + encrypted Whisper dead-drop node" \
+      org.opencontainers.image.vendor="Tsotchke Corporation" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/Tsotchke-Corporation/tsotchke-workbench"
+
+RUN apk add --no-cache ca-certificates \
+    && addgroup -S -g 65532 qveil \
+    && adduser -S -D -H -u 65532 -G qveil -s /sbin/nologin qveil \
+    && mkdir -p /data \
+    && chown -R 65532:65532 /data
+
+COPY --from=builder /out/qveil-node /usr/local/bin/qveil-node
+
+VOLUME ["/data"]
+
+EXPOSE 9102/tcp 9102/udp 9103/tcp 8444/tcp
+
+USER 65532:65532
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8444/healthz >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/qveil-node"]
+CMD ["serve", "--mode", "personal", "--data-dir", "/data"]

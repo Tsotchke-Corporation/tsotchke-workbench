@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -304,23 +305,30 @@ type IssuerHTTPServer struct {
 	StripeWebhookSecret []byte                     // Optional whsec_... for POST /v1/billing/stripe-webhook
 	StripeReceiptSecret []byte                     // Optional HMAC key for minting signed stripe:<id>:<quota>:<mac> receipts
 	DefaultStripeQuota  int                        // Deprecated: paid checkouts use the verified plan quota only.
+	Subscriptions                        *SubscriptionStore // Zero-account SHA3-256(accessKey) recurring subscription store
+	TierRing                             *TierVoucherRing   // Isolated RSA-2048 blind keys per tier (<epoch>:free|pro|sovereign|team)
+	WallSharedSecret                     []byte             // Required (>=16 bytes) QVEIL_WALL_SHARED_SECRET on POST /v1/subscriptions/verify (fail-closed 503 if unset)
+	AllowUnauthenticatedSubVerifyForTest bool               // Explicit unit-test-only opt-out for /v1/subscriptions/verify fail-closed secret check
+	EnforceFreeTierPoW                   bool               // Default true: all pow: blind-sign requests MUST sign with isolated <epoch>:free key
 
-	mu                sync.RWMutex
-	regMu             sync.Mutex
-	operatorRelays    map[string]map[string]struct{}
-	signedDir          *SignedDirectory
-	thresholdDir       *ThresholdSignedDirectory
-	dirTTL             time.Duration
-	relays             []RelayDescriptor
-	prevEpoch          string
-	prevRSAPubDER      string
-	prober             *DirectoryHealthProber
-	bridgeRateLimiter  *IPRateLimiter
-	billingRateLimiter *IPRateLimiter
-	usedReceipt       map[string]struct{}
-	entitlements      *EntitlementLedger
-	receiptStore      NullifierStore
-	webhookEvents     map[string]struct{}
+	mu                   sync.RWMutex
+	regMu                sync.Mutex
+	operatorRelays       map[string]map[string]struct{}
+	signedDir            *SignedDirectory
+	thresholdDir         *ThresholdSignedDirectory
+	dirTTL               time.Duration
+	relays               []RelayDescriptor
+	prevEpoch            string
+	prevRSAPubDER        string
+	prober               *DirectoryHealthProber
+	bridgeRateLimiter    *IPRateLimiter
+	billingRateLimiter   *IPRateLimiter
+	subVerifyAuthLimiter *IPRateLimiter
+	usedReceipt          map[string]struct{}
+	entitlements         *EntitlementLedger
+	receiptStore         NullifierStore
+	webhookEvents        map[string]struct{}
+	webhookEventSeenAt   map[string]time.Time
 }
 
 // AttachThresholdDirectory binds a k-of-n ThresholdSignedDirectory served at GET /v1/directory/threshold.
@@ -347,32 +355,55 @@ func (s *IssuerHTTPServer) CurrentEpoch() string {
 	return s.Issuer.Epoch
 }
 
-// UpdateLiveRelays replaces the active relay set in the directory and re-signs it with Ed25519 + SLH-DSA + ML-DSA-87.
-func (s *IssuerHTTPServer) UpdateLiveRelays(live []RelayDescriptor) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// resignDirectoryLocked rebuilds and dual-signs DirectoryPayload (including any attached
+// TierRing public keys in TierRSAPubDER) while the caller holds s.mu.Lock().
+func (s *IssuerHTTPServer) resignDirectoryLocked() error {
+	if s.Authority == nil || s.Issuer == nil {
+		return nil
+	}
 	rsaDER, err := EncodeRSAPublicKeyDER(s.Issuer.PublicKey())
 	if err != nil {
 		return err
 	}
+	var tierDER map[string]string
+	if s.TierRing != nil {
+		tierDER = s.TierRing.PublicKeysDER()
+	}
 	now := time.Now().UTC()
-	copied := append([]RelayDescriptor(nil), live...)
+	ttl := s.dirTTL
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
 	payload := DirectoryPayload{
 		Version:                 "QVEIL-DIR-V1",
 		Epoch:                   s.Issuer.Epoch,
 		PreviousEpoch:           s.prevEpoch,
 		PreviousIssuerRSAPubDER: s.prevRSAPubDER,
 		IssuedAtUnix:            now.Unix(),
-		ExpiresAtUnix:           now.Add(s.dirTTL).Unix(),
+		ExpiresAtUnix:           now.Add(ttl).Unix(),
 		IssuerRSAPubDER:         rsaDER,
-		Relays:                  copied,
+		TierRSAPubDER:           tierDER,
+		Relays:                  s.relays,
 	}
 	sd, err := SignDirectory(payload, s.Authority)
 	if err != nil {
 		return err
 	}
-	s.relays = copied
 	s.signedDir = sd
+	return nil
+}
+
+// UpdateLiveRelays replaces the active relay set in the directory and re-signs it with Ed25519 + SLH-DSA + ML-DSA-87.
+func (s *IssuerHTTPServer) UpdateLiveRelays(live []RelayDescriptor) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := append([]RelayDescriptor(nil), live...)
+	prevRelays := s.relays
+	s.relays = copied
+	if err := s.resignDirectoryLocked(); err != nil {
+		s.relays = prevRelays
+		return err
+	}
 	return nil
 }
 
@@ -400,6 +431,11 @@ func (s *IssuerHTTPServer) AttachNullifierStores(voucherStore, receiptStore Null
 		j.mu.Unlock()
 		if walPath != "" && s.entitlements != nil {
 			_ = s.entitlements.AttachWAL(walPath + ".entitlements.jsonl")
+		}
+		if walPath != "" && (s.Subscriptions == nil || s.Subscriptions.path == "") {
+			if subStore, err := OpenSubscriptionStore(walPath + ".subscriptions.jsonl"); err == nil {
+				s.Subscriptions = subStore
+			}
 		}
 	}
 }
@@ -443,6 +479,17 @@ func (s *IssuerHTTPServer) RotateEpoch(newIssuer *VoucherIssuer, keepPrevEpoch b
 	}
 	if !keepPrevEpoch && prevEpoch != newIssuer.Epoch {
 		s.MultiEpoch.RemoveEpoch(prevEpoch)
+		for _, tier := range AllVoucherTiers {
+			s.MultiEpoch.RemoveEpoch(FormatTierEpoch(prevEpoch, tier))
+		}
+	}
+	if s.TierRing != nil {
+		if err := s.TierRing.Rotate(newIssuer.Epoch, newIssuer, keepPrevEpoch); err != nil {
+			return err
+		}
+		if err := s.TierRing.RegisterIntoVerifier(s.MultiEpoch); err != nil {
+			return err
+		}
 	}
 	if s.VoucherVerifier != nil {
 		_ = s.VoucherVerifier.SetActiveAndGraceEpochs(newIssuer.Epoch, newIssuer.PublicKey(), prevEpoch, prevPub)
@@ -455,6 +502,10 @@ func (s *IssuerHTTPServer) RotateEpoch(newIssuer *VoucherIssuer, keepPrevEpoch b
 		cp.Epoch = newIssuer.Epoch
 		s.TrialIssuer = &cp
 	}
+	var tierDER map[string]string
+	if s.TierRing != nil {
+		tierDER = s.TierRing.PublicKeysDER()
+	}
 	now := time.Now().UTC()
 	payload := DirectoryPayload{
 		Version:                 "QVEIL-DIR-V1",
@@ -464,6 +515,7 @@ func (s *IssuerHTTPServer) RotateEpoch(newIssuer *VoucherIssuer, keepPrevEpoch b
 		IssuedAtUnix:            now.Unix(),
 		ExpiresAtUnix:           now.Add(s.dirTTL).Unix(),
 		IssuerRSAPubDER:         rsaDER,
+		TierRSAPubDER:           tierDER,
 		Relays:                  s.relays,
 	}
 	if !keepPrevEpoch || prevEpoch == newIssuer.Epoch {
@@ -517,6 +569,7 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 		return nil, err
 	}
 	mev := NewMultiEpochVoucherVerifier()
+	vv.AttachNullifierStore(mev.store)
 	if err := mev.AddEpoch(issuer.Epoch, issuer.PublicKey()); err != nil {
 		return nil, err
 	}
@@ -528,27 +581,36 @@ func NewIssuerHTTPServer(issuer *VoucherIssuer, authority *ScopedIdentity, relay
 	if err != nil {
 		return nil, err
 	}
+	var wallSecret []byte
+	if ws := strings.TrimSpace(os.Getenv("QVEIL_WALL_SHARED_SECRET")); ws != "" {
+		wallSecret = []byte(ws)
+	}
 	return &IssuerHTTPServer{
-		Issuer:             issuer,
-		Authority:          authority,
-		Verifier:           verifier,
-		VoucherVerifier:    vv,
-		MultiEpoch:         mev,
-		PQVerifier:         pqv,
-		WhisperDeadDrop:    NewWhisperDeadDropServer(WhisperDefaultBoxTTL),
-		OverlayPeers:       NewOverlayPeerTable(vv),
-		Analytics:          NewPrivacyAnalytics(),
-		DefaultStripeQuota: 10,
-		signedDir:          sd,
-		dirTTL:             dirTTL,
-		relays:             relays,
-		prevEpoch:          prevEpoch,
-		prevRSAPubDER:      prevDER,
-		bridgeRateLimiter:  NewIPRateLimiter(10, 20),
-		billingRateLimiter: NewIPRateLimiter(60, 120),
-		usedReceipt:        make(map[string]struct{}),
-		entitlements:       NewEntitlementLedger(),
-		webhookEvents:      make(map[string]struct{}),
+		Issuer:               issuer,
+		Authority:            authority,
+		Verifier:             verifier,
+		VoucherVerifier:      vv,
+		MultiEpoch:           mev,
+		PQVerifier:           pqv,
+		WhisperDeadDrop:      NewWhisperDeadDropServer(WhisperDefaultBoxTTL),
+		OverlayPeers:         NewOverlayPeerTable(vv),
+		Analytics:            NewPrivacyAnalytics(),
+		DefaultStripeQuota:   10,
+		Subscriptions:        NewSubscriptionStore(),
+		WallSharedSecret:     wallSecret,
+		EnforceFreeTierPoW:   true,
+		signedDir:            sd,
+		dirTTL:               dirTTL,
+		relays:               relays,
+		prevEpoch:            prevEpoch,
+		prevRSAPubDER:        prevDER,
+		bridgeRateLimiter:    NewIPRateLimiter(10, 20),
+		billingRateLimiter:   NewIPRateLimiter(60, 120),
+		subVerifyAuthLimiter: NewIPRateLimiter(5, 15),
+		usedReceipt:          make(map[string]struct{}),
+		entitlements:         NewEntitlementLedger(),
+		webhookEvents:        make(map[string]struct{}),
+		webhookEventSeenAt:   make(map[string]time.Time),
 	}, nil
 }
 
@@ -617,7 +679,14 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/billing/stripe-checkout", s.handleStripeCheckout)
 	mux.HandleFunc("/v1/billing/stripe-session", s.handleStripeSessionVerify)
 	mux.HandleFunc("/v1/billing/stripe-webhook", s.handleStripeWebhook)
+	mux.HandleFunc("/v1/billing/portal-session", s.handleStripeBillingPortal)
 	mux.HandleFunc("/v1/billing/stealth-invoice", s.handleStealthInvoiceCreate)
+	mux.HandleFunc("/v1/subscriptions/auto-mint", s.handleSubscriptionAutoMint)
+	mux.HandleFunc("/v1/subscriptions/verify", s.handleSubscriptionVerify)
+	mux.HandleFunc("/billing", s.handleBillingPage)
+	mux.HandleFunc("/llms.txt", s.handleIssuerLlmsTxt)
+	mux.HandleFunc("/robots.txt", s.handleIssuerRobotsTxt)
+	mux.HandleFunc("/sitemap.xml", s.handleIssuerSitemapXml)
 	mux.HandleFunc("/checkout/success", s.handleCheckoutSuccess)
 	mux.HandleFunc("/terms", s.handleLegalTerms)
 	mux.HandleFunc("/privacy", s.handleLegalPrivacy)
@@ -652,7 +721,7 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 		}
 		// Do not expose wildcard CORS on relay directory, threshold directory, bridges, or health endpoints (anti-scraping defense).
 		if r.URL.Path != "/v1/directory" && r.URL.Path != "/v1/directory/threshold" && r.URL.Path != "/v1/bridges/claim" && r.URL.Path != "/v1/health/relays" {
-			allowedOrigin := origin == "https://pq.tsotchke.net" || origin == "https://vpn.tsotchke.net" || origin == "https://whisper.tsotchke.net" || (s.PublicURL != "" && origin == s.PublicURL)
+			allowedOrigin := origin == "https://pq.tsotchke.net" || origin == "https://vpn.tsotchke.net" || origin == "https://whisper.tsotchke.net" || origin == "https://workbench.tsotchke.net" || (s.PublicURL != "" && origin == s.PublicURL)
 			if !allowedOrigin && origin != "" {
 				if u, uErr := url.Parse(origin); uErr == nil && u.Scheme == "http" {
 					h := u.Hostname()
@@ -665,7 +734,7 @@ func (s *IssuerHTTPServer) Handler() http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-QVeil-Voucher")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-QVeil-Voucher, X-QVeil-Wall-Secret")
 			}
 		}
 		if r.Method == http.MethodOptions {
@@ -731,14 +800,21 @@ func (s *IssuerHTTPServer) handleStripeWebhook(w http.ResponseWriter, r *http.Re
 		ID   string `json:"id"`
 		Type string `json:"type"`
 		Data struct {
-			Object stripeCheckoutSession `json:"object"`
+			Object json.RawMessage `json:"object"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &evt); err != nil || evt.ID == "" {
 		http.Error(w, "invalid stripe event json", http.StatusBadRequest)
 		return
 	}
-	quota, eligible := evt.Data.Object.grantQuota()
+	// Handle recurring Stripe subscription lifecycle events (checkout.session.completed mode=subscription,
+	// invoice.paid, customer.subscription.deleted, invoice.payment_failed).
+	if s.handleStripeSubscriptionWebhookEvent(w, evt.ID, evt.Type, evt.Data.Object) {
+		return
+	}
+	var session stripeCheckoutSession
+	_ = json.Unmarshal(evt.Data.Object, &session)
+	quota, eligible := session.grantQuota()
 	if evt.Type != "checkout.session.completed" || !eligible {
 		// Return 200 OK for valid, authenticated non-fulfillment Stripe events so Stripe marks
 		// them delivered instead of retrying for 72h and disabling the webhook endpoint.
@@ -752,20 +828,12 @@ func (s *IssuerHTTPServer) handleStripeWebhook(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	s.mu.Lock()
-	if _, dup := s.webhookEvents[evt.ID]; dup {
-		s.mu.Unlock()
+	if !s.recordWebhookEventOnce(evt.ID) {
 		http.Error(w, "stripe event already processed", http.StatusConflict)
 		return
 	}
-	if len(s.webhookEvents) >= 10000 {
-		// Bounded cap: prune stale webhook replay entries (Stripe signatures already expire in 5m).
-		s.webhookEvents = make(map[string]struct{}, 256)
-	}
-	s.webhookEvents[evt.ID] = struct{}{}
-	s.mu.Unlock()
 
-	signedReceipt := SignStripeReceipt(s.StripeReceiptSecret, evt.Data.Object.ID, quota)
+	signedReceipt := SignStripeReceipt(s.StripeReceiptSecret, session.ID, quota)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":             true,
@@ -787,6 +855,9 @@ func (s *IssuerHTTPServer) handleVoucherVerify(w http.ResponseWriter, r *http.Re
 		http.Error(w, "invalid voucher json", http.StatusBadRequest)
 		return
 	}
+	if s.MultiEpoch != nil && strings.Contains(v.Epoch, ":") {
+		_, _ = s.ensureTierRing()
+	}
 	var redeemErr error
 	if s.MultiEpoch != nil {
 		redeemErr = s.MultiEpoch.Redeem(&v)
@@ -802,6 +873,7 @@ func (s *IssuerHTTPServer) handleVoucherVerify(w http.ResponseWriter, r *http.Re
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"valid":         true,
 		"epoch":         v.Epoch,
+		"tier":          ParseVoucherTier(v.Epoch),
 		"nullifierHash": hex.EncodeToString(nh[:]),
 	})
 }
@@ -829,6 +901,10 @@ func (s *IssuerHTTPServer) handleDirectory(w http.ResponseWriter, r *http.Reques
 	if s.Analytics != nil {
 		s.Analytics.DirectoryFetches.Add(1)
 	}
+	// Ensure TierRing is initialized and its tier RSA public keys are cryptographically signed
+	// INSIDE DirectoryPayload.TierRSAPubDER (never exposed via unsigned outer fields).
+	_, _ = s.ensureTierRing()
+
 	s.mu.RLock()
 	sd := s.signedDir
 	s.mu.RUnlock()
@@ -1211,6 +1287,7 @@ func (s *IssuerHTTPServer) handleBridgeClaim(w http.ResponseWriter, r *http.Requ
 type blindSignReq struct {
 	PaymentReceipt  string   `json:"paymentReceipt"`
 	BlindedMessages []string `json:"blindedMessages"` // base64-encoded RFC 9474 blinded messages
+	Tier            string   `json:"tier,omitempty"`  // optional tier tag ("free" for PoW trials, "pro" for paid passes)
 }
 
 type blindSignResp struct {
@@ -1347,20 +1424,68 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	// Select tier-tagged or legacy blind RSA issuer BEFORE reserving entitlements so rejected
+	// tier escalation attempts NEVER leak InFlight quota or burn valid receipts.
+	reqTier := strings.ToLower(strings.TrimSpace(req.Tier))
+	if isSingleShotPoW {
+		if reqTier != "" && reqTier != TierFree {
+			http.Error(w, "free PoW trial receipts cannot mint paid tier vouchers", http.StatusForbidden)
+			return
+		}
+	} else if reqTier != "" && reqTier != TierPro {
+		http.Error(w, "requested tier requires an active subscription via /v1/subscriptions/auto-mint", http.StatusForbidden)
+		return
+	}
+
+	s.mu.RLock()
+	enforceFreePoW := s.EnforceFreeTierPoW
+	hasTierRing := s.TierRing != nil
+	s.mu.RUnlock()
+
+	var activeIssuer *VoucherIssuer
+	var responseEpoch string
+	if isSingleShotPoW && (reqTier == TierFree || enforceFreePoW || hasTierRing) {
+		ring, rErr := s.ensureTierRing()
+		if rErr != nil {
+			http.Error(w, "tier ring unavailable", http.StatusInternalServerError)
+			return
+		}
+		var tErr error
+		activeIssuer, responseEpoch, tErr = ring.IssuerForTier(TierFree)
+		if tErr != nil {
+			http.Error(w, "free tier issuer unavailable", http.StatusInternalServerError)
+			return
+		}
+	} else if !isSingleShotPoW && reqTier == TierPro {
+		ring, rErr := s.ensureTierRing()
+		if rErr != nil {
+			http.Error(w, "tier ring unavailable", http.StatusInternalServerError)
+			return
+		}
+		var tErr error
+		activeIssuer, responseEpoch, tErr = ring.IssuerForTier(TierPro)
+		if tErr != nil {
+			http.Error(w, "pro tier issuer unavailable", http.StatusInternalServerError)
+			return
+		}
+	} else {
+		s.mu.RLock()
+		activeIssuer = s.Issuer
+		if isSingleShotPoW && s.TrialIssuer != nil {
+			activeIssuer = s.TrialIssuer
+		}
+		responseEpoch = activeIssuer.Epoch
+		s.mu.RUnlock()
+	}
+
 	// Check spent receipt BEFORE reserving or signing (anti-CPU-DoS).
 	// If the caller supplied an Idempotency-Key, allow exact replay lookup even after full spend
 	// so a lost HTTP response on the final claim NEVER strands the customer's passes!
 	if idemComposite != "" && s.entitlements != nil {
 		if cachedSigs, ok := s.entitlements.LookupIdempotent(receiptKey, idemComposite); ok {
-			s.mu.RLock()
-			ep := s.Issuer.Epoch
-			if isSingleShotPoW && s.TrialIssuer != nil {
-				ep = s.TrialIssuer.Epoch
-			}
-			s.mu.RUnlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(blindSignResp{
-				Epoch:           ep,
+				Epoch:           responseEpoch,
 				BlindSignatures: cachedSigs,
 			})
 			return
@@ -1391,15 +1516,9 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if replayed {
-			s.mu.RLock()
-			ep := s.Issuer.Epoch
-			if isSingleShotPoW && s.TrialIssuer != nil {
-				ep = s.TrialIssuer.Epoch
-			}
-			s.mu.RUnlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(blindSignResp{
-				Epoch:           ep,
+				Epoch:           responseEpoch,
 				BlindSignatures: cachedSigs,
 			})
 			return
@@ -1408,13 +1527,6 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 
 	// Sign all blinded messages while holding the InFlight reservation.
 	// On any signing error, release the reservation so malformed inputs never burn paid passes.
-	s.mu.RLock()
-	activeIssuer := s.Issuer
-	if isSingleShotPoW && s.TrialIssuer != nil {
-		activeIssuer = s.TrialIssuer
-	}
-	s.mu.RUnlock()
-
 	sigs := make([]string, 0, len(decodedMsgs))
 	for _, blinded := range decodedMsgs {
 		sig, err := activeIssuer.BlindSign(blinded)
@@ -1474,7 +1586,7 @@ func (s *IssuerHTTPServer) handleBlindSign(w http.ResponseWriter, r *http.Reques
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(blindSignResp{
-		Epoch:           activeIssuer.Epoch,
+		Epoch:           responseEpoch,
 		BlindSignatures: sigs,
 	})
 }

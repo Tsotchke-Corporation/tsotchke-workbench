@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -47,6 +48,8 @@ type DesktopController struct {
 	wallet          *DurableVoucherWallet
 	creditWallet    *DurableBlindCreditWallet
 	creditPubKeys   map[uint64]*rsa.PublicKey
+	subClient       *SubscriptionClient
+	customServers   *CustomServerRegistry
 	wantConnected    bool
 	lastConnectReq   *uiConnectReq
 	lastResumeTicket string
@@ -115,6 +118,28 @@ func dialLocalSOCKS5(ctx context.Context, socksAddr, target string) (net.Conn, e
 func (d *DesktopController) AttachWallet(w *DurableVoucherWallet) {
 	d.mu.Lock()
 	d.wallet = w
+	sc := d.subClient
+	d.mu.Unlock()
+	if sc != nil {
+		sc.SetWallet(w)
+	}
+}
+
+// AttachSubscriptionClient binds a SubscriptionClient (e.g. test-isolated state path) to DesktopController.
+func (d *DesktopController) AttachSubscriptionClient(sc *SubscriptionClient) {
+	d.mu.Lock()
+	d.subClient = sc
+	wal := d.wallet
+	d.mu.Unlock()
+	if sc != nil && wal != nil {
+		sc.SetWallet(wal)
+	}
+}
+
+// AttachCustomServerRegistry binds a CustomServerRegistry (BYO servers) to DesktopController.
+func (d *DesktopController) AttachCustomServerRegistry(reg *CustomServerRegistry) {
+	d.mu.Lock()
+	d.customServers = reg
 	d.mu.Unlock()
 }
 
@@ -126,6 +151,16 @@ func (d *DesktopController) AttachCreditWallet(w *DurableBlindCreditWallet, pubK
 	d.mu.Unlock()
 }
 
+func defaultControllerStateDir() string {
+	if walletDir := strings.TrimSpace(os.Getenv("QVEIL_WALLET_DIR")); walletDir != "" {
+		return walletDir
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "qveil")
+	}
+	return ""
+}
+
 func NewDesktopController() *DesktopController {
 	tokHex := strings.TrimSpace(os.Getenv("QVEIL_AUTH_TOKEN"))
 	if len(tokHex) < 32 {
@@ -133,15 +168,54 @@ func NewDesktopController() *DesktopController {
 		_, _ = io.ReadFull(rand.Reader, tok[:])
 		tokHex = hex.EncodeToString(tok[:])
 	}
+	stateDir := defaultControllerStateDir()
+	var subPath, serversPath string
+	if stateDir != "" {
+		subPath = filepath.Join(stateDir, "subscription.json")
+		serversPath = filepath.Join(stateDir, "custom-servers.json")
+	}
+	reg, err := OpenCustomServerRegistry(serversPath)
+	if err != nil {
+		reg, _ = OpenCustomServerRegistry("")
+	}
 	return &DesktopController{
 		authToken:       tokHex,
 		whisperSessions: make(map[string]*WhisperRatchetSession),
+		subClient:       NewSubscriptionClient(subPath, nil),
+		customServers:   reg,
 	}
 }
 
 // AuthToken returns the per-launch 256-bit CSRF token required in X-QVeil-Token for mutating API calls.
 func (d *DesktopController) AuthToken() string {
 	return d.authToken
+}
+
+// requireAuth validates loopback Origin plus either X-QVeil-Token or Authorization: Bearer <token>.
+func (d *DesktopController) requireAuth(w http.ResponseWriter, r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil {
+			http.Error(w, "invalid origin", http.StatusForbidden)
+			return false
+		}
+		h := u.Hostname()
+		if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+			http.Error(w, "cross-origin request blocked", http.StatusForbidden)
+			return false
+		}
+	}
+	tok := r.Header.Get("X-QVeil-Token")
+	if tok == "" {
+		if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			tok = strings.TrimSpace(auth[7:])
+		}
+	}
+	if len(tok) != len(d.authToken) || subtle.ConstantTimeCompare([]byte(tok), []byte(d.authToken)) != 1 {
+		http.Error(w, "missing or invalid X-QVeil-Token", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 func (d *DesktopController) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
@@ -200,6 +274,7 @@ type uiConnectReq struct {
 	PureNonLattice          bool   `json:"pureNonLattice"`
 	DAITAMs                 int    `json:"daitaMs"`
 	FullL3Tun               bool   `json:"fullL3Tun"`
+	Onion3Hop               bool   `json:"onion3Hop"`
 }
 
 func (d *DesktopController) setActiveCancel(cancel context.CancelFunc) uint64 {
@@ -564,12 +639,25 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			req.PinnedAuthorityIDHex = "c7a70cf16dc10b25fdbb76e4c2c3858d47133f914412f640f5b3ae9428cd671c"
 		}
 		var preMintedVoucher *AccessVoucher
+		var reservedNullifierID string
 		if req.VoucherJSON != "" {
 			var v AccessVoucher
 			if uErr := json.Unmarshal([]byte(req.VoucherJSON), &v); uErr != nil {
 				return errors.New("invalid voucherJson: " + uErr.Error())
 			}
 			preMintedVoucher = &v
+		}
+		// Silent subscription auto-minting: if an Access Key is configured, keep DurableVoucherWallet
+		// replenished (<10 -> mint 15) and pop an unlinkable paid voucher BEFORE ever falling back to free PoW!
+		if req.PaymentReceipt == "" && preMintedVoucher == nil && req.ResumeTicket == "" &&
+			d.subClient != nil && d.subClient.HasAccessKey() && d.wallet != nil {
+			if d.wallet.AvailableCount() < DefaultSubscriptionMinBalance {
+				_, _ = d.subClient.EnsureWalletReplenished(cCtx, DefaultSubscriptionMinBalance, DefaultSubscriptionBatchSize)
+			}
+			if nullifierID, v, ok := d.wallet.ReserveNext(); ok && v != nil {
+				preMintedVoucher = v
+				reservedNullifierID = nullifierID
+			}
 		}
 		if req.PaymentReceipt == "" && preMintedVoucher == nil && req.ResumeTicket == "" {
 			if cached := d.popPrefetchedVoucher(req.IssuerURL); cached != nil {
@@ -592,6 +680,10 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 				}
 			}
 		}
+		hops := 2
+		if req.Onion3Hop {
+			hops = 3
+		}
 		ac, err := AutoConnect(cCtx, AutoConnectConfig{
 			IssuerURL:               req.IssuerURL,
 			PinnedAuthorityIDHex:    req.PinnedAuthorityIDHex,
@@ -600,6 +692,7 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			PaymentReceipt:          req.PaymentReceipt,
 			PreferGuardJurisdiction: req.PreferGuardJurisdiction,
 			PreferExitJurisdiction:  req.PreferExitJurisdiction,
+			Hops:                    hops,
 			SOCKSListen:             req.SOCKSListen,
 			DNSListen:               req.DNSListen,
 			DNSUpstream:             req.DNSUpstream,
@@ -609,7 +702,13 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			RekeyInterval:           5 * time.Minute,
 		})
 		if err != nil {
+			if reservedNullifierID != "" && d.wallet != nil {
+				d.wallet.ReleaseReservation(reservedNullifierID)
+			}
 			return err
+		}
+		if reservedNullifierID != "" && d.wallet != nil {
+			_ = d.wallet.MarkSpent(reservedNullifierID)
 		}
 		d.auto = ac
 		d.setActiveVPNLocked(ac.VPN)
@@ -647,14 +746,14 @@ func (d *DesktopController) Connect(ctx context.Context, req uiConnectReq) error
 			}
 			voucher = &v
 		}
-		if req.Mode == "stealth3hop" {
+		if req.Mode == "stealth3hop" || (req.Onion3Hop && req.MiddleAddr != "") {
 			vpn, err = StartStealth3HopClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.StealthSNI, req.MiddleAddr, req.ExitAddr, []byte(req.StealthSecret), StealthFingerprint(req.StealthProfile), voucher, req.StealthInsecure)
 		} else {
 			vpn, err = StartStealthClientSOCKS5(req.SOCKSListen, req.GuardAddr, req.StealthSNI, req.ExitAddr, []byte(req.StealthSecret), voucher, req.StealthInsecure)
 		}
 	} else if req.Mode == "quic3hop" {
 		vpn, err = StartClient3HopSOCKS5Quic(cCtx, req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
-	} else if req.Mode == "direct3hop" {
+	} else if req.Mode == "direct3hop" || (req.Onion3Hop && req.MiddleAddr != "") {
 		vpn, err = StartClient3HopSOCKS5Context(cCtx, req.SOCKSListen, req.GuardAddr, req.MiddleAddr, req.ExitAddr, ThreeHopOptions{PadCells: req.PadCells})
 	} else {
 		vpn, err = StartClientSOCKS5Context(cCtx, req.SOCKSListen, req.GuardAddr, req.ExitAddr, req.PadCells)
@@ -829,6 +928,156 @@ func (d *DesktopController) Handler() http.Handler {
 			"enabled":   wal != nil,
 			"available": avail,
 		})
+	})
+	mux.HandleFunc("/api/activate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.requireAuth(w, r) {
+			return
+		}
+		var req struct {
+			URI       string `json:"uri"`
+			AccessKey string `json:"accessKey"`
+			IssuerURL string `json:"issuerUrl"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		d.mu.Lock()
+		sc := d.subClient
+		wal := d.wallet
+		d.mu.Unlock()
+		if sc == nil {
+			http.Error(w, "subscription client unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if wal != nil {
+			sc.SetWallet(wal)
+		}
+		var accessKey, issuerURL string
+		var err error
+		if strings.TrimSpace(req.URI) != "" {
+			accessKey, issuerURL, err = sc.ParseActivateURI(req.URI)
+		} else {
+			accessKey, err = ValidateAccessKey(req.AccessKey)
+			if err == nil {
+				issuerURL, err = sc.ValidateIssuerURL(req.IssuerURL)
+			}
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		// H8: Verify key + signed directory + mint unlinkable vouchers in RAM BEFORE saving on disk!
+		res, actErr := sc.VerifyAndActivate(r.Context(), accessKey, issuerURL, DefaultSubscriptionMinBalance, DefaultSubscriptionBatchSize)
+		if actErr != nil {
+			http.Error(w, "subscription activation verification failed: "+actErr.Error(), http.StatusBadGateway)
+			return
+		}
+		st := sc.Status()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":              true,
+			"minted":          res.MintedCount,
+			"configured":      st.Configured,
+			"tier":            st.Tier,
+			"epoch":           st.Epoch,
+			"activeUntil":     st.ActiveUntil,
+			"remainingPasses": st.RemainingPasses,
+			"walletBalance":   st.WalletBalance,
+		})
+	})
+	mux.HandleFunc("/api/subscription", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !d.requireAuth(w, r) {
+			return
+		}
+		d.mu.Lock()
+		sc := d.subClient
+		wal := d.wallet
+		d.mu.Unlock()
+		if sc == nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(SubscriptionStatus{})
+			return
+		}
+		if wal != nil {
+			sc.SetWallet(wal)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(sc.Status())
+	})
+	mux.HandleFunc("/api/custom-servers", func(w http.ResponseWriter, r *http.Request) {
+		if !d.requireAuth(w, r) {
+			return
+		}
+		d.mu.Lock()
+		reg := d.customServers
+		d.mu.Unlock()
+		if reg == nil {
+			http.Error(w, "custom server registry unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"servers": reg.List(),
+			})
+		case http.MethodPost:
+			var req struct {
+				URI string `json:"uri"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			entry, err := reg.AddFromURI(req.URI)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":      true,
+				"server":  entry,
+				"servers": reg.List(),
+			})
+		case http.MethodDelete:
+			id := strings.TrimSpace(r.URL.Query().Get("id"))
+			if id == "" {
+				var req struct {
+					ID string `json:"id"`
+				}
+				if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+					http.Error(w, "invalid json", http.StatusBadRequest)
+					return
+				}
+				id = strings.TrimSpace(req.ID)
+			}
+			if id == "" {
+				http.Error(w, "id is required", http.StatusBadRequest)
+				return
+			}
+			removed, err := reg.Remove(id)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"removed": removed,
+				"servers": reg.List(),
+			})
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
 	})
 	mux.HandleFunc("/api/credits/status", func(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()

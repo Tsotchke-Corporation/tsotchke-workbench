@@ -35,11 +35,40 @@
         </div>
       </div>
       <div class="topbar-meta">
+        <a class="tag tag-neutral" href="https://vpn.tsotchke.net" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">VPN</a>
+        <a class="tag tag-neutral" href="https://whisper.tsotchke.net" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Whisper</a>
+        <a class="tag tag-neutral" href="/drop" style="text-decoration:none;">Drop</a>
+        <a class="tag tag-neutral" href="/cast" style="text-decoration:none;">Cast</a>
+        <a class="tag tag-neutral" href="/partners" style="text-decoration:none;">Partners</a>
+        <a class="tag tag-neutral" href="/support" style="text-decoration:none;">Support</a>
         <span class="tag tag-neutral">No Login / No Wallet</span>
         <span class="tag tag-sim">Eshkol v1.4.0 WASM (In-Browser)</span>
+        <button id="wb-wall-badge" class="btn btn-ghost hidden" type="button" style="padding:4px 10px;font-size:11.5px;">Access Wall: Locked — Unlock</button>
       </div>
     </div>
   </header>
+
+  <!-- Subtle Q-Veil Access Wall Unlock Modal (shown on click when Workbench wall is active) -->
+  <div id="wb-wall-modal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="wb-wall-modal-title" style="position:fixed;inset:0;background:rgba(4,8,16,.78);display:flex;align-items:center;justify-content:center;z-index:200;padding:16px;">
+    <div class="panel" style="width:100%;max-width:480px;box-shadow:0 18px 48px rgba(0,0,0,.6);">
+      <div class="panel-head">
+        <h3 id="wb-wall-modal-title">Unlock Tsotchke Workbench</h3>
+        <button id="wb-wall-close-btn" class="btn btn-ghost" type="button" style="padding:4px 10px;font-size:12px;">Close</button>
+      </div>
+      <p class="panel-body">
+        Enter a Q-Veil Pass Key (<code>QV-...</code>) or Operator Invite Code (<code>QVI-...</code>) to unlock server-side compute and Q-Veil relay rooms.
+      </p>
+      <div class="toolbar" style="margin-bottom:10px;">
+        <input id="wb-wall-input" class="select" type="password" autocomplete="off" spellcheck="false" placeholder="QV-... Pass Key or QVI-... Invite Code" style="min-width:200px;" />
+        <button id="wb-wall-submit-btn" class="btn btn-primary" type="button">Unlock</button>
+      </div>
+      <div class="action-row" style="margin-bottom:8px;">
+        <button id="wb-wall-pow-btn" class="btn btn-secondary hidden" type="button">Solve Anti-Abuse PoW (Free Tier)</button>
+        <a class="btn btn-ghost" href="https://vpn.tsotchke.net/#pricing" target="_blank" rel="noopener">Get Q-Veil Pro ($7/mo) or Sovereign ($19/mo) &rarr;</a>
+      </div>
+      <p id="wb-wall-msg" class="disclosure" aria-live="polite"></p>
+    </div>
+  </div>
 
   <main id="main-content" class="container">
     <!-- SCREEN 1: SAME CIRCUIT? INTERACTIVE CHALLENGE -->

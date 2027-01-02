@@ -314,4 +314,112 @@ class QVeilRuntimeHelpersTest {
         assertEquals("whisper", MainActivity.TAB_WHISPER)
         assertEquals("qveil_whisper_messages", QVeilVpnService.WHISPER_NOTIF_CHANNEL_ID)
     }
+
+    @Test
+    fun deepLinkParserValidatesActivateAndCustomNodeUrisFailClosed() {
+        val act1 = QVeilDeepLinkParser.parseActivateUri("qveil://activate?k=qv-1234-abcd-5678-efgh")
+        assertTrue(act1 != null)
+        assertEquals("QV-1234-ABCD-5678-EFGH", act1!!.accessKey)
+        assertEquals(QVeilDeepLinkParser.DEFAULT_ISSUER_URL, act1.issuerUrl)
+
+        // Production default MUST reject loopback issuer URLs (anti-SSRF H8)
+        assertNull(QVeilDeepLinkParser.parseActivateUri("qveil://activate?k=QV-1111-2222-3333-4444&issuer=http%3A%2F%2F127.0.0.1%3A9443"))
+        assertNull(QVeilDeepLinkParser.parseActivateUri("qveil://activate?k=QV-1111-2222-3333-4444&issuer=http%3A%2F%2Flocalhost%3A9443"))
+        assertNull(QVeilDeepLinkParser.parseActivateUri("qveil://activate?k=QV-1111-2222-3333-4444&issuer=https%3A%2F%2F%5B%3A%3A1%5D%3A9443"))
+        assertFalse(QVeilDeepLinkParser.isSafeIssuerUrl("http://127.0.0.1:9443"))
+        assertFalse(QVeilDeepLinkParser.isSafeIssuerUrl("http://localhost:9443"))
+
+        // Explicit test opt-in permits loopback issuer URLs
+        val actLoop = QVeilDeepLinkParser.parseActivateUri(
+            "qveil://activate?k=QV-1111-2222-3333-4444&issuer=http%3A%2F%2F127.0.0.1%3A9443",
+            allowLoopbackForTest = true
+        )
+        assertTrue(actLoop != null)
+        assertEquals("http://127.0.0.1:9443", actLoop!!.issuerUrl)
+        assertTrue(QVeilDeepLinkParser.isSafeIssuerUrl("http://127.0.0.1:9443", allowLoopbackForTest = true))
+
+        assertNull(QVeilDeepLinkParser.parseActivateUri("qveil://activate?k=BAD"))
+        assertNull(QVeilDeepLinkParser.parseActivateUri("qveil://activate?k=QV-1111-2222-3333-4444&issuer=http://evil.example.com"))
+        assertNull(QVeilDeepLinkParser.parseActivateUri("qveil://activate?k=QV-1111-2222-3333-4444&issuer=https://169.254.169.254"))
+        assertNull(QVeilDeepLinkParser.parseActivateUri("qveil://activate?k=QV-1111-2222-3333-4444\r\nX: 1"))
+
+        val validId = "0123456789abcdef".repeat(4)
+        val validPin = "fedcba9876543210".repeat(4)
+        val node = QVeilDeepLinkParser.parseNodeUri(
+            "qveil-node://node.example.net:9102?id=$validId&roles=exit,whisper,drop&label=Zurich&pin=$validPin&whisper_port=8444"
+        )
+        assertTrue(node != null)
+        assertEquals("node.example.net", node!!.host)
+        assertEquals(9102, node.port)
+        assertEquals(8444, node.whisperPort)
+        assertEquals(validId, node.identityIdHex)
+        assertEquals(validPin, node.tlsFingerprintSha256)
+        assertEquals(listOf("exit", "whisper", "drop"), node.roles)
+        assertEquals("Zurich", node.label)
+
+        // Reject SSRF, loopback (when allowLoopback=false), malformed ID, port 25, unknown roles, control chars
+        assertNull(QVeilDeepLinkParser.parseNodeUri("qveil-node://127.0.0.1:9102?id=$validId"))
+        assertNull(QVeilDeepLinkParser.parseNodeUri("qveil-node://169.254.169.254:80?id=$validId"))
+        assertNull(QVeilDeepLinkParser.parseNodeUri("qveil-node://10.0.0.1:9102?id=$validId"))
+        assertNull(QVeilDeepLinkParser.parseNodeUri("qveil-node://metadata.google.internal:80?id=$validId"))
+        assertNull(QVeilDeepLinkParser.parseNodeUri("qveil-node://node.example.net:25?id=$validId"))
+        assertNull(QVeilDeepLinkParser.parseNodeUri("qveil-node://node.example.net:9102?id=short"))
+        assertNull(QVeilDeepLinkParser.parseNodeUri("qveil-node://node.example.net:9102?id=$validId&roles=exit,admin"))
+        assertNull(QVeilDeepLinkParser.parseNodeUri("qveil-node://node.example.net:9102?id=$validId\nInjected"))
+
+        // Wave 133 H8: Reject IPv4-mapped IPv6, non-canonical IPv6 loopback, NAT64, 6to4, ULA, CGNAT, IPv4-compatible
+        val blockedIpv6AndSsrfHosts = listOf(
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "0:0:0:0:0:ffff:a9fe:a9fe",
+            "0::1",
+            "0000::1",
+            "0:0:0:0:0:0:0:1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "2002:a9fe:a9fe::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "0177.0.0.1",
+            "2130706433",
+            "0x7f000001"
+        )
+        for (badHost in blockedIpv6AndSsrfHosts) {
+            assertFalse(
+                "Expected isSafeHost to reject $badHost",
+                QVeilDeepLinkParser.isSafeHost(badHost, allowLoopback = false)
+            )
+            val bracketed = if (badHost.contains(':')) "[$badHost]" else badHost
+            assertNull(
+                "Expected parseNodeUri to reject $badHost",
+                QVeilDeepLinkParser.parseNodeUri("qveil-node://$bracketed:9102?id=$validId")
+            )
+            assertFalse(
+                "Expected isSafeIssuerUrl to reject $badHost",
+                QVeilDeepLinkParser.isSafeIssuerUrl("https://$bracketed:8443")
+            )
+        }
+        // IPv4-mapped IPv6 MUST remain blocked even when allowLoopbackForTest=true!
+        assertFalse(QVeilDeepLinkParser.isSafeHost("::ffff:127.0.0.1", allowLoopback = true))
+        assertFalse(QVeilDeepLinkParser.isSafeIssuerUrl("https://[::ffff:127.0.0.1]:8443", allowLoopbackForTest = true))
+        assertFalse(QVeilDeepLinkParser.isSafeIssuerUrl("https://[::ffff:169.254.169.254]:8443", allowLoopbackForTest = true))
+
+        // Public global IPv6 and public IPv4 remain allowed
+        assertTrue(QVeilDeepLinkParser.isSafeHost("2606:4700:4700::1111", allowLoopback = false))
+        assertTrue(QVeilDeepLinkParser.isSafeHost("1.1.1.1", allowLoopback = false))
+
+        // LogRedactor MUST redact activation keys
+        val redacted = LogRedactor.redact("URI qveil://activate?k=QV-1234-ABCD-5678-EFGH")
+        assertFalse(redacted.contains("QV-1234-ABCD-5678-EFGH"))
+        assertTrue(redacted.contains("[REDACTED]"))
+    }
 }

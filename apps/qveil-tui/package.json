@@ -1,0 +1,11 @@
+{
+  "name": "@tsotchke/qveil-tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node main.ts",
+    "snapshot": "node main.ts --snapshot",
+    "test": "node --test test_tui.ts"
+  }
+}

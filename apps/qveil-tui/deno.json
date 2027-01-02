@@ -1,0 +1,30 @@
+{
+  "name": "@tsotchke/qveil-tui",
+  "version": "0.1.0",
+  "exports": {
+    ".": "./main.ts",
+    "./irc": "./irc_client.ts",
+    "./api": "./qveil_api.ts"
+  },
+  "tasks": {
+    "start": "deno run --allow-net=127.0.0.1,::1,localhost --allow-env main.ts",
+    "snapshot": "deno run --allow-env main.ts --snapshot",
+    "test": "deno test --allow-net=127.0.0.1,::1,localhost --allow-env test_tui.ts",
+    "check": "deno check main.ts irc_client.ts qveil_api.ts test_tui.ts",
+    "exomux": "deno run -A --unstable-webgpu main.ts --exotui"
+  },
+  "imports": {
+    "@tsotchke/exotui": "https://github.com/Tsotchke-Corporation/exotui"
+  },
+  "compilerOptions": {
+    "strict": true,
+    "noImplicitAny": true,
+    "exactOptionalPropertyTypes": false
+  },
+  "exotui": {
+    "compat": "0.12.0",
+    "host": "Tsotchke-Corporation/exotui",
+    "multiplexer": "exomux",
+    "fallback": "ansi-256"
+  }
+}

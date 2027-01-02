@@ -203,6 +203,8 @@
       role,
       mode = 'p2p',
       broadcastKeyHex = '',
+      joinToken = '',
+      castTicket = '',
       pqc,
       pairingPin = '',
       expectedInitiatorKeyHash = '',
@@ -228,6 +230,8 @@
       this.broadcastKeyHex = typeof broadcastKeyHex === 'string'
         ? broadcastKeyHex.trim().toLowerCase()
         : '';
+      this.joinToken = typeof joinToken === 'string' ? joinToken.trim() : '';
+      this.castTicket = typeof castTicket === 'string' ? castTicket.trim() : '';
       this.pqc = pqc;
       this.pairingPin = typeof pairingPin === 'string' ? pairingPin.trim() : '';
       this.expectedInitiatorKeyHash = typeof expectedInitiatorKeyHash === 'string'
@@ -595,6 +599,13 @@
             bodyObj.roomTicket = this._roomTicket;
             reqHeaders['X-QVeil-Room-Ticket'] = this._roomTicket;
           }
+          if (this.joinToken) {
+            bodyObj.joinToken = this.joinToken;
+            reqHeaders['X-QVeil-Join-Token'] = this.joinToken;
+          }
+          if (this.castTicket) {
+            reqHeaders['X-QVeil-Cast-Ticket'] = this.castTicket;
+          }
           const ack = this._safeAckSeq();
           if (ack > 2 && !(this.mode === 'broadcast' && this.role === 'responder')) {
             bodyObj.ackSeq = ack;
@@ -678,6 +689,12 @@
           if (this._roomTicket) {
             reqHeaders['X-QVeil-Room-Ticket'] = this._roomTicket;
           }
+          if (this.joinToken) {
+            reqHeaders['X-QVeil-Join-Token'] = this.joinToken;
+          }
+          if (this.castTicket) {
+            reqHeaders['X-QVeil-Cast-Ticket'] = this.castTicket;
+          }
           const res = await this._fetchWithTimeout(url, {
             method: 'POST',
             headers: reqHeaders,
@@ -747,7 +764,11 @@
             if (this._serverInstanceId) url += `&instanceId=${encodeURIComponent(this._serverInstanceId)}`;
           }
           if (this.senderId) url += `&senderId=${encodeURIComponent(this.senderId)}`;
-          const res = await this._fetchWithTimeout(url, undefined, this._fetchTimeoutMs);
+          const chunkHeaders = {};
+          if (this._roomTicket) chunkHeaders['X-QVeil-Room-Ticket'] = this._roomTicket;
+          if (this.joinToken) chunkHeaders['X-QVeil-Join-Token'] = this.joinToken;
+          if (this.castTicket) chunkHeaders['X-QVeil-Cast-Ticket'] = this.castTicket;
+          const res = await this._fetchWithTimeout(url, Object.keys(chunkHeaders).length ? { headers: chunkHeaders } : undefined, this._fetchTimeoutMs);
           if (res.ok) return new Uint8Array(await this._readBodyWithTimeout(res, 'arrayBuffer', this._fetchTimeoutMs));
           if (res.status === 404) {
             try {
@@ -1097,12 +1118,17 @@
         if (this.mode === 'broadcast' && this.role === 'responder') {
           url += '&role=viewer';
         }
+        const pollHeaders = {};
+        if (this._roomTicket) pollHeaders['X-QVeil-Room-Ticket'] = this._roomTicket;
+        if (this.joinToken) pollHeaders['X-QVeil-Join-Token'] = this.joinToken;
+        if (this.castTicket) pollHeaders['X-QVeil-Cast-Ticket'] = this.castTicket;
+        const pollFetchOpts = Object.keys(pollHeaders).length ? { headers: pollHeaders } : undefined;
         const maxRetries = 4;
         let res = null;
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
           let retryDelayMs = 200 * (2 ** attempt);
           try {
-            res = await this._fetchWithTimeout(url, undefined, this._fetchTimeoutMs);
+            res = await this._fetchWithTimeout(url, pollFetchOpts, this._fetchTimeoutMs);
           } catch (_netErr) {
             res = null;
           }
@@ -1410,6 +1436,15 @@
       let url = `${this.baseUrl}/api/qveil/stream?roomId=${encodeURIComponent(this.roomId)}&since=${sseSince}&senderId=${encodeURIComponent(this.senderId || '')}`;
       if (this.mode === 'broadcast' && this.role === 'responder') {
         url += '&role=viewer';
+      }
+      if (this._roomTicket) {
+        url += `&roomTicket=${encodeURIComponent(this._roomTicket)}`;
+      }
+      if (this.joinToken) {
+        url += `&jt=${encodeURIComponent(this.joinToken)}`;
+      }
+      if (this.castTicket) {
+        url += `&castTicket=${encodeURIComponent(this.castTicket)}`;
       }
       const es = new EventSource(url);
       this._es = es;

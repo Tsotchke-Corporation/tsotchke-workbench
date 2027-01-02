@@ -33,6 +33,7 @@ type PrivacyAnalytics struct {
 
 	mu                      sync.RWMutex
 	downloads               map[string]uint64
+	referrals               map[string]uint64
 	daily                   map[string]*dailyCounters
 	completedStripeSessions map[[32]byte]struct{}
 }
@@ -51,6 +52,7 @@ func NewPrivacyAnalytics() *PrivacyAnalytics {
 	return &PrivacyAnalytics{
 		started:   time.Now().UTC(),
 		downloads: make(map[string]uint64),
+		referrals: make(map[string]uint64),
 		daily:     make(map[string]*dailyCounters),
 	}
 }
@@ -104,6 +106,23 @@ func (a *PrivacyAnalytics) RecordStripeStarted() {
 	a.StripeStarted.Add(1)
 	a.mu.Lock()
 	a.todayLocked().StripeStarted++
+	a.mu.Unlock()
+}
+
+// RecordReferralCheckout increments a privacy-preserving aggregate counter for a sanitized
+// creator promo/referral code (zero cookies, zero IPs, zero PII; bounded to 1024 unique codes).
+func (a *PrivacyAnalytics) RecordReferralCheckout(refCode string) {
+	code := SanitizeRefCode(refCode)
+	if code == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.referrals == nil {
+		a.referrals = make(map[string]uint64)
+	}
+	if _, exists := a.referrals[code]; exists || len(a.referrals) < 1024 {
+		a.referrals[code]++
+	}
 	a.mu.Unlock()
 }
 
@@ -166,6 +185,10 @@ func (a *PrivacyAnalytics) Snapshot() map[string]any {
 		dlCopy[k] = v
 		totalDL += v
 	}
+	refCopy := make(map[string]uint64, len(a.referrals))
+	for k, v := range a.referrals {
+		refCopy[k] = v
+	}
 	days := make([]dailyCounters, 0, len(a.daily))
 	for _, d := range a.daily {
 		days = append(days, *d)
@@ -195,6 +218,7 @@ func (a *PrivacyAnalytics) Snapshot() map[string]any {
 			"vouchersVerifiedTotal":   a.VouchersVerified.Load(),
 		},
 		"downloadsByPlatform": dlCopy,
+		"referralsByCode":     refCopy,
 		"daily":               days,
 	}
 }
@@ -204,11 +228,14 @@ var downloadReleaseTargets = map[string]string{
 	"darwin-arm64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/Q-Veil-v1.6.9-macos-arm64.app.zip",
 	"darwin-amd64":          "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/qveil-ui-darwin-amd64",
 	"android-arm64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/Q-Veil-v1.6.9-android-arm64.apk",
+	"android":               "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/Q-Veil-v1.6.9-android-arm64.apk",
 	"windows-amd64":         "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/Q-Veil-v1.6.9-windows-amd64-setup.exe",
 	"linux-amd64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/qveil-vpn_1.6.9_amd64.deb",
 	"linux-arm64":           "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/qveil-vpn_1.6.9_arm64.deb",
 	"whisper-macos-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/Q-Veil-Whisper-v1.6.9-macos-arm64.app.zip",
 	"whisper-macos-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/qveil-whisper-darwin-amd64",
+	"whisper-android-arm64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/Q-Veil-Whisper-v1.6.9-android-arm64.apk",
+	"whisper-android":       "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/Q-Veil-Whisper-v1.6.9-android-arm64.apk",
 	"whisper-windows-amd64": "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/Q-Veil-v1.6.9-windows-amd64-setup.exe",
 	"whisper-linux-amd64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/qveil-whisper_1.6.9_amd64.deb",
 	"whisper-linux-arm64":   "https://github.com/Tsotchke-Corporation/tsotchke-workbench/releases/download/v1.6.9/qveil-whisper_1.6.9_arm64.deb",

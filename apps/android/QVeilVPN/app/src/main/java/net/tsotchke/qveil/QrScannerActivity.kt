@@ -104,6 +104,8 @@ enum class QrPayloadKind {
     DEVICE_LINK,
     SAFETY_NUMBER,
     FILE_DROP,
+    SUBSCRIPTION_ACTIVATE,
+    CUSTOM_NODE,
     UNKNOWN
 }
 
@@ -111,7 +113,7 @@ enum class QrScanMode(val wireName: String, val title: String, val hint: String)
     ANY(
         wireName = "any",
         title = "Scan Q-Veil QR",
-        hint = "Contact invite, device link, 60-digit safety number, or File Drop link"
+        hint = "Contact invite, device link, 60-digit safety number, activation key, BYO server, or File Drop"
     ),
     CONTACT(
         wireName = "contact",
@@ -132,6 +134,16 @@ enum class QrScanMode(val wireName: String, val title: String, val hint: String)
         wireName = "file_drop",
         title = "Scan File Drop QR",
         hint = "Align a workbench.tsotchke.net/drop encrypted room QR"
+    ),
+    ACTIVATE(
+        wireName = "activate",
+        title = "Activate Subscription QR",
+        hint = "Align your zero-account Q-Veil subscription activation QR"
+    ),
+    CUSTOM_NODE(
+        wireName = "custom_node",
+        title = "Add BYO Server QR",
+        hint = "Align a pinned qveil-node:// BYO server QR code"
     );
 
     fun accepts(kind: QrPayloadKind): Boolean = when (this) {
@@ -140,6 +152,8 @@ enum class QrScanMode(val wireName: String, val title: String, val hint: String)
         LINK -> kind == QrPayloadKind.DEVICE_LINK
         SAFETY_NUMBER -> kind == QrPayloadKind.SAFETY_NUMBER
         FILE_DROP -> kind == QrPayloadKind.FILE_DROP
+        ACTIVATE -> kind == QrPayloadKind.SUBSCRIPTION_ACTIVATE
+        CUSTOM_NODE -> kind == QrPayloadKind.CUSTOM_NODE
     }
 
     companion object {
@@ -149,6 +163,8 @@ enum class QrScanMode(val wireName: String, val title: String, val hint: String)
                 "link", "device_link", "link_device", "devices" -> LINK
                 "safety", "safety_number", "verify" -> SAFETY_NUMBER
                 "drop", "file_drop", "filedrop" -> FILE_DROP
+                "activate", "subscription", "subscription_activate" -> ACTIVATE
+                "node", "custom_node", "custom_server", "server" -> CUSTOM_NODE
                 else -> ANY
             }
         }
@@ -210,7 +226,7 @@ object QrPayloadParser {
         "\"x25519Pub\""
     )
     private val sensitiveParamRegex = Regex(
-        """([?&#](?:token|key|secret|passcode|pin|bk|ik|ak|bundle|payload|priv|seed|code|sig)=)[^&#\s"']+""",
+        """([?&#](?:token|key|k|secret|passcode|pin|bk|ik|ak|bundle|payload|priv|seed|code|sig)=)[^&#\s"']+""",
         RegexOption.IGNORE_CASE
     )
     private val linkBundleRedactRegex = Regex("""QVEIL-LINK-V1:[A-Za-z0-9+/=_-]+""")
@@ -247,12 +263,49 @@ object QrPayloadParser {
 
     private fun detectPayload(trimmed: String): ParsedQrPayload? {
         parseSafetyNumber(trimmed)?.let { return it }
+        parseSubscriptionActivate(trimmed)?.let { return it }
+        parseCustomNodeUri(trimmed)?.let { return it }
         parseDeviceLink(trimmed)?.let { return it }
         parseContactUri(trimmed)?.let { return it }
         parseFileDropUrl(trimmed)?.let { return it }
         parseJsonContactBundle(trimmed)?.let { return it }
         parseBase64ContactBundle(trimmed)?.let { return it }
         return null
+    }
+
+    private fun parseSubscriptionActivate(trimmed: String): ParsedQrPayload? {
+        val parsed = QVeilDeepLinkParser.parseActivateUri(trimmed) ?: return null
+        return ParsedQrPayload(
+            kind = QrPayloadKind.SUBSCRIPTION_ACTIVATE,
+            raw = trimmed,
+            normalized = parsed.rawUri,
+            displayLabel = "Q-Veil Subscription Activation",
+            metadata = linkedMapOf(
+                "issuer" to parsed.issuerUrl,
+                "hasKey" to "true"
+            )
+        )
+    }
+
+    private fun parseCustomNodeUri(trimmed: String): ParsedQrPayload? {
+        val parsed = QVeilDeepLinkParser.parseNodeUri(trimmed) ?: return null
+        val meta = linkedMapOf(
+            "id" to parsed.id,
+            "host" to parsed.host,
+            "port" to parsed.port.toString(),
+            "identityIdHex" to parsed.identityIdHex,
+            "roles" to parsed.roles.joinToString(","),
+            "label" to parsed.label
+        )
+        parsed.tlsFingerprintSha256?.let { meta["pin"] = it }
+        parsed.whisperPort?.let { meta["whisperPort"] = it.toString() }
+        return ParsedQrPayload(
+            kind = QrPayloadKind.CUSTOM_NODE,
+            raw = trimmed,
+            normalized = parsed.rawUri,
+            displayLabel = "BYO Server (${parsed.label})",
+            metadata = meta
+        )
     }
 
     private fun parseSafetyNumber(trimmed: String): ParsedQrPayload? {

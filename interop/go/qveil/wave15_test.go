@@ -37,6 +37,8 @@ func TestIssuerMountedZKProxyBlindVoucherAndReplayDefense(t *testing.T) {
 		t.Fatalf("NewIssuerHTTPServer: %v", err)
 	}
 	srv.PoWVerifier = pow
+	srv.EnforceFreeTierPoW = false
+	srv.TierRing = nil
 	zkp, err := NewZKInferenceProxy(mockLLM.URL, srv.VoucherVerifier)
 	if err != nil {
 		t.Fatalf("NewZKInferenceProxy: %v", err)

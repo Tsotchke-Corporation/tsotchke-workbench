@@ -268,6 +268,7 @@ class QVeilVpnService : VpnService() {
         val dnsProfile = SplitTunnelStore.getDnsProfile(this)
         val customDns = SplitTunnelStore.getCustomDns(this)
         val daitaStealth = SplitTunnelStore.isDaitaStealth(this)
+        val onion3Hop = SplitTunnelStore.isOnion3Hop(this)
         val autoBoot = SplitTunnelStore.isAutoConnectOnBoot(this)
         QVeilStateBus.update {
             it.copy(
@@ -276,6 +277,7 @@ class QVeilVpnService : VpnService() {
                 dnsProfile = dnsProfile,
                 customDns = customDns,
                 daitaStealth = daitaStealth,
+                onion3Hop = onion3Hop,
                 autoConnectOnBoot = autoBoot
             )
         }
@@ -295,9 +297,16 @@ class QVeilVpnService : VpnService() {
                 cancelCaptivePause()
                 val presetId = intent?.getStringExtra(EXTRA_PRESET_ID)
                 val preset = if (presetId != null) CircuitPreset.fromId(presetId) else savedPreset
+                val effectiveOnion3Hop = if (intent?.hasExtra(EXTRA_ONION_3HOP) == true) {
+                    intent.getBooleanExtra(EXTRA_ONION_3HOP, onion3Hop).also {
+                        SplitTunnelStore.setOnion3Hop(this, it)
+                    }
+                } else {
+                    onion3Hop
+                }
                 SplitTunnelStore.setSelectedPreset(this, preset)
                 SplitTunnelStore.setDesiredConnected(this, true)
-                triggerConnectAsync(preset, daitaStealth, isAutoRecovery = false)
+                triggerConnectAsync(preset, daitaStealth, effectiveOnion3Hop, isAutoRecovery = false)
                 START_STICKY
             }
             VpnStartPolicy.StartAction.CONNECT_AUTO_RECOVERY -> {
@@ -305,12 +314,12 @@ class QVeilVpnService : VpnService() {
                 // Restore persisted user config and execute full engine launch + connect + TUN establishment!
                 Log.i(
                     "QVeilVPN",
-                    "Auto-recovery start (action=${intent?.action ?: "null-sticky"}, preset=${savedPreset.id}, daita=$daitaStealth)"
+                    "Auto-recovery start (action=${intent?.action ?: "null-sticky"}, preset=${savedPreset.id}, daita=$daitaStealth, onion3Hop=$onion3Hop)"
                 )
                 cancelCaptivePause()
                 if (VpnService.prepare(this) == null) {
                     SplitTunnelStore.setDesiredConnected(this, true)
-                    triggerConnectAsync(savedPreset, daitaStealth, isAutoRecovery = true)
+                    triggerConnectAsync(savedPreset, daitaStealth, onion3Hop, isAutoRecovery = true)
                 } else {
                     Log.w("QVeilVPN", "Auto-recovery skipped connect: OS VPN consent not granted")
                     QVeilStateBus.update {
@@ -335,7 +344,7 @@ class QVeilVpnService : VpnService() {
             VpnStartPolicy.StartAction.RESUME_CAPTIVE -> {
                 cancelCaptivePause()
                 SplitTunnelStore.setDesiredConnected(this, true)
-                triggerConnectAsync(savedPreset, daitaStealth, isAutoRecovery = false)
+                triggerConnectAsync(savedPreset, daitaStealth, onion3Hop, isAutoRecovery = false)
                 START_STICKY
             }
             VpnStartPolicy.StartAction.REBUILD_TUN -> {
@@ -376,9 +385,42 @@ class QVeilVpnService : VpnService() {
         }
     }
 
+    /**
+     * Bridges to the Go gomobile binding `StartStealth3HopVPN(...)` when `onion3Hop == true`
+     * and the gomobile AAR (`mobile.Mobile`) is packaged alongside a configured 3-hop stealth
+     * route. Gracefully returns `null` so standard builds route 3-hop onion circuits via the
+     * embedded `libqveil_engine.so` (`/api/connect` with `"onion3Hop": true`).
+     */
+    private fun invokeMobileStartStealth3HopVPN(cfg: SplitTunnelStore.Stealth3HopConfig): String? {
+        return try {
+            val mobileCls = Class.forName("mobile.Mobile")
+            val method = mobileCls.methods.firstOrNull { m ->
+                (m.name == "startStealth3HopVPN" || m.name == "StartStealth3HopVPN") &&
+                    m.parameterTypes.size == 9
+            } ?: return null
+            val socks = method.invoke(
+                null,
+                QVeilEngineClient.DEFAULT_ENGINE_SOCKS5,
+                cfg.guardAddr,
+                cfg.serverName,
+                cfg.middleAddr,
+                cfg.exitAddr,
+                cfg.bridgeSecret,
+                "chrome",
+                "",
+                false
+            ) as? String
+            VpnStartPolicy.sanitizeLoopbackSocks5Addr(socks)
+        } catch (t: Throwable) {
+            Log.d("QVeilVPN", "Go mobile StartStealth3HopVPN binding unavailable; using engine 3-hop route (${t.javaClass.simpleName})")
+            null
+        }
+    }
+
     private fun triggerConnectAsync(
         preset: CircuitPreset,
         daitaStealth: Boolean,
+        onion3Hop: Boolean = false,
         isAutoRecovery: Boolean = false
     ) {
         val myGen = connectGen.incrementAndGet()
@@ -387,6 +429,7 @@ class QVeilVpnService : VpnService() {
                 connecting = true,
                 lastError = null,
                 preset = preset,
+                onion3Hop = onion3Hop,
                 exitIp = "",
                 captivePausedUntilMs = 0L
             )
@@ -397,13 +440,24 @@ class QVeilVpnService : VpnService() {
             waitForEngineReady(readyTimeoutMs)
             if (connectGen.get() != myGen) return@Thread
 
+            if (onion3Hop) {
+                val stealthCfg = SplitTunnelStore.getStealth3HopConfig(this)
+                if (stealthCfg != null) {
+                    val mobileSocks = invokeMobileStartStealth3HopVPN(stealthCfg)
+                    if (mobileSocks != null) {
+                        Log.i("QVeilVPN", "Connected via Go mobile StartStealth3HopVPN on $mobileSocks")
+                        reconcileWhisperUpstreamSocks5(mobileSocks)
+                    }
+                }
+            }
+
             val maxAttempts = if (isAutoRecovery) 4 else 1
             var connectedOk = false
             var lastErr: String? = null
             for (attempt in 1..maxAttempts) {
                 if (connectGen.get() != myGen || !monitoring.get()) return@Thread
                 startEngineIfNeeded()
-                val (ok, err) = QVeilEngineClient.connect(preset, daitaStealth)
+                val (ok, err) = QVeilEngineClient.connect(preset, daitaStealth, onion3Hop)
                 if (connectGen.get() != myGen) return@Thread
                 if (ok) {
                     connectedOk = true
@@ -504,7 +558,8 @@ class QVeilVpnService : VpnService() {
             QVeilStateBus.update { it.copy(captivePausedUntilMs = 0L) }
             triggerConnectAsync(
                 SplitTunnelStore.getSelectedPreset(this),
-                SplitTunnelStore.isDaitaStealth(this)
+                SplitTunnelStore.isDaitaStealth(this),
+                SplitTunnelStore.isOnion3Hop(this)
             )
         }, durationMs, TimeUnit.MILLISECONDS)
     }
@@ -782,7 +837,8 @@ class QVeilVpnService : VpnService() {
                 if (wasConnected) {
                     val preset = SplitTunnelStore.getSelectedPreset(this)
                     val daita = SplitTunnelStore.isDaitaStealth(this)
-                    val (ok, err) = QVeilEngineClient.connect(preset, daita)
+                    val onion3Hop = SplitTunnelStore.isOnion3Hop(this)
+                    val (ok, err) = QVeilEngineClient.connect(preset, daita, onion3Hop)
                     if (!ok) {
                         Log.w("QVeilWatchdog", "Reconnect after engine restart failed: $err")
                         QVeilStateBus.update {
@@ -1551,6 +1607,7 @@ class QVeilVpnService : VpnService() {
         const val ACTION_REBUILD_TUN = "net.tsotchke.qveil.REBUILD_TUN"
         const val ACTION_RESTART_WHISPER = "net.tsotchke.qveil.RESTART_WHISPER"
         const val EXTRA_PRESET_ID = "preset_id"
+        const val EXTRA_ONION_3HOP = "onion_3hop"
         const val WHISPER_NOTIF_CHANNEL_ID = "qveil_whisper_messages"
     }
 }

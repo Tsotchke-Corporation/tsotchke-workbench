@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Q-Veil Zero-PII Partner Portal — 30% Recurring Creator &amp; Affiliate Rev-Share</title>
+  <meta name="description" content="Self-service zero-PII partner program for Q-Veil VPN, Drop, Whisper, and Cast. Earn 30% recurring rev-share while giving your audience 20% off, with SHA-256 hashed tokens and zero cookies." />
+  <style>
+    :root { --bg:#080c14; --card:#101726; --card2:#0c1322; --border:#1f2a44; --fg:#f1f5f9; --muted:#94a3b8; --accent:#22d3ee; --ok:#34d399; --warn:#fbbf24; --err:#f87171; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); min-height:100vh; padding:24px 16px 56px; line-height:1.55; }
+    .wrap { max-width:1040px; margin:0 auto; }
+    .top { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:18px; }
+    .brand { font-size:21px; font-weight:800; text-decoration:none; color:var(--fg); }
+    .brand span { color:var(--accent); }
+    .nav { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    .nav a { font-size:12px; padding:6px 11px; border-radius:999px; background:#152035; border:1px solid var(--border); color:var(--muted); font-weight:600; text-decoration:none; }
+    .nav a:hover, .nav a.active { border-color:var(--accent); color:var(--fg); }
+    .hero { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:22px; margin-bottom:18px; }
+    .hero h1 { margin:0 0 8px; font-size:26px; }
+    .hero p { margin:0; color:var(--muted); font-size:14px; max-width:820px; }
+    .metrics-strip { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-top:16px; }
+    .metric { background:var(--card2); border:1px solid var(--border); border-radius:12px; padding:12px 14px; }
+    .metric strong { display:block; font-size:20px; color:var(--accent); }
+    .metric span { font-size:12px; color:var(--muted); }
+    .grid { display:grid; grid-template-columns:1fr 1fr; gap:18px; align-items:start; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:20px; }
+    .card h2 { margin:0 0 6px; font-size:18px; }
+    .sub { margin:0 0 14px; color:var(--muted); font-size:13px; }
+    label { display:block; font-size:12.5px; font-weight:600; color:#cbd5e1; margin:10px 0 5px; }
+    input, select, textarea { width:100%; background:#070c16; border:1px solid var(--border); color:var(--fg); border-radius:10px; padding:10px 12px; font-size:13.5px; font-family:inherit; outline:none; }
+    input:focus, select:focus, textarea:focus { border-color:var(--accent); }
+    .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:12px; }
+    button { cursor:pointer; border:0; border-radius:10px; padding:9px 14px; font-size:13px; font-weight:700; }
+    button.primary { background:var(--accent); color:#042f2e; }
+    button.ghost { background:#1a2438; color:var(--fg); border:1px solid var(--border); }
+    button.sm { padding:6px 10px; font-size:12px; border-radius:8px; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .status { font-size:12.5px; margin-top:10px; min-height:18px; color:var(--muted); }
+    .status.ok { color:var(--ok); }
+    .status.err { color:var(--err); }
+    .result-panel { margin-top:14px; padding:14px; border-radius:12px; background:var(--card2); border:1px solid var(--border); display:none; }
+    .result-panel.visible { display:block; }
+    .token-warn { padding:10px 12px; border-radius:10px; background:rgba(251,191,36,.12); border:1px solid rgba(251,191,36,.4); color:var(--warn); font-size:12.5px; margin-bottom:12px; }
+    .kv { margin-bottom:10px; }
+    .kv-label { font-size:11.5px; color:var(--muted); margin-bottom:3px; text-transform:uppercase; letter-spacing:.04em; }
+    .kv-val { background:#060a12; border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#7dd3fc; word-break:break-all; }
+    .hint { font-size:11.5px; color:var(--muted); margin-top:4px; }
+    footer { text-align:center; font-size:12px; color:var(--muted); margin-top:26px; }
+    footer a { color:var(--accent); text-decoration:none; }
+    @media (max-width:860px) { .grid { grid-template-columns:1fr; } .metrics-strip { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <a class="brand" href="/">Q-Veil <span>Partners</span></a>
+      <nav class="nav" aria-label="Q-Veil Ecosystem Navigation">
+        <a href="https://vpn.tsotchke.net">VPN</a>
+        <a href="/whisper">Whisper</a>
+        <a href="/drop">Drop</a>
+        <a href="/cast">Cast</a>
+        <a class="active" href="/partners">Partners</a>
+        <a href="/support">Support</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <h1>Zero-PII Creator &amp; Affiliate Partner Portal</h1>
+      <p>
+        Register a referral handle in seconds with zero cookies, zero email accounts, and zero tracking scripts.
+        Your secret <code>QVP-...</code> dashboard token is shown once and stored server-side strictly as a SHA-256 hash.
+      </p>
+      <div class="metrics-strip">
+        <div class="metric"><strong>30%</strong><span>Recurring partner rev-share</span></div>
+        <div class="metric"><strong>20%</strong><span>Discount for your audience</span></div>
+        <div class="metric"><strong>95% / 5%</strong><span>Q-Veil Cast creator PPV split</span></div>
+        <div class="metric"><strong>SHA-256</strong><span>Hashed token auth, zero cookies</span></div>
+      </div>
+    </section>
+
+    <div class="grid">
+      <section class="card" aria-label="Register Partner Handle">
+        <h2>Register Partner Handle</h2>
+        <p class="sub">Instant referral links for Q-Veil VPN ($7/mo Pro, $19/mo Sovereign), Q-Veil Drop, and Q-Veil Cast.</p>
+
+        <form id="register-form">
+          <label for="partner-handle">Handle (3-24 chars: letters, digits, _ or -)</label>
+          <input id="partner-handle" type="text" maxlength="24" placeholder="privacy-creator" autocomplete="off" />
+
+          <label for="partner-payout-method">Payout Method</label>
+          <select id="partner-payout-method">
+            <option value="usdc_solana">USDC (Solana)</option>
+            <option value="stripe_connect">Stripe Connect</option>
+            <option value="tsotchke_spl">TSOTCHKE SPL</option>
+            <option value="pro_credits">Q-Veil Pro / Sovereign Credits</option>
+          </select>
+
+          <label for="partner-payout-dest">Payout Destination (wallet address, Connect ID, or leave blank for Pro Credits)</label>
+          <input id="partner-payout-dest" type="text" maxlength="160" placeholder="Solana address or acct_..." autocomplete="off" />
+
+          <label for="partner-channel-url">Public Channel / Site URL (optional, https:// only)</label>
+          <input id="partner-channel-url" type="url" maxlength="256" placeholder="https://example.org/@handle" autocomplete="off" />
+
+          <div class="row">
+            <button id="register-submit" type="submit" class="primary">Generate Partner Links &amp; Token</button>
+          </div>
+        </form>
+
+        <div id="register-status" class="status" role="status" aria-live="polite"></div>
+
+        <div id="register-result" class="result-panel" aria-live="polite">
+          <div class="token-warn">
+            Save your <strong>QVP-...</strong> partner token now. It cannot be recovered because the server stores only its SHA-256 hash.
+          </div>
+          <div class="kv">
+            <div class="kv-label">Secret Partner Token (X-QVeil-Partner-Token)</div>
+            <div id="out-token" class="kv-val"></div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">VPN Referral Link (30% Rev-Share / 20% Off)</div>
+            <div id="out-vpn-url" class="kv-val"></div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">Q-Veil Drop Referral Link</div>
+            <div id="out-drop-url" class="kv-val"></div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">Q-Veil Cast Referral Link</div>
+            <div id="out-cast-url" class="kv-val"></div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">Copy-Paste HTML CTA Widget</div>
+            <textarea id="out-embed" rows="3" readonly></textarea>
+          </div>
+          <div class="row">
+            <button id="copy-token-btn" type="button" class="ghost sm">Copy Token</button>
+            <button id="copy-vpn-btn" type="button" class="ghost sm">Copy VPN Link</button>
+            <button id="copy-embed-btn" type="button" class="ghost sm">Copy Embed HTML</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Partner Stats Dashboard">
+        <h2>Partner Stats Lookup</h2>
+        <p class="sub">Authenticate statelessly with your handle and <code>X-QVeil-Partner-Token</code> header. Zero cookies stored.</p>
+
+        <form id="stats-form">
+          <label for="stats-handle">Partner Handle</label>
+          <input id="stats-handle" type="text" maxlength="24" placeholder="privacy-creator" autocomplete="off" />
+
+          <label for="stats-token">Partner Token (QVP-...)</label>
+          <input id="stats-token" type="password" maxlength="128" placeholder="QVP-..." autocomplete="off" />
+
+          <div class="row">
+            <button id="stats-submit" type="submit" class="primary">Fetch Partner Stats</button>
+          </div>
+        </form>
+
+        <div id="stats-status" class="status" role="status" aria-live="polite"></div>
+
+        <div id="stats-result" class="result-panel" aria-live="polite">
+          <div class="kv">
+            <div class="kv-label">Partner Summary</div>
+            <div id="stats-summary" class="kv-val"></div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">Referral &amp; Payout Metrics</div>
+            <div id="stats-metrics" class="kv-val"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <footer>
+      Q-Veil Partner Portal &middot; <a href="/support">Support Concierge</a> &middot; <a href="/compare/twitch">Q-Veil Cast vs Twitch</a> &middot; <a href="/llms.txt">llms.txt</a>
+    </footer>
+  </div>
+
+  <script src="/partners.js"></script>
+</body>
+</html>

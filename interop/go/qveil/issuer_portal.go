@@ -566,11 +566,13 @@ const issuerPortalHTML = `<!doctype html>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#quickstart">Quickstart</a>
-      <a href="#how-it-works">How It Works</a>
       <a href="#pricing">Pricing</a>
-      <a href="#network">Network</a>
-      <a href="https://whisper.tsotchke.net">Whisper &nearr;</a>
-      <a href="#faq">FAQ</a>
+      <a href="https://whisper.tsotchke.net">Whisper</a>
+      <a href="https://workbench.tsotchke.net/drop">Drop</a>
+      <a href="https://workbench.tsotchke.net/cast">Cast</a>
+      <a href="/billing">Billing</a>
+      <a href="https://workbench.tsotchke.net/partners">Partners</a>
+      <a href="https://workbench.tsotchke.net/support">Support</a>
       <a class="btn btn-primary btn-sm" id="nav-dl-btn" href="#quickstart">Download Free</a>
     </nav>
   </div>
@@ -769,38 +771,50 @@ const issuerPortalHTML = `<!doctype html>
 
   <!-- 3. PRICING & ACCESS PASSES -->
   <section id="pricing">
-    <h2>Try free. Pay privately when you're ready.</h2>
+    <h2>Simple, zero-account pricing.</h2>
     <p class="lead">
-      <strong>What is an access pass (voucher)?</strong> One pass = one anonymous, cryptographically unlinkable connection credential. Your app presents one pass when opening a session — zero accounts, zero recurring billing traps.
+      Start free with local Proof-of-Work, or subscribe for a zero-account <code>QV-</code> Access Key that silently auto-mints unlinkable RFC 9474 blind passes inside Q-Veil — no email, no user account, and zero session linkage.
     </p>
 
     <div class="tabs" role="tablist" aria-label="Product category">
-      <button class="tab-btn active" role="tab" onclick="switchProductTab('vpn', this)">Q-Veil VPN Access</button>
+      <button class="tab-btn active" role="tab" onclick="switchProductTab('vpn', this)">Q-Veil VPN Plans</button>
       <button class="tab-btn" role="tab" onclick="switchProductTab('ai', this)">Zero-Knowledge AI Inference (api.tsotchke.ai)</button>
     </div>
 
     <div id="prod-vpn" class="tab-panel active">
       <div class="grid-3">
-        <!-- FREE TRIAL -->
+        <!-- FREE -->
         <div class="card" id="free-trial-card">
           <span class="pill">No Card · No Email</span>
-          <h3 style="margin-top:.7rem;">Free PoW Trial</h3>
-          <div class="price">$0 <span>/ 3 passes</span></div>
-          <p class="muted small">Your browser solves a ~2-second anti-abuse hash puzzle to mint 3 real, unlinkable passes right now.</p>
-          <button class="primary" id="pow-btn" style="width:100%;margin-top:.6rem;" onclick="runFreePoWTrial()">Mint 3 Free Passes Now</button>
+          <h3 style="margin-top:.7rem;">Free</h3>
+          <div class="price">$0 <span>/ 3 PoW passes</span></div>
+          <p class="muted small">Solve a ~2-second SHA-256 anti-abuse proof locally to mint 3 unlinkable passes. 2-hop post-quantum routing across 7 cities, up to <strong>15 Mbps</strong> and <strong>2 GiB</strong> per session.</p>
+          <button class="ghost" id="pow-btn" style="width:100%;margin-top:.6rem;" onclick="runFreePoWTrial()">Mint 3 Free Passes Now</button>
           <p class="muted small" style="margin-top:.6rem;">Also built directly into <code>qveil-ui</code> when you click Connect.</p>
         </div>
 
-        <!-- STRIPE STANDARD -->
+        <!-- PRO -->
         <div class="card featured">
-          <span class="pill beta">Most Popular · VPN + ZK-AI</span>
-          <h3 style="margin-top:.7rem;">Monthly Pack</h3>
-          <div class="price">$5 <span>/ 60 passes</span></div>
-          <p class="muted small">Unified RFC 9474 blind passes valid across both <strong>Q-Veil VPN</strong> and <strong><code>api.tsotchke.ai/v1</code> ZK-AI</strong>. One-time Stripe payment (no auto-renewal, no account). Passes blind-signed in your browser immediately.</p>
-          <button class="primary" style="width:100%;margin-top:.6rem;" onclick="startStripeCheckout('vpn_monthly')">Buy Monthly Pack (60 Passes) — $5</button>
-          <button class="ghost btn-sm" style="width:100%;margin-top:.5rem;" onclick="startStripeCheckout('vpn_yearly')">Yearly Pack: 365 Passes — $49 (Save 18%)</button>
+          <span class="pill beta">Most Popular · Unlimited Speed</span>
+          <h3 style="margin-top:.7rem;">Q-Veil Pro</h3>
+          <div class="price">$7 <span>/ mo · or $59/yr</span></div>
+          <p class="muted small">Full unlimited bandwidth across all 7 bare-metal cities, 2-hop &amp; 3-hop post-quantum circuits, and <strong>300 unlinkable blind passes/month</strong> auto-minted via a zero-account <code>QV-</code> Access Key. Cancel anytime.</p>
+          <button class="primary" style="width:100%;margin-top:.6rem;" onclick="startStripeCheckout('pro_monthly')">Subscribe Pro Monthly — $7/mo</button>
+          <button class="ghost btn-sm" style="width:100%;margin-top:.5rem;" onclick="startStripeCheckout('pro_yearly')">Subscribe Pro Yearly — $59/yr (Save 30%)</button>
         </div>
 
+        <!-- SOVEREIGN -->
+        <div class="card">
+          <span class="pill">VPN + ZK-AI + Workbench</span>
+          <h3 style="margin-top:.7rem;">Q-Veil Sovereign</h3>
+          <div class="price">$19 <span>/ mo · or $179/yr</span></div>
+          <p class="muted small">Everything in Pro plus <strong>1,000 unlinkable passes/month</strong>, priority zero-knowledge LLM inference on <code>api.tsotchke.ai/v1</code>, and full Tsotchke Workbench + Whisper priority access.</p>
+          <button class="primary" style="width:100%;margin-top:.6rem;" onclick="startStripeCheckout('sovereign_monthly')">Subscribe Sovereign Monthly — $19/mo</button>
+          <button class="ghost btn-sm" style="width:100%;margin-top:.5rem;" onclick="startStripeCheckout('sovereign_yearly')">Subscribe Sovereign Yearly — $179/yr (Save 21%)</button>
+        </div>
+      </div>
+
+      <div class="grid-2" style="margin-top:1rem;">
         <!-- SOLANA -->
         <div class="card">
           <span class="pill">25% Coin Discount · On-Chain</span>
@@ -825,6 +839,46 @@ const issuerPortalHTML = `<!doctype html>
             <button class="ghost btn-sm" onclick="copyText('3vuKcjqows8T19z7amN2XMkSdVcicqBuf5vVa8ZjaVfc', this)">Copy</button>
           </div>
           <p class="muted small" style="margin-top:.45rem;">Mint: <code>4mbdysBik3jmzD7mt6FGPDsMxnYcxExSQRFjPucdpump</code> · On-chain transfers are final.</p>
+        </div>
+
+        <!-- ONE-TIME PACKS & TEAMS -->
+        <div class="card">
+          <span class="pill beta">No Auto-Renewal · Teams</span>
+          <h3 style="margin-top:.7rem;">One-Time Pass Packs &amp; Teams</h3>
+          <p class="muted small">Prefer a single non-recurring card payment, or provisioning zero-account seats for a team? Choose below — every pass uses the same RFC 9474 blind verification.</p>
+          <div class="row" style="margin-top:.8rem;">
+            <button class="ghost btn-sm" style="flex:1;" onclick="startStripeCheckout('vpn_monthly')">One-Time 60 Passes — $5</button>
+            <button class="ghost btn-sm" style="flex:1;" onclick="startStripeCheckout('vpn_yearly')">One-Time 365 Passes — $49</button>
+          </div>
+          <div class="row" style="margin-top:.55rem;">
+            <button class="ghost btn-sm" style="width:100%;" onclick="startStripeCheckout('team_seat')">Q-Veil Team Seat — $15/seat/mo (1,000 passes/mo)</button>
+          </div>
+          <p class="muted small" style="margin-top:.75rem;">
+            30-day no-questions-asked <a href="/refunds">refund policy</a> ·
+            <a href="/billing">Manage or cancel subscription</a> ·
+            <a href="https://workbench.tsotchke.net/partners">Earn 30% recurring (Partners)</a> ·
+            <a href="https://workbench.tsotchke.net/support">24/7 Support</a>
+          </p>
+        </div>
+      </div>
+
+      <!-- ECOSYSTEM SUITE STRIP -->
+      <div class="card" style="margin-top:1rem;">
+        <span class="pill beta">One Zero-Account Pass · Six Privacy Utilities</span>
+        <h3 style="margin-top:.65rem;">Included Across the Q-Veil Communications &amp; Multimedia Suite</h3>
+        <div class="grid-3" style="margin-top:.75rem;">
+          <div>
+            <strong>Multi-Hop VPN &amp; <code>.qveil</code> Onion</strong>
+            <p class="muted small">2-hop Fast (~44 ms) or 3-hop PQ-Onion circuits, local <code>.qveil</code> hidden services, and BYO Docker <code>qveil-node</code> exits.</p>
+          </div>
+          <div>
+            <strong><a href="https://whisper.tsotchke.net">Whisper</a> &amp; <a href="https://workbench.tsotchke.net/drop">50 GB Drop</a></strong>
+            <p class="muted small">Post-quantum E2EE chat with 60-digit safety numbers, zero-install 50 GB browser file transfers, and 2 GB offline Async Drops.</p>
+          </div>
+          <div>
+            <strong><a href="https://workbench.tsotchke.net/cast">Q-Veil Cast</a> &amp; IRC / ExoTui</strong>
+            <p class="muted small">1:N encrypted creator streams (95% creator PPV payout, local curved-geometry feed lenses) plus <code>qveil-ircd</code> encrypted IRC.</p>
+          </div>
         </div>
       </div>
     </div>
@@ -1198,10 +1252,12 @@ async function startStripeCheckout(planId) {
   st.style.color = '#94a3b8';
   st.textContent = 'Creating secure Stripe Checkout session...';
   try {
+    const ref = (new URLSearchParams(location.search).get('ref') || '').trim();
+    const payload = ref ? { planId, ref } : { planId };
     const res = await fetch('/v1/billing/stripe-checkout', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ planId })
+      body: JSON.stringify(payload)
     });
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
@@ -1311,15 +1367,19 @@ async function mintInBrowser() {
     status.style.color = '#94a3b8';
     status.textContent = '1/3 Fetching issuer public key...';
     const dir = await fetch('/v1/directory').then(r => r.json());
-    const pubDer = dir.payload.issuerRsaPubDer;
+    const freeKey = dir.payload && dir.payload.tierRsaPubDer && dir.payload.tierRsaPubDer[dir.payload.epoch + ':free'];
+    const useFreeTier = receipt.startsWith('pow:') && Boolean(freeKey);
+    const pubDer = useFreeTier ? freeKey : dir.payload.issuerRsaPubDer;
     status.textContent = '2/3 Blinding ' + count + ' passes locally in your browser (RFC 9474)...';
     const pending = [];
     for (let i = 0; i < count; i++) pending.push(await QVeilRFC9474.blindVoucher(pubDer));
     status.textContent = '3/3 Requesting blind signatures...';
+    const reqBody = { paymentReceipt: receipt, blindedMessages: pending.map(p => p.blindedMessageB64) };
+    if (useFreeTier) reqBody.tier = 'free';
     const res = await fetch('/v1/vouchers/blind-sign', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paymentReceipt: receipt, blindedMessages: pending.map(p => p.blindedMessageB64) })
+      body: JSON.stringify(reqBody)
     });
     if (!res.ok) throw new Error(await res.text());
     const signed = await res.json();

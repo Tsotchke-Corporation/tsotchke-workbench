@@ -281,4 +281,62 @@ class QrPayloadParserTest {
             QrPayloadParser.extractTightYPlane(alreadyTight, 3, 2, 3, 1)
         )
     }
+
+    @Test
+    fun parsesSubscriptionActivateAndCustomNodeQrPayloadsAndRedactsKeys() {
+        val activateUri = "qveil://activate?k=QV-ABCD-1234-EFGH-5678&issuer=https%3A%2F%2Fvpn.tsotchke.net"
+        val actRes = QrPayloadParser.parse(activateUri, QrScanMode.ACTIVATE)
+        assertTrue(actRes is QrParseResult.Valid)
+        val actPayload = (actRes as QrParseResult.Valid).payload
+        assertEquals(QrPayloadKind.SUBSCRIPTION_ACTIVATE, actPayload.kind)
+        assertEquals("https://vpn.tsotchke.net", actPayload.metadata["issuer"])
+        assertEquals("true", actPayload.metadata["hasKey"])
+
+        // Raw access key MUST NEVER appear in log redaction output
+        val redactedAct = QrPayloadParser.redactForLog("scanned $activateUri")
+        assertFalse(redactedAct.contains("QV-ABCD-1234-EFGH-5678"))
+        assertTrue(redactedAct.contains("[REDACTED]"))
+
+        val validId = "ab".repeat(32)
+        val validPin = "cd".repeat(32)
+        val nodeUri = "qveil-node://relay.example.org:9102?id=$validId&roles=exit,whisper,drop&label=HomeNode&pin=$validPin"
+        val nodeRes = QrPayloadParser.parse(nodeUri, QrScanMode.CUSTOM_NODE)
+        assertTrue(nodeRes is QrParseResult.Valid)
+        val nodePayload = (nodeRes as QrParseResult.Valid).payload
+        assertEquals(QrPayloadKind.CUSTOM_NODE, nodePayload.kind)
+        assertEquals("relay.example.org", nodePayload.metadata["host"])
+        assertEquals("9102", nodePayload.metadata["port"])
+        assertEquals(validId, nodePayload.metadata["identityIdHex"])
+        assertEquals("exit,whisper,drop", nodePayload.metadata["roles"])
+        assertEquals("HomeNode", nodePayload.metadata["label"])
+        assertEquals(validPin, nodePayload.metadata["pin"])
+
+        // Mode enforcement + SSRF / malformed rejection (including Wave 133 H8 IPv6/loopback bypasses)
+        assertTrue(QrPayloadParser.parse(nodeUri, QrScanMode.ACTIVATE) is QrParseResult.Rejected)
+        assertTrue(QrPayloadParser.parse("qveil://activate?k=INVALID", QrScanMode.ANY) is QrParseResult.Rejected)
+        assertTrue(
+            QrPayloadParser.parse("qveil://activate?k=QV-ABCD-1234-EFGH-5678&issuer=http%3A%2F%2F127.0.0.1%3A9443", QrScanMode.ANY) is QrParseResult.Rejected
+        )
+        assertTrue(
+            QrPayloadParser.parse("qveil://activate?k=QV-ABCD-1234-EFGH-5678&issuer=https%3A%2F%2F%5B%3A%3Affff%3A169.254.169.254%5D", QrScanMode.ANY) is QrParseResult.Rejected
+        )
+        assertTrue(
+            QrPayloadParser.parse("qveil://activate?k=QV-ABCD-1234-EFGH-5678&issuer=https%3A%2F%2F%5B0%3A%3A1%5D%3A8443", QrScanMode.ANY) is QrParseResult.Rejected
+        )
+        assertTrue(
+            QrPayloadParser.parse("qveil-node://169.254.169.254:80?id=$validId", QrScanMode.ANY) is QrParseResult.Rejected
+        )
+        assertTrue(
+            QrPayloadParser.parse("qveil-node://[::ffff:169.254.169.254]:80?id=$validId", QrScanMode.ANY) is QrParseResult.Rejected
+        )
+        assertTrue(
+            QrPayloadParser.parse("qveil-node://[::ffff:127.0.0.1]:9102?id=$validId", QrScanMode.ANY) is QrParseResult.Rejected
+        )
+        assertTrue(
+            QrPayloadParser.parse("qveil-node://[0::1]:9102?id=$validId", QrScanMode.ANY) is QrParseResult.Rejected
+        )
+        assertTrue(
+            QrPayloadParser.parse("qveil-node://[64:ff9b::169.254.169.254]:9102?id=$validId", QrScanMode.ANY) is QrParseResult.Rejected
+        )
+    }
 }

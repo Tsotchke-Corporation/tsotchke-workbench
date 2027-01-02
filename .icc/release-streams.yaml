@@ -52,6 +52,18 @@ streams:
       - apps/desktop
     target: qveil-desktop-packaging-readiness
 
+  - id: surface-android
+    name: "Android Q-Veil VPN, 3-Hop Onion & Whisper App (apps/android)"
+    path_prefixes:
+      - apps/android
+    target: qveil-interop-readiness
+
+  - id: surface-qveil-tui
+    name: "Q-Veil IRC & Super-App ExoTui Terminal Client (apps/qveil-tui)"
+    path_prefixes:
+      - apps/qveil-tui
+    target: workbench-web-runtime-readiness
+
   - id: surface-docs
     name: "Live Documentation Truth Gate (README.md, SECURITY.md, docs)"
     path_prefixes:

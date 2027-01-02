@@ -5,7 +5,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -66,6 +68,7 @@ data class WhisperUiState(
     val incomingCall: WhisperIncomingCall? = null,
     val activeCallPeerId: String? = null,
     val pendingShare: PendingSharePayload? = null,
+    val pendingSubscriptionActivationUri: String? = null,
     val statusBanner: String? = null,
     val errorBanner: String? = null
 ) {
@@ -88,6 +91,75 @@ object WhisperStateStore {
     private val lastSyncedGeneration = AtomicLong(-1L)
     @Volatile private var activeSseConn: HttpURLConnection? = null
     @Volatile private var isWhisperTabForeground: Boolean = false
+    @Volatile private var localSubscriptionConfigured: Boolean = false
+    @Volatile internal var subscriptionConfiguredProbe: () -> Boolean? = { queryEngineSubscriptionConfigured() }
+    @Volatile internal var subscriptionActivator: (String) -> Pair<Boolean, String> = { uri ->
+        QVeilEngineClient.activateSubscription(uri)
+    }
+
+    private fun queryEngineSubscriptionConfigured(): Boolean? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("http://127.0.0.1:${QVeilEngineClient.ENGINE_PORT}/api/subscription")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2000
+                readTimeout = 2500
+                setRequestProperty("X-QVeil-Token", QVeilStateBus.authToken)
+            }
+            if (conn.responseCode != 200) return null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            JSONObject(body).optBoolean("configured", false)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun confirmPendingSubscriptionActivation(onDone: ((Boolean, String) -> Unit)? = null) {
+        val pendingUri = _state.value.pendingSubscriptionActivationUri
+        if (pendingUri.isNullOrBlank()) {
+            onDone?.invoke(false, "No pending subscription activation")
+            return
+        }
+        val parsed = QVeilDeepLinkParser.parseActivateUri(pendingUri)
+        if (parsed == null) {
+            _state.update { it.copy(pendingSubscriptionActivationUri = null, errorBanner = "Rejected unsafe activation URI") }
+            onDone?.invoke(false, "Rejected unsafe activation URI")
+            return
+        }
+        io.execute {
+            val (ok, msg) = subscriptionActivator(parsed.rawUri)
+            if (ok) {
+                localSubscriptionConfigured = true
+                _state.update {
+                    it.copy(
+                        pendingSubscriptionActivationUri = null,
+                        statusBanner = msg,
+                        errorBanner = null
+                    )
+                }
+            } else {
+                _state.update {
+                    it.copy(
+                        pendingSubscriptionActivationUri = null,
+                        errorBanner = msg
+                    )
+                }
+            }
+            onDone?.invoke(ok, msg)
+        }
+    }
+
+    fun cancelPendingSubscriptionActivation() {
+        _state.update {
+            it.copy(
+                pendingSubscriptionActivationUri = null,
+                statusBanner = "Kept existing Q-Veil subscription key"
+            )
+        }
+    }
 
     fun setWhisperTabVisible(visible: Boolean) {
         isWhisperTabForeground = visible
@@ -737,6 +809,64 @@ object WhisperStateStore {
                     showStatus("Live room File Drop link copied — open in browser")
                     "Live File Drop QR scanned"
                 }
+            }
+            QrPayloadKind.SUBSCRIPTION_ACTIVATE -> {
+                val parsed = QVeilDeepLinkParser.parseActivateUri(text)
+                if (parsed == null) {
+                    showError("Rejected unsafe or invalid subscription activation QR")
+                    return "Invalid subscription activation QR rejected"
+                }
+                if (localSubscriptionConfigured) {
+                    _state.update {
+                        it.copy(
+                            pendingSubscriptionActivationUri = parsed.rawUri,
+                            statusBanner = "Subscription already active — confirm before replacing existing Access Key",
+                            errorBanner = null
+                        )
+                    }
+                    return "Subscription already active — confirmation required before replacing key"
+                }
+                io.execute {
+                    val existingConfigured = subscriptionConfiguredProbe()
+                    if (existingConfigured == true) {
+                        localSubscriptionConfigured = true
+                        _state.update {
+                            it.copy(
+                                pendingSubscriptionActivationUri = parsed.rawUri,
+                                statusBanner = "Subscription already active — confirm before replacing existing Access Key",
+                                errorBanner = null
+                            )
+                        }
+                        return@execute
+                    }
+                    if (existingConfigured == null) {
+                        // Fail safe when engine status cannot be verified: stage for explicit user confirmation
+                        // instead of blindly overwriting a potentially existing paid key.
+                        _state.update {
+                            it.copy(
+                                pendingSubscriptionActivationUri = parsed.rawUri,
+                                statusBanner = "Confirm subscription activation (engine status unavailable)",
+                                errorBanner = null
+                            )
+                        }
+                        return@execute
+                    }
+                    val (ok, msg) = subscriptionActivator(parsed.rawUri)
+                    if (ok) {
+                        localSubscriptionConfigured = true
+                        showStatus(msg)
+                    } else {
+                        showError(msg)
+                    }
+                }
+                "Verifying Q-Veil subscription key..."
+            }
+            QrPayloadKind.CUSTOM_NODE -> {
+                Thread {
+                    val (_, msg) = QVeilEngineClient.addCustomServer(text)
+                    showStatus(msg)
+                }.start()
+                "Adding pinned BYO Q-Veil server..."
             }
             QrPayloadKind.CONTACT_INVITE, QrPayloadKind.UNKNOWN -> {
                 var suggestedName = ""
